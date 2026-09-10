@@ -116,6 +116,23 @@ server running (systemd user unit candidate) and always attach TUIs to it.
 Tooling used (all in this repo): `scripts/oc.py` (list/events/send/history/tui-append/tui-select/
 tui-submit/abort CLI), `scripts/live_test.sh`, `scripts/live_test2.sh` (coordinated sequences).
 
+## Web UI + CORS findings (2026-09-10, live v1.18.30)
+
+- **The server serves the web UI itself.** `GET http://127.0.0.1:4096/` returns the OpenCode web
+  app (the "SPA HTML fallthrough" seen on bad POST routes IS the web UI index). The `opencode web`
+  command is merely `Server.listen()` + open-browser (source: `cli/cmd/web.ts`) — with a headless
+  server already running, **just open http://127.0.0.1:4096 in a browser**; do NOT run
+  `opencode web` (it spawns a second server → second event bus, the exact failure mode of the
+  first live-test round). NOTE: this supersedes [ap:ZXANC1]/[ap:0L3G7E]'s "web UI proxied from
+  app.opencode.ai" — at v1.18.30 assets are served locally (an `--mdns`/network mode exists).
+- **CORS is wide open:** the server reflects ANY `Origin` (tested `http://localhost:5173` →
+  `Access-Control-Allow-Origin: http://localhost:5173`, preflight allows GET/HEAD/PUT/PATCH/POST/
+  DELETE). A plain browser page on any localhost origin can use the full API + SSE — the widget
+  needs NO extension packaging and NO proxy for Q4; question #4 is effectively MOOT for the
+  local-server topology.
+- Workspace routing also accepts an `x-opencode-directory` header (per `web.ts` comment), not
+  just `?directory=` query.
+
 ## Server instance note
 
 Headless `opencode serve --port 4096` (pid may vary) runs in WSL, launched from
