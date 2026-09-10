@@ -116,6 +116,23 @@ server running (systemd user unit candidate) and always attach TUIs to it.
 Tooling used (all in this repo): `scripts/oc.py` (list/events/send/history/tui-append/tui-select/
 tui-submit/abort CLI), `scripts/live_test.sh`, `scripts/live_test2.sh` (coordinated sequences).
 
+## Session titling, metadata & child-session visibility (2026-09-10, live-verified)
+
+- **Set/rename a session title:** `PATCH /session/{sessionID}` with body
+  `{"title": "...", "metadata": {...}, "permission": {...}, "time": {"archived": <num>}}`
+  (all fields optional; verified live: renamed a session to `7c3fa91b - [Subagent loop test]` —
+  Dan's 8-hex TypingMind convention; the TUI picker updated live via the event stream, no refresh).
+- **`metadata` (free-form object) is the replacement for the `tm_session_names` localStorage
+  hack:** the companion can mint the 8-hex ID, set the title as `<8hex> - [Name]`, and store
+  structured data (AP-IDs, role, program state) server-side, visible to every surface.
+- **Auto-titling exists:** after a real first exchange the server titles the session itself
+  (observed: "Trivial test with subagent", "Greeting"). API-created sessions stay
+  `New session - <ISO timestamp>` until titled or exchanged.
+- **Child (subagent) sessions are HIDDEN from the TUI session picker by design** — they carry
+  `parentID`. Enumerate via `GET /session/{sessionID}/children` (includes their token/cost
+  accounting). `scripts/session_admin.py all` flags CHILD rows in the global list.
+- Tooling: `scripts/session_admin.py` (show / rename / all / spec modes).
+
 ## Web UI + CORS findings (2026-09-10, live v1.18.30)
 
 - **The server serves the web UI itself.** `GET http://127.0.0.1:4096/` returns the OpenCode web
