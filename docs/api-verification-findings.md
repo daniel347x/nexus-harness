@@ -80,11 +80,49 @@ with no noReply option visible — use the bare surface with `noReply` for appen
 | # | Question | Answer |
 |---|---|---|
 | 1 | Exact endpoint shapes v1.18.x | ✅ Mapped above (live-verified + source-confirmed) |
-| 2 | TUI renders API-injected prompt live | ⏳ Needs TUI attached (mechanism sound: TUI consumes same event bus; `/tui/*` queues for it) |
-| 3 | Server-visible focused-session signal | ✅ Answered: none inbound — use widget-driven navigation (invert control) or prompt-event heuristic |
+| 2 | TUI renders API-injected prompt live | ✅ **PROVEN** with TUI attached (see live-test section below) |
+| 3 | Server-visible focused-session signal | ✅ **DEFINITIVE: manual TUI navigation emits NOTHING on the bus** (clean 45 s capture: heartbeats only, stream provably alive). Typing IS loudly visible (`message.updated` + `session.status busy` + deltas, all carrying sessionID). **Design locked: widget-as-switcher (inverted control) primary + prompt-event heuristic fallback.** |
 | 4 | `opencode web` proxied page observability | ⏸ Deferred — lower priority now: Mode A/B cover TUI; web/desktop need only Mode B (direct API) |
+
+## Live TUI-attached verification (2026-09-10 evening, two-person test with Dan)
+
+**CRITICAL operational discovery:** plain `opencode` runs its server **in-process with NO HTTP
+listener** — external control is impossible against it. The controllable topology is:
+
+```
+opencode serve --port 4096          # headless, launched FROM the project dir (/home/daniel347x)
+opencode attach http://127.0.0.1:4096   # TUI attaches to the shared server
+```
+
+Sessions/storage are shared via SQLite (`~/.local/share/opencode/opencode.db`) across ALL server
+processes — a session created in one server appears in another's `GET /session` list — but the
+event bus and the TUI control channel are **per-process**. Injecting into the wrong server lands
+in the DB silently (visible on reopen, never live). Daily-driver implication: keep ONE headless
+server running (systemd user unit candidate) and always attach TUIs to it.
+
+**Proven end-to-end with the TUI attached (session `ses_f72b07ae4ffe...`, created remotely):**
+
+| Step | Call | Observed |
+|---|---|---|
+| Remote session creation | `POST /session {}` | 200, session in shared DB |
+| TUI navigated to it | `POST /tui/select-session` | Dan's TUI silently switched view |
+| Transcript injection, free | `POST /session/{sid}/message` `noReply:true` | Rendered live; 0 tokens; no generation |
+| Input-box typing | `POST /tui/append-prompt` | Text appeared in the TUI input, unsubmitted (side effect: also copies to clipboard + toast) |
+| Human Enter on typed text | — | Agent answered in-session |
+| **Fully remote submit** | `POST /tui/submit-prompt` | Agent received + replied `SUBMIT-OK` — no human, no DOM |
+| Manual navigation watch | `GET /event` 45 s | **Nothing** — 5 heartbeats only |
+| Human typing watch | `GET /event` | Full lifecycle visible: `message.updated`, `session.status busy/idle`, `message.part.delta` streams |
+
+Tooling used (all in this repo): `scripts/oc.py` (list/events/send/history/tui-append/tui-select/
+tui-submit/abort CLI), `scripts/live_test.sh`, `scripts/live_test2.sh` (coordinated sequences).
 
 ## Server instance note
 
-A headless `opencode serve --port 4096` was left running in WSL (log: `/tmp/opencode-serve.log`).
-Kill with `pkill -f "opencode serve"` or reuse for the TUI-attached tests (Q2/Q3 live test).
+Headless `opencode serve --port 4096` (pid may vary) runs in WSL, launched from
+`/home/daniel347x` (default instance matters — see gotcha 4a). Log: `/tmp/opencode-serve.log`.
+Kill: `pkill -f "opencode serve"`. Dan's TUI attaches via `opencode attach http://127.0.0.1:4096`.
+
+## Gotcha 4a — server launch directory becomes the default instance
+
+A `opencode serve` launched from an odd cwd stamps that cwd as sessions' `directory` and makes it
+the default workspace-routing instance. Launch the headless server from the real project/home dir.
