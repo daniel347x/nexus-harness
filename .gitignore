@@ -1,0 +1,15 @@
+# Node / TypeScript
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Env & secrets
+.env
+.env.*
+*.local
+
+# OS / editor
+Thumbs.db
+.DS_Store
+*.swp
