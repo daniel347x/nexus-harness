@@ -29,9 +29,15 @@ design thesis `[ap:4W964T]`.
   repo Sept 2026 — the relay is harness-agnostic transport infra, not part of the extension
   distribution). Spec: `[ap:LGDT9Y]` · dock: 🔀 LLM Relay.
 
+## Current state
+
+- **API surface verified live** (v1.18.30): hotkey submit and session awareness are both solvable
+  with plain HTTP against the OpenCode server — see `docs/api-verification-findings.md`.
+  Probe tooling: `scripts/inspect_openapi.py`, `scripts/probe_server.py`.
+
 ## Environment
 
-- OpenCode v1.18.29 in WSL2 (`~/.opencode/bin/opencode`); server on `localhost:4096`.
+- OpenCode v1.18.30 (self-updated from 1.18.29) in WSL2 (`~/.opencode/bin/opencode`); server on `localhost:4096`.
 - Workflowy MCP already connected through the Windows **broker domain**
   (one broker on `:8765`, `WORKFLOWY_BROKER_DIAL_HOST=172.18.176.1`, shared token) — see `[ap:333HYL]`.
 - Terminal: WezTerm (Windows) → WSL.
