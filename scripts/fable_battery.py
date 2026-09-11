@@ -115,6 +115,17 @@ def main():
             "Reply exactly: SIB2: <YES or NO> <words seen>'. "
             "Then reply with exactly: A1-RESULTS: <first worker reply> | <second worker reply>'"))
 
+    elif mode == "agentsmd":
+        sid = new_session("b8e41f02 - [AGENTS.md inheritance test]")
+        prompt_async(sid, (
+            "Answer from your instructions only, without using any tools, in one sentence: "
+            "what do your instructions say to do when given the command 'Load GLIMPSE'? "
+            "Then use the task tool exactly once with subagent_type 'general' and prompt: "
+            "'Answer from your instructions only, without using any tools, in one sentence: "
+            "do your instructions contain a Load GLIMPSE section, and what does it say to do?' "
+            "Then reply with exactly this format: PRIMARY: <your answer> || SUB: <the worker's answer>"))
+        print("check in ~60s: fable_battery.py check " + sid)
+
     elif mode == "compact":
         sid = sys.argv[2]
         print("compact ->", call("POST", f"/session/{sid}/compact"))
