@@ -2,8 +2,9 @@
  * tool-output-stub.ts — OpenCode plugin: compact stubs for oversized tool output.
  *
  * Problem (Dan's Fix-21 parity): OpenCode's stock truncation hands the model a
- * MAMMOTH preview (up to tool_output.max_bytes ≈ 100KB ≈ 25K tokens) plus an
- * outputPath, with no continuation line numbers — agents must hunt for their place.
+ * MAMMOTH preview (sized by tool_output.max_bytes — ~50KB default ≈ 12K tokens)
+ * plus an outputPath, with no continuation line numbers — agents must hunt for
+ * their place.
  *
  * TWO code paths, because OpenCode wires tools differently (session/tools.ts, v1.18.30):
  *
@@ -33,12 +34,15 @@ const STUB_MIN_PREVIEW = 2000
 const TOOL_OUTPUT_DIR = join(homedir(), ".local", "share", "opencode", "tool-output")
 
 function readMaxBytes(): number {
+  // Match the server's own default when tool_output.max_bytes is unset
+  // (truncate.ts: MAX_BYTES = 50 * 1024). Keeping these equal means PATH A
+  // (MCP, pre-truncation) and PATH B (builtins, post-truncation) trip together.
   try {
     const cfg = JSON.parse(readFileSync(join(homedir(), ".config", "opencode", "opencode.json"), "utf8"))
     const v = cfg?.tool_output?.max_bytes
-    return typeof v === "number" && v > 0 ? v : 100_000
+    return typeof v === "number" && v > 0 ? v : 51_200
   } catch {
-    return 100_000
+    return 51_200
   }
 }
 
