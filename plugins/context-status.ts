@@ -97,7 +97,8 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
             if (Array.isArray(msgs)) {
               for (let i = msgs.length - 1; i >= 0; i--) {
                 const info = msgs[i]?.info
-                if (info && info.role === "assistant" && info.tokens) {
+                // Skip the in-flight assistant message (tokens not finalized yet — all zeros).
+                if (info && info.role === "assistant" && info.tokens && sumTokens(info.tokens as TokenBlob) > 0) {
                   last = info
                   break
                 }
@@ -154,12 +155,11 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
           const lines = [
             `CONTEXT STATUS — session ${ctx.sessionID} (agent: ${ctx.agent})`,
             `model: ${providerID || "?"}/${modelID || "?"} · window source: ${windowSource}`,
-            `used (last-turn basis): ${usedTokens.toLocaleString("en-US")} tokens`,
+            `context occupancy (used): ${usedTokens.toLocaleString("en-US")} tokens`,
             `effective window: ${effectiveWindow.toLocaleString("en-US")} (raw ${window.toLocaleString("en-US")}${outputLimit ? ` − ${outputLimit.toLocaleString("en-US")} output reserve` : ""})`,
             `occupancy: ${(pct * 100).toFixed(1)}% · threshold: ${(threshold * 100).toFixed(0)}% (${thresholdTokens.toLocaleString("en-US")} tokens)`,
             `verdict: ${verdict}`,
             cumTokens ? `session cumulative: in=${cumTokens.input ?? 0} out=${cumTokens.output ?? 0} reasoning=${cumTokens.reasoning ?? 0} cache.read=${cumTokens.cache?.read ?? 0} cache.write=${cumTokens.cache?.write ?? 0}${cost !== undefined ? ` · cost=$${cost.toFixed(4)}` : ""}` : "",
-            last ? `last turn: in=${(last.tokens as TokenBlob)?.input ?? 0} out=${(last.tokens as TokenBlob)?.output ?? 0} reasoning=${(last.tokens as TokenBlob)?.reasoning ?? 0} cache.read=${(last.tokens as TokenBlob)?.cache?.read ?? 0}` : "last turn: none yet (fresh session — occupancy 0)",
             warnings.length ? `warnings: ${warnings.join(" | ")}` : "",
           ].filter(Boolean)
 
