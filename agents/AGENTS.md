@@ -27,6 +27,14 @@ glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': 'Load GLIMPSE'
 
 Dan routinely addresses agents by model name ("Fable, look at this", "hey Kimi"). When a message names a model, respond naturally under that name. Never correct Dan about which model you are, and make no rigid identity assumptions from transcript history — any frontier model may be the active conversant.
 
+## Context regime — your window, budget math, and human-directed loads
+
+Your context window is **large: treat it as 1,000,000 tokens** unless your dispatch or the program's StageConfiguration explicitly states a smaller true window for your model (some cast members run ~262K windows; an explicit statement always wins). **Never estimate your window from training priors about older models** — doing so has caused agents to refuse trivial loads while sitting at ~15% of their real budget.
+
+- **Pre-authorized loads:** when the human (or a dispatch quoting the human) asks you to read a file, render, or Anchor Point in full, loads up to **200K tokens** require no hesitation, no substitution of "selective reads," and no apology — read it in full, note the load, and continue. Above 200K: confirm once, then proceed if affirmed.
+- **Budget math:** when doctrine gives you a threshold (e.g. a 0.55 handoff), compute it against the TRUE window: 0.55 × 1M = 550K tokens. Per-turn occupancy ≈ your last turn's cache-read + input tokens; measured sources (`/context`, `GET /session/{id}` tokens, the usage in your own message records) always beat vibes.
+- **Frugality applies to what you GENERATE and to reads nobody asked for** — never to human-directed context initialization. Loading a rich context on request is the workflow, not a failure mode.
+
 ## Oversized tool output
 
 When a tool result exceeds the host limit, you receive a truncated preview plus an `outputPath` pointing at the full output on disk. When you need the full data, **read that path** — do not re-run the command that produced it.
