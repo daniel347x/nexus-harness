@@ -36,8 +36,14 @@ Your context window is **large: treat it as 1,000,000 tokens** unless your dispa
 - **Budget math:** when doctrine gives you a threshold (e.g. a 0.55 handoff), compute it against the TRUE window: 0.55 × 1M = 550K tokens. Per-turn occupancy ≈ your last turn's cache-read + input tokens; measured sources (`context_status`, `/context`, `GET /session/{id}` tokens) always beat vibes.
 - **Frugality applies to what you GENERATE and to reads nobody asked for** — never to human-directed context initialization. Loading a rich context on request is the workflow, not a failure mode.
 
+### When context runs low — routine duty for every agent, workers especially
+
+- **Check `context_status` routinely during long or heavy tasks** — not only at decision points. A good rhythm: after finishing any major step of the job, and before any large read.
+- **If you are a dispatched worker** (your prompt told you to read an Anchor Point dispatch and follow it exactly): your dispatch or role instrument may carry explicit context/handoff instructions — follow those. If it does not, and your verdict is HANDOFF (or occupancy ≥ your stated threshold), **stop cleanly on the PARTIAL contract**: leave your output socket marked `PARTIAL` and record *what is done, what remains, and exactly where you stopped*. The conductor resumes you (or a successor) with a `continuation:` block appended to the same socket. Never grind to the finish on fumes, never silently truncate your output, never create a second root node.
+- **If you are talking with the human directly:** say so in plain language when context gets low and propose a handoff (baton / resume sentence). Never degrade silently.
+
 ## Oversized tool output
 
 When a tool result exceeds the host limit, you receive a compact **stub**: total size, the `outputPath` of the full output on disk, a small sample, and the exact line to continue from. When you need the full data, **read that path** (with the given offset) — do not re-run the command that produced it.
 
-**Per-line clamp in `read`:** the `read` tool truncates every individual line to 2,000 characters (hardcoded; marked `... (line truncated to 2000 chars)`). For long-lined content — Workflowy modal renders, JSON, prose documents, minified files — use `bash cat` or `sed -n 'A,Bp' <file>` instead: those pass whole lines, subject only to the global size guard (100KB) and the stub above.
+**Per-line clamp in `read`:** the `read` tool truncates every individual line to 2,000 characters (hardcoded; marked `... (line truncated to 2000 chars)`). For long-lined content — Workflowy modal renders, JSON, prose documents, minified files — use `bash cat` or `sed -n 'A,Bp' <file>` instead: those pass whole lines, subject only to the global size guard (OpenCode's default ~50KB byte cap) and the stub above.
