@@ -144,10 +144,11 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
           const pct = usedTokens / effectiveWindow
           const remaining = Math.max(0, effectiveWindow - usedTokens)
           const thresholdTokens = Math.round(effectiveWindow * threshold)
+          const headroomToThreshold = Math.max(0, thresholdTokens - usedTokens)
           const overThreshold = pct >= threshold
           const verdict = overThreshold
-            ? `HANDOFF: at ${(pct * 100).toFixed(1)}% ≥ ${threshold} threshold — finish the current step, write state/baton (ConductorState + Anchor Points), and continue in a fresh session.`
-            : `OK: ${(pct * 100).toFixed(1)}% of effective window — ${remaining.toLocaleString("en-US")} tokens of headroom before the ${threshold} threshold (${thresholdTokens.toLocaleString("en-US")} tokens).`
+            ? `HANDOFF: at ${(pct * 100).toFixed(1)}% ≥ ${(threshold * 100).toFixed(0)}% threshold (${thresholdTokens.toLocaleString("en-US")} tokens) — over by ${(usedTokens - thresholdTokens).toLocaleString("en-US")} tokens. Finish the current step, write state/baton (ConductorState + Anchor Points), and continue in a fresh session.`
+            : `OK: ${(pct * 100).toFixed(1)}% of effective window — ${headroomToThreshold.toLocaleString("en-US")} tokens of headroom to the ${(threshold * 100).toFixed(0)}% threshold (${thresholdTokens.toLocaleString("en-US")} tokens); ${remaining.toLocaleString("en-US")} to window end (${effectiveWindow.toLocaleString("en-US")}).`
 
           const cumTokens = (session?.tokens as TokenBlob) ?? undefined
           const cost = typeof session?.cost === "number" ? session.cost : undefined
@@ -180,6 +181,7 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
               thresholdTokens,
               overThreshold,
               remainingTokens: remaining,
+              headroomToThresholdTokens: headroomToThreshold,
               sessionCumulativeTokens: cumTokens ?? null,
               sessionCost: cost ?? null,
               warnings,
