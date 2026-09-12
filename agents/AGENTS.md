@@ -38,4 +38,6 @@ Your context window is **large: treat it as 1,000,000 tokens** unless your dispa
 
 ## Oversized tool output
 
-When a tool result exceeds the host limit, you receive a truncated preview plus an `outputPath` pointing at the full output on disk. When you need the full data, **read that path** — do not re-run the command that produced it.
+When a tool result exceeds the host limit, you receive a compact **stub**: total size, the `outputPath` of the full output on disk, a small sample, and the exact line to continue from. When you need the full data, **read that path** (with the given offset) — do not re-run the command that produced it.
+
+**Per-line clamp in `read`:** the `read` tool truncates every individual line to 2,000 characters (hardcoded; marked `... (line truncated to 2000 chars)`). For long-lined content — Workflowy modal renders, JSON, prose documents, minified files — use `bash cat` or `sed -n 'A,Bp' <file>` instead: those pass whole lines, subject only to the global size guard (100KB) and the stub above.
