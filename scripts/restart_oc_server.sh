@@ -26,6 +26,13 @@ fi
 
 bash -lc "cd ~ && nohup $OC serve --port $PORT > /tmp/opencode-serve.log 2>&1 &"
 
+# Sync the global system prompt from the repo master ([ap:0WODT2]: edit master -> commit -> cp).
+REPO_AGENTS="/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/agents/AGENTS.md"
+if [ -f "$REPO_AGENTS" ]; then
+  cp "$REPO_AGENTS" "$HOME/.config/opencode/AGENTS.md"
+  echo "Synced global AGENTS.md from repo master."
+fi
+
 for i in $(seq 1 12); do
   sleep 3
   CODE=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/session" || true)
