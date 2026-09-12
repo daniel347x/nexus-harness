@@ -68,9 +68,11 @@ with urllib.request.urlopen(req) as r:
             print(f"[{ts}] ({sess_short}) ✓ {tool} completed · input: {inp[:maxchars]}")
             if out:
                 clipped = out[:maxchars] + ("…" if len(out) > maxchars else "")
-                print(f"          output ({len(out)} chars): {clipped}")
+                # Tag every continuation line so parallel sessions stay readable.
+                tagged = clipped.replace("\n", f"\n          │({sess_short}) ")
+                print(f"          │({sess_short}) output ({len(out)} chars): {tagged}")
             if meta.get("stubbed") or meta.get("outputPath"):
-                print(f"          [oversized → saved at {meta.get('outputPath', '?')}]")
+                print(f"          │({sess_short}) [oversized → saved at {meta.get('outputPath', '?')}]")
         elif status == "error":
             print(f"[{ts}] ({sess_short}) ✗ {tool} ERROR: {str(state.get('error'))[:maxchars]}")
         else:
