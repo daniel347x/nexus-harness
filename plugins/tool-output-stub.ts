@@ -1,29 +1,46 @@
 /**
  * tool-output-stub.ts — OpenCode plugin: compact stubs for oversized tool output.
  *
- * Problem (Dan's Fix-21 parity): when OpenCode truncates a tool result, the model
- * receives a MAMMOTH preview (up to tool_output.max_bytes — ~100KB ≈ 25K tokens)
- * PLUS an outputPath, then must hunt for where the preview ended to continue
- * reading the saved file. Wasteful and friction-heavy.
+ * Problem (Dan's Fix-21 parity): OpenCode's stock truncation hands the model a
+ * MAMMOTH preview (up to tool_output.max_bytes ≈ 100KB ≈ 25K tokens) plus an
+ * outputPath, with no continuation line numbers — agents must hunt for their place.
  *
- * Fix: a `tool.execute.after` hook detects truncated results (structured
- * metadata.truncated — verified present live — with text-marker fallback) and
- * REPLACES the mammoth preview with a deterministic compact stub: tool name,
- * TRUE totals (the hook runs in-process and can stat/read the saved file),
- * the saved path, exact continuation line range, and a small sample.
- * ~200 tokens instead of ~25K.
+ * TWO code paths, because OpenCode wires tools differently (session/tools.ts, v1.18.30):
  *
- * Live truncation formats handled (v1.18.30 observed + clone variants):
- *   tail: "...output truncated...\n\nFull output saved to: <path>\n\n<preview>"  (bash)
- *   head: "<preview>\n\n...output truncated...\n\n<hint>"                        (clone variant)
- *   numbered: "...N bytes|lines truncated..."                                    (clone variant)
- * Untouched when not truncated. Never throws (cosmetics must not break tool calls).
+ *  PATH A — MCP client tools (workflowy_* etc.): `tool.execute.after` receives the
+ *    RAW MCP result ({content:[{type:"text",text},...]}) and fires BEFORE the
+ *    server's truncation. So this hook does the whole job itself: if the joined
+ *    text exceeds max_bytes, it saves the full text to the server's tool-output dir
+ *    ("tool_" prefix → picked up by the 7-day cleanup) and replaces content with a
+ *    compact stub (~200 tokens). The downstream truncator then sees a small string
+ *    and passes it through untouched.
+ *
+ *  PATH B — built-in/plugin tools (bash, read, ...): truncation runs INSIDE execute,
+ *    so the hook receives the final {output, metadata} with metadata.truncated /
+ *    outputPath already set. The hook replaces the mammoth preview with a stub that
+ *    adds TRUE totals (in-process fs read of the saved file) and the exact
+ *    continuation line range (bash previews are tail-direction; read is head).
+ *
+ * Never throws. Untouched when not oversized/truncated.
  */
-import { readFileSync, statSync } from "node:fs"
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 
 const SAMPLE_CHARS = 600
 const STUB_MIN_PREVIEW = 2000
+const TOOL_OUTPUT_DIR = join(homedir(), ".local", "share", "opencode", "tool-output")
+
+function readMaxBytes(): number {
+  try {
+    const cfg = JSON.parse(readFileSync(join(homedir(), ".config", "opencode", "opencode.json"), "utf8"))
+    const v = cfg?.tool_output?.max_bytes
+    return typeof v === "number" && v > 0 ? v : 100_000
+  } catch {
+    return 100_000
+  }
+}
 
 function countLines(s: string): number {
   if (!s.length) return 0
@@ -35,28 +52,64 @@ function fmt(n: number): string {
 }
 
 export const ToolOutputStubPlugin: Plugin = async () => {
+  const maxBytes = readMaxBytes()
+
   return {
     "tool.execute.after": async (input, output) => {
       try {
-        if (!output || typeof output.output !== "string") return
-        const text = output.output
-        const meta = (output.metadata ?? {}) as Record<string, unknown>
+        if (!output || typeof output !== "object") return
+        const anyOut = output as Record<string, any>
 
-        // Detection: structured metadata first (proven live), text markers as fallback.
+        // ---------- PATH A: raw MCP result ({content: [...]}) ----------
+        if (Array.isArray(anyOut.content)) {
+          const texts: string[] = []
+          const others: unknown[] = []
+          for (const item of anyOut.content) {
+            if (item && typeof item === "object" && (item as any).type === "text" && typeof (item as any).text === "string") {
+              texts.push((item as any).text)
+            } else {
+              others.push(item)
+            }
+          }
+          if (!texts.length) return
+          const full = texts.join("\n")
+          const totalBytes = Buffer.byteLength(full, "utf8")
+          if (totalBytes <= maxBytes) return
+
+          mkdirSync(TOOL_OUTPUT_DIR, { recursive: true })
+          const fname = `tool_mcpstub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`
+          const fpath = join(TOOL_OUTPUT_DIR, fname)
+          writeFileSync(fpath, full, "utf8")
+
+          const totalLines = countLines(full)
+          const sample = full.slice(0, SAMPLE_CHARS)
+          const stub =
+            `[OVERSIZED MCP TOOL OUTPUT — ${input.tool}] Full output: ${fmt(totalBytes)} bytes / ${fmt(totalLines)} lines.\n` +
+            `Saved to: ${fpath}\n` +
+            `Nothing beyond this stub entered your context. Read the file SELECTIVELY: Grep it first, or Read with offset/limit, or \`sed -n 'A,Bp' ${fpath}\`. A human-directed full read of this file is pre-authorized by the context regime if ≤200K tokens.\n` +
+            `Do NOT re-run the producing call. Sample (first ${fmt(Math.min(SAMPLE_CHARS, full.length))} chars):\n` +
+            `---\n${sample}${full.length > SAMPLE_CHARS ? "\n…" : ""}\n---`
+          anyOut.content = [{ type: "text", text: stub }, ...others]
+          return
+        }
+
+        // ---------- PATH B: built-in/plugin tools (already truncated) ----------
+        if (typeof anyOut.output !== "string") return
+        const text = anyOut.output
+        const meta = (anyOut.metadata ?? {}) as Record<string, unknown>
+
         const markerIdx = text.indexOf("...output truncated...")
         const numbered = text.match(/\.\.\.([\d,]+) (bytes|lines) truncated\.\.\./)
         const hintIdx = text.indexOf("Full output saved to:")
         const truncated = meta.truncated === true || markerIdx >= 0 || !!numbered || hintIdx >= 0
         if (!truncated) return
 
-        // Saved-file path: metadata first, then hint text.
         let savedPath = typeof meta.outputPath === "string" && meta.outputPath ? meta.outputPath : ""
         if (!savedPath && hintIdx >= 0) {
           const m = text.slice(hintIdx).match(/Full output saved to:\s*(\S+)/)
           if (m) savedPath = m[1]
         }
 
-        // True totals from the saved file (in-process fs — cheap, one-time).
         let totalBytes = 0
         let totalLines = 0
         if (savedPath) {
@@ -64,30 +117,26 @@ export const ToolOutputStubPlugin: Plugin = async () => {
             totalBytes = statSync(savedPath).size
             totalLines = countLines(readFileSync(savedPath, "utf8"))
           } catch {
-            /* file may be cleaned up; totals stay unknown */
+            /* saved file unreadable; totals stay unknown */
           }
         }
 
-        // Locate the preview blob and its direction.
         let preview = text
         let tailDirection = false
         const anchorIdx = markerIdx >= 0 ? markerIdx : numbered ? (numbered.index ?? -1) : -1
         if (anchorIdx >= 0 && anchorIdx <= 2) {
-          // tail form: marker/hint first, preview after the hint block
           tailDirection = true
           const afterHint = hintIdx >= 0 ? text.indexOf("\n\n", hintIdx) : -1
           preview = afterHint >= 0 ? text.slice(afterHint + 2) : text
         } else if (anchorIdx > 2) {
-          // head form: preview before the marker
           preview = text.slice(0, anchorIdx).replace(/\s+$/, "")
         } else if (hintIdx >= 0) {
-          // marker-less variant: assume hint-first tail form
           tailDirection = true
           const afterHint = text.indexOf("\n\n", hintIdx)
           preview = afterHint >= 0 ? text.slice(afterHint + 2) : text
         }
 
-        if (preview.length < STUB_MIN_PREVIEW && totalBytes <= 0) return // nothing mammoth to replace
+        if (preview.length < STUB_MIN_PREVIEW && totalBytes <= 0) return
 
         const previewLines = countLines(preview)
         const sample = preview.slice(0, SAMPLE_CHARS)
@@ -104,14 +153,14 @@ export const ToolOutputStubPlugin: Plugin = async () => {
           continuation = `Preview covered lines 1–${fmt(previewLines)}. CONTINUE at line ${fmt(previewLines + 1)}: Read with offset=${previewLines + 1}, or \`sed -n '${previewLines + 1},$p' <path>\`, or Grep the saved file.`
         }
 
-        output.output =
+        anyOut.output =
           `[OVERSIZED TOOL OUTPUT — ${input.tool}] ${totals}\n` +
           `Saved to: ${savedPath || "(path unavailable — see metadata)"}\n` +
           `${continuation}\n` +
           `Do NOT re-run the producing command. Sample (first ${fmt(Math.min(SAMPLE_CHARS, preview.length))} chars of preview):\n` +
           `---\n${sample}${sampleNote}\n---`
 
-        output.metadata = {
+        anyOut.metadata = {
           ...meta,
           stubbed: true,
           stubTotalBytes: totalBytes || undefined,
