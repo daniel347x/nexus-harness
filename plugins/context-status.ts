@@ -146,8 +146,8 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
           const thresholdTokens = Math.round(effectiveWindow * threshold)
           const overThreshold = pct >= threshold
           const verdict = overThreshold
-            ? `HANDOFF: at ${pct * 100}% ≥ ${threshold} threshold — finish the current step, write state/baton (ConductorState + Anchor Points), and continue in a fresh session.`
-            : `OK: ${pct * 100}% of effective window — ${remaining.toLocaleString("en-US")} tokens of headroom before the ${threshold} threshold (${thresholdTokens.toLocaleString("en-US")} tokens).`
+            ? `HANDOFF: at ${(pct * 100).toFixed(1)}% ≥ ${threshold} threshold — finish the current step, write state/baton (ConductorState + Anchor Points), and continue in a fresh session.`
+            : `OK: ${(pct * 100).toFixed(1)}% of effective window — ${remaining.toLocaleString("en-US")} tokens of headroom before the ${threshold} threshold (${thresholdTokens.toLocaleString("en-US")} tokens).`
 
           const cumTokens = (session?.tokens as TokenBlob) ?? undefined
           const cost = typeof session?.cost === "number" ? session.cost : undefined
