@@ -38,6 +38,20 @@ cfg.setdefault("mcp", {}).setdefault("servers", {})["ssh-gpu1"] = {
 for _srv in cfg["mcp"]["servers"].values():
     _srv.pop("timeout", None)
 
+# ✅ THE CAP LIFTER (empirically proven, production-verified Sept 13): top-level
+# experimental.mcp_timeout (ms) is ACCEPTED by the v1.18.30 binary (mcp/index.ts reads
+# cfg.experimental?.mcp_timeout; zero config diagnostics) and raises the MCP SDK callTool
+# ceiling for ALL MCP servers. Proof: remote `sleep 75` via ssh-gpu1_run-command died with
+# -32001 before this key and returns SURVIVED-75s after (ssh_sleep_probe.py, :4199 and :4096).
+cfg.setdefault("experimental", {})["mcp_timeout"] = 3600000
+
+# Optional (NOT set): OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS in the server launch env
+# raises the shell tool's 2-min default; per-call `timeout` param already covers workers
+# (proven: bash sleep 130 with timeout=200000, longcall_probe.py).
+# ⚠️ ssh-mcp background sessions are REAPED after their command exits (late poll returns
+# 'not found', output lost). Long remote jobs (>1h): nohup + logfile on the remote, poll
+# with short run-command calls — never rely on open-session retention.
+
 # Global permissions: maximum, per Dan's explicit ruling — unattended workers must never
 # stall on a prompt. (bash/edit as plain allow; the pattern-rule form also exists if ever
 # needed to tighten specific commands later.)
