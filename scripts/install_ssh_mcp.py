@@ -28,6 +28,16 @@ cfg.setdefault("mcp", {}).setdefault("servers", {})["ssh-gpu1"] = {
                 "--maxChars=none"],
 }
 
+# ⚠️ DO NOT add a per-server "timeout" field: the installed v1.18.30 binary REJECTS it
+# ("configuration compatibility diagnostic ... kind=invalid ... malformed") and the
+# malformed server entry takes the WHOLE MCP server down (both workflowy and ssh-gpu1
+# vanished from sessions). The source clone shows the field; the binary doesn't accept it
+# (clone != binary, the third instance of the recorded version-skew lesson).
+# Long-call strategy instead: ssh-mcp background sessions (open-session + read-session-output
+# polls — each call short) for anything > ~60s; the MCP SDK callTool default cap applies.
+for _srv in cfg["mcp"]["servers"].values():
+    _srv.pop("timeout", None)
+
 # Global permissions: maximum, per Dan's explicit ruling — unattended workers must never
 # stall on a prompt. (bash/edit as plain allow; the pattern-rule form also exists if ever
 # needed to tighten specific commands later.)
