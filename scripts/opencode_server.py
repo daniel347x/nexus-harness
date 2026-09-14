@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Restart OpenCode with genuine OS detachment and separate readiness checks.
+
+Run through restart_oc_server.sh from PowerShell or WSL. No outer background
+shell/sleep is necessary. This program exits; only the server remains running.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HOME = Path.home()
+REPO = Path(__file__).resolve().parents[1]
+PORT = 4096
+BASE = f'http://127.0.0.1:{PORT}'
+LOG = Path('/tmp/opencode-serve.log')
+
+
+def get(path, timeout=5):
+    with urllib.request.urlopen(BASE + path, timeout=timeout) as response:
+        return json.load(response)
+
+
+def listen():
+    return subprocess.check_output(['ss', '-H', '-ltnp', f'sport = :{PORT}'], text=True, timeout=5).strip()
+
+
+def servers():
+    found = []
+    for path in Path('/proc').iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            if path.stat().st_uid != os.getuid():
+                continue
+            argv = [s.decode() for s in (path / 'cmdline').read_bytes().split(b'\0') if s]
+            if len(argv) < 2 or argv[1] != 'serve' or Path(argv[0]).name != 'opencode':
+                continue
+            exe = Path(os.readlink(path / 'exe').removesuffix(' (deleted)')).name
+            stat = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+            if stat[0] != 'Z' and exe == 'opencode' and len(argv) > 1 and argv[1] == 'serve':
+                found.append((int(path.name), stat[19], argv))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return found
+
+
+def workflowy_config():
+    cfg = json.loads((HOME / '.config/opencode/opencode.json').read_text())
+    mcp = cfg.get('mcp', {})
+    return mcp.get('servers', mcp).get('workflowy', {})
+
+
+def spawn_server(binary, log=LOG):
+    """No background shell can retain the caller's stdout/stderr pipe."""
+    with log.open('ab', buffering=0) as out:
+        return subprocess.Popen([str(binary), 'serve', '--port', str(PORT)],
+                                cwd=HOME, stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True, close_fds=True)
+
+
+def main():
+    lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    binary = HOME / '.opencode/bin/opencode'
+    if not binary.is_file():
+        raise RuntimeError(f'OpenCode binary missing: {binary}')
+    wf = workflowy_config()
+    env = wf.get('environment', {})
+    host = env.get('WORKFLOWY_BROKER_DIAL_HOST', '127.0.0.1')
+    broker_port = int(env.get('WORKFLOWY_BROKER_PORT', 8765))
+    print(f'Configured Workflowy broker: {host}:{broker_port}', flush=True)
+    # This installation explicitly dials the Windows broker. Do not start the
+    # MCP against an absent remote destination and accidentally spawn a useless
+    # local broker. No new failover topology is invented here.
+    try:
+        with socket.create_connection((host, broker_port), timeout=3):
+            pass
+    except OSError as e:
+        raise RuntimeError('Configured broker is not reachable. Start the Windows MCP connector/broker first, then rerun. OpenCode was not stopped.') from e
+    if listen():
+        state = get('/session/status')
+        if not isinstance(state, dict):
+            raise RuntimeError('Cannot establish session-idle state; refusing restart')
+        busy = [sid for sid, value in state.items() if value.get('type') not in ('idle',)]
+        if busy:
+            raise RuntimeError(f'{len(busy)} busy/retrying session(s); finish or interrupt them before restarting')
+    old = servers()
+    # This machine's doctrine is exactly one server on 4096; never kill an
+    # unexpected second server just because it also says "opencode serve".
+    for pid, start, argv in old:
+        if '--port' not in argv or argv[argv.index('--port') + 1] != str(PORT):
+            raise RuntimeError(f'Unexpected OpenCode serve PID {pid}; inspect manually')
+        print(f'Stopping OpenCode PID {pid} ...', flush=True)
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while any(p == pid and s == start for p, s, _ in servers()):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'PID {pid} did not exit; no replacement server launched')
+            time.sleep(.15)
+    if listen():
+        raise RuntimeError('Port 4096 remains occupied; no replacement launched')
+    # Prompt must be synchronized BEFORE the server reads it.
+    source = REPO / 'agents/AGENTS.md'
+    if source.is_file():
+        dest = HOME / '.config/opencode/AGENTS.md'
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(source.read_bytes())
+        print('Synced global AGENTS.md.', flush=True)
+    child = spawn_server(binary)
+    print(f'Launched detached OpenCode PID {child.pid}; log: {LOG}', flush=True)
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError(f'OpenCode exited {child.returncode}; inspect {LOG}')
+        try:
+            health = get('/global/health', timeout=3)
+            if health.get('healthy'):
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(.3)
+    else:
+        raise RuntimeError(f'OpenCode HTTP health not ready; inspect {LOG}')
+    print(f'OpenCode HTTP: HEALTHY (PID {child.pid}, version {health.get("version")}).', flush=True)
+    # In v1.18.30 /session alone does NOT initialize MCP. Explicitly request the
+    # MCP surface and report its independent readiness (no model turn/spend).
+    print('Initializing/checking MCP servers (fresh uv install may take time) ...', flush=True)
+    status = get('/mcp', timeout=120)
+    for name, value in status.items():
+        print(f'  MCP {name}: {value.get("status", "unknown")}', flush=True)
+    if status.get('workflowy', {}).get('status') != 'connected':
+        raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /mcp and the server log; do not infer broker readiness from HTTP 200.')
+    with socket.create_connection((host, broker_port), timeout=3):
+        pass
+    print(f'Broker TCP: reachable at configured destination {host}:{broker_port}.', flush=True)
+    print('MCP connected is separate from browser-tab registration; verify tabs with system.broker.status when needed.', flush=True)
+    print('\nREADY. This command returns; the detached server survives closing PowerShell.')
+    print('Attach from PowerShell:')
+    print(f'wsl bash -lc "opencode attach {BASE}"')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)
+        sys.exit(1)
