@@ -74,18 +74,35 @@ def main():
     if not binary.is_file():
         raise RuntimeError(f'OpenCode binary missing: {binary}')
     wf = workflowy_config()
-    env = wf.get('environment', {})
-    host = env.get('WORKFLOWY_BROKER_DIAL_HOST', '127.0.0.1')
-    broker_port = int(env.get('WORKFLOWY_BROKER_PORT', 8765))
-    print(f'Configured Workflowy broker: {host}:{broker_port}', flush=True)
-    # This installation explicitly dials the Windows broker. Do not start the
-    # MCP against an absent remote destination and accidentally spawn a useless
-    # local broker. No new failover topology is invented here.
+    if wf.get('type') == 'remote':
+        # Single-daemon topology: OpenCode is a Streamable-HTTP CLIENT of the one
+        # Workflowy MCP daemon running on Windows. The reachability gate is the
+        # daemon URL itself (there is no WSL-side Workflowy process any more).
+        from urllib.parse import urlparse
+        u = urlparse(wf.get('url', ''))
+        host = u.hostname or '127.0.0.1'
+        broker_port = int(u.port or (443 if u.scheme == 'https' else 80))
+        dest_label = f'Workflowy MCP daemon {wf.get("url")}'
+        unreachable_msg = ('Configured Workflowy MCP daemon is not reachable. Start it on Windows '
+                           '(workflowy-mcp --transport http, or launch any stdio shim host such as the '
+                           'TypingMind connector), then rerun. OpenCode was not stopped.')
+    else:
+        # Legacy topology: a WSL-side stdio Workflowy MCP that dials the Windows broker.
+        env = wf.get('environment', {})
+        host = env.get('WORKFLOWY_BROKER_DIAL_HOST', '127.0.0.1')
+        broker_port = int(env.get('WORKFLOWY_BROKER_PORT', 8765))
+        dest_label = f'Workflowy broker {host}:{broker_port}'
+        unreachable_msg = ('Configured broker is not reachable. Start the Windows MCP connector/broker '
+                           'first, then rerun. OpenCode was not stopped.')
+    print(f'Configured {dest_label}', flush=True)
+    # This installation explicitly dials a Windows destination. Do not start
+    # OpenCode against an absent remote destination. No failover topology is
+    # invented here.
     try:
         with socket.create_connection((host, broker_port), timeout=3):
             pass
     except OSError as e:
-        raise RuntimeError('Configured broker is not reachable. Start the Windows MCP connector/broker first, then rerun. OpenCode was not stopped.') from e
+        raise RuntimeError(unreachable_msg) from e
     if listen():
         state = get('/session/status')
         if not isinstance(state, dict):
@@ -141,7 +158,7 @@ def main():
         raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /mcp and the server log; do not infer broker readiness from HTTP 200.')
     with socket.create_connection((host, broker_port), timeout=3):
         pass
-    print(f'Broker TCP: reachable at configured destination {host}:{broker_port}.', flush=True)
+    print(f'Windows destination TCP: reachable ({dest_label}).', flush=True)
     print('MCP connected is separate from browser-tab registration; verify tabs with system.broker.status when needed.', flush=True)
     print('\nREADY. This command returns; the detached server survives closing PowerShell.')
     print('Attach from PowerShell:')
