@@ -59,10 +59,19 @@ def workflowy_config():
 
 
 def spawn_server(binary, log=LOG):
-    """No background shell can retain the caller's stdout/stderr pipe."""
+    """No background shell can retain the caller's stdout/stderr pipe.
+
+    Every worker subprocess inherits this environment. UV_PROJECT_ENVIRONMENT keeps
+    WSL uv out of the Windows-built `.venv` in repos shared over /mnt/e (a bare
+    `uv run` used to rebuild it as Linux -- [ap:RQZ6AT]); uv has no config-file
+    equivalent (astral-sh/uv#12587), so the launcher pins it. ~/.profile carries
+    the same export for interactive shells. Manager-Session-022, 2026-09-22.
+    """
+    env = dict(os.environ)
+    env.setdefault('UV_PROJECT_ENVIRONMENT', '.venv-wsl')
     with log.open('ab', buffering=0) as out:
         return subprocess.Popen([str(binary), 'serve', '--port', str(PORT)],
-                                cwd=HOME, stdin=subprocess.DEVNULL,
+                                cwd=HOME, stdin=subprocess.DEVNULL, env=env,
                                 stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True, close_fds=True)
 
