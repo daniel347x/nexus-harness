@@ -132,8 +132,13 @@ def main():
             if time.monotonic() >= deadline:
                 raise RuntimeError(f'PID {pid} did not exit; no replacement server launched')
             time.sleep(.15)
-    if listen():
-        raise RuntimeError('Port 4096 remains occupied; no replacement launched')
+    # The listener can outlive the PID by a moment (socket close lag; a bun worker draining). Poll instead
+    # of checking once: a one-shot check here made every restart a two-run affair ([ap:U655CW], Manager-Session-031).
+    deadline = time.monotonic() + 15
+    while listen():
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Port 4096 remains occupied 15 s after the old server exited; no replacement launched')
+        time.sleep(.25)
     # Prompt must be synchronized BEFORE the server reads it.
     source = REPO / 'agents/AGENTS.md'
     if source.is_file():

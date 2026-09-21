@@ -6,10 +6,13 @@
                                 [--force] [--dry-run]
 
 The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed from launch_seeded.py:
-  1. read the program root note LIVE; NNN = max(number)+1 (001 when empty) — the registry is the ONE ground truth
+  1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with opencode_session_id null is a
+     RESERVATION — if the newest row is unbound (hand-reserved at seeding) it is ADOPTED (same number, no new row;
+     its briefs/authority/entry_action must agree with the flags); otherwise NNN = max(number)+1 (001 when empty).
+     Two unbound rows, or an unbound row that is not the newest → OUT OF SYNC, refuse. The registry is the ONE ground truth
      sanity-glance the OpenCode session list: a top-level title already carrying `[ap:PROG]-NNN` → stop, out of sync
      refuse while a registry row's session is still busy (no second active conductor) — --force overrides
-  2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back
+  2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
   3. compose the FIXED ignition sentence (never varied):
        Load GLIMPSE. You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
@@ -143,7 +146,41 @@ async def run(args: argparse.Namespace) -> int:
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
         numbers = [int(r.get("number") or 0) for r in rows]
-        n = (max(numbers) + 1) if numbers else 1
+        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row whose opencode_session_id is null is a
+        # RESERVATION, not a session. If the Manager (or a human) hand-reserved the next row at seeding, this
+        # command ADOPTS it — same number, no second row — instead of silently allocating max+1 past it.
+        # Two unbound rows, or an unbound row that is not the newest, is a registry OUT OF SYNC → refuse loudly.
+        unbound = [r for r in rows if r.get("opencode_session_id") in (None, "", "null")]
+        adopt: dict | None = None
+        if len(unbound) > 1:
+            for r in unbound:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} is reserved but unbound (opencode_session_id: null)")
+            raise SystemExit("more than one unbound reservation — the registry is OUT OF SYNC; settle it by hand; nothing written")
+        if unbound:
+            r = unbound[0]
+            rn = int(r.get("number") or 0)
+            if rn != max(numbers):
+                raise SystemExit(f"row -{rn:03d} is unbound but is not the newest row (max is {max(numbers):03d}) — "
+                                 "the registry is OUT OF SYNC; settle it by hand; nothing written")
+            row_action = (r.get("entry_action") or "").strip()
+            if row_action and row_action != entry_action:
+                raise SystemExit(f"row -{rn:03d} was reserved as entry_action: {row_action}, but you asked for --{entry_action} — "
+                                 "fix the row or the flag; nothing written")
+            row_briefs = r.get("briefs")
+            if isinstance(row_briefs, str):
+                row_briefs = [row_briefs]
+            row_briefs = [b for b in (row_briefs or []) if b]
+            if briefs and row_briefs and sorted(briefs) != sorted(row_briefs):
+                raise SystemExit(f"row -{rn:03d} names briefs {row_briefs} but --brief gave {briefs} — they must agree; nothing written")
+            if not briefs:
+                briefs = row_briefs
+            row_auth = (r.get("authority") or "").strip()
+            if row_auth and row_auth != args.authority:
+                raise SystemExit(f"row -{rn:03d} carries authority {row_auth!r} but --authority gave {args.authority!r} — they must agree; nothing written")
+            adopt = r
+            n = rn
+        else:
+            n = (max(numbers) + 1) if numbers else 1
         title_prefix = f"[ap:{core}]-{n:03d}"
         short = args.name or program_short_name(root_name, program)
         title = f"{title_prefix} · {short}"
@@ -162,15 +199,19 @@ async def run(args: argparse.Namespace) -> int:
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
         to_replace, row_indent, existing = _sessions_block(root_note)
-        new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
-        if not existing:
-            # `sessions: []` (or bare/null) → the key line loses its inline value and gains the first row
-            head_line = re.sub(r"(sessions\s*:).*$", r"\1", to_replace.splitlines()[0])
-            replacement = head_line + "\n" + new_row.rstrip("\n")
+        if adopt is None:
+            new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
+            if not existing:
+                # `sessions: []` (or bare/null) → the key line loses its inline value and gains the first row
+                head_line = re.sub(r"(sessions\s*:).*$", r"\1", to_replace.splitlines()[0])
+                replacement = head_line + "\n" + new_row.rstrip("\n")
+            else:
+                replacement = to_replace + "\n" + new_row.rstrip("\n")
+            if root_note.count(to_replace) != 1:
+                raise SystemExit("the `sessions:` block could not be located uniquely in the root note — edit the row by hand")
         else:
-            replacement = to_replace + "\n" + new_row.rstrip("\n")
-        if root_note.count(to_replace) != 1:
-            raise SystemExit("the `sessions:` block could not be located uniquely in the root note — edit the row by hand")
+            new_row = ""
+            replacement = to_replace
 
         ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
         create_body: dict = {"title": title, "model": {"providerID": provider, "id": model_id}}
@@ -183,37 +224,45 @@ async def run(args: argparse.Namespace) -> int:
 
         print(RULE)
         print(f"LAUNCH · {title}")
-        print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → new number {n:03d}")
+        print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
+              + (f"ADOPTING reserved row -{n:03d} (unbound; hand-reserved at seeding)" if adopt else f"new number {n:03d}"))
         print(f"  model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
         print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
         print(THIN)
-        print("registry row to reserve (node.edit on the root note):")
-        print(new_row.rstrip("\n"))
+        if adopt is None:
+            print("registry row to reserve (node.edit on the root note):")
+            print(new_row.rstrip("\n"))
+        else:
+            print(f"registry row -{n:03d} already reserved — no new row is written; the sid will be bound into it after the title is verified")
         print(THIN)
         print("ignition (fixed sentence):")
         print(f"  {ignition}")
         print(THIN)
         print(f"title: {title!r}   POST /session body: {json.dumps(create_body)}")
         anchor_lines = to_replace.splitlines()
-        print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
-              f"{anchor_lines[-1].strip()!r} (unique in the root note: {'yes' if root_note.count(to_replace) == 1 else 'NO'})")
+        if adopt is None:
+            print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
+                  f"{anchor_lines[-1].strip()!r} (unique in the root note: {'yes' if root_note.count(to_replace) == 1 else 'NO'})")
         print(THIN)
         if args.dry_run:
             print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
             print(RULE)
             return 0
 
-        # ---- 2. reserve the row
-        reply = await wf.call("node", "edit", {"node_handle": program, "note_search": to_replace, "note_replace": replacement})
-        j = note_json(reply)
-        if j and j.get("success") is False:
-            raise SystemExit(f"❌ reserving the registry row failed: {json.dumps(j.get('error'))[:400]}")
+        # ---- 2. reserve the row (or adopt the existing reservation)
+        if adopt is None:
+            reply = await wf.call("node", "edit", {"node_handle": program, "note_search": to_replace, "note_replace": replacement})
+            j = note_json(reply)
+            if j and j.get("success") is False:
+                raise SystemExit(f"❌ reserving the registry row failed: {json.dumps(j.get('error'))[:400]}")
         _, note_after = await wf.read_note(program)
         _, rows_after = registry_from_note(note_after)
         mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
         if not mine:
             raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
-        print(f"✅ registry row -{n:03d} reserved (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
+        if mine.get("opencode_session_id") not in (None, "", "null"):
+            raise SystemExit(f"❌ row -{n:03d} is already bound to {mine.get('opencode_session_id')} — someone else wrote it; no session created")
+        print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
 
         # ---- 3. create → verify title
         code, created = oc_request("POST", "/session", create_body)
@@ -251,10 +300,14 @@ async def run(args: argparse.Namespace) -> int:
         st = st_now.get(sid, "idle")
         print(f"messages after 3s: {len(msgs)}  ignition delivered: {'yes' if landed else 'NOT SEEN'}  status: {st}")
 
-        bind_search = f"- number: {n}\n{row_indent}  opencode_session_id: null"
-        if note_after.count(bind_search) != 1:
-            print(f"❌ could not locate row -{n:03d}'s sid line uniquely for binding — bind {sid} by hand")
+        # the sid line may carry a trailing comment (a hand-reserved row does); match the whole line
+        bind_re = re.compile(rf"- number: {n}\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*")
+        bind_hits = list(bind_re.finditer(note_after))
+        if len(bind_hits) != 1:
+            print(f"❌ could not locate row -{n:03d}'s sid line uniquely for binding ({len(bind_hits)} hits) — bind {sid} by hand")
             return 1
+        bind_search = bind_hits[0].group(0)
+        row_indent = bind_hits[0].group(1)[:-2] if len(bind_hits[0].group(1)) >= 2 else bind_hits[0].group(1)
         bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
                         f"# bound by oc_launch.py {today()} · title verified by GET · ignition via prompt_async → 204"
                         f"{' · delivered' if landed else ' · delivery NOT confirmed'} · model {provider}/{model_id}"
