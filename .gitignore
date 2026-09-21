@@ -18,3 +18,7 @@ build/
 Thumbs.db
 .DS_Store
 *.swp
+
+# Session-027 diagnostic: holds a live daemon bearer token in source. Move it to a runtime read
+# (from ~/.config/opencode/opencode.json or the broker token file) BEFORE ever tracking it.
+scripts/replay_saved_request.py

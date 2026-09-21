@@ -4,6 +4,12 @@ Usage: python3 launch_seeded.py "<title>" "<ignition text>" [providerID modelID 
 Creates the session with the title, GETs it back to verify, then fires the ignition
 via prompt_async (fire-and-forget) with the named model. Prints the session id."""
 import json, sys, time, urllib.request, urllib.error
+# Windows consoles default to cp1252; a title containing '→' or '·' crashed the CREATED print
+# AFTER the session existed but BEFORE ignition (Manager-Session-021, 2026-09-21). Force UTF-8 stdout.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 BASE = "http://127.0.0.1:4096"
 def req(method, path, body=None, timeout=60):
     data = json.dumps(body).encode() if body is not None else None
