@@ -6,8 +6,11 @@
 
 Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
   server   GET /global/health healthy · GET /mcp reachable and `workflowy` connected (MCP does not init until /mcp is asked)
-  tabs     system.broker.status → every expected tab present, with its INFERRED mode vs the expected one:
-             URL `#?q=…` (search, no zoomed root) → modal · `#/‹root›…` (zoomed root, with or without q=) → live · bare → ?
+  tabs     system.broker.status → every expected tab present, with its mode settled against the expected one:
+             URL `#?q=…` (search, no zoomed root) → modal · `#/‹root›…` (zoomed root, with or without q=) → live
+             a BARE url (no fragment) carries no signal — the mode is then settled by READING the tab in its
+               declared mode (`render_spec:'modal'` for modal, a headings-only live GLIMPSE for live);
+               `--no-probe-modes` skips that and reports `?` as before
            expected tabs: --tabs, else the program's StageConfiguration `standing_tabs` (if readable), else just listed
            `Load GLIMPSE` tab present — always
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
@@ -57,7 +60,12 @@ class Report:
 
 
 def infer_mode(url: str) -> str:
-    """q= without a zoomed root → modal · a zoomed root (#/hex…) → live · anything else → ?"""
+    """q= without a zoomed root → modal · a zoomed root (#/hex…) → live · anything else → ?
+
+    `?` means THE URL CARRIES NO SIGNAL (a bare `https://workflowy.com/`), not a fault: Workflowy's
+    address bar does not always show the tab's zoom/query. Never report that as a wrong mode — settle it
+    with probe_mode() (a real read), which is the evidence [ap:AFPPFU] actually asks for.
+    """
     frag = urllib.parse.urlsplit(url or "").fragment or ""
     has_root = bool(re.match(r"^/[0-9a-fA-F]{6,}", frag))
     has_q = "q=" in frag
@@ -66,6 +74,29 @@ def infer_mode(url: str) -> str:
     if has_q:
         return "modal"
     return "?"
+
+
+async def probe_mode(wf: "Workflowy", alias: str, mode: str) -> tuple[bool, str]:
+    """Settle a tab's declared mode by READING it that way, rather than by guessing from its URL.
+    modal → render_spec:'modal' (the dock's own projection) · live → a headings-only live DOM read.
+    Returns (ok, detail). A refusal or an empty read is a real ❌; a success is positive evidence."""
+    params: dict = {"target_tab": alias, "headings_only": True}
+    if mode == "modal":
+        params["render_spec"] = "modal"
+    try:
+        txt = await wf.call("glimpse", "run", params)
+    except Exception as e:  # noqa: BLE001
+        return False, f"declared {mode}, but reading the tab that way failed: {str(e)[:140]}"
+    j = note_json(txt)
+    if j and j.get("success") is False:
+        err = j.get("error")
+        return False, f"declared {mode}, but the read was refused: {json.dumps(err)[:160] if err else txt[:160]}"
+    body = (txt or "").strip()
+    if len(body) < 20:
+        return False, (f"declared {mode}, but reading the tab that way returned nothing usable "
+                       f"({len(body)} chars) — is it staged, and (for live) scrolled to the bottom?")
+    return True, (f"{mode} CONFIRMED BY READ ({len(body):,} chars) — the broker's URL for this tab is bare, "
+                  f"so the mode was settled by reading it, not inferred")
 
 
 def parse_expected_tabs(specs: list[str] | None) -> list[tuple[str, str]]:
@@ -211,10 +242,18 @@ async def run(args: argparse.Namespace) -> int:
                     r.bad(f"tab '{alias}' present", "not connected to the broker (open it and set its alias in the widget)")
                     continue
                 inferred = infer_mode(ep.get("url", ""))
-                if mode in ("?", inferred):
-                    r.ok(f"tab '{alias}' present [{inferred}]", f"expected {mode} · seen {ep.get('seconds_since_seen', '?')}s ago")
-                else:
-                    r.bad(f"tab '{alias}' mode", f"expected {mode}, inferred {inferred} from {ep.get('url', '')[:90]}")
+                if mode == inferred:
+                    r.ok(f"tab '{alias}' present [{inferred}]", f"seen {ep.get('seconds_since_seen', '?')}s ago")
+                    continue
+                if inferred == "?" and not args.no_probe_modes and mode in ("modal", "live"):
+                    ok, detail = await probe_mode(wf, alias, mode)
+                    (r.ok if ok else r.bad)(f"tab '{alias}' mode", detail)
+                    continue
+                if mode == "?":
+                    r.ok(f"tab '{alias}' present [{'? — bare URL' if inferred == '?' else inferred}]",
+                         "no mode expected; pass 'ALIAS:modal' / 'ALIAS:live' to check it")
+                    continue
+                r.bad(f"tab '{alias}' mode", f"expected {mode}, inferred {inferred} from {ep.get('url', '')[:90]}")
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
                     r.ok(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]")
@@ -278,6 +317,8 @@ def main() -> None:
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
     ap.add_argument("--no-workflowy", action="store_true", help="server checks only")
+    ap.add_argument("--no-probe-modes", action="store_true",
+                    help="do not read a tab to settle a bare-URL mode (reports '?' and skips the mode check)")
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))
 
