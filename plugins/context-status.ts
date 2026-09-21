@@ -71,7 +71,7 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
     tool: {
       context_status: tool({
         description:
-          "Report THIS session's live context-window occupancy from the server's own accounting (measured, not estimated): tokens used, effective window, percent used, headroom remaining, cost so far, and a handoff verdict against a threshold (default 0.55). Call it before deciding on large loads, at handoff/baton decision points, and whenever doctrine asks 'how full am I'. A human-directed full load that stays under the threshold is pre-authorized — do not refuse it.",
+          "Report THIS session's live context-window occupancy from the server's own accounting (measured, not estimated): tokens used, the true context window, percent used, headroom remaining, cost so far, and a handoff verdict against a threshold (default 0.55). Call it before deciding on large loads, at handoff/baton decision points, and whenever doctrine asks 'how full am I'. A human-directed full load that stays under the threshold is pre-authorized — do not refuse it.",
         args: {
           threshold: tool.schema.number().optional().describe("Handoff threshold as a fraction of the effective window (default 0.55)."),
           window_override: tool.schema.number().optional().describe("Explicit context window in tokens; overrides the catalog lookup (use when the true window for your model is stated in your dispatch/StageConfiguration)."),
@@ -139,8 +139,14 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
             warnings.push(`catalog lookup unavailable for ${providerID}/${modelID}; using 1M regime default — pass window_override for precision`)
           }
 
-          // 4. Effective window (reserve output, mirroring OpenCode's overflow math) and verdict
-          const effectiveWindow = Math.max(1, window - outputLimit)
+          // 4. The window threshold arithmetic runs against: the TRUE window, with NO output reserve.
+          //    Doctrine ([ap:EZ6JGQ]): "Do threshold arithmetic against your TRUE window".
+          //    2026-09-21 (Manager-Session-028): this used to subtract the model's max-OUTPUT ceiling, on the
+          //    catalog path only and never on the window_override path — so one session reported two different
+          //    percentages depending on an optional argument. On DeepSeek V4.1 Flash (1,048,576 ctx, 384,000 max
+          //    output) the 0.55 line landed at 365,517 instead of 576,717, and a conductor handed off while
+          //    still holding ~208K of real headroom. The ceiling is informational only; never subtract it here.
+          const effectiveWindow = Math.max(1, window)
           const pct = usedTokens / effectiveWindow
           const remaining = Math.max(0, effectiveWindow - usedTokens)
           const thresholdTokens = Math.round(effectiveWindow * threshold)
@@ -157,7 +163,7 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
             `CONTEXT STATUS — session ${ctx.sessionID} (agent: ${ctx.agent})`,
             `model: ${providerID || "?"}/${modelID || "?"} · window source: ${windowSource}`,
             `context occupancy (used): ${usedTokens.toLocaleString("en-US")} tokens`,
-            `effective window: ${effectiveWindow.toLocaleString("en-US")} (raw ${window.toLocaleString("en-US")}${outputLimit ? ` − ${outputLimit.toLocaleString("en-US")} output reserve` : ""})`,
+            `window: ${effectiveWindow.toLocaleString("en-US")} — true window, no output reserve applied${outputLimit ? ` (model output ceiling ${outputLimit.toLocaleString("en-US")}, informational only)` : ""}`,
             `occupancy: ${(pct * 100).toFixed(1)}% · threshold: ${(threshold * 100).toFixed(0)}% (${thresholdTokens.toLocaleString("en-US")} tokens)`,
             `verdict: ${verdict}`,
             cumTokens ? `session cumulative: in=${cumTokens.input ?? 0} out=${cumTokens.output ?? 0} reasoning=${cumTokens.reasoning ?? 0} cache.read=${cumTokens.cache?.read ?? 0} cache.write=${cumTokens.cache?.write ?? 0}${cost !== undefined ? ` · cost=$${cost.toFixed(4)}` : ""}` : "",
