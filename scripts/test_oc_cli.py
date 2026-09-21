@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Offline checks for the Manager CLI's pure composition helpers (no server, no Workflowy, no network).
+
+    python scripts/test_oc_cli.py -v
+
+Covers the parts of oc_launch / oc_steer / oc_preflight / oc_common / oc_peek that decide bytes without I/O:
+registry-block location and row composition, the fixed ignition sentence, the relay prefix/suffix,
+tab-mode inference from a Workflowy URL, model-spec parsing, the program short name, and grep marking.
+The live paths (--dry-run against the server, real runs) are exercised by hand and shown in the RESULT.
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_common  # noqa: E402
+import oc_launch  # noqa: E402
+import oc_peek  # noqa: E402
+import oc_preflight  # noqa: E402
+import oc_steer  # noqa: E402
+
+ROOT_NOTE = """# 🧰 PROGRAM: Example
+
+Prose above.
+
+```yaml
+program_interface:
+  schema_version: 1
+  seeded_by: "c126aa0b"
+  seed:
+    state: accepted
+    stage_configuration: {handle: "[ap:AGWJPZ]", revision: 1}
+  seal: null
+  sessions:
+    - number: 1
+      opencode_session_id: "ses_aaa"   # created + title verified
+      entry_action: seeded
+      human_present: false
+      authority: "[ap:BECYMO]"
+      state: running
+      report: null
+      briefs: ["[ap:SBDNUT]"]
+```
+
+Prose below mentioning sessions: nothing.
+"""
+
+EMPTY_NOTE = """```yaml
+program_interface:
+  schema_version: 1
+  sessions: []
+  seal: null
+```
+"""
+
+
+class RegistryBlock(unittest.TestCase):
+    def test_locates_existing_list_and_row_indent(self):
+        to_replace, indent, existing = oc_launch._sessions_block(ROOT_NOTE)
+        self.assertTrue(to_replace.startswith("  sessions:"))
+        self.assertTrue(to_replace.rstrip().endswith('briefs: ["[ap:SBDNUT]"]'))
+        self.assertEqual(indent, "    ")
+        self.assertIn("- number: 1", existing)
+        self.assertEqual(ROOT_NOTE.count(to_replace), 1)   # the note_search must be unique
+
+    def test_empty_list(self):
+        to_replace, indent, existing = oc_launch._sessions_block(EMPTY_NOTE)
+        self.assertEqual(to_replace, "  sessions: []")
+        self.assertEqual(indent, "    ")
+        self.assertEqual(existing, "")
+
+    def test_row_is_canonical_shape_in_order(self):
+        row = oc_launch.compose_row(2, "resume", False, "[ap:BECYMO]", ["[ap:X]", "[ap:Y]"], "    ")
+        keys = [ln.strip().split(":")[0].lstrip("- ") for ln in row.splitlines()]
+        self.assertEqual(keys, ["number", "opencode_session_id", "entry_action", "human_present",
+                                "authority", "state", "report", "briefs"])
+        self.assertIn("state: registered", row)
+        self.assertIn('briefs: ["[ap:X]", "[ap:Y]"]', row)
+        self.assertIn("opencode_session_id: null", row)
+
+    def test_appended_note_parses_with_two_rows(self):
+        to_replace, indent, _ = oc_launch._sessions_block(ROOT_NOTE)
+        row = oc_launch.compose_row(2, "resume", True, "[ap:BECYMO]", ["[ap:SBDNUT]"], indent)
+        note = ROOT_NOTE.replace(to_replace, to_replace + "\n" + row.rstrip("\n"))
+        _, rows = oc_common.registry_from_note(note)
+        self.assertEqual([r["number"] for r in rows], [1, 2])
+        self.assertEqual(rows[1]["state"], "registered")
+        self.assertIsNone(rows[1]["opencode_session_id"])
+        self.assertTrue(rows[1]["human_present"])
+        # the bind search string targets OUR row only
+        bind = f"- number: 2\n{indent}  opencode_session_id: null"
+        self.assertEqual(note.count(bind), 1)
+
+    def test_empty_note_gains_first_row(self):
+        to_replace, indent, existing = oc_launch._sessions_block(EMPTY_NOTE)
+        row = oc_launch.compose_row(1, "seeded", False, "[ap:A]", [], indent)
+        note = EMPTY_NOTE.replace(to_replace, "  sessions:\n" + row.rstrip("\n"))
+        _, rows = oc_common.registry_from_note(note)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["briefs"], [])
+
+
+class Ignition(unittest.TestCase):
+    def test_seeded_one_brief(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"])
+        self.assertEqual(s, "Load GLIMPSE. You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
+                            "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. Brief: [ap:X].")
+
+    def test_resume_two_briefs_human_present(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", True, 12, True, ["[ap:X]", "[ap:Y]"])
+        self.assertIn("Resuming from [ap:PROG]. Registry session number 012. human_present: true. Briefs: [ap:X], [ap:Y].", s)
+
+    def test_no_brief_omits_sentence(self):
+        s = oc_launch.compose_ignition("[ap:PROG]", False, 3, False, [])
+        self.assertTrue(s.endswith("human_present: false."))
+
+
+class Steer(unittest.TestCase):
+    def test_single_line(self):
+        self.assertEqual(oc_steer.compose("Do X.", True, "028"), "Dan rules: Do X. (relayed by Manager-Session-028)")
+
+    def test_multi_line_puts_suffix_on_own_line(self):
+        s = oc_steer.compose("a\nb", False, "029")
+        self.assertTrue(s.startswith("Dan asks: a\nb"))
+        self.assertTrue(s.endswith("\n\n(relayed by Manager-Session-029)"))
+
+
+class Preflight(unittest.TestCase):
+    def test_infer_mode(self):
+        self.assertEqual(oc_preflight.infer_mode("https://workflowy.com/#?q=%23nexus"), "modal")
+        self.assertEqual(oc_preflight.infer_mode("https://workflowy.com/#/ad9b881285e2"), "live")
+        self.assertEqual(oc_preflight.infer_mode("https://workflowy.com/#/f0926ff8444e?q=%23x"), "live")
+        self.assertEqual(oc_preflight.infer_mode("https://workflowy.com/"), "?")
+        self.assertEqual(oc_preflight.infer_mode(""), "?")
+
+    def test_parse_expected_tabs(self):
+        self.assertEqual(oc_preflight.parse_expected_tabs(["Load GLIMPSE:modal", "X:live"]),
+                         [("Load GLIMPSE", "modal"), ("X", "live")])
+
+    def test_standing_tabs_nested(self):
+        note = "```yaml\nStageConfiguration:\n  standing_tabs:\n    - {alias: \"A\", mode: modal, roles: [all]}\n    - {alias: \"B\", mode: live}\n```"
+        self.assertEqual(oc_preflight.standing_tabs_from_note(note), [("A", "modal"), ("B", "live")])
+
+
+class Common(unittest.TestCase):
+    def test_parse_model_first_slash(self):
+        self.assertEqual(oc_common.parse_model("openrouter/deepseek/deepseek-v4.1-flash"), ("openrouter", "deepseek/deepseek-v4.1-flash"))
+        self.assertEqual(oc_common.parse_model("anthropic/claude-fable-5-1"), ("anthropic", "claude-fable-5-1"))
+        with self.assertRaises(SystemExit):
+            oc_common.parse_model("nomodel")
+
+    def test_program_short_name(self):
+        line = "[name: not editable] [ap:Y3DWY2] 🧰 PROGRAM: Manager CLI (boom functionality enhancements) — oc_steer · oc_launch #wfy-ns--local #prog-root"
+        self.assertEqual(oc_common.program_short_name(line, "[ap:Y3DWY2]"), "Manager CLI (boom functionality enhancements)")
+        self.assertEqual(oc_common.program_short_name("", "[ap:ZZZ]"), "ZZZ")
+
+    def test_newest_live_row(self):
+        rows = [{"number": 1, "opencode_session_id": "a"}, {"number": 2, "opencode_session_id": "b"}, {"number": 3, "opencode_session_id": None}]
+        self.assertEqual(oc_common.newest_live_row(rows, {"a": {}, "b": {}})["number"], 2)
+        self.assertEqual(oc_common.newest_live_row(rows, {"a": {}})["number"], 1)
+        self.assertIsNone(oc_common.newest_live_row(rows, {}))
+
+    def test_pick_workers(self):
+        sessions = [
+            {"id": "c", "time": {"updated": 1}},
+            {"id": "w1", "parentID": "c", "time": {"updated": 10}},
+            {"id": "w2", "parentID": "c", "time": {"updated": 20}},
+            {"id": "w3", "parentID": "c", "time": {"updated": 30}},
+        ]
+        status = {"w1": "busy"}
+        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "current", status)], ["w1"])   # busy beats newest
+        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "current", {})], ["w3"])
+        self.assertEqual([w["id"] for w in oc_common.pick_workers("c", sessions, "2", {})], ["w3", "w2"])
+        self.assertEqual(len(oc_common.pick_workers("c", sessions, "all", {})), 3)
+
+    def test_resolve_sid_prefix(self):
+        sessions = [{"id": "ses_abc123"}, {"id": "ses_abd999"}]
+        self.assertEqual(oc_common.resolve_sid_prefix("ses_abc", sessions)["id"], "ses_abc123")
+        with self.assertRaises(SystemExit):
+            oc_common.resolve_sid_prefix("ses_ab", sessions)
+        with self.assertRaises(SystemExit):
+            oc_common.resolve_sid_prefix("ses_zzz", sessions)
+
+
+class Peek(unittest.TestCase):
+    def test_part_kinds_and_first_words(self):
+        parts = [{"type": "step-start"}, {"type": "reasoning", "text": "  thinking  hard\n"},
+                 {"type": "tool", "tool": "bash", "state": {"input": {"command": "ls"}, "output": "x"}},
+                 {"type": "text", "text": "Hello   world"}]
+        self.assertEqual(oc_peek.part_kinds(parts), ["thinking", "tool:bash", "text"])
+        self.assertEqual(oc_peek.first_words(parts), "Hello world")
+
+    def test_parse_since(self):
+        self.assertEqual(oc_peek.parse_since("10m"), 600)
+        self.assertEqual(oc_peek.parse_since("2h"), 7200)
+        self.assertEqual(oc_peek.parse_since("90s"), 90)
+        with self.assertRaises(SystemExit):
+            oc_peek.parse_since("soon")
+
+    def test_crop(self):
+        self.assertEqual(oc_peek.crop("abc", None), "abc")
+        self.assertTrue(oc_peek.crop("abcdef", 3).startswith("abc\n…[+3 chars"))
+
+
+if __name__ == "__main__":
+    unittest.main()

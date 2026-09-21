@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""oc_launch.py — seat a Conductor session end to end: registry reserve → fixed ignition → bind.
+
+    python scripts/oc_launch.py "[ap:PROG]" (--seeded | --resume) --model providerID/modelID [--variant high]
+                                [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
+                                [--force] [--dry-run]
+
+The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed from launch_seeded.py:
+  1. read the program root note LIVE; NNN = max(number)+1 (001 when empty) — the registry is the ONE ground truth
+     sanity-glance the OpenCode session list: a top-level title already carrying `[ap:PROG]-NNN` → stop, out of sync
+     refuse while a registry row's session is still busy (no second active conductor) — --force overrides
+  2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back
+  3. compose the FIXED ignition sentence (never varied):
+       Load GLIMPSE. You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
+       Registry session number NNN. human_present: false. Brief: [ap:X].
+  4. POST /session {title, model} → GET verify the title (PATCH once if it differs, re-verify; no verify → no ignition)
+     → prompt_async with the explicit model → GET confirm the ignition landed → bind the sid into the row with a dated comment
+  Prints a LAUNCHED block ready to paste into the Manager's LAUNCHED AP.
+  --dry-run prints every one of those (row YAML, note edit, title, ignition, model) and writes NOTHING.
+
+An API-created session with no explicit model silently spends Dan's default model — so --model is required, always.
+An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import time
+
+from oc_common import (
+    IGNITION_ROOT,
+    Workflowy,
+    ap_core,
+    note_json,
+    oc_messages,
+    oc_request,
+    oc_sessions,
+    oc_status,
+    parse_model,
+    program_short_name,
+    registry_from_note,
+    sessions_by_id,
+    today,
+)
+
+RULE = "=" * 96
+THIN = "-" * 96
+
+
+# ----------------------------------------------------------------------------- registry row composition
+
+
+def _sessions_block(root_note: str) -> tuple[str, str, str]:
+    """Locate the `sessions:` list inside the program_interface YAML fence.
+    → (text_to_replace, row_indent, existing_rows_text). `text_to_replace` is the exact substring of the note
+    that spans from the `sessions:` line to the end of its list (or the bare `sessions: []` line)."""
+    fences = list(re.finditer(r"```(?:yaml|yml)?\s*\n(.*?)```", root_note, flags=re.S))
+    fence = next((f for f in fences if re.search(r"^\s*program_interface\s*:", f.group(1), flags=re.M)), None)
+    if not fence:
+        raise SystemExit("root note has no ```yaml fence containing `program_interface:` — not a seeded program root")
+    block = fence.group(1)
+    m = re.search(r"^([ \t]*)sessions\s*:[ \t]*(.*)$", block, flags=re.M)
+    if not m:
+        raise SystemExit("program_interface block has no `sessions:` key")
+    base_indent = m.group(1)
+    inline = m.group(2).split("#", 1)[0].strip()
+    lines = block[m.start():].splitlines(keepends=True)
+    head = lines[0]
+    body: list[str] = []
+    for ln in lines[1:]:
+        if ln.strip() == "":
+            body.append(ln)
+            continue
+        indent = len(ln) - len(ln.lstrip(" \t"))
+        if indent <= len(base_indent):
+            break
+        body.append(ln)
+    while body and body[-1].strip() == "":
+        body.pop()
+    existing = "".join(body)
+    if inline in ("[]", "null", "~") or not existing.strip():
+        row_indent = base_indent + "  "
+        return head.rstrip("\n"), row_indent, ""
+    first_row = next((ln for ln in body if ln.lstrip().startswith("- ")), None)
+    row_indent = (first_row[: len(first_row) - len(first_row.lstrip(" \t"))]) if first_row else base_indent + "  "
+    return (head + existing).rstrip("\n"), row_indent, existing
+
+
+def compose_row(n: int, entry_action: str, human_present: bool, authority: str, briefs: list[str], indent: str) -> str:
+    """The canonical [ap:O2QNOF] §6 row: number · opencode_session_id · entry_action · human_present · authority · state · report · briefs."""
+    inner = indent + "  "
+    briefs_yaml = "[" + ", ".join(json.dumps(b) for b in briefs) + "]"
+    return (
+        f"{indent}- number: {n}\n"
+        f"{inner}opencode_session_id: null   # reserved by oc_launch.py {today()}; bound after the title is verified\n"
+        f"{inner}entry_action: {entry_action}\n"
+        f"{inner}human_present: {'true' if human_present else 'false'}\n"
+        f"{inner}authority: {json.dumps(authority)}\n"
+        f"{inner}state: registered\n"
+        f"{inner}report: null\n"
+        f"{inner}briefs: {briefs_yaml}\n"
+    )
+
+
+def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str]) -> str:
+    verb = "Resuming from" if resume else "Seeded program at"
+    s = (f"Load GLIMPSE. You are the CONDUCTOR. Read {IGNITION_ROOT} and follow it. "
+         f"{verb} {program}. Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
+    if len(briefs) == 1:
+        s += f" Brief: {briefs[0]}."
+    elif briefs:
+        s += " Briefs: " + ", ".join(briefs) + "."
+    return s
+
+
+# ----------------------------------------------------------------------------- main
+
+
+async def run(args: argparse.Namespace) -> int:
+    program = args.program
+    core = ap_core(program)
+    if not core:
+        raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
+    provider, model_id = parse_model(args.model)
+    briefs: list[str] = args.brief or []
+    entry_action = "resume" if args.resume else "seeded"
+
+    # ---- OpenCode reachable first: a launch that cannot create must not reserve a row
+    try:
+        sessions = oc_sessions()
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"OpenCode unavailable: {e}")
+    by_id = sessions_by_id(sessions)
+    status_ok, status = oc_status()
+
+    # ---- 1. read the root LIVE; NNN = max+1
+    async with Workflowy() as wf:
+        root_name, root_note = await wf.read_note(program)
+        iface, rows = registry_from_note(root_note)
+        if iface is None:
+            raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
+        numbers = [int(r.get("number") or 0) for r in rows]
+        n = (max(numbers) + 1) if numbers else 1
+        title_prefix = f"[ap:{core}]-{n:03d}"
+        short = args.name or program_short_name(root_name, program)
+        title = f"{title_prefix} · {short}"
+
+        clash = [s for s in sessions if not s.get("parentID") and (s.get("title") or "").startswith(title_prefix)]
+        if clash:
+            for s in clash:
+                print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
+            raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
+        busy_rows = [r for r in rows if r.get("opencode_session_id") in by_id
+                     and status_ok and status.get(r["opencode_session_id"], "idle") != "idle"]
+        if busy_rows and not args.force:
+            for r in busy_rows:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} session {r['opencode_session_id']} is still BUSY")
+            raise SystemExit("no second active conductor while the first may still be running ([ap:O2QNOF] §6) — "
+                             "wait, or pass --force if you have confirmed it stopped; nothing written")
+
+        to_replace, row_indent, existing = _sessions_block(root_note)
+        new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
+        if not existing:
+            # `sessions: []` (or bare/null) → the key line loses its inline value and gains the first row
+            head_line = re.sub(r"(sessions\s*:).*$", r"\1", to_replace.splitlines()[0])
+            replacement = head_line + "\n" + new_row.rstrip("\n")
+        else:
+            replacement = to_replace + "\n" + new_row.rstrip("\n")
+        if root_note.count(to_replace) != 1:
+            raise SystemExit("the `sessions:` block could not be located uniquely in the root note — edit the row by hand")
+
+        ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
+        create_body: dict = {"title": title, "model": {"providerID": provider, "id": model_id}}
+        if args.variant:
+            create_body["model"]["variant"] = args.variant
+        prompt_body: dict = {"model": {"providerID": provider, "modelID": model_id},
+                             "parts": [{"type": "text", "text": ignition}]}
+        if args.variant:
+            prompt_body["variant"] = args.variant
+
+        print(RULE)
+        print(f"LAUNCH · {title}")
+        print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → new number {n:03d}")
+        print(f"  model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
+        print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
+        print(THIN)
+        print("registry row to reserve (node.edit on the root note):")
+        print(new_row.rstrip("\n"))
+        print(THIN)
+        print("ignition (fixed sentence):")
+        print(f"  {ignition}")
+        print(THIN)
+        print(f"title: {title!r}   POST /session body: {json.dumps(create_body)}")
+        anchor_lines = to_replace.splitlines()
+        print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
+              f"{anchor_lines[-1].strip()!r} (unique in the root note: {'yes' if root_note.count(to_replace) == 1 else 'NO'})")
+        print(THIN)
+        if args.dry_run:
+            print("DRY RUN — nothing written to Workflowy, no session created, nothing sent.")
+            print(RULE)
+            return 0
+
+        # ---- 2. reserve the row
+        reply = await wf.call("node", "edit", {"node_handle": program, "note_search": to_replace, "note_replace": replacement})
+        j = note_json(reply)
+        if j and j.get("success") is False:
+            raise SystemExit(f"❌ reserving the registry row failed: {json.dumps(j.get('error'))[:400]}")
+        _, note_after = await wf.read_note(program)
+        _, rows_after = registry_from_note(note_after)
+        mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
+        if not mine:
+            raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
+        print(f"✅ registry row -{n:03d} reserved (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
+
+        # ---- 3. create → verify title
+        code, created = oc_request("POST", "/session", create_body)
+        if code != 200 or not isinstance(created, dict) or not created.get("id"):
+            print(f"❌ POST /session → {code}: {str(created)[:300]}")
+            print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
+            return 1
+        sid = created["id"]
+        print(f"CREATED {sid}  title: {created.get('title')!r}")
+        code, got = oc_request("GET", f"/session/{sid}")
+        verified = code == 200 and isinstance(got, dict) and got.get("id") == sid and got.get("title") == title
+        if not verified:
+            print(f"VERIFY {code}: title={((got or {}) if isinstance(got, dict) else {}).get('title')!r} ≠ intended → PATCH once")
+            code, _p = oc_request("PATCH", f"/session/{sid}", {"title": title})
+            print(f"PATCH → {code}")
+            code, got = oc_request("GET", f"/session/{sid}")
+            verified = code == 200 and isinstance(got, dict) and got.get("id") == sid and got.get("title") == title
+        if not verified:
+            print(f"❌ TITLE NOT VERIFIED for {sid} — not igniting. Row -{n:03d} reserved with sid null; session exists untitled/mis-titled.")
+            return 2
+        print(f"✅ VERIFY title ok: {title!r}")
+
+        # ---- 4. ignite → confirm → bind
+        code, resp = oc_request("POST", f"/session/{sid}/prompt_async", prompt_body)
+        print(f"IGNITION prompt_async → {code}" + ("" if code == 204 else f"  {str(resp)[:300]}"))
+        if code != 204:
+            print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
+            return 1
+        time.sleep(3)
+        msgs = oc_messages(sid)
+        landed = any((m.get("info") or {}).get("role") == "user"
+                     and any(p.get("type") == "text" and p.get("text", "").strip() == ignition for p in m.get("parts", []))
+                     for m in msgs)
+        _ok, st_now = oc_status()
+        st = st_now.get(sid, "idle")
+        print(f"messages after 3s: {len(msgs)}  ignition delivered: {'yes' if landed else 'NOT SEEN'}  status: {st}")
+
+        bind_search = f"- number: {n}\n{row_indent}  opencode_session_id: null"
+        if note_after.count(bind_search) != 1:
+            print(f"❌ could not locate row -{n:03d}'s sid line uniquely for binding — bind {sid} by hand")
+            return 1
+        bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
+                        f"# bound by oc_launch.py {today()} · title verified by GET · ignition via prompt_async → 204"
+                        f"{' · delivered' if landed else ' · delivery NOT confirmed'} · model {provider}/{model_id}"
+                        f"{(' variant ' + args.variant) if args.variant else ''}")
+        reply = await wf.call("node", "edit", {"node_handle": program, "note_search": bind_search, "note_replace": bind_replace})
+        j = note_json(reply)
+        if j and j.get("success") is False:
+            print(f"❌ binding the sid failed: {json.dumps(j.get('error'))[:400]} — bind {sid} into row -{n:03d} by hand")
+            return 1
+        _, note_final = await wf.read_note(program)
+        _, rows_final = registry_from_note(note_final)
+        bound = next((r for r in rows_final if int(r.get("number") or 0) == n and r.get("opencode_session_id") == sid), None)
+        print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.opencode_session_id = {sid}")
+
+    print(RULE)
+    print(f"LAUNCHED · {title}")
+    print(f"  sid: {sid}   title verified: yes   model: {provider}/{model_id}" + (f" variant={args.variant}" if args.variant else ""))
+    print(f"  registry row: -{n:03d} · {entry_action} · human_present={'true' if args.human_present else 'false'} · authority {args.authority} · briefs {briefs}")
+    print(f"  ignition: {ignition}")
+    print(f"  prompt_async → 204 · delivered: {'yes' if landed else 'NOT confirmed'} · status after 3s: {st}")
+    print(f"  bound: opencode_session_id written {today()}" + ("" if bound else "  ⚠️ readback failed — check the root note"))
+    print(RULE)
+    return 0 if bound else 1
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="seat a Conductor session: reserve registry row → create → verify → ignite → bind")
+    ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--seeded", action="store_true", help="first session of a seeded program: 'Seeded program at [ap:PROG]'")
+    mode.add_argument("--resume", action="store_true", help="a successor session: 'Resuming from [ap:PROG]'")
+    ap.add_argument("--brief", action="append", default=[], help="brief AP the session reads at start (repeatable)")
+    ap.add_argument("--authority", required=True, help="launch/ruling reference for the registry row, e.g. [ap:BECYMO]")
+    ap.add_argument("--model", required=True, help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED (no default model, ever)")
+    ap.add_argument("--variant", help="model variant, e.g. high")
+    ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
+    ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
+    ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
+    ap.add_argument("--dry-run", action="store_true", help="print row, edit, title, ignition and model; write nothing")
+    args = ap.parse_args()
+    sys.exit(asyncio.run(run(args)))
+
+
+if __name__ == "__main__":
+    main()

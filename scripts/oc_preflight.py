@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""oc_preflight.py — can this program actually be launched? One line per check, ✅/❌, exit 1 on any ❌.
+
+    python scripts/oc_preflight.py "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
+                                   [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
+
+Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
+  server   GET /global/health healthy · GET /mcp reachable and `workflowy` connected (MCP does not init until /mcp is asked)
+  tabs     system.broker.status → every expected tab present, with its INFERRED mode vs the expected one:
+             URL `#?q=…` (search, no zoomed root) → modal · `#/‹root›…` (zoomed root, with or without q=) → live · bare → ?
+           expected tabs: --tabs, else the program's StageConfiguration `standing_tabs` (if readable), else just listed
+           `Load GLIMPSE` tab present — always
+  program  root resolves and carries a program_interface block · StageConfiguration handle resolves
+           brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
+  prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6)
+
+Read-only. Never sends, never writes.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import urllib.parse
+
+from oc_common import (
+    Workflowy,
+    ap_core,
+    find_yaml_key,
+    newest_live_row,
+    note_json,
+    oc_request,
+    oc_sessions,
+    oc_status,
+    registry_from_note,
+    sessions_by_id,
+)
+
+REQUIRED_TAB = "Load GLIMPSE"
+
+
+class Report:
+    def __init__(self) -> None:
+        self.fail = 0
+
+    def ok(self, label: str, detail: str = "") -> None:
+        print(f"✅ {label}" + (f" — {detail}" if detail else ""))
+
+    def bad(self, label: str, detail: str = "") -> None:
+        self.fail += 1
+        print(f"❌ {label}" + (f" — {detail}" if detail else ""))
+
+    def note(self, label: str, detail: str = "") -> None:
+        print(f"·  {label}" + (f" — {detail}" if detail else ""))
+
+
+def infer_mode(url: str) -> str:
+    """q= without a zoomed root → modal · a zoomed root (#/hex…) → live · anything else → ?"""
+    frag = urllib.parse.urlsplit(url or "").fragment or ""
+    has_root = bool(re.match(r"^/[0-9a-fA-F]{6,}", frag))
+    has_q = "q=" in frag
+    if has_root:
+        return "live"
+    if has_q:
+        return "modal"
+    return "?"
+
+
+def parse_expected_tabs(specs: list[str] | None) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for spec in specs or []:
+        alias, _, mode = spec.rpartition(":")
+        if not alias:
+            alias, mode = spec, "?"
+        mode = (mode or "?").strip().lower()
+        if mode not in ("modal", "live", "?"):
+            raise SystemExit(f"--tabs '{spec}': mode must be modal or live")
+        out.append((alias.strip(), mode))
+    return out
+
+
+def standing_tabs_from_note(note: str) -> list[tuple[str, str]] | None:
+    """StageConfiguration → standing_tabs: [{alias, mode, roles}] anywhere inside its YAML fences."""
+    import yaml
+
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if "standing_tabs" not in fence:
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception:  # noqa: BLE001
+            continue
+        tabs = find_yaml_key(doc, "standing_tabs")
+        if isinstance(tabs, list):
+            out = []
+            for t in tabs:
+                if isinstance(t, dict) and t.get("alias"):
+                    out.append((str(t["alias"]), str(t.get("mode") or "?").lower()))
+            return out
+    return None
+
+
+async def resolve_handle(wf: Workflowy, handle: str) -> tuple[bool, str]:
+    """[ap:X] → anchor.point.resolve; anything else → node.read. (title or error)."""
+    if ap_core(handle):
+        txt = await wf.call("anchor", "point.resolve", {"ap_id": handle})
+        j = note_json(txt) or {}
+        cands = j.get("candidates") or []
+        if j.get("success") and len(cands) == 1:
+            return True, (cands[0].get("name") or "")[:90]
+        if j.get("success") and len(cands) > 1:
+            return False, f"{len(cands)} candidates"
+        return False, (json.dumps(j.get("error")) if j.get("error") else txt)[:160]
+    try:
+        name, _ = await wf.read_note(handle)
+        return True, name[:90]
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:160]
+
+
+async def run(args: argparse.Namespace) -> int:
+    r = Report()
+    program = args.program
+    print("=" * 96)
+    print(f"PREFLIGHT · {program}")
+    print("-" * 96)
+
+    # ---- server
+    code, health = oc_request("GET", "/global/health", timeout=20)
+    if code == 200 and isinstance(health, dict) and health.get("healthy"):
+        r.ok("server /global/health", f"v{health.get('version')}")
+    else:
+        r.bad("server /global/health", f"{code} {str(health)[:120]}")
+        print("=" * 96)
+        return 1
+    code, mcp = oc_request("GET", "/mcp", timeout=60)
+    if code == 200 and isinstance(mcp, dict):
+        wf_state = ((mcp.get("workflowy") or {}).get("status") if isinstance(mcp.get("workflowy"), dict) else None)
+        summary = ", ".join(f"{k}={v.get('status') if isinstance(v, dict) else v}" for k, v in mcp.items())
+        (r.ok if wf_state == "connected" else r.bad)("server /mcp", summary or "(no MCP servers)")
+    else:
+        r.bad("server /mcp", f"{code} {str(mcp)[:120]}")
+
+    try:
+        sessions = oc_sessions()
+    except Exception as e:  # noqa: BLE001
+        r.bad("server /session", str(e)[:120])
+        sessions = []
+    by_id = sessions_by_id(sessions)
+    status_ok, status = oc_status()
+
+    expected = parse_expected_tabs(args.tabs)
+    if args.no_workflowy:
+        r.note("Workflowy checks skipped (--no-workflowy)")
+        print("=" * 96)
+        return 1 if r.fail else 0
+
+    # ---- Workflowy: tabs, program, handles, prior session
+    try:
+        async with Workflowy() as wf:
+            # tabs
+            txt = await wf.call("system", "broker.status", {})
+            bs = note_json(txt) or {}
+            endpoints = bs.get("endpoints") or []
+            if not bs.get("success"):
+                r.bad("broker.status", txt[:160])
+            live_tabs: dict[str, dict] = {}
+            for ep in endpoints:
+                alias = ep.get("alias")
+                if alias:
+                    live_tabs[alias] = ep
+            r.note(f"tabs connected: {len(endpoints)}",
+                   ", ".join(f"{a} [{infer_mode(e.get('url', ''))}]" for a, e in live_tabs.items()) or "(none with an alias)")
+
+            # program root + StageConfiguration
+            root_note = ""
+            rows: list[dict] = []
+            try:
+                root_name, root_note = await wf.read_note(program)
+                iface, rows = registry_from_note(root_note)
+                if iface is None:
+                    r.bad("program root resolves", f"{root_name[:80]} — no program_interface block (legacy / not seeded)")
+                else:
+                    seed = iface.get("seed") if isinstance(iface.get("seed"), dict) else {}
+                    r.ok("program root resolves", f"{root_name[:80]} · seed.state={seed.get('state')} · {len(rows)} registry rows")
+                    sc = seed.get("stage_configuration")
+                    sc_handle = sc.get("handle") if isinstance(sc, dict) else sc
+                    if sc_handle:
+                        ok, detail = await resolve_handle(wf, str(sc_handle))
+                        (r.ok if ok else r.bad)(f"StageConfiguration {sc_handle} resolves", detail)
+                        if ok and not expected:
+                            _, sc_note = await wf.read_note(str(sc_handle))
+                            st = standing_tabs_from_note(sc_note)
+                            if st is not None:
+                                expected = st
+                                r.note("expected tabs from StageConfiguration.standing_tabs",
+                                       ", ".join(f"{a}:{m}" for a, m in expected) or "(empty list)")
+                            else:
+                                r.note("StageConfiguration has no readable standing_tabs", "listing live tabs only")
+                    else:
+                        r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
+            except Exception as e:  # noqa: BLE001
+                r.bad("program root resolves", str(e)[:160])
+
+            # expected tabs vs live
+            for alias, mode in expected:
+                ep = live_tabs.get(alias)
+                if not ep:
+                    r.bad(f"tab '{alias}' present", "not connected to the broker (open it and set its alias in the widget)")
+                    continue
+                inferred = infer_mode(ep.get("url", ""))
+                if mode in ("?", inferred):
+                    r.ok(f"tab '{alias}' present [{inferred}]", f"expected {mode} · seen {ep.get('seconds_since_seen', '?')}s ago")
+                else:
+                    r.bad(f"tab '{alias}' mode", f"expected {mode}, inferred {inferred} from {ep.get('url', '')[:90]}")
+            if REQUIRED_TAB in live_tabs:
+                if not any(a == REQUIRED_TAB for a, _ in expected):
+                    r.ok(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]")
+            else:
+                r.bad(f"tab '{REQUIRED_TAB}' present", "every ignition starts with Load GLIMPSE — this tab must be open and aliased")
+
+            # brief / authority handles
+            newest = None
+            if rows:
+                newest = sorted(rows, key=lambda x: int(x.get("number") or 0), reverse=True)[0]
+            briefs = list(args.brief or [])
+            authority = args.authority
+            if not briefs and newest:
+                b = newest.get("briefs")
+                briefs = [b] if isinstance(b, str) else list(b or [])
+                if briefs:
+                    r.note(f"briefs taken from registry row -{int(newest.get('number') or 0):03d}", ", ".join(briefs))
+            if not authority and newest and newest.get("authority"):
+                authority = str(newest["authority"])
+                r.note(f"authority taken from registry row -{int(newest.get('number') or 0):03d}", authority)
+            for h in briefs:
+                ok, detail = await resolve_handle(wf, h)
+                (r.ok if ok else r.bad)(f"brief {h} resolves", detail)
+            if authority:
+                ok, detail = await resolve_handle(wf, authority)
+                (r.ok if ok else r.bad)(f"authority {authority} resolves", detail)
+            elif not briefs:
+                r.note("no brief/authority handles given or on the registry", "pass --brief / --authority to check them")
+
+            # prior session
+            if not rows:
+                r.ok("prior conductor session", "none registered — a fresh -001")
+            else:
+                live_row = newest_live_row(rows, by_id)
+                if not live_row:
+                    r.ok("prior conductor session idle", "no registry row has a live session on the server")
+                else:
+                    sid = live_row["opencode_session_id"]
+                    st = status.get(sid, "idle") if status_ok else "unknown"
+                    label = f"prior conductor -{int(live_row.get('number') or 0):03d} {sid}"
+                    if st == "idle":
+                        r.ok(f"{label} idle", (by_id[sid].get("title") or "")[:70])
+                    elif st == "unknown":
+                        r.bad(f"{label} status", "/session/status unavailable — cannot tell idle from busy")
+                    else:
+                        kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
+                        r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
+    except Exception as e:  # noqa: BLE001
+        r.bad("Workflowy daemon", str(e)[:200])
+
+    print("-" * 96)
+    print(("❌ PREFLIGHT FAILED: %d check(s)" % r.fail) if r.fail else "✅ PREFLIGHT CLEAR")
+    print("=" * 96)
+    return 1 if r.fail else 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="preflight a program launch: server, tabs+modes, handles, prior session idle")
+    ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
+    ap.add_argument("--tabs", nargs="+", help="expected tabs as 'ALIAS:modal' / 'ALIAS:live' (default: the StageConfiguration's standing_tabs)")
+    ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
+    ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
+    ap.add_argument("--no-workflowy", action="store_true", help="server checks only")
+    args = ap.parse_args()
+    sys.exit(asyncio.run(run(args)))
+
+
+if __name__ == "__main__":
+    main()

@@ -6,23 +6,34 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
   * Workflowy (via the single Workflowy MCP daemon, Streamable HTTP):
       - the program root note -> program_interface.sessions registry
       - ConductorState (stage, pending_halt, in_flight, handoff)
-      - pushes the program's tagged material (#prog-* family) into the Markdown modal
+      - pushes a view of the program into the Markdown modal (--modal human | all | tags):
+          human (DEFAULT) = every `🗣️ For the human` account (#prog-human) with its ancestry as context
+          all             = a raw GLIMPSE of the whole program root (Anchor Dock allowed, descend all)
+          tags            = the #prog-* family slice (or whatever --tags names) — the pre-2026-09-21 view
   * OpenCode (HTTP server, default http://127.0.0.1:4096):
       - session tree (parentID => workers), /session/status (idle|busy)
       - last N bytes of TEXT parts only (no tool payloads) per session
 
 Usage:
     python oc_view.py "[ap:PROG]"                 # a program: registry + state + tails + modal
+    python oc_view.py "[ap:A]" "[ap:B]" "[ap:C]"   # several programs: section break each; one modal, document order
     python oc_view.py "[ap:PROG]" --no-modal
     python oc_view.py --title "Onboarding"        # any sessions whose title contains this (repeatable)
-    python oc_view.py --sid ses_abc123            # explicit native session id (repeatable)
+    python oc_view.py --sid ses_abc123            # explicit OpenCode session id (repeatable)
     python oc_view.py --recent 5                  # the 5 most recently updated top-level sessions
-    python oc_view.py "[ap:PROG]" --bytes 3000 --tab SCRATCH --tags prog-navigator prog-report
+    python oc_view.py "[ap:PROG]" --modal all         # everything under the program root, raw
+    python oc_view.py "[ap:PROG]" --tags prog-navigator prog-report   # a tag subset (implies --modal tags)
+    python oc_view.py "[ap:PROG]" --bytes 3000 --tab SCRATCH
+    python oc_view.py "[ap:PROG]" --workers current   # + one lean line for the Conductor's current worker (sid8 for oc_peek)
+    python oc_view.py "[ap:PROG]" --workers all       # … for every worker · --workers 3 = the 3 most recent
 
 Options:
     --bytes N        tail budget per session, text parts only (default 5000)
     --tab NAME       target tab for the modal push (default SCRATCH)
-    --tags T [T...]  tag families for the modal render (default: prog)
+    --modal MODE     human (default) | all | tags — what the modal shows (see above)
+    --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
+    --workers W      current | all | N — beneath each session block, one line per selected worker (child session):
+                     `sid8 (ses_ + 8 hex) · agent · title · busy|idle · last activity`. Lean by design: full turn bodies are oc_peek.py's job
     --no-modal       skip the modal push
     --no-workflowy   skip Workflowy entirely (OpenCode-only view)
     --show-tools     include one-line tool-call markers in the tails
@@ -282,60 +293,127 @@ def summarize_state(note: str) -> list[str]:
 # ----------------------------------------------------------------------------- main
 
 
-async def run(args: argparse.Namespace) -> int:
-    program = args.program
-    ap_core = None
-    if program:
-        m = AP_RE.search(program)
-        ap_core = m.group(1) if m else None
+async def load_program(wf: Workflowy, program: str) -> dict[str, Any]:
+    """Registry + ConductorState for one program root. Never pushes the modal."""
+    info: dict[str, Any] = {
+        "handle": program,
+        "ap_core": (AP_RE.search(program).group(1) if AP_RE.search(program) else None),
+        "root_name": "",
+        "registry": [],
+        "state_lines": [],
+        "error": "",
+    }
+    try:
+        root_name, root_note = await wf.read_note(program)
+        info["root_name"] = root_name
+        pi = extract_yaml_block(root_note, "program_interface")
+        if pi:
+            iface = pi.get("program_interface") or {}
+            info["registry"] = iface.get("sessions") or []
+            seed = iface.get("seed")
+            seal = iface.get("seal")
+            info["state_lines"].append(
+                f"interface: seeded_by={iface.get('seeded_by')!s} "
+                f"seed={'none' if not seed else seed.get('state', '?') if isinstance(seed, dict) else seed} "
+                f"seal={'none' if not seal else seal}"
+            )
+        else:
+            info["state_lines"].append(
+                "interface: (no program_interface block in root note — legacy program or not seeded)"
+            )
+        try:
+            kids = await wf.children(program)
+            cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
+            if cs:
+                _, cs_note = await wf.read_note(cs["uuid"])
+                info["state_lines"].append(f"ConductorState: {cs['name'][:100]}")
+                info["state_lines"].extend("  " + l for l in summarize_state(cs_note))
+            else:
+                info["state_lines"].append("ConductorState: not found among direct children")
+        except Exception as e:  # noqa: BLE001
+            info["state_lines"].append(f"ConductorState: lookup failed ({str(e)[:120]})")
+    except Exception as e:  # noqa: BLE001
+        info["error"] = str(e)[:200]
+    return info
 
-    registry: list[dict] = []
-    root_name = ""
-    state_lines: list[str] = []
+
+async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str, mode: str = "human") -> str:
+    """One modal push. Document order — sibling program docks stay in outline order, not created-at.
+
+    mode='human' (default): the program's human view — every `🗣️ For the human` node (#prog-human,
+        [ap:ZLKE2H] §Where it lives) rendered as a slice at the program root, so each account arrives
+        with its full ancestry (unit → implementation → RESULT → 🗣️) as context.
+    mode='all': a raw GLIMPSE of the whole program root — the root is an Anchor Dock, so allow_anchor_dock,
+        and descend_policy='all' so nested local Docks (Working notes, Implementation, Audit) are entered.
+    mode='tags': the tag-family slice (default family `prog`) — the pre-2026-09-21 view.
+    """
+    if mode == "human":
+        tags = ["prog-human"]
+    if mode == "all":
+        if len(handles) == 1:
+            await wf.call(
+                "glimpse", "run",
+                {
+                    "root_handle": handles[0], "allow_anchor_dock": True, "descend_policy": "all",
+                    "sort_by": "none", "push_to_modal": True, "target_tab": tab,
+                },
+            )
+            return f"modal ← EVERYTHING under {handles[0]} (raw GLIMPSE, Docks descended, document order) → tab '{tab}'"
+        lens = {
+            "kind": "merge",
+            "operation": "union",
+            "inputs": [{"kind": "subtree", "root_handle": h} for h in handles],
+        }
+        await wf.call(
+            "slice_group", "render",
+            {"lens": lens, "sort_by": "none", "push_to_modal": True, "target_tab": tab},
+        )
+        shown = ", ".join(handles)
+        return f"modal ← EVERYTHING under {len(handles)} programs (subtree union, document order) → tab '{tab}' [{shown}]"
+    label = "HUMAN VIEW" if mode == "human" else "tags"
+    if len(handles) == 1:
+        await wf.call(
+            "lightning_rod", "render_tags",
+            {
+                "root_handle": handles[0], "tags": tags, "postfix_policy": "slice",
+                "sort_by": "none",
+                "push_to_modal": True, "target_tab": tab,
+            },
+        )
+        return f"modal ← {label} {tags} under {handles[0]} (document order) → tab '{tab}'"
+    lens = {
+        "kind": "merge",
+        "operation": "union",
+        "inputs": [{"kind": "tags", "root_handle": h, "tags": tags} for h in handles],
+    }
+    await wf.call(
+        "slice_group", "render",
+        {"lens": lens, "sort_by": "none", "push_to_modal": True, "target_tab": tab},
+    )
+    shown = ", ".join(handles)
+    return f"modal ← {label} union {tags} under {len(handles)} programs (document order) → tab '{tab}' [{shown}]"
+
+
+async def run(args: argparse.Namespace) -> int:
+    programs: list[str] = list(args.program or [])
     modal_note = ""
     workflowy_err = ""
+    program_infos: list[dict[str, Any]] = []
 
-    if program and not args.no_workflowy:
+    if programs and not args.no_workflowy:
         try:
             async with Workflowy() as wf:
-                root_name, root_note = await wf.read_note(program)
-                pi = extract_yaml_block(root_note, "program_interface")
-                if pi:
-                    registry = (pi.get("program_interface") or {}).get("sessions") or []
-                    seed = (pi.get("program_interface") or {}).get("seed")
-                    seal = (pi.get("program_interface") or {}).get("seal")
-                    state_lines.append(
-                        f"interface: seeded_by={(pi.get('program_interface') or {}).get('seeded_by')!s} "
-                        f"seed={'none' if not seed else seed.get('state', '?') if isinstance(seed, dict) else seed} "
-                        f"seal={'none' if not seal else seal}"
-                    )
-                else:
-                    state_lines.append("interface: (no program_interface block in root note — legacy program or not seeded)")
-                # ConductorState: a direct child whose name contains 'ConductorState'
-                try:
-                    kids = await wf.children(program)
-                    cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
-                    if cs:
-                        _, cs_note = await wf.read_note(cs["uuid"])
-                        state_lines.append(f"ConductorState: {cs['name'][:100]}")
-                        state_lines.extend("  " + l for l in summarize_state(cs_note))
-                    else:
-                        state_lines.append("ConductorState: not found among direct children")
-                except Exception as e:  # noqa: BLE001
-                    state_lines.append(f"ConductorState: lookup failed ({str(e)[:120]})")
+                for handle in programs:
+                    program_infos.append(await load_program(wf, handle))
                 if not args.no_modal:
-                    try:
-                        await wf.call(
-                            "lightning_rod", "render_tags",
-                            {
-                                "root_handle": program, "tags": args.tags, "postfix_policy": "slice",
-                                "sort_by": "created", "sort_direction": "asc",
-                                "push_to_modal": True, "target_tab": args.tab,
-                            },
-                        )
-                        modal_note = f"modal ← tags {args.tags} under {program} → tab '{args.tab}'"
-                    except Exception as e:  # noqa: BLE001
-                        modal_note = f"modal push FAILED: {str(e)[:200]}"
+                    ok_handles = [p["handle"] for p in program_infos if not p.get("error")]
+                    if ok_handles:
+                        try:
+                            modal_note = await push_modal(wf, ok_handles, args.tags or ["prog"], args.tab, args.modal)
+                        except Exception as e:  # noqa: BLE001
+                            modal_note = f"modal push FAILED: {str(e)[:200]}"
+                    else:
+                        modal_note = "modal skipped: no program root readable"
         except Exception as e:  # noqa: BLE001
             workflowy_err = f"Workflowy unavailable: {str(e)[:200]}"
 
@@ -358,79 +436,39 @@ async def run(args: argparse.Namespace) -> int:
         if p:
             kids_of.setdefault(p, []).append(s)
 
-    # ---- select top-level sessions
-    selected: dict[str, dict] = {}
-    reasons: dict[str, str] = {}
-
-    def pick(s: dict, why: str) -> None:
-        if s and not s.get("parentID") and s.get("id") not in selected:
-            selected[s["id"]] = s
-            reasons[s["id"]] = why
-
-    for row in registry:
-        sid = row.get("opencode_session_id")
-        if sid and sid in by_id:
-            pick(by_id[sid], f"registry #{row.get('number')}")
-    if ap_core:
-        for s in sessions:
-            if (s.get("title") or "").startswith(f"[ap:{ap_core}]"):
-                pick(s, "title matches program AP-ID")
-    for sub in args.title or []:
-        for s in sessions:
-            if sub.lower() in (s.get("title") or "").lower():
-                pick(s, f"title contains '{sub}'")
-    for sid in args.sid or []:
-        if sid in by_id:
-            pick(by_id[sid], "explicit --sid")
-        else:
-            print(f"  (note: --sid {sid} not found on server)")
-    if args.recent:
-        tops = sorted((s for s in sessions if not s.get("parentID")),
-                      key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
-        for s in tops[: args.recent]:
-            pick(s, "recent")
-
-    # ---- header
-    print(RULE)
-    title = f"ONE BOOM · {program or ''}".rstrip(" ·")
-    print(title)
-    if root_name:
-        print(root_name[:140])
-    print(f"OpenCode {OPENCODE_BASE}: {len(sessions)} sessions total, {len([s for s in sessions if not s.get('parentID')])} top-level"
-          + ("" if status_ok else "  (status endpoint unavailable — using recency)"))
-    if workflowy_err:
-        print(workflowy_err)
-    for l in state_lines:
-        print(l)
-    if registry:
-        print(f"registry ({len(registry)} native sessions):")
-        for row in registry:
-            sid = row.get("opencode_session_id")
-            live = "live" if sid in by_id else ("deleted/absent" if sid else "unbound")
-            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
-                  f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
-    if modal_note:
-        print(modal_note)
-    print(RULE)
-
-    if not selected:
-        print("No sessions selected. Give a program handle with a registry/title match, or --title / --sid / --recent.")
-        return 0
-
-    # ---- per-session sections
-    for sid, s in selected.items():
+    def emit_session(sid: str, s: dict, why: str) -> None:
         t = s.get("time") or {}
         st = st_of(sid, t)
         workers = kids_of.get(sid, [])
         live_workers = [w for w in workers if st_of(w["id"], w.get("time") or {}) not in ("idle", "idle?")]
         print()
         print(f"▶ {s.get('title') or '(untitled)'}")
-        print(f"  sid={sid}  status={st}  updated={ago(t.get('updated'))}  created={ago(t.get('created'))}  [{reasons.get(sid, '')}]")
+        print(f"  sid={sid}  status={st}  updated={ago(t.get('updated'))}  created={ago(t.get('created'))}  [{why}]")
         if workers:
             print(f"  workers: {len(workers)} total, {len(live_workers)} live")
-            for w in sorted(workers, key=lambda w: (w.get("time") or {}).get("updated", 0), reverse=True)[:6]:
-                wt = w.get("time") or {}
-                print(f"    · {st_of(w['id'], wt):6} {ago(wt.get('updated')):>8}  {(w.get('title') or '')[:70]}")
+            newest_first = sorted(workers, key=lambda w: (w.get("time") or {}).get("updated", 0), reverse=True)
+            if args.workers:
+                # --workers current|all|N: one lean line per selected worker — sid8 · agent · title · busy|idle · last activity
+                if args.workers == "all":
+                    chosen = newest_first
+                elif args.workers == "current":
+                    live_sorted = [w for w in newest_first if w in live_workers]
+                    chosen = [live_sorted[0] if live_sorted else newest_first[0]]
+                else:
+                    try:
+                        chosen = newest_first[: max(0, int(args.workers))]
+                    except ValueError:
+                        chosen = newest_first
+                        print(f"    (note: --workers expects current | all | N, got '{args.workers}'; showing all)")
+                for w in chosen:
+                    wt = w.get("time") or {}
+                    print(f"    · {w['id'][:12]} · {w.get('agent') or '?'} · {(w.get('title') or '')[:60]} · "
+                          f"{st_of(w['id'], wt)} · {ago(wt.get('updated'))}")
+                print(f"    (peek one: python scripts/oc_peek.py --sid {chosen[0]['id'][:12]} --turns 3)" if chosen else "")
+            else:
+                for w in newest_first[:6]:
+                    wt = w.get("time") or {}
+                    print(f"    · {st_of(w['id'], wt):6} {ago(wt.get('updated')):>8}  {(w.get('title') or '')[:70]}")
         if live_workers:
             print("  ⇒ busy beneath a worker: the conductor is not waiting on you right now.")
         elif st == "idle":
@@ -445,23 +483,141 @@ async def run(args: argparse.Namespace) -> int:
                 print()
         except Exception as e:  # noqa: BLE001
             print(f"  tail unavailable: {e}")
+
+    def emit_registry(registry: list[dict]) -> None:
+        if not registry:
+            return
+        print(f"registry ({len(registry)} sessions):")
+        for row in registry:
+            sid = row.get("opencode_session_id")
+            live = "live" if sid in by_id else ("deleted/absent" if sid else "unbound")
+            print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
+                  f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
+
+    extra_sids: dict[str, str] = {}
+
+    def claim_extra(s: dict, why: str, allow_child: bool = False) -> None:
+        if s and (allow_child or not s.get("parentID")) and s.get("id") not in extra_sids:
+            extra_sids[s["id"]] = why
+
+    for sub in args.title or []:
+        for s in sessions:
+            if sub.lower() in (s.get("title") or "").lower():
+                claim_extra(s, f"title contains '{sub}'")
+    for sid in args.sid or []:
+        # an explicit --sid selects ANY session, a worker (child) included; a unique prefix (sid8) is accepted
+        hits = [by_id[sid]] if sid in by_id else [s for s in sessions if (s.get("id") or "").startswith(sid)]
+        if len(hits) == 1:
+            claim_extra(hits[0], "explicit --sid", allow_child=True)
+        elif not hits:
+            print(f"  (note: --sid {sid} not found on server)")
+        else:
+            print(f"  (note: --sid {sid} is ambiguous: {', '.join(h['id'] for h in hits[:6])})")
+    if args.recent:
+        tops = sorted((s for s in sessions if not s.get("parentID")),
+                      key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
+        for s in tops[: args.recent]:
+            claim_extra(s, "recent")
+
+    claimed_by_program: set[str] = set()
+    for info in program_infos:
+        for row in info.get("registry") or []:
+            sid = row.get("opencode_session_id")
+            if sid:
+                claimed_by_program.add(sid)
+        core = info.get("ap_core")
+        if core:
+            for s in sessions:
+                if (s.get("title") or "").startswith(f"[ap:{core}]"):
+                    claimed_by_program.add(s["id"])
+
+    n_top = len([s for s in sessions if not s.get("parentID")])
+    banner = "ONE BOOM" if len(programs) <= 1 else f"ONE BOOM × {len(programs)} PROGRAMS"
+    if programs:
+        banner += " · " + " · ".join(programs)
+    print(RULE)
+    print(banner)
+    print(f"OpenCode {OPENCODE_BASE}: {len(sessions)} sessions total, {n_top} top-level"
+          + ("" if status_ok else "  (status endpoint unavailable — using recency)"))
+    if workflowy_err:
+        print(workflowy_err)
+    if modal_note:
+        print(modal_note)
+    print(RULE)
+
+    any_session = False
+    for i, info in enumerate(program_infos):
+        if i:
+            print()
+            print(RULE)
+        print(f"PROGRAM {info['handle']}")
+        if info.get("root_name"):
+            print(info["root_name"][:140])
+        if info.get("error"):
+            print(f"Workflowy: {info['error']}")
+        for l in info.get("state_lines") or []:
+            print(l)
+        emit_registry(info.get("registry") or [])
+        print(THIN)
+
+        seen: set[str] = set()
+        for row in info.get("registry") or []:
+            sid = row.get("opencode_session_id")
+            if sid and sid in by_id and sid not in seen:
+                seen.add(sid)
+                any_session = True
+                emit_session(sid, by_id[sid], f"registry #{row.get('number')}")
+        core = info.get("ap_core")
+        if core:
+            for s in sessions:
+                sid = s.get("id")
+                if sid and sid not in seen and not s.get("parentID") and (s.get("title") or "").startswith(f"[ap:{core}]"):
+                    seen.add(sid)
+                    any_session = True
+                    emit_session(sid, s, "title matches program AP-ID")
+        if not seen and not info.get("error"):
+            print("No OpenCode sessions matched this program's registry or title.")
         print(RULE)
+
+    extras = [(sid, why) for sid, why in extra_sids.items() if sid not in claimed_by_program]
+    if extras:
+        if program_infos:
+            print()
+            print(RULE)
+        print("OTHER SESSIONS (--title / --sid / --recent)")
+        print(THIN)
+        for sid, why in extras:
+            any_session = True
+            emit_session(sid, by_id[sid], why)
+        print(RULE)
+
+    if not program_infos and not extras:
+        print("No sessions selected. Give a program handle, or --title / --sid / --recent.")
+        return 0
+    if program_infos and not any_session and not extras:
+        return 0
     return 0
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="one boom: program state + session tails + modal push")
-    ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:K7M2QF] or a UUID")
+    ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one document-order modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
-    ap.add_argument("--sid", action="append", help="select an explicit native session id (repeatable)")
+    ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     ap.add_argument("--recent", type=int, default=0, help="also select the N most recently updated top-level sessions")
     ap.add_argument("--bytes", type=int, default=5000, help="tail budget per session (default 5000)")
     ap.add_argument("--tab", default="SCRATCH", help="target tab for the modal push (default SCRATCH)")
-    ap.add_argument("--tags", nargs="+", default=["prog"], help="tag families for the modal render (default: prog)")
+    ap.add_argument("--modal", choices=["human", "all", "tags"], default="human",
+                    help="what the modal shows: human (default; every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice)")
+    ap.add_argument("--tags", nargs="+", default=None, help="tag families for --modal tags (default: prog); giving --tags implies --modal tags")
+    ap.add_argument("--workers", metavar="current|all|N", default=None,
+                    help="one lean line per selected worker (child session) beneath each session block: sid8 · agent · title · busy|idle · last activity")
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
     args = ap.parse_args()
+    if args.tags and args.modal == "human":
+        args.modal = "tags"
     if not (args.program or args.title or args.sid or args.recent):
         ap.error("give a program handle, or --title / --sid / --recent")
     sys.exit(asyncio.run(run(args)))
