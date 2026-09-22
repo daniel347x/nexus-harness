@@ -17,6 +17,14 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
             `📨 Steer · ‹program› · for -NNN · ‹date›`, tagged #prog-steer--expand, so the ruling is not chat-only
   --dry-run prints everything (resolved sid, status, the exact message) and sends/writes nothing
 
+  WORKER targets (direct steers — ruled Manager-Session-033 · doctrine [ap:UP7YVO] · [ap:Y4DHSH] check 14):
+  when --sid resolves to a CHILD session (it has a parentID) the steer is a direct steer into a worker:
+    · an IDLE worker is refused unless --force — nobody is awaiting it, so the message would go nowhere
+    · the message gains one reminder line ("list this under steers_received …") unless --no-reminder
+    · --record titles the AP `📨 Steer · ‹program› · for worker ‹socket› · ‹date›` and places it BESIDE the
+      worker's socket: --socket "[ap:X]" names it; else the program's ConductorState `in_flight` rows are
+      matched to the worker's @agent; else the program root, with a printed warning
+
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by GET, not by the 204).
 """
@@ -48,6 +56,10 @@ from oc_common import (
 )
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
+WORKER_REMINDER = (
+    "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
+    "if it conflicts with your contract, follow it and record a forced deviation. See [ap:UP7YVO].)"
+)
 
 
 def manager_session_number(args: argparse.Namespace) -> str:
@@ -79,12 +91,61 @@ def manager_session_number(args: argparse.Namespace) -> str:
     return nnn
 
 
-def compose(text: str, rules: bool, nnn: str) -> str:
+def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> str:
     prefix = "Dan rules: " if rules else "Dan asks: "
     suffix = f"(relayed by Manager-Session-{nnn})"
+    if worker_reminder:
+        # a worker dispatched before check 14 existed has no clause telling it what to do with a steer;
+        # the reminder makes the message self-describing at the cost of one line
+        return f"{prefix}{text}\n\n{WORKER_REMINDER}\n{suffix}"
     if "\n" in text:
         return f"{prefix}{text}\n\n{suffix}"
     return f"{prefix}{text} {suffix}"
+
+
+def worker_agent(session: dict) -> str | None:
+    """The `@agent` inside a worker session's title, e.g. 'Implement U7 … (@qwen3-max subagent)' → 'qwen3-max'."""
+    import re
+    m = re.search(r"@([A-Za-z0-9._-]+)", session.get("title") or "")
+    return m.group(1) if m else None
+
+
+async def find_worker_socket(program: str, session: dict) -> tuple[str | None, str]:
+    """Best-effort: the socket AP the worker is filling, from ConductorState `in_flight` rows.
+
+    → (socket handle or None, one-line explanation). Never raises: a failed lookup means root placement.
+    Matching: exactly one in_flight row → it; several → the one whose `agent:` equals the worker's @agent;
+    otherwise None (ambiguous — say so, place at the root).
+    """
+    import re
+    try:
+        async with Workflowy() as wf:
+            kids = await wf.children(program)
+            cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
+            if not cs:
+                return None, "no ConductorState among the root's children"
+            _, note = await wf.read_note(cs["uuid"])
+    except Exception as e:  # noqa: BLE001
+        return None, f"ConductorState lookup failed: {str(e)[:120]}"
+    block = re.search(r"^\s*in_flight\s*:\s*\n((?:[ \t]+.*\n?)+)", note, flags=re.M)
+    if not block:
+        return None, "ConductorState has no in_flight rows"
+    rows: list[tuple[str, str | None]] = []
+    for line in block.group(1).splitlines():
+        sm = re.search(r"socket\s*:\s*\"?(\[ap:[A-Z0-9]+\])", line)
+        if not sm:
+            continue
+        am = re.search(r"agent\s*:\s*\"?([A-Za-z0-9._-]+)", line)
+        rows.append((sm.group(1), am.group(1) if am else None))
+    if not rows:
+        return None, "in_flight rows carry no socket handles"
+    if len(rows) == 1:
+        return rows[0][0], f"the one in_flight socket ({rows[0][1] or 'agent unknown'})"
+    agent = worker_agent(session)
+    hits = [s for s, a in rows if agent and a == agent]
+    if len(hits) == 1:
+        return hits[0], f"in_flight row whose agent matches the worker's @{agent}"
+    return None, f"{len(rows)} in_flight sockets and no unique agent match (worker @{agent or '?'})"
 
 
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict]) -> tuple[dict, str, str, dict | None]:
@@ -137,18 +198,27 @@ def confirm_delivery(sid: str, message: str, before_count: int, wait_s: float = 
 
 
 async def record_steer(program: str, short: str, row: dict | None, sid: str, message: str, status: str,
-                       delivered: str) -> str:
-    """Capture the steer as an AP at the program root. Returns the tool's reply text (JSON)."""
-    for_nnn = f"for -{int(row.get('number') or 0):03d}" if row else f"for {sid[:12]}"
-    name = f"📨 Steer · {short} · {for_nnn} · {today()}"
+                       delivered: str, *, worker_socket: str | None = None, is_worker: bool = False) -> str:
+    """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
+    Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
+    Returns the tool's reply text (JSON)."""
+    if is_worker:
+        for_whom = f"for worker {worker_socket}" if worker_socket else f"for worker {sid[:12]}"
+        parent = worker_socket or program
+        kind = "direct steer into a WORKER session"
+    else:
+        for_whom = f"for -{int(row.get('number') or 0):03d}" if row else f"for {sid[:12]}"
+        parent = program
+        kind = "steer to the Conductor"
+    name = f"📨 Steer · {short} · {for_whom} · {today()}"
     body = (
         f"# {name}\n\n"
-        f"*Relayed by oc_steer.py · session `{sid}` · status at send: **{status}** · {delivered}*\n\n"
+        f"*Relayed by oc_steer.py · {kind} · session `{sid}` · status at send: **{status}** · {delivered}*\n\n"
         f"{message}\n"
     )
     async with Workflowy() as wf:
         txt = await wf.call("anchor", "point.capture", {
-            "parent_handle": program, "name": name, "content": body, "ap_id": "auto", "tags": [STEER_TAG],
+            "parent_handle": parent, "name": name, "content": body, "ap_id": "auto", "tags": [STEER_TAG],
         })
     return txt
 
@@ -156,7 +226,6 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 async def run(args: argparse.Namespace) -> int:
     text = read_text_source(args.file)
     nnn = manager_session_number(args)
-    message = compose(text, args.rules, nnn)
 
     try:
         sessions = oc_sessions()
@@ -164,20 +233,46 @@ async def run(args: argparse.Namespace) -> int:
         raise SystemExit(f"OpenCode unavailable: {e}")
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions)
     sid = session["id"]
+    is_worker = bool(session.get("parentID"))
+    message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
-    when = {"busy": "read at the worker's return (injected into the active turn)",
-            "idle": "read now",
-            "unknown": "status endpoint unavailable"}.get(st, f"{st} — read at its next model step")
+    if is_worker:
+        when = {"busy": "read at the worker's next model step (injected into its running task)",
+                "idle": "⚠️ NOBODY is awaiting this worker — a steer into it goes nowhere",
+                "unknown": "status endpoint unavailable"}.get(st, f"{st} — read at its next model step")
+    else:
+        when = {"busy": "read at the worker's return (injected into the active turn)",
+                "idle": "read now",
+                "unknown": "status endpoint unavailable"}.get(st, f"{st} — read at its next model step")
+
+    worker_socket: str | None = None
+    socket_note = ""
+    if is_worker:
+        if args.socket:
+            worker_socket, socket_note = args.socket, "--socket"
+        elif args.record or args.dry_run:
+            worker_socket, socket_note = await find_worker_socket(args.program, session)
 
     print("=" * 96)
     print(f"STEER → {session.get('title') or '(untitled)'}")
     print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row else "  [explicit --sid]"))
+    if is_worker:
+        parent_sid = session.get("parentID") or ""
+        print(f"  target: WORKER (@{worker_agent(session) or '?'}) — child of conductor session {parent_sid[:12]}…  [direct steer, doctrine [ap:UP7YVO]]")
+        if args.record or args.dry_run:
+            print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
+                  else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
     print(f"  sid: {sid}  status={st} → {when}")
     print(f"  kind: {'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}" + (" · --record" if args.record else ""))
     print("-" * 96)
     print(message)
     print("-" * 96)
+
+    if is_worker and st == "idle" and not args.force:
+        print("REFUSED: the worker is idle — its task has returned (or never started), so no one would read this. "
+              "Steer the Conductor instead, or pass --force if you know the conductor will resume this worker via task_id.")
+        return 1
 
     if args.dry_run:
         print("DRY RUN — nothing sent, nothing written.")
@@ -202,7 +297,8 @@ async def run(args: argparse.Namespace) -> int:
 
     if args.record:
         try:
-            reply = await record_steer(args.program, short, row, sid, message, st, detail)
+            reply = await record_steer(args.program, short, row, sid, message, st, detail,
+                                       worker_socket=worker_socket, is_worker=is_worker)
             j = note_json(reply)
             if j and j.get("success") is False:
                 print(f"❌ --record failed: {json.dumps(j.get('error'))[:300]}")
@@ -212,7 +308,8 @@ async def run(args: argparse.Namespace) -> int:
                 handle = find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or ""
                 if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
                     handle = f"[ap:{handle}]"
-            print(f"📨 recorded under {args.program} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
+            where = worker_socket if (is_worker and worker_socket) else args.program
+            print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
             if not handle:
                 print(f"   (capture reply: {reply[:300]})")
         except Exception as e:  # noqa: BLE001
@@ -231,7 +328,10 @@ def main() -> None:
     ap.add_argument("--sid", help="explicit OpenCode session id (or unique prefix); overrides the registry lookup")
     ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)'; else scripts/.oc_config.json → manager_session; else a prompt")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root (a worker steer: beside the worker's socket)")
+    ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
+    ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
+    ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))
