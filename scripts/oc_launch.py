@@ -6,10 +6,11 @@
                                 [--force] [--dry-run]
 
 The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed from launch_seeded.py:
-  1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with opencode_session_id null is a
-     RESERVATION — if the newest row is unbound (hand-reserved at seeding) it is ADOPTED (same number, no new row;
-     its briefs/authority/entry_action must agree with the flags); otherwise NNN = max(number)+1 (001 when empty).
-     Two unbound rows, or an unbound row that is not the newest → OUT OF SYNC, refuse. The registry is the ONE ground truth
+  1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with opencode_session_id null AND
+     state registered is a RESERVATION (a legacy row with an unknown id is `stopped`, never a reservation) — if the
+     newest row is one (hand-reserved at seeding) it is ADOPTED (same number, no new row; its
+     briefs/authority/entry_action must agree with the flags); otherwise NNN = max(number)+1 (001 when empty).
+     Two reservations, or a reservation that is not the newest → OUT OF SYNC, refuse. The registry is the ONE ground truth
      sanity-glance the OpenCode session list: a top-level title already carrying `[ap:PROG]-NNN` → stop, out of sync
      refuse while a registry row's session is still busy (no second active conductor) — --force overrides
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
@@ -146,21 +147,24 @@ async def run(args: argparse.Namespace) -> int:
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
         numbers = [int(r.get("number") or 0) for r in rows]
-        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row whose opencode_session_id is null is a
-        # RESERVATION, not a session. If the Manager (or a human) hand-reserved the next row at seeding, this
-        # command ADOPTS it — same number, no second row — instead of silently allocating max+1 past it.
-        # Two unbound rows, or an unbound row that is not the newest, is a registry OUT OF SYNC → refuse loudly.
-        unbound = [r for r in rows if r.get("opencode_session_id") in (None, "", "null")]
+        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with opencode_session_id null AND
+        # state `registered` is a RESERVATION, not a session. (A legacy row whose session ID is simply unknown is
+        # `stopped` — registered from evidence, never a reservation.) If the Manager (or a human) hand-reserved the
+        # next row at seeding, this command ADOPTS it — same number, no second row — instead of silently allocating
+        # max+1 past it. Two reservations, or a reservation that is not the newest row, is OUT OF SYNC → refuse loudly.
+        unbound = [r for r in rows
+                   if r.get("opencode_session_id") in (None, "", "null")
+                   and (str(r.get("state") or "registered").strip().lower() == "registered")]
         adopt: dict | None = None
         if len(unbound) > 1:
             for r in unbound:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} is reserved but unbound (opencode_session_id: null)")
-            raise SystemExit("more than one unbound reservation — the registry is OUT OF SYNC; settle it by hand; nothing written")
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} is a reservation (opencode_session_id: null, state: registered)")
+            raise SystemExit("more than one reservation — the registry is OUT OF SYNC; settle it by hand; nothing written")
         if unbound:
             r = unbound[0]
             rn = int(r.get("number") or 0)
             if rn != max(numbers):
-                raise SystemExit(f"row -{rn:03d} is unbound but is not the newest row (max is {max(numbers):03d}) — "
+                raise SystemExit(f"row -{rn:03d} is a reservation but is not the newest row (max is {max(numbers):03d}) — "
                                  "the registry is OUT OF SYNC; settle it by hand; nothing written")
             row_action = (r.get("entry_action") or "").strip()
             if row_action and row_action != entry_action:
