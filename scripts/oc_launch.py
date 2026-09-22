@@ -128,7 +128,14 @@ async def run(args: argparse.Namespace) -> int:
     core = ap_core(program)
     if not core:
         raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
-    provider, model_id = parse_model(args.model)
+    if args.self_resume:
+        args.resume = True  # a self-resume is always a resume
+    if not (args.seeded or args.resume):
+        raise SystemExit("one of --seeded | --resume | --self-resume is required")
+    if not args.self_resume and not args.authority:
+        raise SystemExit("--authority is required (omit it only with --self-resume, which inherits the predecessor row's)")
+    if not args.self_resume and not args.model:
+        raise SystemExit("--model is required (omit it only with --self-resume, which reuses the predecessor's recorded model)")
     briefs: list[str] = args.brief or []
     entry_action = "resume" if args.resume else "seeded"
 
@@ -147,6 +154,35 @@ async def run(args: argparse.Namespace) -> int:
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
         numbers = [int(r.get("number") or 0) for r in rows]
+        # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
+        # seating its own successor at the context threshold. "Me" = the newest row with a bound session id (one
+        # active conductor per program, so the newest bound row is the caller by construction). My own session is
+        # allowed to be busy (I am running this command inside my turn); any OTHER busy row still refuses. Authority,
+        # briefs and model default to my row's when omitted; my row is marked stopped/handed-off after the bind.
+        me: dict | None = None
+        if args.self_resume:
+            bound = [r for r in rows if r.get("opencode_session_id") not in (None, "", "null")]
+            if not bound:
+                raise SystemExit("--self-resume: no registry row has a bound session id — there is no predecessor to resume from")
+            me = max(bound, key=lambda r: int(r.get("number") or 0))
+            if not args.authority:
+                args.authority = (me.get("authority") or "").strip() or None
+                if not args.authority:
+                    raise SystemExit("--self-resume: predecessor row carries no authority — pass --authority")
+            if not briefs:
+                mb = me.get("briefs")
+                briefs = [mb] if isinstance(mb, str) and mb else [b for b in (mb or []) if b]
+            if not args.model:
+                sid_line = ""
+                mm = re.search(rf"- number: {int(me.get('number') or 0)}\n[ \t]*opencode_session_id:[^\n]*", root_note)
+                sid_line = mm.group(0) if mm else ""
+                m2 = re.search(r"model (\S+/\S+?)(?: variant (\S+))?(?:\s|$)", sid_line)
+                if not m2:
+                    raise SystemExit("--self-resume: could not read the predecessor's model from its registry row comment — pass --model (and --variant)")
+                args.model = m2.group(1)
+                if not args.variant and m2.group(2):
+                    args.variant = m2.group(2)
+        provider, model_id = parse_model(args.model)
         # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with opencode_session_id null AND
         # state `registered` is a RESERVATION, not a session. (A legacy row whose session ID is simply unknown is
         # `stopped` — registered from evidence, never a reservation.) If the Manager (or a human) hand-reserved the
@@ -195,7 +231,8 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
             raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
         busy_rows = [r for r in rows if r.get("opencode_session_id") in by_id
-                     and status_ok and status.get(r["opencode_session_id"], "idle") != "idle"]
+                     and status_ok and status.get(r["opencode_session_id"], "idle") != "idle"
+                     and not (me is not None and r.get("opencode_session_id") == me.get("opencode_session_id"))]
         if busy_rows and not args.force:
             for r in busy_rows:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} session {r['opencode_session_id']} is still BUSY")
@@ -231,6 +268,8 @@ async def run(args: argparse.Namespace) -> int:
         print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
               + (f"ADOPTING reserved row -{n:03d} (unbound; hand-reserved at seeding)" if adopt else f"new number {n:03d}"))
         print(f"  model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
+        if me is not None:
+            print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me.get('opencode_session_id')}) is the caller; it will be marked stopped · handed off after the bind")
         print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
         print(THIN)
         if adopt is None:
@@ -326,6 +365,23 @@ async def run(args: argparse.Namespace) -> int:
         bound = next((r for r in rows_final if int(r.get("number") or 0) == n and r.get("opencode_session_id") == sid), None)
         print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.opencode_session_id = {sid}")
 
+        # ---- 5. self-resume: mark the predecessor row handed off (the caller owns its own row — [ap:O2QNOF] §3)
+        if me is not None and bound:
+            me_n = int(me.get("number") or 0)
+            row_re = re.compile(rf"(- number: {me_n}\n(?:[ \t]+[^\n]*\n?)*?)([ \t]+)state:[^\n]*")
+            mrow = row_re.search(note_final)
+            if mrow and f"- number: {me_n}\n" in mrow.group(0):
+                old = mrow.group(0)
+                new = mrow.group(1) + mrow.group(2) + f"state: stopped     # handed off to -{n:03d} by self-resume {today()} (context threshold)"
+                reply = await wf.call("node", "edit", {"node_handle": program, "note_search": old, "note_replace": new})
+                j = note_json(reply)
+                if j and j.get("success") is False:
+                    print(f"⚠️ could not mark predecessor row -{me_n:03d} stopped: {json.dumps(j.get('error'))[:200]} — note it in ConductorState")
+                else:
+                    print(f"✅ predecessor row -{me_n:03d} marked stopped · handed off to -{n:03d}")
+            else:
+                print(f"⚠️ predecessor row -{me_n:03d} state line not found — mark it stopped by hand")
+
     print(RULE)
     print(f"LAUNCHED · {title}")
     print(f"  sid: {sid}   title verified: yes   model: {provider}/{model_id}" + (f" variant={args.variant}" if args.variant else ""))
@@ -340,12 +396,16 @@ async def run(args: argparse.Namespace) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description="seat a Conductor session: reserve registry row → create → verify → ignite → bind")
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
-    mode = ap.add_mutually_exclusive_group(required=True)
+    mode = ap.add_mutually_exclusive_group(required=False)
     mode.add_argument("--seeded", action="store_true", help="first session of a seeded program: 'Seeded program at [ap:PROG]'")
     mode.add_argument("--resume", action="store_true", help="a successor session: 'Resuming from [ap:PROG]'")
     ap.add_argument("--brief", action="append", default=[], help="brief AP the session reads at start (repeatable)")
-    ap.add_argument("--authority", required=True, help="launch/ruling reference for the registry row, e.g. [ap:BECYMO]")
-    ap.add_argument("--model", required=True, help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED (no default model, ever)")
+    ap.add_argument("--authority", help="launch/ruling reference for the registry row, e.g. [ap:BECYMO] (required unless --self-resume)")
+    ap.add_argument("--model", help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED unless --self-resume (no default model, ever)")
+    ap.add_argument("--self-resume", action="store_true",
+                    help="the caller IS this program's running conductor seating its own successor at the context threshold: "
+                         "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
+                         "the caller's row is marked stopped · handed off after the bind ([ap:QE4RXD] §7)")
     ap.add_argument("--variant", help="model variant, e.g. high")
     ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
     ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
