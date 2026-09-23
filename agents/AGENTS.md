@@ -23,19 +23,9 @@ glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': 'Load GLIMPSE'
 - **Session ID note:** if a `Session ID: ...` line accompanies Load GLIMPSE, ignore it — tracking metadata only; never pass it as a glimpse parameter.
 - **If no tab named `Load GLIMPSE` exists:** report that prominently in your next output (and in your final message), then continue with the remaining instructions as far as possible.
 
-## Workflowy tool file paths — the daemon runs on Windows, you run in WSL
+## Workflowy tool file paths
 
-The Workflowy MCP daemon is a **Windows** process. You run in **WSL**. So any file path you hand to a Workflowy tool (`output_file`, `note_file`, `nodes_file`, `edits_file`, …) is opened by **Windows**, not by your shell:
-
-- **Use Windows paths.** The mapping is exact: `/mnt/e/X/Y` in your shell is `E:\X\Y` to Workflowy; `/mnt/c/…` is `C:\…`.
-- **Never `/tmp/…`.** `note_file` refuses it; `output_file` *silently* writes to `C:\tmp\…` on Windows, which your `/tmp` will never show — you will think the write failed and go looking (or, on a read, pick up a stale file of the same name).
-- **`/mnt/e/…` fails on the daemon side** today — translate it to `E:\…` yourself.
-- **Scratch files shared between your shell and a Workflowy tool:** a fresh folder of your own — `mkdir -p /mnt/c/tmp/oc_shared/‹name›` in bash, `C:\tmp\oc_shared\‹name›\‹file›` to the Workflowy tool. After any `output_file` write, check from bash that the file exists with the reported size before using it.
-- **The other direction:** beacon slices, Cartographer renders and `beacon.snippet` show **Windows** paths (`E:\…`); translate them to `/mnt/e/…` for your own shell and file tools.
-- Only paths passed *to Workflowy tools* are affected. Your own `bash`, `read`, `edit`, git and tests are unaffected.
-- If you dispatch or brief other agents, pass this rule on to them.
-
-(Stopgap until program [ap:3DDO5P] ships a host-aware resolver in the daemon; then this shrinks to one line.)
+The Workflowy daemon runs on Windows and translates your WSL paths itself (`/mnt/e/…` ⇄ `E:\…`); a path with no Windows equivalent, such as `/tmp/…`, is refused, so use `/mnt/c/tmp/…` instead. The tool's returned `path_record` says where the file really went. In the other direction, beacon slices, Cartographer renders and `beacon.snippet` show Windows paths (`E:\…`); translate them to `/mnt/e/…` for your own shell.
 
 ## How Dan addresses agents
 
