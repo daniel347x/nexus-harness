@@ -146,6 +146,20 @@ def main():
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(source.read_bytes())
         print('Synced global AGENTS.md.', flush=True)
+    # Plugins likewise (Manager-Session-036): opencode.json loads ./plugins/*.ts from ~/.config/opencode at boot,
+    # so the repo copies are synced here and a restart IS the install. Copy-only: never deletes an installed file.
+    plugin_src = REPO / 'plugins'
+    if plugin_src.is_dir():
+        plugin_dest = HOME / '.config/opencode/plugins'
+        plugin_dest.mkdir(parents=True, exist_ok=True)
+        synced = []
+        for src in sorted(plugin_src.glob('*.ts')):
+            dst = plugin_dest / src.name
+            data = src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                dst.write_bytes(data)
+                synced.append(src.name)
+        print(f"Synced plugins: {', '.join(synced) if synced else 'already current'}.", flush=True)
     child = spawn_server(binary)
     print(f'Launched detached OpenCode PID {child.pid}; log: {LOG}', flush=True)
     deadline = time.monotonic() + 40
