@@ -58,6 +58,33 @@ def workflowy_config():
     return mcp.get('servers', mcp).get('workflowy', {})
 
 
+def sync_opencode_json():
+    """The repo's config/opencode.json IS the config (Manager-Session-037): edit it there, commit, restart.
+
+    Synced FIRST, before the reachability gate reads the Workflowy URL from the installed copy. It must
+    parse as JSON or the restart refuses (a broken config would take the whole server down). When the
+    installed copy differs, the previous one is kept as opencode.json.bak-prev-sync. The Workflowy bearer
+    token is not in the repo: the header reads it at boot via {file:.../workflowy-mcp/broker_token}.
+    """
+    source = REPO / 'config/opencode.json'
+    if not source.is_file():
+        print('No config/opencode.json in the repo; installed opencode.json left as is.', flush=True)
+        return
+    data = source.read_bytes()
+    try:
+        json.loads(data)
+    except ValueError as e:
+        raise RuntimeError(f'config/opencode.json is not valid JSON ({e}); fix it in the repo. OpenCode was not stopped.') from e
+    dest = HOME / '.config/opencode/opencode.json'
+    if dest.is_file() and dest.read_bytes() == data:
+        print('Synced opencode.json: already current.', flush=True)
+        return
+    if dest.is_file():
+        (dest.parent / 'opencode.json.bak-prev-sync').write_bytes(dest.read_bytes())
+    dest.write_bytes(data)
+    print('Synced opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
+
+
 def spawn_server(binary, log=LOG):
     """No background shell can retain the caller's stdout/stderr pipe.
 
@@ -82,6 +109,7 @@ def main():
     binary = HOME / '.opencode/bin/opencode'
     if not binary.is_file():
         raise RuntimeError(f'OpenCode binary missing: {binary}')
+    sync_opencode_json()
     wf = workflowy_config()
     if wf.get('type') == 'remote':
         # Single-daemon topology: OpenCode is a Streamable-HTTP CLIENT of the one

@@ -4,7 +4,7 @@
 #   bash scripts/tee_proxy_up.sh <label>        e.g.  bash scripts/tee_proxy_up.sh manager-session-029
 #
 # What it does (idempotent):
-#   1. backs up ~/.config/opencode/opencode.json to ~/diagnostics/<label>/opencode.json.BACKUP-<utc>
+#   1. backs up config/opencode.json (the repo copy the restart installs) to ~/diagnostics/<label>/opencode.json.BACKUP-<utc>
 #   2. starts scripts/openrouter_tee_proxy.py detached on 127.0.0.1:4097, captures in
 #      ~/diagnostics/<label>/proxy-captures/, log ~/diagnostics/<label>/proxy.log
 #   3. sets provider.openrouter.options.baseURL = http://127.0.0.1:4097/api/v1  (the ONE config change)
@@ -16,7 +16,9 @@ LABEL="${1:?usage: tee_proxy_up.sh <label>}"
 PORT="${TEE_PORT:-4097}"
 D="$HOME/diagnostics/$LABEL"
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CFG="$HOME/.config/opencode/opencode.json"
+# The repo's config/opencode.json is what the restart installs (Manager-Session-037), so the proxy wiring
+# is written THERE (an uncommitted working-tree change while the proxy is up; never commit it).
+CFG="$HERE/../config/opencode.json"
 mkdir -p "$D/proxy-captures"
 
 BK="$D/opencode.json.BACKUP-$(date -u +%Y%m%dT%H%M%S)"

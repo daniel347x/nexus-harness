@@ -3,7 +3,7 @@
 #
 #   bash scripts/tee_proxy_down.sh <label>       e.g.  bash scripts/tee_proxy_down.sh manager-session-029
 #
-#   1. removes provider.openrouter.options.baseURL from ~/.config/opencode/opencode.json
+#   1. removes provider.openrouter.options.baseURL from config/opencode.json (the repo copy the restart installs)
 #      (only if it points at the local proxy; other keys untouched — no blind restore of an old backup)
 #   2. stops the openrouter_tee_proxy.py process
 # Then YOU restart OpenCode:  bash scripts/restart_oc_server.sh
@@ -11,7 +11,8 @@
 set -euo pipefail
 LABEL="${1:?usage: tee_proxy_down.sh <label>}"
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-CFG="$HOME/.config/opencode/opencode.json"
+# The repo copy is what the restart installs (Manager-Session-037); tee_proxy_up.sh wrote the wiring there.
+CFG="$HERE/../config/opencode.json"
 
 python3 - "$CFG" <<'PY'
 import json, sys

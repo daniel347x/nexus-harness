@@ -1,0 +1,76 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "workflowy": {
+        "type": "remote",
+        "url": "http://172.18.176.1:8766/mcp",
+        "headers": {
+          "Authorization": "Bearer {file:/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token}"
+        }
+      },
+      "ssh-gpu1": {
+        "type": "local",
+        "command": [
+          "/home/daniel347x/.local/bin/ssh-mcp",
+          "--host=198.51.100.121",
+          "--port=22",
+          "--user=ubuntu",
+          "--key=/mnt/e/__daniel347x/__Scratch/ssh/keys/example-ssh-key/example-0000-003-id",
+          "--timeout=3600000",
+          "--maxChars=none"
+        ]
+      }
+    }
+  },
+  "plugin": [
+    "opencode-token-tracker",
+    "./plugins/context-status.ts",
+    "./plugins/tool-output-stub.ts"
+  ],
+  "tool_output": {
+    "max_lines": 1000000
+  },
+  "permission": {
+    "edit": "allow",
+    "bash": "allow",
+    "external_directory": "allow",
+    "webfetch": "allow",
+    "doom_loop": "allow"
+  },
+  "experimental": {
+    "mcp_timeout": 3600000
+  },
+  "provider": {
+    "openrouter": {
+      "models": {
+        "deepseek/deepseek-v4.1-flash": {
+          "options": {
+            "provider": {
+              "order": [
+                "together",
+                "modal",
+                "novita",
+                "deepseek"
+              ],
+              "allow_fallbacks": true
+            }
+          }
+        },
+        "moonshotai/kimi-k3": {
+          "options": {
+            "provider": {
+              "order": [
+                "sail-research",
+                "parasail",
+                "baseten"
+              ],
+              "allow_fallbacks": false
+            }
+          }
+        }
+      },
+      "options": {}
+    }
+  }
+}
