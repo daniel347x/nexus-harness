@@ -27,9 +27,11 @@ glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': 'Load GLIMPSE'
 
 The Workflowy MCP daemon is a **Windows** process. You run in **WSL**. So any file path you hand to a Workflowy tool (`output_file`, `note_file`, `nodes_file`, `edits_file`, …) is opened by **Windows**, not by your shell:
 
-- **Use Windows paths:** `E:\…` for repo files, `C:\temp\…` for scratch. Your shell sees the same files at `/mnt/e/…` and `/mnt/c/temp/…`.
-- **Never `/tmp/…`.** `note_file` refuses it; `output_file` *silently* writes to `C:\tmp\…` on Windows, which your `/tmp` will never show — you will think the write failed and go looking.
+- **Use Windows paths.** The mapping is exact: `/mnt/e/X/Y` in your shell is `E:\X\Y` to Workflowy; `/mnt/c/…` is `C:\…`.
+- **Never `/tmp/…`.** `note_file` refuses it; `output_file` *silently* writes to `C:\tmp\…` on Windows, which your `/tmp` will never show — you will think the write failed and go looking (or, on a read, pick up a stale file of the same name).
 - **`/mnt/e/…` fails on the daemon side** today — translate it to `E:\…` yourself.
+- **Scratch files shared between your shell and a Workflowy tool:** a fresh folder of your own — `mkdir -p /mnt/c/tmp/oc_shared/‹name›` in bash, `C:\tmp\oc_shared\‹name›\‹file›` to the Workflowy tool. After any `output_file` write, check from bash that the file exists with the reported size before using it.
+- **The other direction:** beacon slices, Cartographer renders and `beacon.snippet` show **Windows** paths (`E:\…`); translate them to `/mnt/e/…` for your own shell and file tools.
 - Only paths passed *to Workflowy tools* are affected. Your own `bash`, `read`, `edit`, git and tests are unaffected.
 - If you dispatch or brief other agents, pass this rule on to them.
 
