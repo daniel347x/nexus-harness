@@ -2,6 +2,7 @@
 """oc_preflight.py — can this program actually be launched? One line per check, ✅/❌, exit 1 on any ❌.
 
     python scripts/oc_preflight.py "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
+                                   [--estates "[ap:E1]" "[ap:E2]" ...] [--no-estates]
                                    [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
 
 Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
@@ -13,6 +14,11 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
                `--no-probe-modes` skips that and reports `?` as before
            expected tabs: --tabs, else the program's StageConfiguration `standing_tabs` (if readable), else just listed
            `Load GLIMPSE` tab present — always
+  estates  every estate RENDERS: glimpse(verb='estate', headings_only, output_file=‹temp pattern›) → read ONLY the compact
+             ack (rendered / failed / failed_entries) — no estate content enters this process's output; the temp files
+             are deleted afterwards. One ✅/❌ per estate; a ❌ names each failed entry and its error.
+           expected estates: --estates, else the StageConfiguration's `standing_estates` (each entry's `entries` subset
+             honoured), else none. --no-estates skips the check. ([ap:Y4DHSH] §Estate reads · Manager-Session-038)
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
   prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6)
@@ -24,8 +30,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
+import tempfile
 import urllib.parse
 
 from oc_common import (
@@ -133,6 +141,75 @@ def standing_tabs_from_note(note: str) -> list[tuple[str, str]] | None:
     return None
 
 
+def standing_estates_from_note(note: str) -> list[dict] | None:
+    """StageConfiguration → standing_estates: [{handle, roles, read, view, entries}] anywhere inside its YAML fences.
+    Returns [{'handle': str, 'entries': list|None}] (roles/read/view do not change whether an estate renders)."""
+    import yaml
+
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if "standing_estates" not in fence:
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception:  # noqa: BLE001
+            continue
+        ests = find_yaml_key(doc, "standing_estates")
+        if isinstance(ests, list):
+            out = []
+            for e in ests:
+                if isinstance(e, dict) and e.get("handle"):
+                    entries = e.get("entries")
+                    out.append({"handle": str(e["handle"]),
+                                "entries": list(entries) if isinstance(entries, list) and entries else None})
+            return out
+        if ests is None:
+            return []
+    return None
+
+
+def _estate_temp_pattern(handle: str) -> tuple[str, bool]:
+    """Where the daemon writes the throwaway headings-only files. The daemon runs on WINDOWS, so the path must be a
+    Windows path; from Windows we use the user's temp dir and clean up. (From WSL we cannot clean a Windows temp
+    path reliably, so we point at C:\\temp and leave the tiny files — oc_* scripts are meant to run on Windows.)"""
+    tag = re.sub(r"[^A-Za-z0-9]+", "", handle)[:24] or "estate"
+    if os.name == "nt":
+        return os.path.join(tempfile.gettempdir(), f"oc_preflight_estate_{tag}_{{index}}.md"), True
+    return f"C:\\temp\\oc_preflight_estate_{tag}_{{index}}.md", False
+
+
+async def check_estate(wf: "Workflowy", handle: str, entries: list | None) -> tuple[bool, str]:
+    """Render one estate headings-only TO DISK and judge it from the compact ack alone. (ok, detail)."""
+    pattern, can_clean = _estate_temp_pattern(handle)
+    params: dict = {"handle": handle, "headings_only": True, "output_file": pattern}
+    if entries:
+        params["entries"] = entries
+    try:
+        txt = await wf.call("glimpse", "estate", params)
+    except Exception as e:  # noqa: BLE001
+        return False, f"the estate call failed: {str(e)[:160]}"
+    j = note_json(txt)
+    if not j:
+        return False, f"unexpected reply (not a compact ack): {(txt or '')[:160]}"
+    if can_clean:
+        for f in j.get("output_files") or []:
+            try:
+                os.remove(f.get("path", ""))
+            except OSError:
+                pass
+    if j.get("success") is False and not j.get("estate"):
+        err = j.get("error")
+        return False, f"refused: {json.dumps(err)[:200] if err else txt[:200]}"
+    est = j.get("estate") or {}
+    name = (est.get("node_name") or "")[:60]
+    rendered, failed = int(est.get("rendered") or 0), int(est.get("failed") or 0)
+    selected = est.get("selected", est.get("entry_count", "?"))
+    fails = j.get("failed_entries") or []
+    if failed or not rendered:
+        why = " · ".join(f"[{f.get('index')}] {f.get('display')}: {str(f.get('error'))[:120]}" for f in fails)
+        return False, f"{name} — {rendered}/{selected} entries rendered, {failed} failed — {why or 'nothing rendered'}"
+    return True, f"{name} — {rendered}/{selected} entries render (headings-only, judged from the ack; no content loaded)"
+
+
 async def resolve_handle(wf: Workflowy, handle: str) -> tuple[bool, str]:
     """[ap:X] → anchor.point.resolve; anything else → node.read. (title or error)."""
     if ap_core(handle):
@@ -208,6 +285,10 @@ async def run(args: argparse.Namespace) -> int:
             # program root + StageConfiguration
             root_note = ""
             rows: list[dict] = []
+            estates: list[dict] | None = (
+                None if args.no_estates else ([{"handle": h, "entries": None} for h in args.estates] if args.estates else None)
+            )
+            estates_source = "--estates" if args.estates else ""
             try:
                 root_name, root_note = await wf.read_note(program)
                 iface, rows = registry_from_note(root_note)
@@ -230,6 +311,14 @@ async def run(args: argparse.Namespace) -> int:
                                        ", ".join(f"{a}:{m}" for a, m in expected) or "(empty list)")
                             else:
                                 r.note("StageConfiguration has no readable standing_tabs", "listing live tabs only")
+                        if ok and estates is None and not args.no_estates:
+                            _, sc_note = await wf.read_note(str(sc_handle))
+                            se = standing_estates_from_note(sc_note)
+                            if se:
+                                estates = se
+                                estates_source = "StageConfiguration.standing_estates"
+                            else:
+                                r.note("StageConfiguration declares no standing_estates", "no estates to check")
                     else:
                         r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
             except Exception as e:  # noqa: BLE001
@@ -254,6 +343,16 @@ async def run(args: argparse.Namespace) -> int:
                          "no mode expected; pass 'ALIAS:modal' / 'ALIAS:live' to check it")
                     continue
                 r.bad(f"tab '{alias}' mode", f"expected {mode}, inferred {inferred} from {ep.get('url', '')[:90]}")
+            # estates — each must render; judged from the compact ack only
+            if args.no_estates:
+                r.note("estate checks skipped (--no-estates)")
+            elif estates:
+                r.note(f"expected estates from {estates_source}",
+                       ", ".join(e["handle"] + (f" entries={e['entries']}" if e["entries"] else "") for e in estates))
+                for e in estates:
+                    ok, detail = await check_estate(wf, e["handle"], e["entries"])
+                    (r.ok if ok else r.bad)(f"estate {e['handle']} renders", detail)
+
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
                     r.ok(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]")
@@ -314,6 +413,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="preflight a program launch: server, tabs+modes, handles, prior session idle")
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
     ap.add_argument("--tabs", nargs="+", help="expected tabs as 'ALIAS:modal' / 'ALIAS:live' (default: the StageConfiguration's standing_tabs)")
+    ap.add_argument("--estates", nargs="+", help="estate handle(s) that must render (default: the StageConfiguration's standing_estates)")
+    ap.add_argument("--no-estates", action="store_true", help="skip the estate render checks")
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
     ap.add_argument("--no-workflowy", action="store_true", help="server checks only")
