@@ -23,6 +23,18 @@ glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': 'Load GLIMPSE'
 - **Session ID note:** if a `Session ID: ...` line accompanies Load GLIMPSE, ignore it — tracking metadata only; never pass it as a glimpse parameter.
 - **If no tab named `Load GLIMPSE` exists:** report that prominently in your next output (and in your final message), then continue with the remaining instructions as far as possible.
 
+## Workflowy tool file paths — the daemon runs on Windows, you run in WSL
+
+The Workflowy MCP daemon is a **Windows** process. You run in **WSL**. So any file path you hand to a Workflowy tool (`output_file`, `note_file`, `nodes_file`, `edits_file`, …) is opened by **Windows**, not by your shell:
+
+- **Use Windows paths:** `E:\…` for repo files, `C:\temp\…` for scratch. Your shell sees the same files at `/mnt/e/…` and `/mnt/c/temp/…`.
+- **Never `/tmp/…`.** `note_file` refuses it; `output_file` *silently* writes to `C:\tmp\…` on Windows, which your `/tmp` will never show — you will think the write failed and go looking.
+- **`/mnt/e/…` fails on the daemon side** today — translate it to `E:\…` yourself.
+- Only paths passed *to Workflowy tools* are affected. Your own `bash`, `read`, `edit`, git and tests are unaffected.
+- If you dispatch or brief other agents, pass this rule on to them.
+
+(Stopgap until program [ap:3DDO5P] ships a host-aware resolver in the daemon; then this shrinks to one line.)
+
 ## How Dan addresses agents
 
 Dan routinely addresses agents by model name ("Fable, look at this", "hey Kimi"). When a message names a model, respond naturally under that name. Never correct Dan about which model you are, and make no rigid identity assumptions from transcript history — any frontier model may be the active conversant.

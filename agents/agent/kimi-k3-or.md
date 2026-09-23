@@ -1,5 +1,5 @@
 ---
-description: Kimi K3 via OpenRouter — 1,048,576-token window. Same model as kimi-k3, routed. Upstream routing pinned in opencode.json (provider.openrouter.models["moonshotai/kimi-k3"].options.provider — order sail-research, fallbacks allowed). Chosen because Kimi K3 has 20 OpenRouter endpoints and runs far slower on some; Sail Research fp4 is 1M-context and fast.
+description: Kimi K3 via OpenRouter — 1,048,576-token window. Same model as kimi-k3, routed. Upstream routing pinned in opencode.json (provider.openrouter.models["moonshotai/kimi-k3"].options.provider — order sail-research → parasail → baseten, allow_fallbacks false, so no slow provider is ever hit). Chosen because Kimi K3 has 20 OpenRouter endpoints and runs far slower on some (Moonshot direct ~25 tps); these three are the fast, 1M-context, tool-capable ones (Manager-Session-037).
 mode: subagent
 variant: max
 model: openrouter/moonshotai/kimi-k3

@@ -160,6 +160,20 @@ def main():
                 dst.write_bytes(data)
                 synced.append(src.name)
         print(f"Synced plugins: {', '.join(synced) if synced else 'already current'}.", flush=True)
+    # The cast likewise (Manager-Session-037): every agents/agent/*.md is copied into ~/.config/opencode/agent,
+    # so a new or edited cast file needs only a commit and a restart. Copy-only: never deletes an installed file.
+    agent_src = REPO / 'agents/agent'
+    if agent_src.is_dir():
+        agent_dest = HOME / '.config/opencode/agent'
+        agent_dest.mkdir(parents=True, exist_ok=True)
+        synced = []
+        for src in sorted(agent_src.glob('*.md')):
+            dst = agent_dest / src.name
+            data = src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                dst.write_bytes(data)
+                synced.append(src.name)
+        print(f"Synced cast agents: {', '.join(synced) if synced else 'already current'}.", flush=True)
     child = spawn_server(binary)
     print(f'Launched detached OpenCode PID {child.pid}; log: {LOG}', flush=True)
     deadline = time.monotonic() + 40
