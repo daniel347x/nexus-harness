@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""oc_preflight.py — can this program actually be launched? One line per check, ✅/❌, exit 1 on any ❌.
+r"""oc_preflight.py — can this program actually be launched? One line per check, ✅/❌, exit 1 on any ❌.
 
     python scripts/oc_preflight.py "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
                                    [--estates "[ap:E1]" "[ap:E2]" ...] [--no-estates]
+                                   [--worker-clauses "[ap:C1]" ...] [--no-worker-clauses]
+                                   [--attachments "[ap:N]" "E:\dir\f.md" "uri:https://..." ...] [--no-attachments]
                                    [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
 
 Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
@@ -19,6 +21,15 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              are deleted afterwards. One ✅/❌ per estate; a ❌ names each failed entry and its error.
            expected estates: --estates, else the StageConfiguration's `standing_estates` (each entry's `entries` subset
              honoured), else none. --no-estates skips the check. ([ap:Y4DHSH] §Estate reads · Manager-Session-038)
+  clauses  every standing worker clause resolves (point.resolve; no content printed)
+           expected: --worker-clauses, else the StageConfiguration's `standing_worker_clauses`, else none
+  attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040):
+             node → resolves (point.resolve / node.read; no content printed)
+             file → exists as a FILE. `X:\…` and `/mnt/x/…` are the same file and are checked in whichever form this
+                    host uses; a Linux-only path (`/tmp/…`) is checked inside WSL with `wsl.exe test -f` from Windows
+             uri  → NEVER fetched (the worker's fetch tool and credentials decide); only its shape is checked (· line)
+           expected: --attachments (bare, kind inferred, or 'node:…' / 'file:…' / 'uri:…'), else the
+             StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
   prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6)
@@ -32,6 +43,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -141,6 +153,40 @@ def standing_tabs_from_note(note: str) -> list[tuple[str, str]] | None:
     return None
 
 
+def _handle_str(v: object) -> str:
+    """A handle as written in YAML. An UNQUOTED `[ap:X]` parses as the list ['ap:X']; put the brackets back."""
+    if isinstance(v, list) and len(v) == 1 and isinstance(v[0], str):
+        return f"[{v[0]}]"
+    return "" if v is None else str(v).strip()
+
+
+def standing_list_from_note(note: str, key: str) -> list[dict] | None:
+    """StageConfiguration → `key`: [{…}, …] anywhere inside its YAML fences.
+    None = the key is nowhere readable · [] = declared but empty/null · else its mapping entries.
+    Raises ValueError when the key appears ONLY inside fences that fail to parse. The usual cause is a Windows path
+    in DOUBLE quotes (backslashes are escapes there), which breaks the whole block; "none declared" would then lie."""
+    import yaml
+
+    parse_error = ""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if key not in fence:
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception as e:  # noqa: BLE001
+            parse_error = str(e).replace("\n", " ")[:220]
+            continue
+        val = find_yaml_key(doc, key)
+        if isinstance(val, list):
+            return [v for v in val if isinstance(v, dict)]
+        if val is None:
+            return []
+    if parse_error:
+        raise ValueError(f"the YAML block holding `{key}` does not parse ({parse_error}); "
+                         "write Windows paths in SINGLE quotes")
+    return None
+
+
 def standing_estates_from_note(note: str) -> list[dict] | None:
     """StageConfiguration → standing_estates: [{handle, roles, read, view, entries}] anywhere inside its YAML fences.
     Returns [{'handle': str, 'entries': list|None}] (roles/read/view do not change whether an estate renders)."""
@@ -159,7 +205,7 @@ def standing_estates_from_note(note: str) -> list[dict] | None:
             for e in ests:
                 if isinstance(e, dict) and e.get("handle"):
                     entries = e.get("entries")
-                    out.append({"handle": str(e["handle"]),
+                    out.append({"handle": _handle_str(e["handle"]),
                                 "entries": list(entries) if isinstance(entries, list) and entries else None})
             return out
         if ests is None:
@@ -228,6 +274,82 @@ async def resolve_handle(wf: Workflowy, handle: str) -> tuple[bool, str]:
         return False, str(e)[:160]
 
 
+def infer_kind(ref: str) -> str:
+    """[ap:X] or a UUID / 8-hex prefix → node · scheme://… → uri · anything else → file."""
+    ref = ref or ""
+    if ap_core(ref) or re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8}", ref):
+        return "node"
+    if "://" in ref:
+        return "uri"
+    return "file"
+
+
+def parse_attachment_arg(spec: str) -> dict:
+    """'node:[ap:X]' · 'file:E:\\dir\\f.md' · 'uri:https://…' — or bare, with the kind inferred.
+    ('file://…' is a URI, not the file: prefix.)"""
+    spec = spec.strip()
+    m = re.match(r"^(node|file|uri):(?!//)(.+)$", spec)
+    if m:
+        return {"ref": m.group(2).strip(), "kind": m.group(1)}
+    return {"ref": spec, "kind": infer_kind(spec)}
+
+
+_WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_WSL_MNT = re.compile(r"^/mnt/([A-Za-z])/(.*)$")
+
+
+def check_file(path: str) -> tuple[str, str]:
+    """('ok'|'bad'|'note', detail). A file attachment must exist where the worker will read it. Workers run in WSL and
+    this script usually on Windows: `X:\\…` and `/mnt/x/…` are the same file, checked in this host's form; a
+    Linux-only path (`/tmp/…`, `/home/…`) is checked inside WSL with `wsl.exe test -f` when run from Windows."""
+    m_win, m_wsl = _WIN_PATH.match(path), _WSL_MNT.match(path)
+    if os.name == "nt":
+        if m_wsl:
+            local = f"{m_wsl.group(1).upper()}:\\" + m_wsl.group(2).replace("/", "\\")
+        elif m_win:
+            local = path
+        elif path.startswith("/"):
+            try:
+                cp = subprocess.run(["wsl.exe", "-e", "test", "-f", path], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return "note", f"Linux-only path; could not ask WSL ({str(e)[:80]}) — check it there by hand"
+            if cp.returncode == 0:
+                return "ok", "exists in WSL (Linux-only path; checked with wsl.exe test -f)"
+            return "bad", "not found in WSL (Linux-only path; checked with wsl.exe test -f)"
+        else:
+            return "bad", "not an absolute path (give E:\\… or /mnt/e/…)"
+    else:
+        if m_win:
+            local = f"/mnt/{m_win.group(1).lower()}/" + m_win.group(2).replace("\\", "/")
+        elif path.startswith("/"):
+            local = path
+        else:
+            return "bad", "not an absolute path (give E:\\… or /mnt/e/…)"
+    if os.path.isfile(local):
+        return "ok", f"exists ({os.path.getsize(local):,} bytes)" + (f" — checked as {local}" if local != path else "")
+    if os.path.isdir(local):
+        return "bad", f"is a directory, not a file ({local})"
+    return "bad", f"not found ({local})"
+
+
+async def check_attachment(wf: "Workflowy", ref: str, kind: str) -> tuple[str, str]:
+    """('ok'|'bad'|'note', detail) for one attachment. node → resolves (title only) · file → check_file ·
+    uri → never fetched, shape only (a · line, not a ✅: nothing about reachability was proven)."""
+    ref = (ref or "").strip()
+    if not ref:
+        return "bad", "entry has no ref"
+    if kind == "node":
+        ok, detail = await resolve_handle(wf, ref)
+        return ("ok" if ok else "bad"), detail
+    if kind == "file":
+        return check_file(ref)
+    if kind == "uri":
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+$", ref):
+            return "note", "not fetched here (the worker's fetch tool and credentials decide); the URI is well-formed"
+        return "bad", "not a URI (expected scheme://…)"
+    return "bad", f"unknown kind '{kind}' (node | file | uri)"
+
+
 async def run(args: argparse.Namespace) -> int:
     r = Report()
     program = args.program
@@ -289,6 +411,15 @@ async def run(args: argparse.Namespace) -> int:
                 None if args.no_estates else ([{"handle": h, "entries": None} for h in args.estates] if args.estates else None)
             )
             estates_source = "--estates" if args.estates else ""
+            clauses: list[str] | None = (
+                None if args.no_worker_clauses else (list(args.worker_clauses) if args.worker_clauses else None)
+            )
+            clauses_source = "--worker-clauses" if args.worker_clauses else ""
+            attachments: list[dict] | None = (
+                None if args.no_attachments
+                else ([parse_attachment_arg(a) for a in args.attachments] if args.attachments else None)
+            )
+            attachments_source = "--attachments" if args.attachments else ""
             try:
                 root_name, root_note = await wf.read_note(program)
                 iface, rows = registry_from_note(root_note)
@@ -302,8 +433,10 @@ async def run(args: argparse.Namespace) -> int:
                     if sc_handle:
                         ok, detail = await resolve_handle(wf, str(sc_handle))
                         (r.ok if ok else r.bad)(f"StageConfiguration {sc_handle} resolves", detail)
-                        if ok and not expected:
+                        sc_note = ""
+                        if ok:
                             _, sc_note = await wf.read_note(str(sc_handle))
+                        if ok and not expected:
                             st = standing_tabs_from_note(sc_note)
                             if st is not None:
                                 expected = st
@@ -312,13 +445,40 @@ async def run(args: argparse.Namespace) -> int:
                             else:
                                 r.note("StageConfiguration has no readable standing_tabs", "listing live tabs only")
                         if ok and estates is None and not args.no_estates:
-                            _, sc_note = await wf.read_note(str(sc_handle))
                             se = standing_estates_from_note(sc_note)
                             if se:
                                 estates = se
                                 estates_source = "StageConfiguration.standing_estates"
                             else:
                                 r.note("StageConfiguration declares no standing_estates", "no estates to check")
+                        if ok and clauses is None and not args.no_worker_clauses:
+                            try:
+                                sw = standing_list_from_note(sc_note, "standing_worker_clauses")
+                            except ValueError as e:
+                                sw = None
+                                r.bad("StageConfiguration standing_worker_clauses readable", str(e))
+                            else:
+                                if not sw:
+                                    r.note("StageConfiguration declares no standing_worker_clauses", "no worker clauses to check")
+                            if sw:
+                                clauses = [_handle_str(c.get("handle")) for c in sw]
+                                clauses_source = "StageConfiguration.standing_worker_clauses"
+                        if ok and attachments is None and not args.no_attachments:
+                            try:
+                                sa = standing_list_from_note(sc_note, "standing_attachments")
+                            except ValueError as e:
+                                sa = None
+                                r.bad("StageConfiguration standing_attachments readable", str(e))
+                            else:
+                                if not sa:
+                                    r.note("StageConfiguration declares no standing_attachments", "no attachments to check")
+                            if sa:
+                                attachments = []
+                                for a in sa:
+                                    ref = _handle_str(a.get("ref"))
+                                    kind = str(a.get("kind") or "").strip().lower() or infer_kind(ref)
+                                    attachments.append({"ref": ref, "kind": kind})
+                                attachments_source = "StageConfiguration.standing_attachments"
                     else:
                         r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
             except Exception as e:  # noqa: BLE001
@@ -352,6 +512,29 @@ async def run(args: argparse.Namespace) -> int:
                 for e in estates:
                     ok, detail = await check_estate(wf, e["handle"], e["entries"])
                     (r.ok if ok else r.bad)(f"estate {e['handle']} renders", detail)
+
+            # worker clauses — each resolves (no content printed)
+            if args.no_worker_clauses:
+                r.note("worker-clause checks skipped (--no-worker-clauses)")
+            elif clauses:
+                r.note(f"expected worker clauses from {clauses_source}", ", ".join(h or "(no handle)" for h in clauses))
+                for h in clauses:
+                    if not h:
+                        r.bad("worker clause entry", "has no handle")
+                        continue
+                    ok, detail = await resolve_handle(wf, h)
+                    (r.ok if ok else r.bad)(f"worker clause {h} resolves", detail)
+
+            # attachments — node resolves · file exists where the worker reads it · uri never fetched
+            if args.no_attachments:
+                r.note("attachment checks skipped (--no-attachments)")
+            elif attachments:
+                r.note(f"expected attachments from {attachments_source}",
+                       ", ".join(f"{a['kind']}:{a['ref'] or '(no ref)'}" for a in attachments))
+                for a in attachments:
+                    verdict, detail = await check_attachment(wf, a["ref"], a["kind"])
+                    label = f"attachment {a['kind']} {a['ref'] or '(no ref)'}"
+                    {"ok": r.ok, "bad": r.bad, "note": r.note}[verdict](label, detail)
 
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
@@ -415,6 +598,13 @@ def main() -> None:
     ap.add_argument("--tabs", nargs="+", help="expected tabs as 'ALIAS:modal' / 'ALIAS:live' (default: the StageConfiguration's standing_tabs)")
     ap.add_argument("--estates", nargs="+", help="estate handle(s) that must render (default: the StageConfiguration's standing_estates)")
     ap.add_argument("--no-estates", action="store_true", help="skip the estate render checks")
+    ap.add_argument("--worker-clauses", nargs="+",
+                    help="worker-clause handle(s) that must resolve (default: the StageConfiguration's standing_worker_clauses)")
+    ap.add_argument("--no-worker-clauses", action="store_true", help="skip the worker-clause checks")
+    ap.add_argument("--attachments", nargs="+",
+                    help="attachment(s) to check: a node handle, an absolute file path (E:\\... or /mnt/e/...), a URI; "
+                         "prefix node:/file:/uri: to force the kind (default: the StageConfiguration's standing_attachments)")
+    ap.add_argument("--no-attachments", action="store_true", help="skip the attachment checks")
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
     ap.add_argument("--no-workflowy", action="store_true", help="server checks only")
