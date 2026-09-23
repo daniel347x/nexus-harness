@@ -6,17 +6,24 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
   * Workflowy (via the single Workflowy MCP daemon, Streamable HTTP):
       - the program root note -> program_interface.sessions registry
       - ConductorState (stage, pending_halt, in_flight, handoff)
-      - pushes a view of the program into the Markdown modal (--modal human | all | tags):
-          human (DEFAULT) = every `🗣️ For the human` account (#prog-human) with its ancestry as context
+      - pushes a view of the program into the Markdown modal (--modal navigator | human | all | tags):
+          navigator (DEFAULT) = only the NAVIGATOR's human accounts (#prog-navigator ∩ #prog-human — the
+                            Navigator's `🗣️ For the human` child, or an older socket carrying both tags);
+                            if a program has no Navigator account yet, it says so and shows every human
+                            account for that program instead — never an empty modal
+          human           = every `🗣️ For the human` account (#prog-human) with its ancestry as context
           all             = a raw GLIMPSE of the whole program root (Anchor Dock allowed, descend all)
           tags            = the #prog-* family slice (or whatever --tags names) — the pre-2026-09-21 view
+        navigator / human / tags render CHRONOLOGICALLY (created, ascending — the order the program ran;
+        Dan's ruling, Manager-Session-035); `all` stays in document order (a raw outline dump).
   * OpenCode (HTTP server, default http://127.0.0.1:4096):
       - session tree (parentID => workers), /session/status (idle|busy)
       - last N bytes of TEXT parts only (no tool payloads) per session
 
 Usage:
     python oc_view.py "[ap:PROG]"                 # a program: registry + state + tails + modal
-    python oc_view.py "[ap:A]" "[ap:B]" "[ap:C]"   # several programs: section break each; one modal, document order
+    python oc_view.py "[ap:A]" "[ap:B]" "[ap:C]"   # several programs: section break each; one chronological modal
+    python oc_view.py "[ap:PROG]" --modal human      # every human account, not just the Navigator's
     python oc_view.py "[ap:PROG]" --no-modal
     python oc_view.py --title "Onboarding"        # any sessions whose title contains this (repeatable)
     python oc_view.py --sid ses_abc123            # explicit OpenCode session id (repeatable)
@@ -30,7 +37,7 @@ Usage:
 Options:
     --bytes N        tail budget per session, text parts only (default 5000)
     --tab NAME       target tab for the modal push (default SCRATCH)
-    --modal MODE     human (default) | all | tags — what the modal shows (see above)
+    --modal MODE     navigator (default) | human | all | tags — what the modal shows (see above)
     --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
     --workers W      current | all | N — beneath each session block, one line per selected worker (child session):
                      `sid8 (ses_ + 8 hex) · agent · title · busy|idle · last activity`. Lean by design: full turn bodies are oc_peek.py's job
@@ -337,16 +344,77 @@ async def load_program(wf: Workflowy, program: str) -> dict[str, Any]:
     return info
 
 
-async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str, mode: str = "human") -> str:
-    """One modal push. Document order — sibling program docks stay in outline order, not created-at.
+CHRONO = {"sort_by": "created", "sort_direction": "asc"}   # Dan, Manager-Session-035: the order the program ran
 
-    mode='human' (default): the program's human view — every `🗣️ For the human` node (#prog-human,
+
+def _nav_lens(handle: str) -> dict:
+    """The Navigator's human accounts under one program root: #prog-navigator ∩ #prog-human.
+
+    Catches both forms: the Navigator's `🗣️ For the human` CHILD (pulled into the prog-navigator side by the
+    socket's `--expand`, verified 2026-09-22 on the DECISION → 🗣️ child shape) and an older Navigator socket
+    that carries both tags itself."""
+    return {
+        "kind": "merge", "operation": "intersection",
+        "inputs": [
+            {"kind": "tags", "root_handle": handle, "tags": ["prog-navigator"]},
+            {"kind": "tags", "root_handle": handle, "tags": ["prog-human"]},
+        ],
+    }
+
+
+def _human_lens(handle: str) -> dict:
+    return {"kind": "tags", "root_handle": handle, "tags": ["prog-human"]}
+
+
+async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str) -> dict:
+    """slice_group.render one lens, chronologically. push=False = a headings-only probe (nothing pushed)."""
+    params: dict[str, Any] = {"lens": lens, **CHRONO}
+    if push:
+        params.update({"push_to_modal": True, "target_tab": tab})
+    else:
+        params["headings_only"] = True
+    txt = await wf.call("slice_group", "render", params)
+    try:
+        j = json.loads(txt)
+    except json.JSONDecodeError:
+        return {"raw": txt}
+    if isinstance(j, dict) and j.get("success") is False:
+        raise RuntimeError(json.dumps(j.get("error") or j)[:300])
+    return j if isinstance(j, dict) else {"raw": txt}
+
+
+async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str, mode: str = "navigator") -> str:
+    """One modal push. navigator / human / tags render CHRONOLOGICALLY (created, ascending); `all` stays in
+    document order.
+
+    mode='navigator' (default): only the Navigator's human accounts ([ap:SO7YTU]; #prog-navigator ∩ #prog-human).
+        Each program is probed first (headings-only, nothing pushed); a program with NO Navigator account yet
+        falls back to all its human accounts, and the returned note says so — the modal is never empty.
+    mode='human': the program's human view — every `🗣️ For the human` node (#prog-human,
         [ap:ZLKE2H] §Where it lives) rendered as a slice at the program root, so each account arrives
         with its full ancestry (unit → implementation → RESULT → 🗣️) as context.
     mode='all': a raw GLIMPSE of the whole program root — the root is an Anchor Dock, so allow_anchor_dock,
         and descend_policy='all' so nested local Docks (Working notes, Implementation, Audit) are entered.
     mode='tags': the tag-family slice (default family `prog`) — the pre-2026-09-21 view.
     """
+    if mode == "navigator":
+        with_nav: list[str] = []
+        without: list[str] = []
+        for h in handles:
+            probe = await _lens(wf, _nav_lens(h), push=False, tab=tab)
+            (without if probe.get("empty_selection") else with_nav).append(h)
+        inputs = [_nav_lens(h) for h in with_nav] + [_human_lens(h) for h in without]
+        lens = inputs[0] if len(inputs) == 1 else {"kind": "merge", "operation": "union", "inputs": inputs}
+        await _lens(wf, lens, push=True, tab=tab)
+        if not with_nav:
+            who = handles[0] if len(handles) == 1 else f"any of {len(handles)} programs"
+            return (f"modal ← ⚠️ NO NAVIGATOR ACCOUNT YET under {who} — showing EVERY human account instead "
+                    f"(#prog-human, chronological) → tab '{tab}'")
+        note = f"modal ← NAVIGATOR accounts under {', '.join(with_nav)} (chronological) → tab '{tab}'"
+        if without:
+            note += (f"\n        ⚠️ no Navigator account yet under {', '.join(without)} — "
+                     f"its human accounts are shown instead")
+        return note
     if mode == "human":
         tags = ["prog-human"]
     if mode == "all":
@@ -376,22 +444,19 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
             "lightning_rod", "render_tags",
             {
                 "root_handle": handles[0], "tags": tags, "postfix_policy": "slice",
-                "sort_by": "none",
+                **CHRONO,
                 "push_to_modal": True, "target_tab": tab,
             },
         )
-        return f"modal ← {label} {tags} under {handles[0]} (document order) → tab '{tab}'"
+        return f"modal ← {label} {tags} under {handles[0]} (chronological) → tab '{tab}'"
     lens = {
         "kind": "merge",
         "operation": "union",
         "inputs": [{"kind": "tags", "root_handle": h, "tags": tags} for h in handles],
     }
-    await wf.call(
-        "slice_group", "render",
-        {"lens": lens, "sort_by": "none", "push_to_modal": True, "target_tab": tab},
-    )
+    await _lens(wf, lens, push=True, tab=tab)
     shown = ", ".join(handles)
-    return f"modal ← {label} union {tags} under {len(handles)} programs (document order) → tab '{tab}' [{shown}]"
+    return f"modal ← {label} union {tags} under {len(handles)} programs (chronological) → tab '{tab}' [{shown}]"
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -601,14 +666,14 @@ async def run(args: argparse.Namespace) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="one boom: program state + session tails + modal push")
-    ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one document-order modal")
+    ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     ap.add_argument("--recent", type=int, default=0, help="also select the N most recently updated top-level sessions")
     ap.add_argument("--bytes", type=int, default=5000, help="tail budget per session (default 5000)")
     ap.add_argument("--tab", default="SCRATCH", help="target tab for the modal push (default SCRATCH)")
-    ap.add_argument("--modal", choices=["human", "all", "tags"], default="human",
-                    help="what the modal shows: human (default; every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice)")
+    ap.add_argument("--modal", choices=["navigator", "human", "all", "tags"], default="navigator",
+                    help="what the modal shows: navigator (default; only the Navigator's human accounts — falls back to every human account, with a notice, when there is none yet) | human (every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice). All but `all` are chronological (created, ascending)")
     ap.add_argument("--tags", nargs="+", default=None, help="tag families for --modal tags (default: prog); giving --tags implies --modal tags")
     ap.add_argument("--workers", metavar="current|all|N", default=None,
                     help="one lean line per selected worker (child session) beneath each session block: sid8 · agent · title · busy|idle · last activity")
@@ -616,7 +681,7 @@ def main() -> None:
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
     args = ap.parse_args()
-    if args.tags and args.modal == "human":
+    if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
     if not (args.program or args.title or args.sid or args.recent):
         ap.error("give a program handle, or --title / --sid / --recent")
