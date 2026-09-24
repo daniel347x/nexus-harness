@@ -187,9 +187,50 @@ def standing_list_from_note(note: str, key: str) -> list[dict] | None:
     return None
 
 
+_ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
+
+
+def estate_entry(e) -> dict | None:
+    """One `standing_estates` list entry (or one `--estates` argument) → {'handle': the VIEW as written, 'display': str,
+    'entries': list|None}. Every legal shape is kept ([ap:JZ19FV] simple forms; Session-051 fix for CF-07):
+      • a bare string — an AP-ID / UUID (Dock or estate AP) or a slice-group name → passed as-is;
+      • {handle: …, roles, read, view, entries, load} → the handle string;
+      • a simple-form object ({group}, {dock[, descend]}, {tags, root}, {symbols, root}) with the settings beside it
+        → the object minus the settings, passed to the estate verb AS AN OBJECT (its `handle` accepts string or object).
+    Only `entries` changes what renders; roles/read/view/load never do."""
+    if isinstance(e, str):
+        s = e.strip()
+        return {"handle": s, "display": s, "entries": None} if s else None
+    if isinstance(e, dict):
+        entries = e.get("entries")
+        entries = list(entries) if isinstance(entries, list) and entries else None
+        if e.get("handle"):
+            h = _handle_str(e["handle"])
+            return {"handle": h, "display": h, "entries": entries}
+        form = {k: v for k, v in e.items() if k not in _ESTATE_SETTINGS}
+        if form:
+            return {"handle": form, "display": json.dumps(form, ensure_ascii=False, separators=(",", ":")),
+                    "entries": entries}
+    return None
+
+
+def _cli_estate(arg: str):
+    """A `--estates` argument as the human typed it: a JSON object ('{"dock": "[ap:X]"}') becomes a dict so it is
+    passed to the estate verb as an object; anything else stays the string it is (a handle or a group name)."""
+    s = (arg or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            v = json.loads(s)
+            if isinstance(v, dict):
+                return v
+        except ValueError:
+            pass
+    return s
+
+
 def standing_estates_from_note(note: str) -> list[dict] | None:
-    """StageConfiguration → standing_estates: [{handle, roles, read, view, entries}] anywhere inside its YAML fences.
-    Returns [{'handle': str, 'entries': list|None}] (roles/read/view do not change whether an estate renders)."""
+    """StageConfiguration → standing_estates anywhere inside its YAML fences → [estate_entry(...)] for EVERY entry:
+    bare strings, {handle: …} and simple-form objects alike (an entry that is none of those is reported, not skipped)."""
     import yaml
 
     for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
@@ -203,29 +244,33 @@ def standing_estates_from_note(note: str) -> list[dict] | None:
         if isinstance(ests, list):
             out = []
             for e in ests:
-                if isinstance(e, dict) and e.get("handle"):
-                    entries = e.get("entries")
-                    out.append({"handle": _handle_str(e["handle"]),
-                                "entries": list(entries) if isinstance(entries, list) and entries else None})
+                ent = estate_entry(e)
+                if ent is None:
+                    ent = {"handle": None, "display": repr(e)[:80], "entries": None}   # unreadable entry → a ❌ below
+                out.append(ent)
             return out
         if ests is None:
             return []
     return None
 
 
-def _estate_temp_pattern(handle: str) -> tuple[str, bool]:
+def _estate_temp_pattern(display: str) -> tuple[str, bool]:
     """Where the daemon writes the throwaway headings-only files. The daemon runs on WINDOWS, so the path must be a
     Windows path; from Windows we use the user's temp dir and clean up. (From WSL we cannot clean a Windows temp
     path reliably, so we point at C:\\temp and leave the tiny files — oc_* scripts are meant to run on Windows.)"""
-    tag = re.sub(r"[^A-Za-z0-9]+", "", handle)[:24] or "estate"
+    tag = re.sub(r"[^A-Za-z0-9]+", "", display)[:24] or "estate"
     if os.name == "nt":
         return os.path.join(tempfile.gettempdir(), f"oc_preflight_estate_{tag}_{{index}}.md"), True
     return f"C:\\temp\\oc_preflight_estate_{tag}_{{index}}.md", False
 
 
-async def check_estate(wf: "Workflowy", handle: str, entries: list | None) -> tuple[bool, str]:
-    """Render one estate headings-only TO DISK and judge it from the compact ack alone. (ok, detail)."""
-    pattern, can_clean = _estate_temp_pattern(handle)
+async def check_estate(wf: "Workflowy", handle, entries: list | None, display: str | None = None) -> tuple[bool, str]:
+    """Render one estate entry — a handle string, a group name or a simple-form object — headings-only TO DISK and
+    judge it from the compact ack alone. (ok, detail)."""
+    display = display or (handle if isinstance(handle, str) else json.dumps(handle, ensure_ascii=False))
+    if handle is None:
+        return False, "entry is not a string, a {handle: …} or a simple-form object — nothing to render"
+    pattern, can_clean = _estate_temp_pattern(display)
     params: dict = {"handle": handle, "headings_only": True, "output_file": pattern}
     if entries:
         params["entries"] = entries
@@ -408,7 +453,7 @@ async def run(args: argparse.Namespace) -> int:
             root_note = ""
             rows: list[dict] = []
             estates: list[dict] | None = (
-                None if args.no_estates else ([{"handle": h, "entries": None} for h in args.estates] if args.estates else None)
+                None if args.no_estates else ([estate_entry(_cli_estate(h)) for h in args.estates] if args.estates else None)
             )
             estates_source = "--estates" if args.estates else ""
             clauses: list[str] | None = (
@@ -508,10 +553,10 @@ async def run(args: argparse.Namespace) -> int:
                 r.note("estate checks skipped (--no-estates)")
             elif estates:
                 r.note(f"expected estates from {estates_source}",
-                       ", ".join(e["handle"] + (f" entries={e['entries']}" if e["entries"] else "") for e in estates))
+                       ", ".join(e["display"] + (f" entries={e['entries']}" if e["entries"] else "") for e in estates))
                 for e in estates:
-                    ok, detail = await check_estate(wf, e["handle"], e["entries"])
-                    (r.ok if ok else r.bad)(f"estate {e['handle']} renders", detail)
+                    ok, detail = await check_estate(wf, e["handle"], e["entries"], e["display"])
+                    (r.ok if ok else r.bad)(f"estate {e['display']} renders", detail)
 
             # worker clauses — each resolves (no content printed)
             if args.no_worker_clauses:
@@ -596,7 +641,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="preflight a program launch: server, tabs+modes, handles, prior session idle")
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
     ap.add_argument("--tabs", nargs="+", help="expected tabs as 'ALIAS:modal' / 'ALIAS:live' (default: the StageConfiguration's standing_tabs)")
-    ap.add_argument("--estates", nargs="+", help="estate handle(s) that must render (default: the StageConfiguration's standing_estates)")
+    ap.add_argument("--estates", nargs="+", help="estate entries that must render, each as written in standing_estates: an AP-ID/UUID, a group name, or a simple-form JSON object like '{\"dock\": \"[ap:X]\"}' (default: the StageConfiguration's standing_estates)")
     ap.add_argument("--no-estates", action="store_true", help="skip the estate render checks")
     ap.add_argument("--worker-clauses", nargs="+",
                     help="worker-clause handle(s) that must resolve (default: the StageConfiguration's standing_worker_clauses)")
