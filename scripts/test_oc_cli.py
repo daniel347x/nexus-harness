@@ -308,6 +308,46 @@ class ManagerSessionStamp(unittest.TestCase):
         self.assertEqual(oc_steer.manager_session_and_source(ns), ("055", "--session"))
 
 
+class SeatBaseIdentity(unittest.TestCase):
+    """oc_seat.py ([ap:8X6X8D]): a seat base is the canonical SET of resource references + agent|model."""
+
+    def setUp(self):
+        import oc_seat
+        self.S = oc_seat
+
+    def test_order_and_duplicates_do_not_matter(self):
+        a = self.S.canon_set([("ap", "[ap:AOHAS5]"), ("dock", "[ap:C1AZJS]"), ("file", r"E:\x\y.txt")])
+        b = self.S.canon_set([("file", "/mnt/e/x/y.txt"), ("dock", "[ap:c1azjs]"), ("ap", "[ap:AOHAS5]"), ("ap", "[ap:AOHAS5]")])
+        self.assertEqual(a, b)
+        self.assertEqual(self.S.base_id(a, "opus55", "m"), self.S.base_id(b, "opus55", "m"))
+
+    def test_json_forms_key_and_tag_order(self):
+        x = self.S.canon_item("estate", '{"root": "[ap:r00t01]", "tags": ["b", "a"]}')
+        y = self.S.canon_item("estate", '{"tags": ["a", "b"], "root": "[ap:R00T01]"}')
+        self.assertEqual(x, y)
+        self.assertEqual(self.S.canon_item("ap", "3E2CEA40-DE8C-4AE8-BB91-6FAF9FED61B9"),
+                         "ap 3e2cea40-de8c-4ae8-bb91-6faf9fed61b9")
+
+    def test_descend_and_agent_make_different_bases(self):
+        self.assertNotEqual(self.S.canon_item("dock", "[ap:X1]"), self.S.canon_item("dock", "[ap:X1] descend"))
+        c = self.S.canon_set([("ap", "[ap:X1]")])
+        self.assertNotEqual(self.S.base_id(c, "opus55", "anthropic/claude-opus-5-5"),
+                            self.S.base_id(c, "fable51", "anthropic/claude-fable-5-1"))
+        self.assertTrue(self.S.base_id(c, "opus55", "m").startswith("sb-"))
+
+    def test_unknown_kind_is_loud(self):
+        with self.assertRaises(ValueError):
+            self.S.canon_item("tab", "Load GLIMPSE")
+
+    def test_prompts_keep_the_snapshot_socket_phrase(self):
+        p = self.S.PRIMARY_PROMPT.format(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]")
+        self.assertIn("Read [ap:6EKDRI], then read [ap:SOCK]", p)   # oc_sessions finds the socket by this phrase
+        self.assertIn("sb-1", p)
+        h = self.S.HELPER_PROMPT.format(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]")
+        self.assertIn("[ap:FQBBE9]", h)
+        self.assertIn("[ap:H1]", h)
+
+
 class SessionsView(unittest.TestCase):
     """oc_sessions.py ([ap:HXRRRB]): the title grammar and the unattributed name grouping."""
 

@@ -121,7 +121,7 @@ def parse_manifest(text: str) -> tuple[str, list[tuple[str, str]]]:
         kind = kind.lower()
         if kind == "purpose":
             purpose = rest.strip()
-        elif kind in ("ap", "file", "symbol", "render", "text"):
+        elif kind in ("ap", "file", "symbol", "render", "text", "estate", "dock"):
             items.append((kind, rest.strip()))
         else:
             raise SystemExit(f"❌ manifest: unknown item kind {kind!r} in line: {raw!r}")
@@ -140,7 +140,7 @@ def _json_or_error(txt: str, what: str) -> None:
 async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
     """[(kind, handle, text)] — every section rendered; any failure aborts the build (a package is all or nothing)."""
     out: list[tuple[str, str, str]] = []
-    need_wf = any(k in ("ap", "symbol", "render") for k, _ in items)
+    need_wf = any(k in ("ap", "symbol", "render", "estate", "dock") for k, _ in items)
     wf = Workflowy() if need_wf else None
     if wf:
         await wf.__aenter__()
@@ -169,6 +169,22 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
                 txt = await wf.call(fam, verb, params)
                 _json_or_error(txt, f"render {fam}.{verb}")
                 out.append((kind, f"{fam}.{verb} {json.dumps(params, sort_keys=True)}", txt))
+            elif kind == "estate":
+                # `estate <view as written>` — a StageConfiguration estates entry copied verbatim: a simple form
+                # (JSON object), a slice-group name, or a handle. Rendered by the same call a worker makes.
+                view = json.loads(rest) if rest.startswith("{") else rest
+                txt = await wf.call("glimpse", "estate", {"handle": view})
+                _json_or_error(txt, f"estate {rest}")
+                out.append((kind, rest, txt))
+            elif kind == "dock":
+                # `dock <handle> [descend]` — an Anchor Dock view, stopping at child Docks unless `descend`.
+                parts = rest.split()
+                view: dict = {"dock": parts[0]}
+                if any(p.lower() == "descend" for p in parts[1:]):
+                    view["descend"] = True
+                txt = await wf.call("glimpse", "estate", {"handle": view})
+                _json_or_error(txt, f"dock {rest}")
+                out.append((kind, rest, txt))
     finally:
         if wf:
             await wf.__aexit__(None, None, None)
@@ -180,9 +196,10 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def compose(name: str, purpose: str, sections: list[tuple[str, str, str]]) -> str:
+def compose(name: str, purpose: str, sections: list[tuple[str, str, str]], standing: str | None = None) -> str:
+    """The package text. `standing` replaces the opening instructions (oc_seat's seat bases use their own)."""
     n = len(sections)
-    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", STANDING]
+    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", standing or STANDING]
     if purpose:
         parts.append(f"PURPOSE: {purpose}\n")
     parts.append(f"CONTENTS: {n} section(s) — " + " · ".join(f"{i+1}:{k}{(' ' + h) if h else ''}" for i, (k, h, _) in enumerate(sections)) + "\n")
