@@ -414,6 +414,56 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(len(ids), 3)
         self.assertEqual(sorted(p.core for p, _ in skipped), ["PBSY01", "PUNK01", "PYNG01"])  # live never listed
 
+    def test_persisted_never_pruned_and_tag_detected(self):
+        import oc_sessions as S
+        day = 86400_000
+        p = self._sealed_prog(S, "PPER01", day, day)
+        p.persisted = True
+        targets, skipped = S.prune_plan([p], {}, 7 * 86400, 100 * day)
+        self.assertEqual(targets, [])
+        self.assertIn("persisted", skipped[0][1])
+        self.assertTrue(S.PERSIST_RE.search("[ap:Y3DWY2] 🧰 PROGRAM: Manager CLI #prog-root #oc-persist"))
+        self.assertTrue(S.PERSIST_RE.search("x #oc-persist #curated--suppress"))
+        self.assertFalse(S.PERSIST_RE.search("x #oc-persist--old"))
+
+    def test_show_and_persisted_pick_sealed(self):
+        import oc_sessions as S
+        day = 86400_000
+        ps = [self._sealed_prog(S, f"P0000{i}", i * day, i * day) for i in range(1, 7)]
+        ps[0].persisted = True                                             # P00001, the oldest
+        shown, collapsed = S.pick_sealed(ps, 3)
+        self.assertEqual(len(shown), 3)
+        shown, collapsed = S.pick_sealed(ps, 3, show={"P00002"}, show_persisted=True)
+        self.assertEqual([p.core for p in shown], ["P00006", "P00005", "P00004", "P00002", "P00001"])
+        self.assertEqual([p.core for p in collapsed], ["P00003"])
+
+    def test_resolve_handles(self):
+        import oc_sessions as S
+        p = self._sealed_prog(S, "PRES01", 1, 1, n_workers=1)
+        rest = [{"id": "ses_unattrib_1", "time": {}}]
+        self.assertEqual(S.split_handles(["`ses_PRES01_c`, [ap:PRES01]", "ses_unattrib"]),
+                         ["ses_PRES01_c", "[ap:PRES01]", "ses_unattrib"])
+        cores, sids, bad = S.resolve_handles(["ses_PRES01_w", "[ap:NOPE00]", "ses_unattrib", "ses_"], [p], rest)
+        self.assertEqual(cores, {"PRES01"})                               # a worker's sid finds its program
+        self.assertEqual(sids, {"ses_unattrib_1"})
+        self.assertEqual(bad, ["[ap:NOPE00]", "ses_"])                    # too-short prefixes never match
+
+    def test_unattributed_plan(self):
+        import oc_sessions as S
+        day = 86400_000
+        now = 100 * day
+        prog = self._sealed_prog(S, "PPRG01", now, now)
+        mk = lambda sid, upd, parent=None: {"id": sid, "title": "cache-test-S1", "cost": 0.1,  # noqa: E731
+                                             "time": {"updated": upd}, **({"parentID": parent} if parent else {})}
+        rest = [mk("old_parent", now - 20 * day), mk("old_child", now - 19 * day, "old_parent"),
+                mk("mixed_parent", now - 20 * day), mk("young_child", now - 1 * day, "mixed_parent"),
+                mk("busy_one", now - 30 * day), mk("under_prog", now - 30 * day, "ses_PPRG01_c")]
+        groups, kept = S.unattributed_plan(rest, [prog], {"busy_one": "busy"}, 7 * 86400, now)
+        self.assertEqual([[s["id"] for s in g] for g in groups], [["old_child", "old_parent"]])  # child first
+        self.assertEqual(kept["active within the threshold"], 2)            # a family goes whole or not at all
+        self.assertEqual(kept["busy"], 1)
+        self.assertEqual(kept["hangs under a program's session"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
