@@ -1,50 +1,58 @@
 /**
- * tool-output-stub.ts — OpenCode plugin: compact stubs for oversized tool output.
+ * tool-output-stub.ts — OpenCode plugin: THE tool-output guard.
  *
- * Problem (Dan's Fix-21 parity): OpenCode's stock truncation hands the model a
- * MAMMOTH preview (sized by tool_output.max_bytes — ~50KB default ≈ 12K tokens)
- * plus an outputPath, with no continuation line numbers — agents must hunt for
- * their place.
+ * Since Manager-Session-059 (2026-09-25) this plugin IS the guard. OpenCode's own
+ * truncator (src/tool/truncate.ts) is switched off in practice by a very high
+ * `tool_output.max_bytes` in config/opencode.json, because it has ONE global limit
+ * (no per-tool or per-server setting) and it was cropping Workflowy results, which
+ * cost agents extra tool calls and long deliberation every time a large Anchor Point
+ * was read. Policy, decided by Dan:
  *
- * TWO code paths, because OpenCode wires tools differently (session/tools.ts, v1.18.30):
+ *   • Workflowy MCP tools (`workflowy_*`) pass through WHOLE, up to a 2 MB backstop,
+ *     EXCEPT `workflowy_node` with verb `scry` or `export`, which keep the 50 KB guard.
+ *   • Every other MCP tool (ssh-gpu1 …) keeps the 50 KB guard.
+ *   • Built-in tools (bash, grep, glob, webfetch, task …) keep a 50 KB guard, now applied
+ *     HERE because OpenCode no longer truncates them. `read` is exempt: it has its own
+ *     hardcoded 50 KB page cap and continuation hint (src/tool/read.ts).
  *
- *  PATH A — MCP client tools (workflowy_* etc.): `tool.execute.after` receives the
- *    RAW MCP result ({content:[{type:"text",text},...]}) and fires BEFORE the
- *    server's truncation. So this hook does the whole job itself: if the joined
- *    text exceeds max_bytes, it saves the full text to the server's tool-output dir
- *    ("tool_" prefix → picked up by the 7-day cleanup) and replaces content with a
- *    compact stub (~200 tokens). The downstream truncator then sees a small string
- *    and passes it through untouched.
+ * The guard threshold is a constant in this file, deliberately NOT read from
+ * opencode.json (which now holds the effectively-off OpenCode limit).
  *
- *  PATH B — built-in/plugin tools (bash, read, ...): truncation runs INSIDE execute,
- *    so the hook receives the final {output, metadata} with metadata.truncated /
- *    outputPath already set. The hook replaces the mammoth preview with a stub that
- *    adds TRUE totals (in-process fs read of the saved file) and the exact
- *    continuation line range (bash previews are tail-direction; read is head).
+ * Why the hook works (session/tools.ts, v1.18.30 — the clone, [ap:JCTC02]):
  *
- * Never throws. Untouched when not oversized/truncated.
+ *  PATH A — MCP tools: `tool.execute.after` receives the RAW MCP result
+ *    ({content:[{type:"text",text},...]}, mutable) BEFORE OpenCode's truncate.output.
+ *    Oversized → the full text is saved to OpenCode's tool-output dir ("tool_" prefix →
+ *    its 7-day cleanup) and content is replaced by a compact stub (~200 tokens).
+ *
+ *  PATH B — built-in/plugin tools: truncation (if any) runs INSIDE execute (tool.ts wrap),
+ *    so the hook receives the final {output, metadata}. Two cases:
+ *      B1  OpenCode still truncated it (e.g. a tool with its own limits) → replace the
+ *          mammoth preview with a stub carrying true totals and a continuation range.
+ *      B2  not truncated but over the guard → save and stub it ourselves
+ *          (tail sample for bash, whose errors are at the end; head for the rest).
+ *
+ * Never throws. Untouched when within limits. Upgrading OpenCode: oc_upgrade.sh checks
+ * that the hook still fires before truncation for MCP tools.
  */
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 
+const GUARD_BYTES = 51_200 // the guard for everything that is guarded (≈ OpenCode's old default)
+const WORKFLOWY_BACKSTOP_BYTES = 2 * 1024 * 1024 // runaway protection for Workflowy results only
+const WORKFLOWY_PREFIX = "workflowy_"
+// Workflowy tool → verbs that keep the ordinary guard (bulk dumps an agent should not swallow whole).
+const GUARDED_WORKFLOWY_VERBS: Record<string, Set<string>> = {
+  workflowy_node: new Set(["scry", "export"]),
+}
+const EXEMPT_BUILTINS = new Set(["read"]) // has its own 50 KB page cap + continuation hint
+const TAIL_TOOLS = new Set(["bash"])
+
 const SAMPLE_CHARS = 600
 const STUB_MIN_PREVIEW = 2000
 const TOOL_OUTPUT_DIR = join(homedir(), ".local", "share", "opencode", "tool-output")
-
-function readMaxBytes(): number {
-  // Match the server's own default when tool_output.max_bytes is unset
-  // (truncate.ts: MAX_BYTES = 50 * 1024). Keeping these equal means PATH A
-  // (MCP, pre-truncation) and PATH B (builtins, post-truncation) trip together.
-  try {
-    const cfg = JSON.parse(readFileSync(join(homedir(), ".config", "opencode", "opencode.json"), "utf8"))
-    const v = cfg?.tool_output?.max_bytes
-    return typeof v === "number" && v > 0 ? v : 51_200
-  } catch {
-    return 51_200
-  }
-}
 
 function countLines(s: string): number {
   if (!s.length) return 0
@@ -55,6 +63,25 @@ function fmt(n: number): string {
   return n.toLocaleString("en-US")
 }
 
+function saveFull(prefix: string, text: string): string {
+  mkdirSync(TOOL_OUTPUT_DIR, { recursive: true })
+  const fname = `tool_${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`
+  const fpath = join(TOOL_OUTPUT_DIR, fname)
+  writeFileSync(fpath, text, "utf8")
+  return fpath
+}
+
+/** The byte limit for an MCP tool result, and a short reason for the stub. */
+function mcpLimit(tool: string, args: unknown): { limit: number; why: string } {
+  if (!tool.startsWith(WORKFLOWY_PREFIX)) return { limit: GUARD_BYTES, why: `guard ${fmt(GUARD_BYTES)} bytes` }
+  const verb = args && typeof args === "object" ? (args as Record<string, unknown>).verb : undefined
+  const guarded = GUARDED_WORKFLOWY_VERBS[tool]
+  if (typeof verb === "string" && guarded?.has(verb)) {
+    return { limit: GUARD_BYTES, why: `${tool} ${verb} is guarded at ${fmt(GUARD_BYTES)} bytes` }
+  }
+  return { limit: WORKFLOWY_BACKSTOP_BYTES, why: `Workflowy backstop ${fmt(WORKFLOWY_BACKSTOP_BYTES)} bytes` }
+}
+
 // @beacon[
 //   id=auto-beacon@ToolOutputStubPlugin-an7u,
 //   role=ToolOutputStubPlugin,
@@ -62,13 +89,12 @@ function fmt(n: number): string {
 //   kind=ast,
 // ]
 export const ToolOutputStubPlugin: Plugin = async () => {
-  const maxBytes = readMaxBytes()
-
   return {
     "tool.execute.after": async (input, output) => {
       try {
         if (!output || typeof output !== "object") return
         const anyOut = output as Record<string, any>
+        const tool = String((input as any)?.tool ?? "")
 
         // ---------- PATH A: raw MCP result ({content: [...]}) ----------
         if (Array.isArray(anyOut.content)) {
@@ -84,17 +110,14 @@ export const ToolOutputStubPlugin: Plugin = async () => {
           if (!texts.length) return
           const full = texts.join("\n")
           const totalBytes = Buffer.byteLength(full, "utf8")
-          if (totalBytes <= maxBytes) return
+          const { limit, why } = mcpLimit(tool, (input as any)?.args)
+          if (totalBytes <= limit) return
 
-          mkdirSync(TOOL_OUTPUT_DIR, { recursive: true })
-          const fname = `tool_mcpstub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`
-          const fpath = join(TOOL_OUTPUT_DIR, fname)
-          writeFileSync(fpath, full, "utf8")
-
+          const fpath = saveFull("mcpstub", full)
           const totalLines = countLines(full)
           const sample = full.slice(0, SAMPLE_CHARS)
           const stub =
-            `[OVERSIZED MCP TOOL OUTPUT — ${input.tool}] Full output: ${fmt(totalBytes)} bytes / ${fmt(totalLines)} lines.\n` +
+            `[OVERSIZED MCP TOOL OUTPUT — ${tool}] Full output: ${fmt(totalBytes)} bytes / ${fmt(totalLines)} lines (${why}).\n` +
             `Saved to: ${fpath}\n` +
             `Nothing beyond this stub entered your context. Read the file SELECTIVELY: Grep it first, or Read with offset/limit, or \`sed -n 'A,Bp' ${fpath}\`. A human-directed full read of this file is pre-authorized by the context regime if ≤200K tokens.\n` +
             `Do NOT re-run the producing call. Sample (first ${fmt(Math.min(SAMPLE_CHARS, full.length))} chars):\n` +
@@ -103,7 +126,7 @@ export const ToolOutputStubPlugin: Plugin = async () => {
           return
         }
 
-        // ---------- PATH B: built-in/plugin tools (already truncated) ----------
+        // ---------- PATH B: built-in/plugin tools ----------
         if (typeof anyOut.output !== "string") return
         const text = anyOut.output
         const meta = (anyOut.metadata ?? {}) as Record<string, unknown>
@@ -112,8 +135,37 @@ export const ToolOutputStubPlugin: Plugin = async () => {
         const numbered = text.match(/\.\.\.([\d,]+) (bytes|lines) truncated\.\.\./)
         const hintIdx = text.indexOf("Full output saved to:")
         const truncated = meta.truncated === true || markerIdx >= 0 || !!numbered || hintIdx >= 0
-        if (!truncated) return
 
+        // ---- B2: not truncated upstream, but over our guard → we are the guard ----
+        if (!truncated) {
+          if (EXEMPT_BUILTINS.has(tool)) return
+          const totalBytes = Buffer.byteLength(text, "utf8")
+          if (totalBytes <= GUARD_BYTES) return
+          const fpath = saveFull("stub", text)
+          const totalLines = countLines(text)
+          const tail = TAIL_TOOLS.has(tool)
+          const sample = tail ? text.slice(-SAMPLE_CHARS) : text.slice(0, SAMPLE_CHARS)
+          const cut = text.length > SAMPLE_CHARS
+          anyOut.output =
+            `[OVERSIZED TOOL OUTPUT — ${tool}] Full output: ${fmt(totalBytes)} bytes / ${fmt(totalLines)} lines (guard ${fmt(GUARD_BYTES)} bytes).\n` +
+            `Saved to: ${fpath}\n` +
+            `Nothing beyond this stub entered your context. Read the file SELECTIVELY: Grep it first, or Read with offset/limit, or \`sed -n 'A,Bp' ${fpath}\`` +
+            (tail ? ` (the END is usually what matters for a command: \`tail -n 80 ${fpath}\`)` : "") +
+            `.\nDo NOT re-run the producing command. Sample (${tail ? "last" : "first"} ${fmt(Math.min(SAMPLE_CHARS, text.length))} chars):\n` +
+            `---\n${tail && cut ? "…\n" : ""}${sample}${!tail && cut ? "\n…" : ""}\n---`
+          anyOut.metadata = {
+            ...meta,
+            truncated: true,
+            outputPath: fpath,
+            stubbed: true,
+            stubTotalBytes: totalBytes,
+            stubTotalLines: totalLines,
+            stubDirection: tail ? "tail" : "head",
+          }
+          return
+        }
+
+        // ---- B1: OpenCode (or the tool itself) truncated it → compact, honest stub ----
         let savedPath = typeof meta.outputPath === "string" && meta.outputPath ? meta.outputPath : ""
         if (!savedPath && hintIdx >= 0) {
           const m = text.slice(hintIdx).match(/Full output saved to:\s*(\S+)/)
@@ -164,7 +216,7 @@ export const ToolOutputStubPlugin: Plugin = async () => {
         }
 
         anyOut.output =
-          `[OVERSIZED TOOL OUTPUT — ${input.tool}] ${totals}\n` +
+          `[OVERSIZED TOOL OUTPUT — ${tool}] ${totals}\n` +
           `Saved to: ${savedPath || "(path unavailable — see metadata)"}\n` +
           `${continuation}\n` +
           `Do NOT re-run the producing command. Sample (first ${fmt(Math.min(SAMPLE_CHARS, preview.length))} chars of preview):\n` +

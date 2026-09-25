@@ -29,7 +29,8 @@
     "./plugins/tool-output-stub.ts"
   ],
   "tool_output": {
-    "max_lines": 1000000
+    "max_lines": 1000000,
+    "max_bytes": 16777216
   },
   "permission": {
     "edit": "allow",
