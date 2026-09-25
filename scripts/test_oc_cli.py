@@ -464,6 +464,34 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(kept["busy"], 1)
         self.assertEqual(kept["hangs under a program's session"], 1)
 
+    def test_delete_plan_guards(self):
+        import oc_sessions as S
+        live = self._sealed_prog(S, "PLIVE1", 0, 5, n_workers=1); live.sealed = False
+        pers = self._sealed_prog(S, "PPERS1", 1, 5); pers.persisted = True
+        mk = lambda sid, parent=None: {"id": sid, "title": sid, "cost": 0.25, "time": {},  # noqa: E731
+                                      **({"parentID": parent} if parent else {})}
+        sessions = [mk("ses_PLIVE1_c"), mk("ses_PLIVE1_w0", "ses_PLIVE1_c"), mk("ses_PPERS1_c"),
+                    mk("ses_PPERS1_w0", "ses_PPERS1_c"), mk("ses_junkparent"), mk("ses_junkchild1", "ses_junkparent"),
+                    mk("ses_busy00001"), mk("ses_twin_aaaa"), mk("ses_twin_bbbb")]
+        status = {"ses_busy00001": "busy"}
+        plans, refused = S.delete_plan(
+            ["ses_junkparent", "ses_PLIVE1_w0", "ses_PLIVE1_c", "ses_PPERS1_c", "ses_busy00001", "ses_twin",
+             "ses_", "ses_nothere"], sessions, [live, pers], status)
+        self.assertEqual([(sid, order) for sid, order, _ in plans],
+                         [("ses_junkparent", ["ses_junkchild1", "ses_junkparent"]),     # children first
+                          ("ses_PLIVE1_w0", ["ses_PLIVE1_w0"])])                      # a live program's worker is fine
+        self.assertIn("+ 1 child session", plans[0][2])
+        why = dict(refused)
+        self.assertIn("conductor of live program", why["ses_PLIVE1_c"])
+        self.assertIn("persisted", why["ses_PPERS1_c"])
+        self.assertIn("busy", why["ses_busy00001"])
+        self.assertIn("ambiguous", why["ses_twin"])
+        self.assertIn("too short", why["ses_"])
+        self.assertIn("no session", why["ses_nothere"])
+        plans, refused = S.delete_plan(["ses_PLIVE1_c", "ses_PPERS1_c"], sessions, [live, pers], status, force=True)
+        self.assertEqual([len(o) for _, o, _ in plans], [2, 2])                          # --force: conductor + its worker
+        self.assertEqual(refused, [])
+
 
 if __name__ == "__main__":
     unittest.main()

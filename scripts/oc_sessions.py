@@ -24,6 +24,10 @@ comma-separated or repeated) tags the program root #oc-persist; --unpersist remo
 stay in the collapsed table, marked 📌, unless --show-persisted. --show H[,H…] shows those programs in full on
 this run (an unattributed session id is listed in the Unattributed note instead).
 
+Delete one session (Dan, Manager-Session-056): --delete ses_f4c14768[,…] deletes exactly those sessions, their child
+sessions first. Refused: an ambiguous or too-short id, a busy session (or busy child), a LIVE program's conductor,
+a persisted program's session (--force overrides the last two). --dry-run previews.
+
 The shape (program → conductor -NNN → what that conductor started):
 
     📸 Snapshot · 2026-09-25 07:45 · 4 programs · 227 sessions · 0 busy
@@ -979,6 +983,94 @@ def run_prune(progs: list[Program], rest: list[dict], status: dict[str, str], ol
     return deleted, failed
 
 
+def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], status: dict[str, str],
+                force: bool = False) -> tuple[list[tuple[str, list[str], str]], list[tuple[str, str]]]:
+    """--delete: → (plans: (sid, sessions in delete order = children first, label) · refused: (handle, why))."""
+    by_id = {s["id"]: s for s in sessions}
+    kids: dict[str, list[str]] = {}
+    for s in sessions:
+        if s.get("parentID"):
+            kids.setdefault(s["parentID"], []).append(s["id"])
+    owner = {n.sid: (p, n) for p in progs for n in _all_nodes(p)}
+
+    def post(x: str, depth: int = 0) -> list[str]:
+        out: list[str] = []
+        for c in kids.get(x, []) if depth < 50 else []:
+            out += post(c, depth + 1)
+        return out + [x]
+
+    plans: list[tuple[str, list[str], str]] = []
+    refused: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for h in handles:
+        if len(h) < 8:
+            refused.append((h, "too short: give at least 8 characters, e.g. ses_f4c14768"))
+            continue
+        hits = [sid for sid in by_id if sid.startswith(h)]
+        if not hits:
+            refused.append((h, "no session on the server starts with this"))
+            continue
+        if len(hits) > 1:
+            refused.append((h, f"ambiguous: {len(hits)} sessions start with this; give more characters"))
+            continue
+        sid = hits[0]
+        if sid in seen:
+            continue
+        order = post(sid)
+        busy = [x for x in order if _status(x, status) != "idle"]
+        where = "unattributed"
+        if sid in owner:
+            p, n = owner[sid]
+            where = f"{n.kind} of {p.name} [ap:{p.core}]" + (" (sealed)" if p.sealed else " (LIVE)")
+            if not force and p.persisted:
+                refused.append((h, f"{where} is 📌 persisted; --unpersist it first, or --force"))
+                continue
+            if not force and n.kind == "conductor" and not p.sealed:
+                refused.append((h, f"the conductor of live program {p.name} [ap:{p.core}] (its registry points at it); "
+                                   "--force to delete anyway"))
+                continue
+        if busy:
+            refused.append((h, f"{len(busy)} session(s) busy right now (itself or a child)"))
+            continue
+        s = by_id[sid]
+        cost = sum(_cost(by_id[x]) for x in order)
+        kids_txt = f" + {len(order) - 1} child session(s)" if len(order) > 1 else ""
+        plans.append((sid, order, f"{_clean_title(s.get('title') or '')} · {where}{kids_txt} · ${cost:.2f}"))
+        seen.update(order)
+    return plans, refused
+
+
+# @beacon[
+#   id=oc_sessions@run_delete,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=--delete ses_…[,…]: delete exactly the named sessions, children first; refuses ambiguous/short ids, busy sessions, a live program's conductor and persisted programs (--force overrides those two).,
+# ]
+def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], status: dict[str, str],
+               dry_run: bool, force: bool = False) -> tuple[int, int]:
+    """→ (sessions deleted, failures + refusals). Prints the plan, then acts on it unless dry_run."""
+    plans, refused = delete_plan(handles, sessions, progs, status, force)
+    print(f"{'DRY RUN — ' if dry_run else ''}delete: {len(plans)} session(s) named → "
+          f"{sum(len(o) for _, o, _ in plans)} to delete (children included)")
+    for sid, _, label in plans:
+        print(f"   🗑️ {sid[:14]} · {label}")
+    for h, why in refused:
+        print(f"   ⛔ {h} · refused: {why}")
+    if dry_run or not plans:
+        return 0, len(refused)
+    _, fresh = oc_status()
+    deleted, failed = 0, len(refused)
+    for sid, order, _ in plans:
+        if any(_status(x, fresh) != "idle" for x in order):
+            print(f"   ⏭️ {sid[:14]}: became busy, skipped")
+            failed += 1
+            continue
+        ok, bad = _delete(order)
+        deleted, failed = deleted + ok, failed + bad
+        print(f"   ✅ {sid[:14]}: {ok}/{len(order)} deleted")
+    return deleted, failed
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -1004,6 +1096,12 @@ def main() -> int:
     ap.add_argument("--older-than", type=parse_age, default=parse_age("7d"), metavar="AGE",
                     help="with --prune: minimum age (seal date / last activity), e.g. 7d (default), 36h, 2w")
     ap.add_argument("--keep-unattributed", action="store_true", help="with --prune: leave unattributed sessions alone")
+    ap.add_argument("--delete", action="append", metavar="SID",
+                    help="delete exactly these sessions (their child sessions first): id or prefix ≥ 8 chars, e.g. "
+                         "ses_f4c14768; comma-separated or repeated. Refuses busy ones, a live program's conductor and "
+                         "persisted programs' sessions (--force overrides the last two)")
+    ap.add_argument("--force", action="store_true",
+                    help="with --delete: allow a live program's conductor or a persisted program's session")
     ap.add_argument("--persist", action="append", metavar="H",
                     help="never prune these programs (tags the root #oc-persist): [ap:X] or any of its session ids, e.g. "
                          "ses_f4c14768; comma-separated or repeated")
@@ -1036,11 +1134,17 @@ def main() -> int:
         if sids:
             print(f"⚠️ {len(sids)} unattributed session(s) named: only programs can be persisted")
         persist_failed += asyncio.run(set_persist(progs, cores, on))
-    if (a.persist or a.unpersist) and not (a.prune or a.to_dock):
+    if (a.persist or a.unpersist) and not (a.prune or a.to_dock or a.delete):
         return 1 if persist_failed else 0
 
+    deleted = failed = 0
+    if a.delete:
+        d, f = run_delete(split_handles(a.delete), sessions, progs, status, a.dry_run, a.force)
+        deleted, failed = deleted + d, failed + f
     if a.prune:
-        deleted, failed = run_prune(progs, rest, status, a.older_than, a.dry_run, not a.keep_unattributed)
+        d, f = run_prune(progs, rest, status, a.older_than, a.dry_run, not a.keep_unattributed)
+        deleted, failed = deleted + d, failed + f
+    if a.delete or a.prune:
         if not a.to_dock:
             return 1 if failed else 0
         if deleted:                                   # the snapshot that follows shows the server as it now is
