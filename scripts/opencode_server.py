@@ -58,6 +58,12 @@ def workflowy_config():
     return mcp.get('servers', mcp).get('workflowy', {})
 
 
+# @beacon[
+#   id=auto-beacon@sync_opencode_json-hj4o,
+#   role=sync_opencode_json,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def sync_opencode_json():
     """The repo's config/opencode.json IS the config (Manager-Session-037): edit it there, commit, restart.
 
@@ -85,6 +91,12 @@ def sync_opencode_json():
     print('Synced opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
 
 
+# @beacon[
+#   id=auto-beacon@spawn_server-okrj,
+#   role=spawn_server,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def spawn_server(binary, log=LOG):
     """No background shell can retain the caller's stdout/stderr pipe.
 
@@ -103,6 +115,12 @@ def spawn_server(binary, log=LOG):
                                 start_new_session=True, close_fds=True)
 
 
+# @beacon[
+#   id=auto-beacon@main-o7pk,
+#   role=main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def main():
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

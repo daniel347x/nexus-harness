@@ -200,6 +200,12 @@ def _result_text(res: Any) -> str:
     return str(data) if data is not None else ""
 
 
+# @beacon[
+#   id=auto-beacon@Workflowy-f9wv,
+#   role=Workflowy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 class Workflowy:
     def __init__(self) -> None:
         from fastmcp import Client  # local import: keep OpenCode-only mode dependency-free
@@ -300,6 +306,12 @@ def summarize_state(note: str) -> list[str]:
 # ----------------------------------------------------------------------------- main
 
 
+# @beacon[
+#   id=auto-beacon@load_program-f5h2,
+#   role=load_program,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def load_program(wf: Workflowy, program: str) -> dict[str, Any]:
     """Registry + ConductorState for one program root. Never pushes the modal."""
     info: dict[str, Any] = {
@@ -383,6 +395,12 @@ async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str) -> dict:
     return j if isinstance(j, dict) else {"raw": txt}
 
 
+# @beacon[
+#   id=auto-beacon@push_modal-sozh,
+#   role=push_modal,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: str, mode: str = "navigator") -> str:
     """One modal push. navigator / human / tags render CHRONOLOGICALLY (created, ascending); `all` stays in
     document order.
@@ -459,6 +477,12 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
     return f"modal ← {label} union {tags} under {len(handles)} programs (chronological) → tab '{tab}' [{shown}]"
 
 
+# @beacon[
+#   id=auto-beacon@run-sa68,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     programs: list[str] = list(args.program or [])
     modal_note = ""

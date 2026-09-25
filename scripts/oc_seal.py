@@ -78,6 +78,12 @@ async def read_root(program: str) -> tuple[str, str, dict, list[dict]]:
     return root_name, root_note, iface, rows
 
 
+# @beacon[
+#   id=auto-beacon@quiescence-wmts,
+#   role=quiescence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def quiescence(rows: list[dict]) -> tuple[bool, list[str], list[str]]:
     """→ (clear, notes, blockers). Live status for every registry session AND its worker children."""
     notes: list[str] = []
@@ -118,6 +124,12 @@ def quiescence(rows: list[dict]) -> tuple[bool, list[str], list[str]]:
     return not blockers, notes, blockers
 
 
+# @beacon[
+#   id=auto-beacon@compose_seal-6m4d,
+#   role=compose_seal,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def compose_seal(program: str, short: str, args: argparse.Namespace, nnn: str, rows: list[dict],
                  account: str) -> str:
     """The Program Seal note: the established YAML block, the guidance section, the account, history."""
@@ -233,6 +245,12 @@ async def strip_board_row(board: str, program: str) -> str:
 # ----------------------------------------------------------------------------- run
 
 
+# @beacon[
+#   id=auto-beacon@run-pve2,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     program = args.program
     if not re.fullmatch(r"\[ap:[A-Z0-9]+\]", program or ""):

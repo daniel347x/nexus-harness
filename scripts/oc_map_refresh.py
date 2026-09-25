@@ -154,6 +154,12 @@ def _probe_text(fn: str) -> str:
     )
 
 
+# @beacon[
+#   id=auto-beacon@main-psgb,
+#   role=main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def main(a: argparse.Namespace) -> int:
     t0 = time.monotonic()
     probe_path: Path | None = None

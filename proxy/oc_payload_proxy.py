@@ -72,6 +72,12 @@ def _walk_cache_control(obj, path: str, found: list[dict], rewrite: bool) -> Non
         for i, v in enumerate(obj):
             _walk_cache_control(v, f"{path}[{i}]", found, rewrite)
 
+# @beacon[
+#   id=auto-beacon@transform_messages_body-zd5o,
+#   role=transform_messages_body,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
     """Returns (new_body, summary). Only for /v1/messages JSON. Never raises to the caller."""
     summary: dict = {}
@@ -140,6 +146,12 @@ def dump_body(ts: str, body: bytes) -> None:
 
 # ------------------------------------------------------------------------------------ the relay
 
+# @beacon[
+#   id=auto-beacon@Relay-8h6p,
+#   role=Relay,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 class Relay(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     upstream = urlsplit("https://api.anthropic.com")
@@ -206,6 +218,12 @@ class Relay(BaseHTTPRequestHandler):
     do_DELETE = _forward
     do_PUT = _forward
 
+# @beacon[
+#   id=auto-beacon@main-8x8g,
+#   role=main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OC_PROXY_PORT", "4097")))

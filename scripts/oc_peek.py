@@ -136,6 +136,12 @@ def render_index(msgs: list[dict]) -> None:
         print(f"#{idx:<4} {hms(t)} {who(info):<22} [{', '.join(kinds)}]{err} \"{first_words(parts)}\"")
 
 
+# @beacon[
+#   id=auto-beacon@render_grep-np6r,
+#   role=render_grep,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 3) -> int:
     pat = re.compile(needle if regex else re.escape(needle), re.I)
     hits = 0
@@ -170,6 +176,12 @@ def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 
     return hits
 
 
+# @beacon[
+#   id=auto-beacon@render_window-ots6,
+#   role=render_window,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int | None) -> None:
     for idx in indices:
         if idx < 0 or idx >= len(msgs):
@@ -232,6 +244,12 @@ def parse_since(spec: str) -> float:
 # ----------------------------------------------------------------------------- main
 
 
+# @beacon[
+#   id=auto-beacon@run-8u1a,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     modes = [bool(args.index), args.grep is not None, args.at is not None, args.turns is not None, args.since is not None]
     if sum(modes) > 1:

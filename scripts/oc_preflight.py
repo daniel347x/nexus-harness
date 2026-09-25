@@ -270,6 +270,12 @@ def _estate_temp_pattern(display: str) -> tuple[str, bool]:
     return f"C:\\temp\\oc_preflight_estate_{tag}_{{index}}.md", False
 
 
+# @beacon[
+#   id=auto-beacon@check_estate-zxcm,
+#   role=check_estate,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def check_estate(wf: "Workflowy", handle, entries: list | None, display: str | None = None) -> tuple[bool, str]:
     """Render one estate entry — a handle string, a group name or a simple-form object — headings-only TO DISK and
     judge it from the compact ack alone. (ok, detail)."""
@@ -405,6 +411,12 @@ async def check_dock(wf: "Workflowy", ref: str, descend: bool = False) -> tuple[
     return "ok", f"resolves and IS an Anchor Dock{', descend: true' if descend else ''} — {head[:90]}"
 
 
+# @beacon[
+#   id=auto-beacon@check_attachment-spjn,
+#   role=check_attachment,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def check_attachment(wf: "Workflowy", ref: str, kind: str, descend: bool = False) -> tuple[str, str]:
     """('ok'|'bad'|'note', detail) for one attachment — the five kinds the schema documents, each checked where the
     worker will look. node → resolves (title only) · dock → check_dock (resolves AND is a Dock) · slice_group → the
@@ -430,6 +442,12 @@ async def check_attachment(wf: "Workflowy", ref: str, kind: str, descend: bool =
     return "bad", f"unknown kind '{kind}' (node | dock | slice_group | file | uri)"
 
 
+# @beacon[
+#   id=auto-beacon@run-gg6s,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     r = Report()
     program = args.program

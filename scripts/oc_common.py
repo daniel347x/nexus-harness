@@ -58,6 +58,12 @@ IGNITION_ROOT = "[ap:QE4RXD]"
 # ----------------------------------------------------------------------------- OpenCode (send side)
 
 
+# @beacon[
+#   id=auto-beacon@oc_request-la8d,
+#   role=oc_request,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def oc_request(method: str, path: str, body: dict | None = None, timeout: int = 60) -> tuple[int, Any]:
     """(status, parsed_json_or_text). Never raises on HTTP errors: the daemon's/server's own text is returned."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -117,6 +123,12 @@ def ap_core(handle: str) -> str | None:
     return m.group(1) if m else None
 
 
+# @beacon[
+#   id=auto-beacon@registry_from_note-gqm9,
+#   role=registry_from_note,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def registry_from_note(root_note: str) -> tuple[dict | None, list[dict]]:
     """(program_interface dict or None, sessions rows)."""
     pi = extract_yaml_block(root_note, "program_interface")
@@ -131,6 +143,12 @@ def registry_rows(root_note: str) -> list[dict]:
     return registry_from_note(root_note)[1]
 
 
+# @beacon[
+#   id=auto-beacon@newest_live_row-5nct,
+#   role=newest_live_row,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def newest_live_row(rows: list[dict], by_id: dict[str, dict]) -> dict | None:
     """The newest registry row (highest number) whose opencode_session_id is live on the server."""
     for row in sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True):
@@ -278,6 +296,12 @@ def judge_manager_session(nnn: str, source: str, newest: int | None) -> tuple[st
                          f"— or pass --session {h} if you really are acting from {h}.")
 
 
+# @beacon[
+#   id=auto-beacon@newest_manager_session-d6dp,
+#   role=newest_manager_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def newest_manager_session(wf: Workflowy | None = None) -> int | None:
     """One `anchor.dock.peek` of the Manager Sessions Dock → the highest Manager-Session-NNN index.
     Raises on an unreadable Dock (so a failed read is never mistaken for 'no session Docks')."""
@@ -294,6 +318,12 @@ async def newest_manager_session(wf: Workflowy | None = None) -> int | None:
         return await _peek(own)
 
 
+# @beacon[
+#   id=auto-beacon@verify_manager_session-rzos,
+#   role=verify_manager_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def verify_manager_session(nnn: str, source: str, *, strict: bool = True,
                                  wf: Workflowy | None = None) -> str:
     """Check the stamp before anything is sent. → verdict. `strict` + mismatch → SystemExit (refuse loudly);

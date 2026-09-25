@@ -51,6 +51,12 @@ def load_policy(path: str | None) -> dict:
             pol[k.strip()] = v.strip()
     return pol
 
+# @beacon[
+#   id=auto-beacon@render_policy-v660,
+#   role=render_policy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def render_policy(pol: dict) -> str:
     tb, sb = int(pol["tool_budget"]), int(pol["snippet_budget"])
     lines = [f"{SEP} SEAT POLICY {SEP}",
@@ -78,6 +84,12 @@ def render_policy(pol: dict) -> str:
             lines.append(f"- MUST NOT: {item}")
     return "\n".join(lines) + "\n"
 
+# @beacon[
+#   id=auto-beacon@capture_answer-ajnd,
+#   role=capture_answer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def capture_answer(parent: str, title: str, text: str) -> str:
     """Capture the answer under `parent` as one AP, appending in parts if large (the daemon accepts large content;
     the parts exist so a Workflowy note edit never exceeds ~60 KB at a time)."""
@@ -99,6 +111,12 @@ async def capture_answer(parent: str, title: str, text: str) -> str:
                                            "note_replace": chunk + (sentinel if rest else "")})
         return f"{ap_id} {uuid}".strip()
 
+# @beacon[
+#   id=auto-beacon@main-qilf,
+#   role=main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--package", required=True); ap.add_argument("--delta", help="file with the task text")

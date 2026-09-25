@@ -69,6 +69,12 @@ def manager_session_number(args: argparse.Namespace) -> str:
     return manager_session_and_source(args)[0]
 
 
+# @beacon[
+#   id=auto-beacon@manager_session_and_source-qsus,
+#   role=manager_session_and_source,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
     """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). The source decides how a
     disagreement with the newest Manager session Dock is treated (config → refuse; deliberate → warn)."""
@@ -156,6 +162,12 @@ async def find_worker_socket(program: str, session: dict) -> tuple[str | None, s
     return None, f"{len(rows)} in_flight sockets and no unique agent match (worker @{agent or '?'})"
 
 
+# @beacon[
+#   id=auto-beacon@resolve_conductor-0hda,
+#   role=resolve_conductor,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict]) -> tuple[dict, str, str, dict | None]:
     """→ (session, root_name_line, program short name, registry row or None)."""
     by_id = sessions_by_id(sessions)
@@ -184,6 +196,12 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     return by_id[row["opencode_session_id"]], root_name, program_short_name(root_name, program), row
 
 
+# @beacon[
+#   id=auto-beacon@confirm_delivery-pu46,
+#   role=confirm_delivery,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def confirm_delivery(sid: str, message: str, before_count: int, wait_s: float = 3.0) -> tuple[bool, int, str]:
     """GET the history; the newest USER message's text part must equal ours. → (ok, index, detail)."""
     deadline = time.time() + wait_s + 6
@@ -205,6 +223,12 @@ def confirm_delivery(sid: str, message: str, before_count: int, wait_s: float = 
     return False, -1, f"no user message found in {len(msgs)} messages"
 
 
+# @beacon[
+#   id=auto-beacon@record_steer-sgar,
+#   role=record_steer,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def record_steer(program: str, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False) -> str:
     """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
@@ -231,6 +255,12 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
     return txt
 
 
+# @beacon[
+#   id=auto-beacon@run-07ys,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     text = read_text_source(args.file)
     nnn, source = manager_session_and_source(args)

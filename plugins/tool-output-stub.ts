@@ -55,6 +55,12 @@ function fmt(n: number): string {
   return n.toLocaleString("en-US")
 }
 
+// @beacon[
+//   id=auto-beacon@ToolOutputStubPlugin-an7u,
+//   role=ToolOutputStubPlugin,
+//   slice_labels=opc-basic,
+//   kind=ast,
+// ]
 export const ToolOutputStubPlugin: Plugin = async () => {
   const maxBytes = readMaxBytes()
 

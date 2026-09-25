@@ -93,6 +93,12 @@ def _sessions_block(root_note: str) -> tuple[str, str, str]:
     return (head + existing).rstrip("\n"), row_indent, existing
 
 
+# @beacon[
+#   id=auto-beacon@compose_row-x9r0,
+#   role=compose_row,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def compose_row(n: int, entry_action: str, human_present: bool, authority: str, briefs: list[str], indent: str) -> str:
     """The canonical [ap:O2QNOF] §6 row: number · opencode_session_id · entry_action · human_present · authority · state · report · briefs."""
     inner = indent + "  "
@@ -109,6 +115,12 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
     )
 
 
+# @beacon[
+#   id=auto-beacon@compose_ignition-ecq3,
+#   role=compose_ignition,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str]) -> str:
     verb = "Resuming from" if resume else "Seeded program at"
     s = (f"Load GLIMPSE. You are the CONDUCTOR. Read {IGNITION_ROOT} and follow it. "
@@ -123,6 +135,12 @@ def compose_ignition(program: str, resume: bool, n: int, human_present: bool, br
 # ----------------------------------------------------------------------------- main
 
 
+# @beacon[
+#   id=auto-beacon@run-jt7f,
+#   role=run,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def run(args: argparse.Namespace) -> int:
     program = args.program
     core = ap_core(program)

@@ -39,6 +39,12 @@ const CONTEXT_PROFILES: Array<{ name: string; match: RegExp; handoff: number; la
   { name: "default (~1M cast)", match: /.*/, handoff: 0.55, land_by: 0.65 },
 ]
 
+// @beacon[
+//   id=auto-beacon@resolveProfile-uyqa,
+//   role=resolveProfile,
+//   slice_labels=opc-basic,
+//   kind=ast,
+// ]
 function resolveProfile(modelID: string) {
   return CONTEXT_PROFILES.find((p) => p.match.test(modelID)) ?? CONTEXT_PROFILES[CONTEXT_PROFILES.length - 1]
 }
@@ -89,6 +95,12 @@ function findModelLimit(node: unknown, providerID: string, modelID: string, dept
   return null
 }
 
+// @beacon[
+//   id=auto-beacon@ContextStatusPlugin-sv9x,
+//   role=ContextStatusPlugin,
+//   slice_labels=opc-basic,
+//   kind=ast,
+// ]
 export const ContextStatusPlugin: Plugin = async ({ client }) => {
   return {
     tool: {

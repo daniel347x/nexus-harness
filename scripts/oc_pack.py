@@ -168,6 +168,12 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
             await wf.__aexit__(None, None, None)
     return out
 
+# @beacon[
+#   id=auto-beacon@compose-t4il,
+#   role=compose,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def compose(name: str, purpose: str, sections: list[tuple[str, str, str]]) -> str:
     n = len(sections)
     parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", STANDING]
@@ -203,6 +209,12 @@ def archive_session(sid: str) -> None:
     """Mark a finished seat archived (stays queryable by GET/oc_peek; hidden from lists that honour the flag)."""
     patch_session(sid, time={"archived": int(time.time() * 1000)})
 
+# @beacon[
+#   id=auto-beacon@fork_session-i7go,
+#   role=fork_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def fork_session(source_sid: str, title: str, metadata: dict | None = None) -> str:
     """Fork the warm session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
     byte-identical to the cached one by construction (proven 2026-09-25 05:1x: two forks of a 121K-char base,
@@ -230,6 +242,12 @@ def send_parts(sid: str, parts: list[str], agent: str | None, model: str, varian
     if code != 204:
         raise SystemExit(f"❌ prompt_async → {code}: {str(resp)[:300]}")
 
+# @beacon[
+#   id=auto-beacon@wait_idle-958i,
+#   role=wait_idle,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def wait_idle(sid: str, timeout_s: int) -> list[dict]:
     """Poll until the session is idle and its last assistant message is completed; return assistant messages."""
     t0 = time.time()
@@ -255,6 +273,12 @@ def fmt_turn(k: int, m: dict) -> str:
     return (f"    turn {k:>2}: read={t['cache_read']:>8,}  write={t['cache_write']:>7,}  out={t['output']:>6,}"
             f"  ${t['cost']:.4f}" + (f"  tools={tools}" if tools else ""))
 
+# @beacon[
+#   id=auto-beacon@record_hit-mdie,
+#   role=record_hit,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: int | None) -> str:
     """Classify the seat's FIRST turn against the registry's belief and update it. Returns 'hit'|'miss'|'partial'."""
     t = tok(first_turn["info"])
@@ -272,6 +296,12 @@ def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: i
     save_registry(reg)
     return verdict
 
+# @beacon[
+#   id=auto-beacon@do_warm-kttq,
+#   role=do_warm,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300,
             parent: str | None = None, program: str | None = None) -> dict:
     entry = reg["packages"][pid]
@@ -297,6 +327,12 @@ def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int =
 
 # ------------------------------------------------------------------------------------ commands
 
+# @beacon[
+#   id=auto-beacon@cmd_build-cgee,
+#   role=cmd_build,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def cmd_build(a) -> int:
     if a.manifest:
         mtext = host_path(a.manifest).read_text(encoding="utf-8")
@@ -341,6 +377,12 @@ def cmd_build(a) -> int:
         print("⚠️ over ~180K tokens: leaves little room for the delta and the seat's own turns at 1M; consider trimming")
     return 0
 
+# @beacon[
+#   id=auto-beacon@cmd_status-or2x,
+#   role=cmd_status,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def cmd_status(a) -> int:
     reg = load_registry()
     if not reg["packages"]:
@@ -364,11 +406,23 @@ def cmd_show(a) -> int:
         print("-" * 100); print(host_path(e["path"]).read_text(encoding="utf-8"))
     return 0
 
+# @beacon[
+#   id=auto-beacon@cmd_warm-5n7f,
+#   role=cmd_warm,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def cmd_warm(a) -> int:
     reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
     do_warm(reg, pid, a.agent, a.model, a.timeout, parent=a.parent, program=a.program)
     return 0
 
+# @beacon[
+#   id=auto-beacon@cmd_keepalive-6bm3,
+#   role=cmd_keepalive,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def cmd_keepalive(a) -> int:
     reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
     key = warm_key(a.agent, a.model)
