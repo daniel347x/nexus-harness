@@ -93,9 +93,13 @@ def warm_state(entry: dict, key: str) -> tuple[str, dict | None]:
 # ------------------------------------------------------------------------------------ manifest → text
 
 def host_path(p: str) -> Path:
+    """Translate a path into this host's spelling: '/mnt/x/…' ↔ 'X:\…' (the registry stores whatever host built it)."""
     m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", p)
     if m and os.name == "nt":
         return Path(f"{m.group(1).upper()}:/{m.group(2)}")
+    m = re.match(r"^([a-zA-Z]):[\\/](.*)$", p)
+    if m and os.name != "nt":
+        return Path(f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}")
     return Path(p)
 
 def parse_manifest(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -178,21 +182,38 @@ def package_id(text: str) -> str:
 
 # ------------------------------------------------------------------------------------ OpenCode seat plumbing (shared with oc_ask)
 
-def create_session(title: str) -> str:
-    code, s = oc_request("POST", "/session", {"title": title})
+def create_session(title: str, parent: str | None = None, metadata: dict | None = None) -> str:
+    body: dict = {"title": title}
+    if parent:
+        body["parentID"] = parent
+    if metadata:
+        body["metadata"] = metadata
+    code, s = oc_request("POST", "/session", body)
     if code != 200 or not isinstance(s, dict) or not s.get("id"):
         raise SystemExit(f"❌ POST /session → {code}: {str(s)[:300]}")
     return s["id"]
 
-def fork_session(source_sid: str, title: str) -> str:
+def patch_session(sid: str, **fields) -> None:
+    oc_request("PATCH", f"/session/{sid}", fields)
+
+def archive_session(sid: str) -> None:
+    """Mark a finished seat archived (stays queryable by GET/oc_peek; hidden from lists that honour the flag)."""
+    patch_session(sid, time={"archived": int(time.time() * 1000)})
+
+def fork_session(source_sid: str, title: str, metadata: dict | None = None) -> str:
     """Fork the warm session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
     byte-identical to the cached one by construction (proven 2026-09-25 05:1x: two forks of a 121K-char base,
-    read 71,677 / wrote 56 each). This replaced the two-part [package][delta] shape, which coalesces above ~50K chars."""
+    read 71,677 / wrote 56 each). This replaced the two-part [package][delta] shape, which coalesces above ~50K chars.
+    A fork is TOP-LEVEL (parentID is not inherited; PATCH cannot set it) but inherits the warm's metadata; we
+    re-tag it kind=seat. Finished seats are archived by oc_ask unless --keep."""
     code, f = oc_request("POST", f"/session/{source_sid}/fork", {})
     if code != 200 or not isinstance(f, dict) or not f.get("id"):
         raise SystemExit(f"❌ POST /session/{source_sid[:12]}/fork → {code}: {str(f)[:300]} — the warm session may be gone; re-warm")
     sid = f["id"]
-    oc_request("PATCH", f"/session/{sid}", {"title": title})
+    fields: dict = {"title": title}
+    if metadata:
+        fields["metadata"] = {**(f.get("metadata") or {}), **metadata}
+    patch_session(sid, **fields)
     return sid
 
 def send_parts(sid: str, parts: list[str], agent: str | None, model: str, variant: str | None = None) -> None:
@@ -248,11 +269,15 @@ def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: i
     save_registry(reg)
     return verdict
 
-def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300) -> dict:
+def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300,
+            parent: str | None = None, program: str | None = None) -> dict:
     entry = reg["packages"][pid]
-    text = Path(entry["path"]).read_text(encoding="utf-8")
+    text = host_path(entry["path"]).read_text(encoding="utf-8")
     key = warm_key(agent, model)
-    sid = create_session(f"pkg-warm · {entry['name']} · {pid}")
+    meta = {"kind": "warm", "package": pid, "package_name": entry["name"], "agent": agent or "default", "model": model}
+    if program:
+        meta["program"] = program
+    sid = create_session(f"pkg-warm · {entry['name']} · {pid}", parent=parent, metadata=meta)
     send_parts(sid, [text], agent, model)
     asst = wait_idle(sid, timeout_s)
     t = tok(asst[0]["info"])
@@ -333,12 +358,12 @@ def cmd_show(a) -> int:
     for i, s in enumerate(e.get("sections", []), 1):
         print(f"  {i:>2}. {s['kind']:<7} {s['handle'][:80]:<80} {s['bytes']:>8,} B")
     if a.full:
-        print("-" * 100); print(Path(e["path"]).read_text(encoding="utf-8"))
+        print("-" * 100); print(host_path(e["path"]).read_text(encoding="utf-8"))
     return 0
 
 def cmd_warm(a) -> int:
     reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
-    do_warm(reg, pid, a.agent, a.model, a.timeout)
+    do_warm(reg, pid, a.agent, a.model, a.timeout, parent=a.parent, program=a.program)
     return 0
 
 def cmd_keepalive(a) -> int:
@@ -366,7 +391,10 @@ def main() -> int:
     s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
     sh = sub.add_parser("show"); sh.add_argument("key"); sh.add_argument("--full", action="store_true"); sh.set_defaults(fn=cmd_show)
     w = sub.add_parser("warm"); w.add_argument("key"); w.add_argument("--agent"); w.add_argument("--model", default=DEFAULT_MODEL)
-    w.add_argument("--timeout", type=int, default=300); w.set_defaults(fn=cmd_warm)
+    w.add_argument("--timeout", type=int, default=300)
+    w.add_argument("--parent", help="conductor session id: the warm session becomes its child (hidden from the top-level list)")
+    w.add_argument("--program", help="program handle for the session metadata, e.g. [ap:B6900D]")
+    w.set_defaults(fn=cmd_warm)
     k = sub.add_parser("keepalive"); k.add_argument("key"); k.add_argument("--agent"); k.add_argument("--model", default=DEFAULT_MODEL)
     k.add_argument("--every", type=int, default=240); k.add_argument("--minutes", type=int, default=60); k.set_defaults(fn=cmd_keepalive)
     a = ap.parse_args()

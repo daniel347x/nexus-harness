@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, load_config, today  # noqa: E402
-from oc_pack import (DEFAULT_MODEL, SEP, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
+from oc_pack import (DEFAULT_MODEL, SEP, archive_session, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
                      resolve_pkg, send_parts, tok, wait_idle, warm_key, warm_state, host_path)
 
 POLICY_DEFAULTS = {"tool_budget": "0", "snippet_budget": "0", "output_cap_tokens": "6000", "stop_at_context_pct": "30",
@@ -108,6 +108,9 @@ def main() -> int:
     ap.add_argument("--title"); ap.add_argument("--answer-to", help="capture the final reply as a child AP of this handle")
     ap.add_argument("--answer-title"); ap.add_argument("--no-wait", action="store_true")
     ap.add_argument("--timeout", type=int, default=900); ap.add_argument("--force-cold", action="store_true", help="skip the auto-warm")
+    ap.add_argument("--parent", help="conductor session id: an auto-warm becomes its child; seats record it in metadata")
+    ap.add_argument("--program", help="program handle for session metadata, e.g. [ap:B6900D]")
+    ap.add_argument("--keep", action="store_true", help="do not archive the seat session when done")
     a = ap.parse_args()
     if not a.delta and not a.delta_text:
         raise SystemExit("❌ give --delta FILE or --delta-text")
@@ -121,7 +124,7 @@ def main() -> int:
     print(f"📦 {entry['name']} ({pid}) ~{entry['est_tokens']:,} tok · seat [{key}] · base belief: {state}")
     if (state != "warm" or not (w or {}).get("sid")) and not a.force_cold:
         print(f"   → warming first ({'never warmed for this agent/model' if state == 'never' else 'stale or no fork source'})")
-        w = do_warm(reg, pid, a.agent, a.model)
+        w = do_warm(reg, pid, a.agent, a.model, parent=a.parent, program=a.program)
         reg = load_registry()
     if not (w or {}).get("sid"):
         raise SystemExit("❌ no warm session to fork from — run `oc_pack warm` first (or drop --force-cold)")
@@ -129,7 +132,10 @@ def main() -> int:
 
     mgr = load_config().get("manager_session", "?")
     title = a.title or f"ask · {entry['name']} · {today()} · M{mgr}"
-    sid = fork_session(w["sid"], title)
+    meta = {"kind": "seat", "package": pid, "manager_session": str(mgr), "policy": a.policy or "single_answer(default)"}
+    if a.program: meta["program"] = a.program
+    if a.parent: meta["conductor"] = a.parent
+    sid = fork_session(w["sid"], title, metadata=meta)
     send_parts(sid, [delta], a.agent, a.model, a.variant)
     print(f"🚀 forked {w['sid'][:12]} → {sid}  and sent [policy+task] ({len(delta):,} chars)")
     if a.no_wait:
@@ -154,6 +160,9 @@ def main() -> int:
         print(f"📝 answer captured under {a.answer_to} → {handle}  ({len(final_text):,} chars)")
     else:
         print("-" * 100); print(final_text[:4000] + ("\n…[truncated in console; full text in the session]" if len(final_text) > 4000 else ""))
+    if not a.keep:
+        archive_session(sid)
+        print(f"🗄️ seat session archived (still readable: oc_peek --sid {sid[:12]}); --keep to leave it listed")
     return 0
 
 if __name__ == "__main__":
