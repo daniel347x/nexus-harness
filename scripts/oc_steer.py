@@ -37,6 +37,7 @@ import sys
 import time
 
 from oc_common import (
+    CONFIG_SOURCE,
     Workflowy,
     find_yaml_key,
     load_config,
@@ -53,6 +54,7 @@ from oc_common import (
     save_config,
     sessions_by_id,
     today,
+    verify_manager_session,
 )
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
@@ -64,12 +66,18 @@ WORKER_REMINDER = (
 
 def manager_session_number(args: argparse.Namespace) -> str:
     """--session → config file → prompt. Zero-padded to three digits. Never guessed."""
+    return manager_session_and_source(args)[0]
+
+
+def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
+    """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). The source decides how a
+    disagreement with the newest Manager session Dock is treated (config → refuse; deliberate → warn)."""
     raw = args.session
     source = "--session"
     if raw is None:
         cfg = load_config()
         raw = cfg.get("manager_session")
-        source = "scripts/.oc_config.json"
+        source = CONFIG_SOURCE
     if raw is None:
         if not sys.stdin.isatty():
             raise SystemExit("Manager session number unknown: give --session NNN (or write it once with --remember); "
@@ -88,7 +96,7 @@ def manager_session_number(args: argparse.Namespace) -> str:
         cfg["manager_session"] = nnn
         save_config(cfg)
         print(f"remembered manager_session={nnn} in scripts/.oc_config.json")
-    return nnn
+    return nnn, source
 
 
 def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> str:
@@ -225,7 +233,8 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 
 async def run(args: argparse.Namespace) -> int:
     text = read_text_source(args.file)
-    nnn = manager_session_number(args)
+    nnn, source = manager_session_and_source(args)
+    await verify_manager_session(nnn, source)   # a stale config stamp refuses here, before anything is resolved or sent
 
     try:
         sessions = oc_sessions()

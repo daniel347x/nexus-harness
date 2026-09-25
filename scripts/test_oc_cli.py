@@ -205,5 +205,81 @@ class Peek(unittest.TestCase):
         self.assertTrue(oc_peek.crop("abcdef", 3).startswith("abc\n…[+3 chars"))
 
 
+class ManagerSessionStamp(unittest.TestCase):
+    """[ap:HTOWLO]: the stamp is checked against the newest Manager-Session-NNN Dock (daemon faked)."""
+
+    ROOT_NAMES = [
+        "[ap:3J7T4A] 📌 RESIDUE — what accompanies the next conversation",
+        "[ap:8Z49BK] 🎼 CANONICAL — MANAGING PROGRAMS FROM HERE — mentions Manager-Session-099 in prose",
+        "ARCHIVES #meta-meta--suppress #wfy-ns--local",
+        "Manager-Session-053 #wfy-ns--local",
+        "Manager-Session-055 #wfy-ns--local",
+        "Manager-Session-054 #wfy-ns--local",
+    ]
+
+    def _run(self, nnn, source, newest, strict=True):
+        import asyncio
+        import io
+        from contextlib import redirect_stdout
+
+        async def fake(_wf=None):
+            if isinstance(newest, Exception):
+                raise newest
+            return newest
+
+        orig = oc_common.newest_manager_session
+        oc_common.newest_manager_session = fake
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                verdict = asyncio.run(oc_common.verify_manager_session(nnn, source, strict=strict))
+        finally:
+            oc_common.newest_manager_session = orig
+        return verdict, buf.getvalue()
+
+    def test_newest_index_ignores_non_session_rows(self):
+        self.assertEqual(oc_common.newest_session_index(self.ROOT_NAMES), 55)
+        self.assertIsNone(oc_common.newest_session_index(["ARCHIVES", "[ap:X] 📌 RESIDUE"]))
+        self.assertEqual(oc_common.newest_session_index(["[ap:ABC123] Manager-Session-101"]), 101)
+
+    def test_match_passes_silently(self):
+        verdict, out = self._run("055", oc_common.CONFIG_SOURCE, 55)
+        self.assertEqual((verdict, out), ("ok", ""))
+
+    def test_stale_config_refuses_loudly(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run("054", oc_common.CONFIG_SOURCE, 55)
+        msg = str(cm.exception.code)
+        self.assertIn("REFUSED", msg)
+        self.assertIn("054", msg)
+        self.assertIn("--session 055 --remember", msg)
+
+    def test_stale_config_non_strict_warns_and_continues(self):
+        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, 55, strict=False)
+        self.assertEqual(verdict, "mismatch")
+        self.assertIn("STALE STAMP", out)
+        self.assertNotIn("REFUSED", out)
+
+    def test_explicit_override_warns(self):
+        verdict, out = self._run("053", "--session", 55)
+        self.assertEqual(verdict, "override")
+        self.assertIn("explicit --session", out)
+
+    def test_no_session_docks_is_unchecked(self):
+        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, None)
+        self.assertEqual(verdict, "unchecked")
+        self.assertIn("not checked", out)
+
+    def test_unreachable_daemon_is_unchecked_not_fatal(self):
+        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, RuntimeError("connection refused"))
+        self.assertEqual(verdict, "unchecked")
+        self.assertIn("unreadable", out)
+
+    def test_steer_reports_the_source(self):
+        import argparse
+        ns = argparse.Namespace(session="55", remember=False)
+        self.assertEqual(oc_steer.manager_session_and_source(ns), ("055", "--session"))
+
+
 if __name__ == "__main__":
     unittest.main()

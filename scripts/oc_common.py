@@ -11,6 +11,7 @@ Nothing in here decides anything. Contract: [ap:VQSHUJ]; brief: [ap:SBDNUT].
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -46,6 +47,8 @@ __all__ = [
     "ap_core", "registry_rows", "registry_from_note", "newest_live_row", "pick_workers",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
+    "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
+    "newest_manager_session", "verify_manager_session",
 ]
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
@@ -225,6 +228,91 @@ def load_config() -> dict:
 
 def save_config(d: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------- the Manager-session stamp check
+#
+# `manager_session` in .oc_config.json is the ACTOR every oc_* script stamps into the permanent record
+# (oc_steer's "(relayed by Manager-Session-NNN)" → the conductor's DECISION `authority:` line · oc_seal's
+# actor · oc_ask's seat title + metadata). A stale number fails nothing and silently misattributes rulings,
+# so the scripts check it against the ground truth: the newest `Manager-Session-NNN` Dock among the direct
+# children of the Manager Sessions Dock — the same `anchor.dock.peek` the Manager runs at session start.
+# To-do [ap:HTOWLO] (Manager-Session-054); built Manager-Session-055.
+
+MANAGER_SESSIONS_DOCK = "adee3c89-5cf4-4c77-8887-a7c08b28f5cf"   # 🛰️ MANAGER SESSIONS (global Dock)
+CONFIG_SOURCE = "scripts/.oc_config.json"
+STAMP_CHECK_TIMEOUT_S = 20
+_SESSION_DOCK_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?Manager-Session-(\d{1,4})(?!\d)")
+
+
+def newest_session_index(names: Any) -> int | None:
+    """Highest NNN among names that START with `Manager-Session-NNN` (an AP-ID prefix is tolerated;
+    ARCHIVES, Residue, the Board and the canonicals never match). None when there is none."""
+    nums = []
+    for n in names:
+        m = _SESSION_DOCK_RE.match(n or "")
+        if m:
+            nums.append(int(m.group(1)))
+    return max(nums) if nums else None
+
+
+def judge_manager_session(nnn: str, source: str, newest: int | None) -> tuple[str, str]:
+    """Pure. → (verdict, message); verdict ∈ ok · override · mismatch · unchecked.
+
+    A number from the config file that disagrees with the newest Dock is a `mismatch` (the caller refuses).
+    A number given deliberately (--session, or typed at a prompt) that disagrees is an `override`: allowed —
+    a Manager may act from an older session on purpose — but printed as a warning."""
+    if newest is None:
+        return "unchecked", ("(note: Manager-session stamp not checked — no Manager-Session-NNN Dock at the "
+                             "Manager Sessions root; everything archived?)")
+    have = int(str(nnn).strip().lstrip("-"))
+    if have == newest:
+        return "ok", ""
+    h, w = f"{have:03d}", f"{newest:03d}"
+    if source != CONFIG_SOURCE:
+        return "override", (f"⚠️ acting as Manager-Session-{h} by explicit {source}; "
+                            f"the newest Manager session Dock is {w}")
+    return "mismatch", (f"❌ REFUSED — {CONFIG_SOURCE} says Manager-Session-{h} but the newest Manager session Dock "
+                         f"is {w}. Nothing was sent or written. Fix the stamp: write "
+                         f"{{\"manager_session\": \"{w}\"}} into {CONFIG_SOURCE} (oc_steer: --session {w} --remember) "
+                         f"— or pass --session {h} if you really are acting from {h}.")
+
+
+async def newest_manager_session(wf: Workflowy | None = None) -> int | None:
+    """One `anchor.dock.peek` of the Manager Sessions Dock → the highest Manager-Session-NNN index.
+    Raises on an unreadable Dock (so a failed read is never mistaken for 'no session Docks')."""
+    async def _peek(client: Workflowy) -> int | None:
+        txt = await client.call("anchor", "dock.peek", {"dock_handle": MANAGER_SESSIONS_DOCK, "detail": "full"})
+        j = note_json(txt)
+        if not j or not j.get("success") or not isinstance(j.get("rows"), list):
+            raise RuntimeError(f"dock.peek of the Manager Sessions Dock failed: {txt[:200]}")
+        return newest_session_index(r.get("name", "") for r in j["rows"] if isinstance(r, dict))
+
+    if wf is not None:
+        return await _peek(wf)
+    async with Workflowy() as own:
+        return await _peek(own)
+
+
+async def verify_manager_session(nnn: str, source: str, *, strict: bool = True,
+                                 wf: Workflowy | None = None) -> str:
+    """Check the stamp before anything is sent. → verdict. `strict` + mismatch → SystemExit (refuse loudly);
+    non-strict prints the same finding as a warning and carries on. An unreachable daemon prints a one-line
+    note and returns 'unchecked' — the check never becomes the reason a script cannot run."""
+    try:
+        newest = await asyncio.wait_for(newest_manager_session(wf), STAMP_CHECK_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001
+        print(f"(note: Manager-session stamp not checked — Manager Sessions Dock unreadable: {str(e)[:160]})")
+        return "unchecked"
+    verdict, msg = judge_manager_session(nnn, source, newest)
+    if verdict == "mismatch" and strict:
+        raise SystemExit(msg)
+    if verdict == "mismatch":
+        msg = msg.replace("❌ REFUSED —", "⚠️ STALE STAMP (warning only, carrying on) —").replace(
+            " Nothing was sent or written.", "")
+    if msg:
+        print(msg)
+    return verdict
 
 
 # ----------------------------------------------------------------------------- Workflowy helpers

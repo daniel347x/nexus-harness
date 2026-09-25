@@ -33,7 +33,7 @@ import argparse, asyncio, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import Workflowy, load_config, today  # noqa: E402
+from oc_common import CONFIG_SOURCE, Workflowy, load_config, today, verify_manager_session  # noqa: E402
 from oc_pack import (DEFAULT_MODEL, SEP, archive_session, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
                      resolve_pkg, send_parts, tok, wait_idle, warm_key, warm_state, host_path)
 
@@ -131,6 +131,8 @@ def main() -> int:
     expect = (w or {}).get("prefix_tokens")
 
     mgr = load_config().get("manager_session", "?")
+    if mgr != "?":   # warn-only: a seat's stamp is a label, and conductors run oc_ask unattended from WSL
+        asyncio.run(verify_manager_session(str(mgr), CONFIG_SOURCE, strict=False))
     title = a.title or f"ask · {entry['name']} · {today()} · M{mgr}"
     meta = {"kind": "seat", "package": pid, "manager_session": str(mgr), "policy": a.policy or "single_answer(default)"}
     if a.program: meta["program"] = a.program
