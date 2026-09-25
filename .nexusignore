@@ -35,3 +35,7 @@ scratch_*
 *.tmp
 *.bak
 *.orig
+
+# oc_pack build output: <package name>-<12-hex package id>.md (e.g. packages/exportimport-d286f6d91530.md).
+# Generated copies of Workflowy/source content, NOT source; they embed @beacon blocks from other repos.
+*-????????????.md
