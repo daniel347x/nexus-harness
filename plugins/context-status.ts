@@ -5,7 +5,8 @@
  * [ap:EZ6JGQ]): tokens used, effective window, percent occupied, remaining headroom,
  * and a verdict against a threshold that depends on the MODEL and on the ROLE:
  *   - conductor / primary session  → the model's `handoff` fraction   (HANDOFF verdict)
- *   - worker (a child session)     → the model's `land_by` fraction   (LAND verdict)
+ *   - worker (a child session, or a session whose metadata.kind is seat | helper — oc_seat.py)
+ *                                  → the model's `land_by` fraction   (LAND verdict)
  * The per-model fractions live in CONTEXT_PROFILES below — the ONE machine-readable
  * home of them (Dan's ruling, Manager-Session-036, [ap:8U53VS]). The cast page
  * [ap:DDXU5A] mirrors this table; edit here first.
@@ -147,7 +148,10 @@ export const ContextStatusPlugin: Plugin = async ({ client }) => {
           const modelID = String(last?.modelID ?? (session?.model as any)?.modelID ?? "")
 
           // Role: a child session (parentID set) is a dispatched worker; otherwise conductor/primary.
-          const isWorker = Boolean(session?.parentID)
+          // A seat (a top-level fork that fills a conductor's socket) or a helper is a worker too: oc_seat.py
+          // stamps metadata.kind on it (Manager-Session-058).
+          const seatKind = String((session?.metadata as any)?.kind ?? "")
+          const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
           const role = isWorker ? "worker" : "conductor/primary"
           const profile = resolveProfile(modelID)
           const explicit = typeof args.threshold === "number" && args.threshold > 0 && args.threshold <= 1
