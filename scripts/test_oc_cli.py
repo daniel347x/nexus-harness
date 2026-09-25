@@ -340,12 +340,98 @@ class SeatBaseIdentity(unittest.TestCase):
             self.S.canon_item("tab", "Load GLIMPSE")
 
     def test_prompts_keep_the_snapshot_socket_phrase(self):
-        p = self.S.PRIMARY_PROMPT.format(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]")
+        p = self.S.LEAD_PROMPT.format(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]")
         self.assertIn("Read [ap:6EKDRI], then read [ap:SOCK]", p)   # oc_sessions finds the socket by this phrase
         self.assertIn("sb-1", p)
         h = self.S.HELPER_PROMPT.format(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]")
-        self.assertIn("[ap:FQBBE9]", h)
-        self.assertIn("[ap:H1]", h)
+        self.assertIn("Read [ap:6EKDRI], then read [ap:H1]", h)    # a helper gets the ordinary worker prompt
+        self.assertIn("LEAD SEAT", p)
+        self.assertIn("lead seat ses_x", h)
+
+
+class HelperDispatch(unittest.TestCase):
+    """oc_seat.build_helper_dispatch ([ap:OS5834] §3): a helper's dispatch mirrors its lead's, never pastes it."""
+
+    # The trial's real RECON dispatch ([ap:XB1L0U], Manager-Session-057), trimmed.
+    LEAD_NOTE = '''```yaml
+dispatch:
+  role: RECON
+  agent: opus55
+  inputs: ["[ap:P9AXOT]"]
+  estates: []
+  worker_clauses: [{handle: "[ap:1ZGEO8]", load: before}, {handle: "[ap:GLAT7W]", load: before}]
+  attachments:
+    - {ref: "[ap:AOHAS5]", kind: node, read: optional, load: before, how: note, note: "in your seat base sb-328f4acf2162: the snapshot counts as reading it"}
+    - {ref: "[ap:C1AZJS]", kind: dock, read: optional, load: before, descend: false, note: "read only the table"}
+  reads_forbidden: ["[ap:SECRET]"]
+  placement: "this socket"
+  writes:
+    - {where: "this socket", how: fill}
+    - {where: "this socket", how: capture_child}
+  working_directory: null
+  model: "anthropic/claude-opus-5-5"
+```
+
+Reminder: ...
+'''
+
+    def setUp(self):
+        import oc_seat
+        self.S = oc_seat
+        lead = oc_common.extract_yaml_block(self.LEAD_NOTE, "dispatch")["dispatch"]
+        self.d = oc_seat.build_helper_dispatch(lead, lead_sid="ses_LEAD", lead_socket="[ap:XB1L0U]",
+                                               program="[ap:P9AXOT]", agent="ds41-flash",
+                                               model="openrouter/deepseek/deepseek-v4.1-flash")
+
+    def test_identity_and_role(self):
+        d = self.d
+        self.assertEqual((d["role"], d["agent"]), ("HELPER", "ds41-flash"))
+        self.assertEqual(d["helper_of"], {"seat": "ses_LEAD", "socket": "[ap:XB1L0U]", "role": "RECON",
+                                          "program": "[ap:P9AXOT]"})
+        self.assertIsNone(d["role_manual"])
+        self.assertIn("## Task", d["contract"])
+
+    def test_clauses_swap_lead_for_helper_and_keep_the_rest(self):
+        hs = [c["handle"] for c in self.d["worker_clauses"]]
+        self.assertEqual(hs, ["[ap:FQBBE9]", "[ap:GLAT7W]"])
+
+    def test_blindness_and_inputs_are_inherited(self):
+        self.assertEqual(self.d["reads_forbidden"], ["[ap:SECRET]"])
+        self.assertEqual(self.d["inputs"], ["[ap:P9AXOT]"])
+
+    def test_seat_base_notes_are_dropped_and_become_required(self):
+        a0, a1 = self.d["attachments"]
+        self.assertNotIn("note", a0)                       # true only for the lead
+        self.assertEqual(a0["read"], "required")
+        self.assertEqual(a1["note"], "read only the table")   # an ordinary note survives
+        self.assertEqual(a1["read"], "optional")
+
+    def test_writes_are_the_helper_socket_and_the_ceiling_names_the_lead_socket(self):
+        self.assertEqual(self.d["writes"][0], {"where": "this socket", "how": "fill"})
+        ceiling = " ".join(w["where"] for w in self.d["writes_ceiling"])
+        self.assertNotIn("this socket", ceiling)
+        self.assertIn("[ap:XB1L0U]", ceiling)
+
+    def test_context_regime_is_the_helper_model(self):
+        self.assertEqual(self.d["context_regime"]["window"], 1_048_576)
+        self.assertEqual(self.S.helper_context_regime("xai/grok-4.7")["land_by"], 0.90)
+
+    def test_socket_note_round_trips_and_gates_the_task(self):
+        note = self.S.helper_socket_note(self.d, when="now")
+        back = oc_common.extract_yaml_block(note, "dispatch")["dispatch"]
+        self.assertEqual(back["helper_of"]["seat"], "ses_LEAD")
+        self.assertEqual(back["worker_clauses"][0]["handle"], "[ap:FQBBE9]")
+        self.assertFalse(self.S.task_ready(note))           # placeholder: --fire refuses
+        filled = note.replace(self.S.TASK_PLACEHOLDER, "Write a joke about caches.")
+        self.assertTrue(self.S.task_ready(filled))
+        self.assertEqual(self.S.task_of(filled), "Write a joke about caches.")
+
+    def test_unparsed_lead_points_at_its_socket(self):
+        d = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
+                                         agent="ds41-flash", model="m")
+        self.assertEqual(d["inputs"], ["[ap:L]"])
+        self.assertIn("UNPARSED", d["lead_dispatch"])
+        self.assertEqual(d["worker_clauses"], [{"handle": "[ap:FQBBE9]", "load": "before"}])
 
 
 class SessionsView(unittest.TestCase):

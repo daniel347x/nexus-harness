@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 r"""oc_seat.py — SEAT BASES and SEATS: forking frontier work off a warm prompt cache ([ap:8X6X8D]).
 
-Vocabulary (Dan, Manager-Session-057):
-  SEAT BASE            the warm session every seat forks from. Defined by a SET of resources (StageConfiguration
-                       attachments / estates / files …) rendered ONCE into a package — a snapshot.
-  PRIMARY WORKER SEAT  a fork of a seat base that fills a conductor's socket instead of a `task` worker.
-                       Clause: [ap:1ZGEO8]. The conductor's side: [ap:H7FOFB].
-  HELPER WORKER SEAT   a FRESH session (never a fork) a primary seat spawns for legwork. Clause: [ap:FQBBE9].
+Vocabulary (Dan, Manager-Sessions 057–058):
+  SEAT BASE    the warm session every seat forks from. Defined by a SET of resources (StageConfiguration
+               attachments / estates / files …) rendered ONCE into a package — a snapshot.
+  LEAD SEAT    a fork of a seat base that fills a conductor's socket instead of a `task` worker (called the
+               "primary worker seat" until Manager-Session-058). Clause: [ap:1ZGEO8]. The conductor's side: [ap:H7FOFB].
+  HELPER SEAT  a FRESH session (never a fork) a lead seat spawns for legwork: an ordinary worker whose dispatch this
+               script writes, a mirror of its lead's (the same resources, rendered fresh). Clause: [ap:FQBBE9].
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
   ensure   --program "[ap:PROG]" --agent AGENT (--manifest-ap "[ap:M]" | --manifest FILE | --resource "KIND ARG" …)
-           [--model P/M] [--label L]                      → prints `SEAT BASE READY · sb-…`; idempotent; takes a lease
+           [--model P/M] [--label L] [--rebuild]          → prints `SEAT BASE READY · sb-…`; idempotent; takes a lease
+                                                            --rebuild: re-render the SAME base's snapshot (human's say-so)
   run      --base sb-… --socket "[ap:S]" [--prompt "…"] [--title T] [--no-wait] [--timeout 540]
-                                                          → forks a PRIMARY WORKER SEAT into that socket
-  spawn    --program "[ap:PROG]" --parent-seat ses_… --agent AGENT (--task "…" | --task-file F)
-           [--model P/M] [--title T] [--no-wait] [--timeout 540]
-                                                          → creates a helper socket in 📁 Working notes + a HELPER seat
+                                                          → forks a LEAD SEAT into that socket
+  spawn    --parent-seat ses_… --agent AGENT [--model P/M] [--title T]
+                                                          → PREPARE: a helper socket in 📁 Working notes holding the
+                                                            helper's dispatch (built from the lead's) + an empty ## Task;
+                                                            prints its handle. The lead writes ## Task (node.edit), then:
+  spawn    --fire --socket "[ap:H]" [--no-wait] [--timeout 540]
+                                                          → FIRE: a fresh helper session reads that socket like any worker
   wait     SID [--max 540]                                → exit 0 done · 2 still running (call again)
   release  --base sb-…                                    → ends the lease (the keeper stops keeping it warm)
   list     [--program "[ap:PROG]"]
@@ -43,13 +48,14 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import Workflowy, ap_core, current_conductor, load_config, oc_messages, oc_request  # noqa: E402
+from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
+                       oc_request)
 from oc_pack import (PKG_DIR, REPO, SEP, age_s, archive_session, compose, create_session, do_warm, fmt_turn,  # noqa: E402
                      fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
 
 PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
-PRIMARY_SEAT_CLAUSE = "[ap:1ZGEO8]"
+LEAD_SEAT_CLAUSE = "[ap:1ZGEO8]"
 HELPER_SEAT_CLAUSE = "[ap:FQBBE9]"
 CONDUCTOR_SEAT_CLAUSE = "[ap:H7FOFB]"
 KEEP_EVERY_S = int(os.environ.get("OC_SEAT_KEEP_EVERY_S", "2700"))     # re-warm a leased base every 45 min (1 h TTL)
@@ -61,35 +67,163 @@ LOCK = PKG_DIR / "registry.lock"
 KEEPER_LOG = PKG_DIR / "keeper.log"
 
 SEAT_BASE_STANDING = (
-    "SEAT BASE — shared reference material for one or more PRIMARY WORKER SEATS (forks of this session). "
+    "SEAT BASE — shared reference material for one or more LEAD SEATS (forks of this session). "
     "It is complete; treat it as already read.\n"
     "It is a SNAPSHOT: every section was rendered once, when this seat base was created, and may be somewhat stale "
     "by the time you read it. That is deliberate: a snapshot that never changes is what keeps it cached and cheap. "
-    f"The primary-seat clause {PRIMARY_SEAT_CLAUSE} (one of the sections below) says what to do about it.\n"
+    f"The lead-seat clause {LEAD_SEAT_CLAUSE} (one of the sections below) says what to do about it.\n"
     "Your instructions arrive in the NEXT message. If NOTHING follows this package, reply with exactly one word: "
     "ACK, and call no tools.\n"
 )
 
-PRIMARY_PROMPT = (
-    "You are a PRIMARY WORKER SEAT (session {sid}), forked from seat base {base} for program {program}. "
+LEAD_PROMPT = (
+    "You are a LEAD SEAT (session {sid}), forked from seat base {base} for program {program}. "
     "Everything above this message is the seat base: shared reference material, rendered as a snapshot when the seat "
-    f"base was created. It holds the Primary Worker Clause {PRIMARY_WORKER_CLAUSE} and your seat clause "
-    f"{PRIMARY_SEAT_CLAUSE} in full: reading them there counts, so do not fetch them again, but follow both.\n\n"
+    f"base was created. It holds the Primary Worker Clause {PRIMARY_WORKER_CLAUSE} and your lead-seat clause "
+    f"{LEAD_SEAT_CLAUSE} in full: reading them there counts, so do not fetch them again, but follow both.\n\n"
     f"Read {PRIMARY_WORKER_CLAUSE}, then read {{socket}} and follow it exactly."
 )
 
+# A helper gets the ORDINARY worker prompt (oc_sessions finds a socket by the "Read [ap:6EKDRI], then read X" phrase).
 HELPER_PROMPT = (
-    "You are a HELPER WORKER SEAT (session {sid}) spawned by the primary worker seat {parent} in program {program}. "
-    f"Read {HELPER_SEAT_CLAUSE}, then read {{socket}} and follow it exactly."
+    "You are a HELPER SEAT (session {sid}), spawned by the lead seat {parent} in program {program}. "
+    f"Read {PRIMARY_WORKER_CLAUSE}, then read {{socket}} and follow it exactly."
 )
 
-HELPER_SOCKET_NOTE = (
-    "# 🔧 Helper task\n\n"
-    "*Spawned by primary worker seat `{parent}` · {when} · agent `{agent}`. Protocol: helper worker seat clause "
-    f"{HELPER_SEAT_CLAUSE}.*\n\n"
-    "## Task\n\n{task}\n\n"
-    "## Result\n\n*(pending — the helper writes its result here, or as flat children of this node)*\n"
+TASK_PLACEHOLDER = "*(empty — your lead seat writes your task here, then fires you with `oc_seat spawn --fire`)*"
+
+DISPATCH_REMINDER = (
+    f"Reminder: follow the Primary Worker Clause {PRIMARY_WORKER_CLAUSE} — load what the dispatch above marks "
+    "load: before (worker clauses, then tabs, then estates, then attachments), then continue reading what follows; "
+    "load in_prose items where the text below says, and after items once you reach its end."
 )
+
+# ------------------------------------------------------------------------------------ the helper's dispatch (pure)
+# Plan [ap:OS5834] §3. A helper is a MIRROR of its lead: the same reading material (rendered fresh), the same
+# blindness, a different clause, a cheap model, and a task its lead writes. "Copied" never means pasted: two lead
+# entries carry text true only for the lead and are rewritten (seat-base notes; "this socket" in writes).
+
+_MIRRORED = ("inputs", "inherits", "ledger_items", "doctrine", "tabs", "estates", "attachments", "reads_forbidden",
+             "context", "blindness", "working_directory", "baseline_version")
+
+
+def helper_context_regime(model: str) -> dict:
+    """The helper's true window and land_by, from its model (mirrors CONTEXT_PROFILES in plugins/context-status.ts
+    and the CAST [ap:DDXU5A]). The context_status tool reads the real window itself; this fills the dispatch field."""
+    m = (model or "").lower()
+    if "grok-4" in m:
+        window, land_by = 500_000, 0.90
+    elif any(k in m for k in ("deepseek", "gemini", "kimi")):
+        window, land_by = 1_048_576, 0.65
+    elif "gpt-6" in m or "astra" in m:
+        window, land_by = 1_050_000, 0.65
+    else:
+        window, land_by = 1_000_000, 0.65
+    return {"window": window, "land_by": land_by,
+            "measure": "context_status plugin tool (it reads your model and true window itself)",
+            "full_reads_preauthorized": True}
+
+
+def _lead_only(text) -> bool:
+    return isinstance(text, str) and bool(re.search(r"seat base|sb-[0-9a-f]{6,}", text, re.I))
+
+
+def _mirror_view_entry(e):
+    """An estates/attachments entry: drop a note that is only true for the lead (it is in the lead's seat base); the
+    helper has no seat base, so what its lead holds already loaded, the helper reads (optional → required)."""
+    if not isinstance(e, dict) or not _lead_only(e.get("note")):
+        return e
+    e = {k: v for k, v in e.items() if k != "note"}
+    if e.get("read") == "optional":
+        e["read"] = "required"
+    return e
+
+
+def _lead_socket_ref(value, lead_socket: str):
+    if isinstance(value, str):
+        return re.sub(r"this socket", f"{lead_socket} (your lead's socket)", value, flags=re.I)
+    if isinstance(value, dict):
+        return {k: _lead_socket_ref(v, lead_socket) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_lead_socket_ref(v, lead_socket) for v in value]
+    return value
+
+
+def _clause_handle(c) -> str:
+    return canon_handle(c.get("handle", "") if isinstance(c, dict) else str(c))
+
+
+def build_helper_dispatch(lead: dict | None, *, lead_sid: str, lead_socket: str, program: str, agent: str,
+                          model: str) -> dict:
+    """The helper's `dispatch:` mapping from its lead's parsed one (pure). lead=None: the lead's dispatch could not
+    be parsed — the helper is pointed at the lead's socket instead (the caller warns)."""
+    lead = lead if isinstance(lead, dict) else None
+    d: dict = {
+        "role": "HELPER",
+        "agent": agent,
+        "model": model,
+        "helper_of": {"seat": lead_sid, "socket": lead_socket, "role": (lead or {}).get("role"), "program": program},
+        "role_manual": None,
+        "recipe": None,
+        "mode": None,
+        "target": None,
+        "contract": "the ## Task section of this socket",
+    }
+    if lead is not None:
+        for k in _MIRRORED:
+            if k in lead:
+                v = lead[k]
+                if k in ("estates", "attachments") and isinstance(v, list):
+                    v = [_mirror_view_entry(e) for e in v]
+                d[k] = v
+        for k, v in lead.items():                              # the program's test fields travel as the lead has them
+            if k.startswith("tests") and k not in d:
+                d[k] = v
+    else:
+        d["inputs"] = [lead_socket]
+        d["lead_dispatch"] = (f"UNPARSED — read the dispatch block at the top of {lead_socket} and take its inputs, "
+                              "tabs, estates, attachments and reads_forbidden as yours (render them fresh; ignore any "
+                              "note about a seat base, and skip its lead-seat clause)")
+    clauses = [c for c in ((lead or {}).get("worker_clauses") or [])
+               if _clause_handle(c) not in (LEAD_SEAT_CLAUSE, HELPER_SEAT_CLAUSE)]
+    d["worker_clauses"] = [{"handle": HELPER_SEAT_CLAUSE, "load": "before"}] + clauses
+    d["result"] = "this socket"
+    d["placement"] = "this socket"
+    d["writes"] = [
+        {"where": "this socket", "how": "fill"},
+        {"where": "this socket", "how": "capture_child"},
+        {"where": "whatever your ## Task explicitly grants", "how": "as the task says, never beyond writes_ceiling"},
+    ]
+    lead_writes = (lead or {}).get("writes")
+    d["writes_ceiling"] = (_lead_socket_ref(lead_writes, lead_socket) if lead_writes
+                           else "your lead stated no writes: this socket only")
+    d["context_regime"] = helper_context_regime(model)
+    d["authority"] = f"helper of lead seat {lead_sid} (socket {lead_socket})"
+    return d
+
+
+def helper_socket_note(dispatch: dict, *, when: str, warning: str | None = None) -> str:
+    import yaml
+    h = dispatch["helper_of"]
+    block = yaml.safe_dump({"dispatch": dispatch}, sort_keys=False, allow_unicode=True, width=4096)
+    warn = f"\n\n⚠️ {warning}" if warning else ""
+    return (f"```yaml\n{block}```\n\n{DISPATCH_REMINDER}\n\n"
+            f"*Helper seat, prepared by `oc_seat spawn` · {when} · for lead seat `{h['seat']}` (socket {h['socket']}) · "
+            f"agent `{dispatch['agent']}`. Your dispatch mirrors your lead's resources; render them fresh. Your task is "
+            f"below.*{warn}\n\n"
+            f"## Task\n\n{TASK_PLACEHOLDER}\n\n"
+            "## Result\n\n*(pending — write your result here, or as flat children of this node)*\n")
+
+
+def task_of(note: str) -> str:
+    """The text of the socket's ## Task section ('' when absent)."""
+    m = re.search(r"^## Task[ \t]*\n(.*?)(?=^## Result\b|\Z)", note or "", re.S | re.M)
+    return (m.group(1) if m else "").strip()
+
+
+def task_ready(note: str) -> bool:
+    t = task_of(note)
+    return bool(t) and "your lead seat writes your task here" not in t
 
 # ------------------------------------------------------------------------------------ identity (pure)
 
@@ -387,6 +521,29 @@ def start_keeper_if_needed() -> None:
     print(f"   keeper started (pid {p.pid}; log {KEEPER_LOG})")
 
 
+def _render_snapshot(a, bid: str, canon: list[str], purpose: str, model: str) -> str:
+    """Render the seat base's snapshot ONCE (the two standing clauses + every resource), store it as a package,
+    register the package; → its package id (a content hash, so an unchanged render returns the same id)."""
+    render_list = [("ap", PRIMARY_WORKER_CLAUSE), ("ap", LEAD_SEAT_CLAUSE)] + [split_item(c) for c in canon]
+    sections = asyncio.run(render_items(render_list))
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label or bid).strip("-")[:40] or bid
+    text = compose(name, purpose or f"seat base {bid} for {a.program}", sections, standing=SEAT_BASE_STANDING)
+    pid = package_id(text)
+    PKG_DIR.mkdir(parents=True, exist_ok=True)
+    path = PKG_DIR / f"seatbase-{name}-{pid}.md"
+    path.write_text(text, encoding="utf-8", newline="\n")
+    with reg_lock():
+        reg = load_registry()
+        reg["packages"].setdefault(pid, {
+            "name": f"seatbase-{name}", "path": str(path), "bytes": len(text.encode("utf-8")),
+            "est_tokens": len(text) // 4, "purpose": purpose, "manifest": canon,
+            "sections": [{"kind": k, "handle": h, "bytes": len(t.encode("utf-8"))} for k, h, t in sections],
+            "built_at": now_iso(), "warm": {}})
+        save_registry(reg)
+    print(f"   snapshot {pid}: {len(text):,} chars (~{len(text)//4:,} tokens), {len(sections)} sections → {path}")
+    return pid
+
+
 def cmd_ensure(a) -> int:
     purpose, items, manifest = load_resources(a)
     canon = canon_set(items)
@@ -398,27 +555,41 @@ def cmd_ensure(a) -> int:
     cond = conductor_of(a.program)
     if not exists:
         print(f"🪑 new seat base {bid} · {a.agent}|{model} · {len(canon)} resource(s) — rendering the snapshot")
-        render_list = [("ap", PRIMARY_WORKER_CLAUSE), ("ap", PRIMARY_SEAT_CLAUSE)] + [split_item(c) for c in canon]
-        sections = asyncio.run(render_items(render_list))
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", a.label or bid).strip("-")[:40] or bid
-        text = compose(name, purpose or f"seat base {bid} for {a.program}", sections, standing=SEAT_BASE_STANDING)
-        pid = package_id(text)
-        PKG_DIR.mkdir(parents=True, exist_ok=True)
-        path = PKG_DIR / f"seatbase-{name}-{pid}.md"
-        path.write_text(text, encoding="utf-8", newline="\n")
+        pid = _render_snapshot(a, bid, canon, purpose, model)
         with reg_lock():
             reg = load_registry()
-            reg["packages"].setdefault(pid, {
-                "name": f"seatbase-{name}", "path": str(path), "bytes": len(text.encode("utf-8")),
-                "est_tokens": len(text) // 4, "purpose": purpose, "manifest": canon,
-                "sections": [{"kind": k, "handle": h, "bytes": len(t.encode("utf-8"))} for k, h, t in sections],
-                "built_at": now_iso(), "warm": {}})
             reg.setdefault("seat_bases", {})[bid] = {
                 "id": bid, "label": a.label or "", "program": a.program, "agent": a.agent, "model": model,
                 "resources": canon, "manifest": manifest, "package": pid, "parent": cond[0] if cond else None,
                 "created_at": now_iso(), "created_by_manager_session": manager_session(), "lease": {}}
             save_registry(reg)
-        print(f"   snapshot {pid}: {len(text):,} chars (~{len(text)//4:,} tokens), {len(sections)} sections → {path}")
+    elif getattr(a, "rebuild", False):
+        # The SAME identity (the resource set + agent|model), a FRESH snapshot: for when the content of what the base
+        # holds has changed and a stale copy would mislead — a seat clause rewritten, above all. Only on the human's
+        # say-so ([ap:H7FOFB] §4): staleness is otherwise accepted by design.
+        with reg_lock():
+            old_pid = load_registry()["seat_bases"][bid]["package"]
+        print(f"🪑 seat base {bid} exists — --rebuild: re-rendering its snapshot (was package {old_pid})")
+        pid = _render_snapshot(a, bid, canon, purpose, model)
+        if pid == old_pid:
+            print("   the fresh render is byte-identical to the stored snapshot — nothing changed, keeping it")
+        else:
+            with reg_lock():
+                reg = load_registry()
+                b = reg["seat_bases"][bid]
+                old_warm = ((reg["packages"].get(old_pid) or {}).get("warm") or {}).get(warm_key(b["agent"], b["model"])) or {}
+                b["package"] = pid
+                b.setdefault("rebuilds", []).append({"at": now_iso(), "from_package": old_pid, "to_package": pid,
+                                                     "by_manager_session": manager_session()})
+                if cond:
+                    b["parent"] = cond[0]
+                save_registry(reg)
+            if old_warm.get("sid"):
+                try:
+                    archive_session(old_warm["sid"])
+                except Exception:  # noqa: BLE001
+                    pass
+            print(f"   seat base {bid} now points at package {pid}; the old fork source is archived")
     else:
         print(f"🪑 seat base {bid} already exists for this resource set and agent — reusing it (no new render)")
     touch_lease(bid)
@@ -438,7 +609,7 @@ def cmd_run(a) -> int:
     cond = conductor_of(b.get("program"))
     prefix = title_prefix(b.get("program"), cond)
     title = f"{prefix} ▸ seat · {a.title or a.socket}".strip()
-    meta = {"kind": "seat", "seat_role": "primary", "seat_base": a.base, "package": b["package"],
+    meta = {"kind": "seat", "seat_role": "lead", "seat_base": a.base, "package": b["package"],
             "program": b.get("program"), "socket": a.socket, "manager_session": manager_session()}
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
@@ -448,12 +619,12 @@ def cmd_run(a) -> int:
         print(f"   fork failed ({str(e)[:120]}) — re-warming the seat base from its snapshot and retrying once")
         w = ensure_warm(a.base, force=True)
         sid = fork_session(w["sid"], title, metadata=meta)
-    prompt = PRIMARY_PROMPT.format(sid=sid, base=a.base, program=b.get("program"), socket=a.socket)
+    prompt = LEAD_PROMPT.format(sid=sid, base=a.base, program=b.get("program"), socket=a.socket)
     if a.prompt:
         prompt += "\n\n" + a.prompt.strip()
     send_parts(sid, [prompt], b["agent"], b["model"])
     touch_lease(a.base)
-    print(f"🚀 PRIMARY WORKER SEAT {sid} · forked from {a.base} ({b['agent']}|{b['model']}) · socket {a.socket}")
+    print(f"🚀 LEAD SEAT {sid} · forked from {a.base} ({b['agent']}|{b['model']}) · socket {a.socket}")
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
@@ -478,28 +649,83 @@ async def _helper_socket(program: str, title: str, note: str) -> str:
         return handle
 
 
-def cmd_spawn(a) -> int:
-    task = host_path(a.task_file).read_text(encoding="utf-8") if a.task_file else (a.task or "")
-    if not task.strip():
-        raise SystemExit("❌ give --task or --task-file")
+async def _read_node(handle: str) -> tuple[str, str]:
+    async with Workflowy() as wf:
+        return await wf.read_note(handle)
+
+
+def _spawn_prepare(a) -> int:
+    """Call 1 of 2: build the helper's socket (dispatch from the lead's, empty ## Task) and print its handle."""
+    meta = _session_meta(a.parent_seat)
+    if meta.get("kind") != "seat":
+        raise SystemExit(f"❌ {a.parent_seat} is not a lead seat (metadata kind={meta.get('kind')!r}) — pass your own "
+                         "session id, the one your first message named")
+    lead_socket, program = meta.get("socket"), meta.get("program")
+    if not lead_socket or not program:
+        raise SystemExit(f"❌ lead seat {a.parent_seat} carries no socket/program in its metadata — was it fired by "
+                         "`oc_seat run`?")
     model = a.model or agent_model(a.agent)
-    short = (a.title or task.strip().splitlines()[0])[:60]
-    socket = asyncio.run(_helper_socket(
-        a.program, f"🔧 Helper · {short} · for {a.parent_seat[:12]}",
-        HELPER_SOCKET_NOTE.format(parent=a.parent_seat, when=now_iso(), agent=a.agent, task=task.strip())))
-    cond = conductor_of(a.program)
-    prefix = title_prefix(a.program, cond)
-    meta = {"kind": "helper", "program": a.program, "parent_seat": a.parent_seat, "socket": socket,
-            "agent": a.agent, "model": model, "manager_session": manager_session()}
-    sid = create_session(f"{prefix} ▸ helper · {short}".strip(), parent=a.parent_seat, metadata=meta)
-    send_parts(sid, [HELPER_PROMPT.format(sid=sid, parent=a.parent_seat, program=a.program, socket=socket)], a.agent, model)
-    print(f"🔧 HELPER WORKER SEAT {sid} · {a.agent}|{model} · socket {socket} · parent seat {a.parent_seat}")
+    _, lead_note = asyncio.run(_read_node(lead_socket))
+    parsed = extract_yaml_block(lead_note or "", "dispatch")
+    lead = parsed.get("dispatch") if isinstance(parsed, dict) else None
+    warning = None
+    if not isinstance(lead, dict):
+        warning = (f"Your lead's dispatch in {lead_socket} could not be parsed, so this dispatch points you at it: "
+                   "see `lead_dispatch` above.")
+        print(f"⚠️  could not parse the `dispatch:` block in the lead's socket {lead_socket} — the helper is pointed at "
+              "that socket instead (see lead_dispatch in its dispatch)")
+        lead = None
+    d = build_helper_dispatch(lead, lead_sid=a.parent_seat, lead_socket=lead_socket, program=program,
+                              agent=a.agent, model=model)
+    title = (a.title or "task").strip()[:60]
+    socket = asyncio.run(_helper_socket(program, f"🔧 Helper · {title} · for {a.parent_seat[:12]}",
+                                        helper_socket_note(d, when=now_iso(), warning=warning)))
+    rewritten = [e for e in ((lead or {}).get("attachments") or []) + ((lead or {}).get("estates") or [])
+                 if isinstance(e, dict) and _lead_only(e.get("note"))]
+    print(f"🔧 HELPER SOCKET PREPARED · {socket} · agent {a.agent}|{model} · dispatch mirrors {lead_socket}"
+          + (f" · {len(rewritten)} seat-base note(s) dropped, read: required" if rewritten else ""))
+    print(f"   next: write the task into its `## Task` section (node.edit, replacing the placeholder line), then\n"
+          f"         oc_seat spawn --fire --socket \"{socket}\" [--no-wait]")
+    return 0
+
+
+def _spawn_fire(a) -> int:
+    """Call 2 of 2: start a fresh helper session on the prepared socket, with the ordinary worker prompt."""
+    name, note = asyncio.run(_read_node(a.socket))
+    parsed = extract_yaml_block(note or "", "dispatch")
+    d = parsed.get("dispatch") if isinstance(parsed, dict) else None
+    if not isinstance(d, dict) or d.get("role") != "HELPER" or not isinstance(d.get("helper_of"), dict):
+        raise SystemExit(f"❌ {a.socket} is not a prepared helper socket (no HELPER dispatch) — `oc_seat spawn` first")
+    if not task_ready(note):
+        raise SystemExit(f"❌ {a.socket}: its `## Task` is still empty — write the task there first (node.edit)")
+    h = d["helper_of"]
+    lead_sid, program, agent, model = h.get("seat"), h.get("program"), d.get("agent"), d.get("model")
+    m = re.match(r"^🔧 Helper · (.*?) · for ", name or "")
+    short = (m.group(1) if m else "task")[:60]
+    cond = conductor_of(program)
+    prefix = title_prefix(program, cond)
+    meta = {"kind": "helper", "program": program, "parent_seat": lead_sid, "socket": a.socket,
+            "agent": agent, "model": model, "manager_session": manager_session()}
+    sid = create_session(f"{prefix} ▸ helper · {short}".strip(), parent=lead_sid, metadata=meta)
+    send_parts(sid, [HELPER_PROMPT.format(sid=sid, parent=lead_sid, program=program, socket=a.socket)], agent, model)
+    print(f"🔧 HELPER SEAT {sid} · {agent}|{model} · socket {a.socket} · lead seat {lead_sid}")
     if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {sid} --max 540`, then node.read {socket}")
+        print(f"   --no-wait: `oc_seat wait {sid} --max 540`, then node.read {a.socket}")
         return 0
     rc = do_wait(sid, a.timeout)
-    print(f"   result is in the helper socket: {socket}")
+    print(f"   result is in the helper socket: {a.socket}")
     return rc
+
+
+def cmd_spawn(a) -> int:
+    if a.fire:
+        if not a.socket:
+            raise SystemExit("❌ spawn --fire needs --socket (the handle `spawn` printed)")
+        return _spawn_fire(a)
+    if not (a.parent_seat and a.agent):
+        raise SystemExit("❌ spawn needs --parent-seat (your session id) and --agent (the helper agent); "
+                         "then write ## Task and run `spawn --fire --socket …`")
+    return _spawn_prepare(a)
 
 
 def cmd_wait(a) -> int:
@@ -596,14 +822,15 @@ def main() -> int:
     e.add_argument("--program", required=True); e.add_argument("--agent", required=True); e.add_argument("--model")
     g = e.add_mutually_exclusive_group(required=True)
     g.add_argument("--manifest-ap"); g.add_argument("--manifest"); g.add_argument("--resource", action="append")
-    e.add_argument("--label"); e.set_defaults(fn=cmd_ensure)
+    e.add_argument("--label"); e.add_argument("--rebuild", action="store_true"); e.set_defaults(fn=cmd_ensure)
     r = sub.add_parser("run")
     r.add_argument("--base", required=True); r.add_argument("--socket", required=True); r.add_argument("--prompt")
     r.add_argument("--title"); r.add_argument("--no-wait", action="store_true"); r.add_argument("--timeout", type=int, default=540)
     r.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn")
-    s.add_argument("--program", required=True); s.add_argument("--parent-seat", required=True); s.add_argument("--agent", required=True)
-    s.add_argument("--model"); s.add_argument("--task"); s.add_argument("--task-file"); s.add_argument("--title")
+    s.add_argument("--parent-seat"); s.add_argument("--agent"); s.add_argument("--model"); s.add_argument("--title")
+    s.add_argument("--program", help="ignored (the lead seat's metadata names its program); kept for old callers")
+    s.add_argument("--fire", action="store_true"); s.add_argument("--socket")
     s.add_argument("--no-wait", action="store_true"); s.add_argument("--timeout", type=int, default=540); s.set_defaults(fn=cmd_spawn)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     rl = sub.add_parser("release"); rl.add_argument("--base", required=True); rl.add_argument("--why"); rl.set_defaults(fn=cmd_release)
