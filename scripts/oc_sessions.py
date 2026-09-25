@@ -80,12 +80,13 @@ from oc_common import (  # noqa: E402
 
 MANAGED_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"   # 📡 OpenCode MANAGED SESSIONS
 SNAPSHOT_PREFIX = "📸 Snapshot ·"
-SEAT_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})\s*▸\s*(seat|warm)\b", re.I)
+SEAT_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})\s*▸\s*(seat|warm|helper)\b", re.I)
 CONDUCTOR_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})(?!\s*▸)\b")
 SUBAGENT_SUFFIX_RE = re.compile(r"\s*\(@[\w.\-]+ subagent\)\s*$")
 RECENT_UNATTRIBUTED_S = 24 * 3600
 MAX_UNATTRIBUTED_LISTED = 10
-KIND_EMOJI = {"conductor": "🎼", "worker": "🔧", "seat": "🪑", "warm": "🔥", "session": "💬"}
+KIND_EMOJI = {"conductor": "🎼", "worker": "🔧", "seat": "🪑", "helper": "🔩", "warm": "🔥", "session": "💬"}
+SEAT_KINDS = ("seat", "helper", "warm")   # metadata.kind values oc_seat / oc_ask / oc_pack stamp
 PERSIST_TAG = "oc-persist"   # on a program root: never pruned (Dan, Manager-Session-056)
 PERSIST_RE = re.compile(rf"(?:^|\s)#{PERSIST_TAG}(?=\s|$)")
 
@@ -134,6 +135,31 @@ def _md_core(v: Any) -> str | None:
         return None
     s = str(v)
     return ap_core(s) or (s if re.fullmatch(r"[A-Z0-9]{6}", s) else None)
+
+
+def _inherited_warm_cost(sid: str) -> float:
+    """The cost of the warm-up ACK a forked seat inherited: its FIRST assistant message, when that message is the
+    bare `ACK` of a seat-base / package warm-up. 0 when there is none, or the messages can't be read."""
+    try:
+        msgs = oc_messages(sid)
+    except Exception:  # noqa: BLE001
+        return 0.0
+    first = next((m for m in msgs if (m.get("info") or {}).get("role") == "assistant"), None)
+    if not first:
+        return 0.0
+    text = "".join(p.get("text", "") for p in first.get("parts", []) if p.get("type") == "text").strip()
+    if text.rstrip(".!").upper() != "ACK":
+        return 0.0
+    try:
+        return float((first.get("info") or {}).get("cost") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def helper_result(note: str) -> str:
+    """A helper socket's `## Result` section (what the helper wrote), else the whole note."""
+    m = re.search(r"^## Result[ \t]*\n(.*)", note or "", re.S | re.M)
+    return (m.group(1) if m else (note or "")).strip()
 
 
 # ----------------------------------------------------------------------------- the model
@@ -310,7 +336,10 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
     attributed_workers = {s["id"] for s in children if root_conductor(s)}
     for s in sorted(children, key=lambda s: _t(s, "created")):
         if s["id"] in attributed_workers:
-            nodes[s["id"]] = Node(s, "worker")
+            # a conductor's child is a `task` worker unless it says otherwise: `oc_seat ensure` warms a seat base as a
+            # child of the conductor (metadata.kind: warm) — a warm-up, not a worker (Manager-Session-058)
+            mk = str((s.get("metadata") or {}).get("kind") or "")
+            nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else "worker")
     for sid in attributed_workers:
         parent = by_id[sid]["parentID"]
         (nodes.get(parent) or nodes[root_conductor(by_id[sid])]).children.append(nodes[sid])
@@ -337,6 +366,34 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
         placed.add(s["id"])
         host = programs[core].conductors.get(int(n)) if n else None
         (host.children if host else programs[core].orphans).append(node)
+
+    # 4 · children of a seat: a lead seat's HELPERS (`oc_seat spawn --fire` makes each a child of its lead, with
+    #     metadata.kind helper + parent_seat), and any `task` child a seat opened. A seat is a top-level fork, so
+    #     step 2's conductor chain never reaches them (Manager-Session-058). Repeat until nothing more attaches.
+    grew = True
+    while grew:
+        grew = False
+        for s in sorted(sessions, key=lambda s: _t(s, "created")):
+            if s["id"] in nodes:
+                continue
+            md = s.get("metadata") or {}
+            host = nodes.get(s.get("parentID") or "") or nodes.get(str(md.get("parent_seat") or ""))
+            if host is None or host.kind == "conductor":
+                continue
+            node = Node(s, "helper" if md.get("kind") == "helper" else "worker")
+            nodes[s["id"]] = node
+            host.children.append(node)
+            grew = True
+
+    # 5 · a seat is a FORK of a warm session: it inherits the warm-up's ACK message together with that message's
+    #     cost, so the server's per-session cost counts the warm-up twice (once on the warm, once on every fork).
+    #     Subtract the inherited ACK from each seat (Manager-Session-058; oc_seat.do_wait drops it the same way).
+    for node in nodes.values():
+        if node.kind == "seat":
+            inherited = _inherited_warm_cost(node.sid)
+            if inherited:
+                node.s["inherited_cost"] = inherited
+                node.s["cost"] = max(0.0, _cost(node.s) - inherited)
 
     for n in nodes.values():
         n.children.sort(key=lambda c: _t(c.s, "created"))
@@ -413,7 +470,9 @@ async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str]
             if w.kind != "worker":
                 # a seat (top-level fork) has no socket prompt: it is linked by what oc_ask stamped at creation
                 md = w.s.get("metadata") or {}
-                if md.get("socket"):
+                if w.kind == "helper" and md.get("socket"):
+                    w.direct = str(md["socket"])           # a helper has no For the human: show its ## Result
+                elif md.get("socket"):
                     w.socket = ap_core(str(md["socket"])) or str(md["socket"])
                 elif md.get("answer_ap"):
                     w.direct = str(md["answer_ap"])
@@ -531,13 +590,20 @@ def report_block(p: Program, reps: list[dict], cap: int) -> str:
     return "\n\n".join(out)
 
 
+def _usd(x: float) -> str:
+    """Dollars to the cent; a non-zero amount under a cent keeps four places (a helper seat costs ~$0.004)."""
+    return f"${x:.4f}" if 0 < x < 0.005 else f"${x:.2f}"
+
+
 def _row(w: Node, status: dict[str, str]) -> str:
     s = w.s
     st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
     who = f" @{s.get('agent')}" if s.get("agent") else ""
     arch = " · archived" if _t(s, "archived") else ""
-    return (f"{KIND_EMOJI.get(w.kind, '•')} {_clean_title(s.get('title') or '')} · {w.kind}{who} · {st} · "
-            f"{ago(_t(s, 'updated'))} · ${_cost(s):.2f}{arch}")
+    inh = f" (excl. ${s['inherited_cost']:.2f} inherited warm-up)" if s.get("inherited_cost") else ""
+    ind = "↳ " if w.kind == "helper" else ""
+    return (f"{ind}{KIND_EMOJI.get(w.kind, '•')} {_clean_title(s.get('title') or '')} · {w.kind}{who} · {st} · "
+            f"{ago(_t(s, 'updated'))} · {_usd(_cost(s))}{inh}{arch}")
 
 
 def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str], cap: int) -> tuple[str, list[str]]:
@@ -548,8 +614,10 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
             last_of[w.socket] = i
     sections: list[str] = []
     toc = ["## Contents", "",
-           "Search this note for `## 17 ·` to jump to row 17. Report: 🗣️ shown · ↓ same socket as a later row · "
-           "✗ none under its socket · ? no socket found · — a seat created before seats were stamped", "",
+           "Search this note for `## 17 ·` to jump to row 17. Report: 🗣️ shown · 📝 a helper's `## Result` · "
+           "↓ same socket as a later row · ✗ none under its socket · ? no socket found · — a warm-up, or a seat created "
+           "before seats were stamped. A ↳ 🔩 helper row belongs to the 🪑 lead seat above it; a seat's cost excludes "
+           "the warm-up it inherited as a fork.", "",
            "| # | session | kind | agent | status | last | cost | report |", "|---:|---|---|---|---|---|---:|:---:|"]
     console = []
     for i, w in enumerate(ws):
@@ -561,11 +629,21 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
             body, mark = report_block(p, reps, cap), "🗣️"
         elif w.socket:
             body, mark = "*No `🗣️ For the human` report under its socket.*", "✗"
+        elif w.direct and w.kind == "helper":
+            res = helper_result(p.texts.get(w.direct) or "") or "*(the helper socket could not be read)*"
+            if len(res) > cap:
+                res = res[:cap].rstrip() + f"\n\n*… cut at {cap:,} characters; full socket: {_handle(ap_core(w.direct) or w.direct)}*"
+            body = (f"**Helper result** (its socket's `## Result`; a helper writes no For the human) · "
+                    f"{_handle(ap_core(w.direct) or w.direct)}\n\n{_demote(res)}")
+            mark = "📝"
         elif w.direct:
             rep = {"uuid": w.direct, "ap": ap_core(w.direct), "name": p.names.get(w.direct) or "Seat answer"}
             body, mark = report_block(p, [rep], cap), "🗣️"
         elif w.kind == "worker":
             body, mark = "*No socket named in its first prompt.*", "?"
+        elif w.kind == "warm":
+            body, mark = ("*A warm-up: a seat base or package sent as the only message of a fresh session, answered "
+                          "`ACK`, kept as the fork source for seats. No report, by design.*"), "—"
         else:
             body, mark = (f"*A {w.kind} created before seats were stamped: no socket or captured answer is recorded "
                           "on it.*"), "—"
@@ -573,7 +651,7 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
         st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
         name = _clean_title(s.get("title") or "").replace("|", "/")
         toc.append(f"| {i + 1} | {name} | {KIND_EMOJI.get(w.kind, '•')} {w.kind} | {s.get('agent') or '—'} | {st} | "
-                   f"{ago(_t(s, 'updated'))} | ${_cost(s):.2f} | {mark} |")
+                   f"{ago(_t(s, 'updated'))} | {_usd(_cost(s))} | {mark} |")
         where = f"socket {_handle(w.socket)}" if w.socket else (f"answer {_handle(ap_core(w.direct) or w.direct)}" if w.direct else "socket —")
         sections += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
                      f"`{w.sid}` · {where} · model `{_model(s)}` · "

@@ -444,6 +444,13 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-002 ▸ seat · ask · x").groups(), ("B6900D", "002", "seat"))
         self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-001 ▸ warm · pkg").group(3), "warm")
         self.assertIsNone(S.SEAT_TITLE_RE.match("[ap:B6900D] ▸ seat · no conductor"))       # metadata carries these
+        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:P9AXOT]-002 ▸ helper · joke").group(3), "helper")
+
+    def test_helper_result_is_the_result_section(self):
+        import oc_sessions as S
+        note = "```yaml\ndispatch:\n  role: HELPER\n```\n\n## Task\n\nWrite a joke.\n\n## Result\n\nDone. A joke.\n"
+        self.assertEqual(S.helper_result(note), "Done. A joke.")
+        self.assertEqual(S.helper_result("no sections"), "no sections")
 
     def test_prefix_key(self):
         import oc_sessions as S
