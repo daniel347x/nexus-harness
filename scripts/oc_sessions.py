@@ -817,7 +817,8 @@ def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str,
     busy = sum(1 for v in status.values() if v != "idle")
     print(f"{total} sessions on the server · {n_programs} program(s) · {busy} busy"
           + (f" · ${cost:,.2f} total tracked" if cost is not None else ""))
-    print("(in Workers & seats: 🗣️ report shown · ↓ same socket as a later retry · ✗ no report · ? no socket · — seat/warm)")
+    print("(in Workers & seats: 🗣️ report shown · 📝 helper's ## Result · ↓ same socket as a later retry · ✗ no report · "
+          "? no socket · — warm-up/unstamped seat · ↳ 🔩 helper of the 🪑 lead seat above)")
     print("=" * 100)
     for t in trees:
         walk(t, 0)
