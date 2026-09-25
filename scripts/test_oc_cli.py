@@ -281,5 +281,29 @@ class ManagerSessionStamp(unittest.TestCase):
         self.assertEqual(oc_steer.manager_session_and_source(ns), ("055", "--session"))
 
 
+class SessionsView(unittest.TestCase):
+    """oc_sessions.py ([ap:HXRRRB]): the title grammar and the unattributed name grouping."""
+
+    def test_title_grammar(self):
+        import oc_sessions as S
+        self.assertEqual(S.CONDUCTOR_TITLE_RE.match("[ap:B6900D]-001 · Export/Import").groups(), ("B6900D", "001"))
+        self.assertIsNone(S.CONDUCTOR_TITLE_RE.match("[ap:B6900D]-001 ▸ seat · ask"))      # a seat is not a conductor
+        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-002 ▸ seat · ask · x").groups(), ("B6900D", "002", "seat"))
+        self.assertEqual(S.SEAT_TITLE_RE.match("[ap:B6900D]-001 ▸ warm · pkg").group(3), "warm")
+        self.assertIsNone(S.SEAT_TITLE_RE.match("[ap:B6900D] ▸ seat · no conductor"))       # metadata carries these
+
+    def test_prefix_key(self):
+        import oc_sessions as S
+        self.assertEqual(S._prefix_key("cache-test-S3"), "cache-test")
+        self.assertEqual(S._prefix_key("cache-test-T4-use-opus55"), "cache-test")
+        self.assertEqual(S._prefix_key("pkg-warm · exportimport · d286f6d91530"), "pkg-warm")
+        self.assertEqual(S._prefix_key("D-use  real split x3 + delta"), "D-use")
+        self.assertEqual(S._prefix_key(""), "(untitled)")
+
+    def test_clean_title_drops_subagent_suffix(self):
+        import oc_sessions as S
+        self.assertEqual(S._clean_title("COMPARATOR A vs B (@astra subagent)"), "COMPARATOR A vs B")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -92,8 +92,13 @@ def oc_get(path: str, timeout: int = 60) -> Any:
     return json.loads(raw) if raw else None
 
 
+SESSION_LIST_LIMIT = 5000   # GET /session returns only 100 without it (found Manager-Session-055: 100 vs 227 live)
+
+
 def oc_sessions() -> list[dict]:
-    d = oc_get("/session")
+    """EVERY session on the server. Without ?limit the server silently returns the newest 100, so an older,
+    idle conductor could drop off the list and look dead."""
+    d = oc_get(f"/session?limit={SESSION_LIST_LIMIT}")
     return d if isinstance(d, list) else (d or {}).get("sessions", [])
 
 

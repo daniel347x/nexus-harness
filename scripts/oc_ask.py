@@ -33,7 +33,7 @@ import argparse, asyncio, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import CONFIG_SOURCE, Workflowy, load_config, today, verify_manager_session  # noqa: E402
+from oc_common import CONFIG_SOURCE, Workflowy, ap_core, current_conductor, load_config, today, verify_manager_session  # noqa: E402
 from oc_pack import (DEFAULT_MODEL, SEP, archive_session, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
                      resolve_pkg, send_parts, tok, wait_idle, warm_key, warm_state, host_path)
 
@@ -151,10 +151,23 @@ def main() -> int:
     mgr = load_config().get("manager_session", "?")
     if mgr != "?":   # warn-only: a seat's stamp is a label, and conductors run oc_ask unattended from WSL
         asyncio.run(verify_manager_session(str(mgr), CONFIG_SOURCE, strict=False))
-    title = a.title or f"ask · {entry['name']} · {today()} · M{mgr}"
+    label = a.title or f"ask · {entry['name']} · {today()} · M{mgr}"
+    title = label
     meta = {"kind": "seat", "package": pid, "manager_session": str(mgr), "policy": a.policy or "single_answer(default)"}
     if a.program: meta["program"] = a.program
     if a.parent: meta["conductor"] = a.parent
+    if a.program:   # stamp the conductor that started this seat: metadata + a `[ap:PROG]-NNN ▸ seat · …` title ([ap:HXRRRB])
+        try:
+            cond = asyncio.run(current_conductor(a.program))
+        except Exception as e:  # noqa: BLE001
+            cond = None
+            print(f"   (note: conductor lookup for {a.program} failed: {str(e)[:120]}; seat stamped with the program only)")
+        core = ap_core(a.program)
+        if cond and core:
+            meta["conductor_sid"], meta["conductor_n"] = cond
+            title = f"[ap:{core}]-{cond[1]:03d} ▸ seat · {label}"
+        elif core:
+            title = f"[ap:{core}] ▸ seat · {label}"
     sid = fork_session(w["sid"], title, metadata=meta)
     send_parts(sid, [delta], a.agent, a.model, a.variant)
     print(f"🚀 forked {w['sid'][:12]} → {sid}  and sent [policy+task] ({len(delta):,} chars)")

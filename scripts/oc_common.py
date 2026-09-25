@@ -48,7 +48,7 @@ __all__ = [
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
-    "newest_manager_session", "verify_manager_session",
+    "newest_manager_session", "verify_manager_session", "current_conductor",
 ]
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
@@ -346,6 +346,18 @@ async def verify_manager_session(nnn: str, source: str, *, strict: bool = True,
 
 
 # ----------------------------------------------------------------------------- Workflowy helpers
+
+
+async def current_conductor(program: str) -> tuple[str, int] | None:
+    """(sid, number) of the program's CURRENT conductor session: the newest registry row whose session is live
+    on the server (the rule oc_steer and oc_self_resume use). Lets a seat be stamped with the conductor that
+    started it without the conductor knowing its own sid ([ap:HXRRRB]). None when no row is live."""
+    async with Workflowy() as wf:
+        _, note = await wf.read_note(program)
+    row = newest_live_row(registry_rows(note), sessions_by_id())
+    if not row:
+        return None
+    return str(row["opencode_session_id"]), int(row.get("number") or 0)
 
 
 def note_json(txt: str) -> dict | None:
