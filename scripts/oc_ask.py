@@ -33,7 +33,7 @@ import argparse, asyncio, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import CONFIG_SOURCE, Workflowy, ap_core, current_conductor, load_config, today, verify_manager_session  # noqa: E402
+from oc_common import CONFIG_SOURCE, Workflowy, ap_core, current_conductor, load_config, oc_request, today, verify_manager_session  # noqa: E402
 from oc_pack import (DEFAULT_MODEL, SEP, archive_session, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
                      resolve_pkg, send_parts, tok, wait_idle, warm_key, warm_state, host_path)
 
@@ -111,6 +111,17 @@ async def capture_answer(parent: str, title: str, text: str) -> str:
                                            "note_replace": chunk + (sentinel if rest else "")})
         return f"{ap_id} {uuid}".strip()
 
+
+def stamp_metadata(sid: str, extra: dict) -> None:
+    """Merge keys into a session's metadata (PATCH replaces the whole object, so read it first). Best-effort:
+    a failure only means the managed-sessions snapshot cannot link this seat's answer."""
+    try:
+        code, s = oc_request("GET", f"/session/{sid}")
+        current = (s.get("metadata") if code == 200 and isinstance(s, dict) else None) or {}
+        oc_request("PATCH", f"/session/{sid}", {"metadata": {**current, **extra}})
+    except Exception as e:  # noqa: BLE001
+        print(f"   (note: could not stamp {list(extra)} on {sid[:12]}: {str(e)[:120]})")
+
 # @beacon[
 #   id=auto-beacon@main-qilf,
 #   role=main,
@@ -128,6 +139,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=900); ap.add_argument("--force-cold", action="store_true", help="skip the auto-warm")
     ap.add_argument("--parent", help="conductor session id: an auto-warm becomes its child; seats record it in metadata")
     ap.add_argument("--program", help="program handle for session metadata, e.g. [ap:B6900D]")
+    ap.add_argument("--socket", help="the socket this seat fills when it does a worker's job, e.g. [ap:X] or a node UUID: stamped in "
+                                      "metadata so the managed-sessions snapshot shows the socket's For-the-human report")
     ap.add_argument("--keep", action="store_true", help="do not archive the seat session when done")
     a = ap.parse_args()
     if not a.delta and not a.delta_text:
@@ -156,6 +169,8 @@ def main() -> int:
     meta = {"kind": "seat", "package": pid, "manager_session": str(mgr), "policy": a.policy or "single_answer(default)"}
     if a.program: meta["program"] = a.program
     if a.parent: meta["conductor"] = a.parent
+    if a.socket: meta["socket"] = a.socket
+    if a.answer_to: meta["answer_to"] = a.answer_to
     if a.program:   # stamp the conductor that started this seat: metadata + a `[ap:PROG]-NNN ▸ seat · …` title ([ap:HXRRRB])
         try:
             cond = asyncio.run(current_conductor(a.program))
@@ -191,6 +206,8 @@ def main() -> int:
         ttl = a.answer_title or f"🎯 {title}"
         handle = asyncio.run(capture_answer(a.answer_to, ttl, final_text or "(empty reply)"))
         print(f"📝 answer captured under {a.answer_to} → {handle}  ({len(final_text):,} chars)")
+        answer_ref = handle.split()[0] if handle.startswith("[ap:") else handle.split()[-1]
+        stamp_metadata(sid, {"answer_ap": answer_ref})   # the snapshot shows this answer under the seat
     else:
         print("-" * 100); print(final_text[:4000] + ("\n…[truncated in console; full text in the session]" if len(final_text) > 4000 else ""))
     if not a.keep:

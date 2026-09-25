@@ -122,6 +122,7 @@ class Node:
         self.kind = kind
         self.children: list[Node] = []
         self.socket: str | None = None              # worker: the AP core or UUID its prompt names
+        self.direct: str | None = None              # seat: a captured answer to show as-is (metadata.answer_ap)
 
     @property
     def sid(self) -> str:
@@ -152,7 +153,8 @@ class Program:
         self.read_error = ""
         self.report_of_n: dict[int, str] = {}       # conductor number -> its Conductor Report handle (registry)
         self.socket_index: dict[str, list[dict]] = {}   # socket AP core / UUID -> its #prog-human reports
-        self.texts: dict[str, str] = {}             # human-report UUID -> note text (read live)
+        self.texts: dict[str, str] = {}             # human-report UUID (or seat answer handle) -> note text (read live)
+        self.names: dict[str, str] = {}             # same keys -> the node's title
 
     def nodes(self) -> list[Node]:
         return [self.conductors[n] for n in sorted(self.conductors)] + self.orphans
@@ -350,17 +352,23 @@ async def attach_reports(progs: list[Program], with_sealed: bool) -> None:
     """Fill p.socket_index, each worker's .socket, and p.texts for live programs (sealed too if with_sealed)."""
     targets = [p for p in progs if with_sealed or not p.sealed]
     for p in targets:
-        for c in p.conductors.values():
-            for w in _workers_of(c):
-                if w.kind != "worker":
-                    continue
-                try:
-                    msgs = oc_messages(w.sid)
-                except Exception:  # noqa: BLE001
-                    continue
-                first = next((m for m in msgs if (m.get("info") or {}).get("role") == "user"), None)
-                text = " ".join(pt.get("text", "") for pt in (first or {}).get("parts", []) if pt.get("type") == "text")
-                w.socket = socket_of(text)
+        sessions_here = [w for c in p.conductors.values() for w in _workers_of(c)] + list(p.orphans)
+        for w in sessions_here:
+            if w.kind != "worker":
+                # a seat (top-level fork) has no socket prompt: it is linked by what oc_ask stamped at creation
+                md = w.s.get("metadata") or {}
+                if md.get("socket"):
+                    w.socket = ap_core(str(md["socket"])) or str(md["socket"])
+                elif md.get("answer_ap"):
+                    w.direct = str(md["answer_ap"])
+                continue
+            try:
+                msgs = oc_messages(w.sid)
+            except Exception:  # noqa: BLE001
+                continue
+            first = next((m for m in msgs if (m.get("info") or {}).get("role") == "user"), None)
+            text = " ".join(pt.get("text", "") for pt in (first or {}).get("parts", []) if pt.get("type") == "text")
+            w.socket = socket_of(text)
     async with Workflowy() as wf:
         for p in targets:
             try:
@@ -372,23 +380,28 @@ async def attach_reports(progs: list[Program], with_sealed: bool) -> None:
                 p.read_error = p.read_error or f"human-report render failed: {str(e)[:80]}"
         wanted: set[str] = set()
         for p in targets:
-            for n, c in p.conductors.items():
+            for n in p.conductors:
                 wanted.update(r["uuid"] for r in p.socket_index.get(ap_core(p.report_of_n.get(n, "")) or "", []))
-                for w in _workers_of(c):
-                    wanted.update(r["uuid"] for r in p.socket_index.get(w.socket or "", []))
+            for w in [w for c in p.conductors.values() for w in _workers_of(c)] + list(p.orphans):
+                wanted.update(r["uuid"] for r in p.socket_index.get(w.socket or "", []))
+                if w.direct:
+                    wanted.add(w.direct)                   # a seat's captured answer, read by its handle
         sem = asyncio.Semaphore(READ_CONCURRENCY)
 
-        async def one(uuid: str) -> tuple[str, str]:
+        async def one(handle: str) -> tuple[str, str, str]:
             async with sem:
                 try:
-                    _, note = await wf.read_note(uuid)
-                    return uuid, note
+                    name, note = await wf.read_note(handle)
+                    return handle, name, note
                 except Exception as e:  # noqa: BLE001
-                    return uuid, f"*(could not read this report: {str(e)[:120]})*"
+                    return handle, "", f"*(could not read this report: {str(e)[:120]})*"
 
-        texts = dict(await asyncio.gather(*(one(u) for u in wanted)))
+        got = await asyncio.gather(*(one(u) for u in wanted))
+        texts = {h: note for h, _, note in got}
+        names = {h: re.sub(r"^\[name: not editable\]\s*", "", name).strip() for h, name, _ in got}
         for p in targets:
             p.texts = texts
+            p.names = names
 
 
 # ----------------------------------------------------------------------------- rendering
@@ -471,35 +484,49 @@ def _row(w: Node, status: dict[str, str]) -> str:
 
 
 def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str], cap: int) -> tuple[str, list[str]]:
-    """(rich-Markdown note with one section per worker/seat, console one-liners)."""
+    """(rich-Markdown note: a Contents table, then one `## N ·` section per worker/seat; console one-liners)."""
     last_of: dict[str, int] = {}
     for i, w in enumerate(ws):
         if w.socket:
             last_of[w.socket] = i
-    lines = [f"# {title}", "",
-             "One section per session, in the order they ran. Under each, the `🗣️ For the human` report its socket "
-             f"holds (`#prog-human`), read live when this snapshot was made; long reports are cut at {cap:,} "
-             "characters with a handle to the full text.", ""]
+    sections: list[str] = []
+    toc = ["## Contents", "",
+           "Search this note for `## 17 ·` to jump to row 17. Report: 🗣️ shown · ↓ same socket as a later row · "
+           "✗ none under its socket · ? no socket found · — a seat created before seats were stamped", "",
+           "| # | session | kind | agent | status | last | cost | report |", "|---:|---|---|---|---|---|---:|:---:|"]
     console = []
     for i, w in enumerate(ws):
         reps = p.socket_index.get(w.socket or "", [])
-        lines += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
-                  f"`{w.sid}` · socket {_handle(w.socket)} · model `{_model(w.s)}` · "
-                  f"read it: `python scripts/oc_peek.py --sid {w.sid[:14]} --index`", ""]
-        if w.kind != "worker":
-            body, mark = f"*A {w.kind}: its report is not linked to a socket yet.*", "—"
-        elif not w.socket:
-            body, mark = "*No socket named in its first prompt.*", "?"
-        elif last_of.get(w.socket) != i:
+        if w.socket and last_of.get(w.socket) != i:
             body, mark = (f"*Same socket as #{last_of[w.socket] + 1} below (a retry or re-run); its report is shown "
                           "there.*"), "↓"
-        elif not reps:
-            body, mark = "*No `🗣️ For the human` report under its socket.*", "✗"
-        else:
+        elif w.socket and reps:
             body, mark = report_block(p, reps, cap), "🗣️"
-        lines += [body, ""]
+        elif w.socket:
+            body, mark = "*No `🗣️ For the human` report under its socket.*", "✗"
+        elif w.direct:
+            rep = {"uuid": w.direct, "ap": ap_core(w.direct), "name": p.names.get(w.direct) or "Seat answer"}
+            body, mark = report_block(p, [rep], cap), "🗣️"
+        elif w.kind == "worker":
+            body, mark = "*No socket named in its first prompt.*", "?"
+        else:
+            body, mark = (f"*A {w.kind} created before seats were stamped: no socket or captured answer is recorded "
+                          "on it.*"), "—"
+        s = w.s
+        st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
+        name = _clean_title(s.get("title") or "").replace("|", "/")
+        toc.append(f"| {i + 1} | {name} | {KIND_EMOJI.get(w.kind, '•')} {w.kind} | {s.get('agent') or '—'} | {st} | "
+                   f"{ago(_t(s, 'updated'))} | ${_cost(s):.2f} | {mark} |")
+        where = f"socket {_handle(w.socket)}" if w.socket else (f"answer {_handle(ap_core(w.direct) or w.direct)}" if w.direct else "socket —")
+        sections += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
+                     f"`{w.sid}` · {where} · model `{_model(s)}` · "
+                     f"read it: `python scripts/oc_peek.py --sid {w.sid[:14]} --index`", "", body, ""]
         console.append(f"{i + 1:>3} {mark} {_row(w, status)}")
-    return "\n".join(lines).rstrip() + "\n", console
+    head = [f"# {title}", "",
+            "One section per session, in the order they ran. Under each, the `🗣️ For the human` report its socket "
+            f"holds (`#prog-human`), or a seat's captured answer, read live when this snapshot was made; long reports "
+            f"are cut at {cap:,} characters with a handle to the full text.", ""]
+    return "\n".join(head + toc + [""] + sections).rstrip() + "\n", console
 
 
 def conductor_note(p: Program, n: int, c: Node, cap: int) -> str:
@@ -522,7 +549,7 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
         ws = _workers_of(c)
         cnode: dict = {"name": conductor_label(p, n, c, status), "note": conductor_note(p, n, c, cap)}
         if ws:
-            found = sum(1 for w in ws if p.socket_index.get(w.socket or ""))
+            found = sum(1 for w in ws if p.socket_index.get(w.socket or "") or w.direct)
             cost = sum(_cost(w.s) for w in ws)
             title = f"🧾 Workers & seats · -{n:03d} · {len(ws)} sessions · {found} with a human report · ${cost:.2f}"
             note, console = workers_note(p, title, ws, status, cap)

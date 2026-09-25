@@ -311,6 +311,29 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(S.socket_of(f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."), uuid)
         self.assertIsNone(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI]."))
 
+    def test_workers_note_toc_and_seat_paths(self):
+        import oc_sessions as S
+        p = S.Program("PROGRM")
+        mk = lambda sid, title, kind, t: S.Node({"id": sid, "title": title, "agent": "opus55", "cost": 0.5,  # noqa: E731
+                                                "time": {"created": t, "updated": t}}, kind)
+        w = mk("ses_worker0001", "RECON (@ds41 subagent)", "worker", 1); w.socket = "SOCKW1"
+        s1 = mk("ses_seatsock01", "[ap:PROGRM]-001 ▸ seat · audit", "seat", 2); s1.socket = "SOCKS1"
+        s2 = mk("ses_seatansw01", "[ap:PROGRM]-001 ▸ seat · question", "seat", 3); s2.direct = "[ap:ANSWR1]"
+        s3 = mk("ses_seatold001", "ask · exportimport", "seat", 4)
+        p.socket_index = {"SOCKW1": [{"uuid": "u-w", "ap": "HUMW01", "name": "🗣️ For the human · recon"}],
+                          "SOCKS1": [{"uuid": "u-s", "ap": "HUMS01", "name": "🗣️ For the human · audit"}]}
+        p.texts = {"u-w": "# Recon\nbody W", "u-s": "body S", "[ap:ANSWR1]": "the answer"}
+        p.names = {"[ap:ANSWR1]": "🎯 question"}
+        note, console = S.workers_note(p, "🧾 Workers & seats · -001", [w, s1, s2, s3], {}, 6000)
+        self.assertIn("## Contents", note)
+        self.assertLess(note.index("## Contents"), note.index("## 1 ·"))            # TOC comes first
+        self.assertEqual(sum(1 for l in note.splitlines() if l.startswith("| ") and l[2].isdigit()), 4)  # one row each
+        self.assertIn("body W", note); self.assertIn("### Recon", note)              # report shown, headings demoted
+        self.assertIn("body S", note)                                                 # seat via stamped socket
+        self.assertIn("the answer", note); self.assertIn("🎯 question", note)        # seat via stamped answer
+        self.assertIn("created before seats were stamped", note)                      # the unstamped seat says so
+        self.assertEqual([c.split()[1] for c in console], ["🗣️", "🗣️", "🗣️", "—"])
+
     def test_index_human_reports_maps_every_ancestor_socket(self):
         import oc_sessions as S
         u = lambda n: f"{n:08x}-0000-0000-0000-000000000000"  # noqa: E731
