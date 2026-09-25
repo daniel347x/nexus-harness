@@ -162,8 +162,8 @@ def main() -> int:
     expect = (w or {}).get("prefix_tokens")
 
     mgr = load_config().get("manager_session", "?")
-    if mgr != "?":   # warn-only: a seat's stamp is a label, and conductors run oc_ask unattended from WSL
-        asyncio.run(verify_manager_session(str(mgr), CONFIG_SOURCE, strict=False))
+    if mgr != "?":   # a stale config number is synced to the newest session Dock (Manager-Session-057); an unreachable daemon leaves it as is
+        _, mgr = asyncio.run(verify_manager_session(str(mgr), CONFIG_SOURCE))
     label = a.title or f"ask · {entry['name']} · {today()} · M{mgr}"
     title = label
     meta = {"kind": "seat", "package": pid, "manager_session": str(mgr), "policy": a.policy or "single_answer(default)"}

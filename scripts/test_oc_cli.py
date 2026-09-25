@@ -144,6 +144,22 @@ class Preflight(unittest.TestCase):
         note = "```yaml\nStageConfiguration:\n  standing_tabs:\n    - {alias: \"A\", mode: modal, roles: [all]}\n    - {alias: \"B\", mode: live}\n```"
         self.assertEqual(oc_preflight.standing_tabs_from_note(note), [("A", "modal"), ("B", "live")])
 
+    def test_conductor_clauses_from_note(self):
+        note = ("```yaml\nstage_configuration:\n  required_conductor_worker_clauses:\n"
+                "    - {handle: \"[ap:H7FOFB]\", note: \"permanent\"}\n    - \"[ap:ABC123]\"\n    - [ap:DEF456]\n```")
+        self.assertEqual(oc_preflight.conductor_clauses_from_note(note), ["[ap:H7FOFB]", "[ap:ABC123]", "[ap:DEF456]"])
+        absent = "```yaml\nstage_configuration:\n  standing_worker_clauses: []\n```"
+        self.assertIsNone(oc_preflight.conductor_clauses_from_note(absent))
+        empty = "```yaml\nstage_configuration:\n  required_conductor_worker_clauses: null\n```"
+        self.assertEqual(oc_preflight.conductor_clauses_from_note(empty), [])
+        with self.assertRaises(ValueError):
+            oc_preflight.conductor_clauses_from_note("```yaml\nrequired_conductor_worker_clauses: [\n```")
+
+    def test_missing_permanent_clauses(self):
+        self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", "[ap:H7FOFB]"]), [])
+        self.assertEqual(oc_preflight.missing_permanent_clauses([]), ["[ap:H7FOFB]"])
+        self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", ""]), ["[ap:H7FOFB]"])
+
 
 class Common(unittest.TestCase):
     def test_parse_model_first_slash(self):
@@ -217,9 +233,13 @@ class ManagerSessionStamp(unittest.TestCase):
         "Manager-Session-054 #wfy-ns--local",
     ]
 
-    def _run(self, nnn, source, newest, strict=True):
+    def _run(self, nnn, source, newest, config=None):
+        """→ (verdict, nnn to act as, printed output, the config file afterwards). The config file is a TEMP file:
+        the real scripts/.oc_config.json is never touched."""
         import asyncio
         import io
+        import json
+        import tempfile
         from contextlib import redirect_stdout
 
         async def fake(_wf=None):
@@ -227,15 +247,22 @@ class ManagerSessionStamp(unittest.TestCase):
                 raise newest
             return newest
 
-        orig = oc_common.newest_manager_session
+        orig, orig_path = oc_common.newest_manager_session, oc_common.CONFIG_PATH
+        tmp = tempfile.TemporaryDirectory()
+        oc_common.CONFIG_PATH = Path(tmp.name) / ".oc_config.json"
+        if config is not None:
+            oc_common.CONFIG_PATH.write_text(json.dumps(config), encoding="utf-8")
         oc_common.newest_manager_session = fake
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
-                verdict = asyncio.run(oc_common.verify_manager_session(nnn, source, strict=strict))
+                verdict, eff = asyncio.run(oc_common.verify_manager_session(nnn, source))
+            saved = oc_common.load_config()
         finally:
             oc_common.newest_manager_session = orig
-        return verdict, buf.getvalue()
+            oc_common.CONFIG_PATH = orig_path
+            tmp.cleanup()
+        return verdict, eff, buf.getvalue(), saved
 
     def test_newest_index_ignores_non_session_rows(self):
         self.assertEqual(oc_common.newest_session_index(self.ROOT_NAMES), 55)
@@ -243,36 +270,36 @@ class ManagerSessionStamp(unittest.TestCase):
         self.assertEqual(oc_common.newest_session_index(["[ap:ABC123] Manager-Session-101"]), 101)
 
     def test_match_passes_silently(self):
-        verdict, out = self._run("055", oc_common.CONFIG_SOURCE, 55)
-        self.assertEqual((verdict, out), ("ok", ""))
+        verdict, eff, out, _ = self._run("055", oc_common.CONFIG_SOURCE, 55)
+        self.assertEqual((verdict, eff, out), ("ok", "055", ""))
 
-    def test_stale_config_refuses_loudly(self):
-        with self.assertRaises(SystemExit) as cm:
-            self._run("054", oc_common.CONFIG_SOURCE, 55)
-        msg = str(cm.exception.code)
-        self.assertIn("REFUSED", msg)
-        self.assertIn("054", msg)
-        self.assertIn("--session 055 --remember", msg)
-
-    def test_stale_config_non_strict_warns_and_continues(self):
-        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, 55, strict=False)
-        self.assertEqual(verdict, "mismatch")
-        self.assertIn("STALE STAMP", out)
+    def test_stale_config_is_synced_not_refused(self):
+        verdict, eff, out, saved = self._run("054", oc_common.CONFIG_SOURCE, 55,
+                                             config={"manager_session": "054", "other": 1})
+        self.assertEqual((verdict, eff), ("stale", "055"))
+        self.assertEqual(saved, {"manager_session": "055", "other": 1})   # rewritten; other keys kept
+        self.assertIn("054", out)
+        self.assertIn("acting as Manager-Session-055", out)
         self.assertNotIn("REFUSED", out)
 
-    def test_explicit_override_warns(self):
-        verdict, out = self._run("053", "--session", 55)
-        self.assertEqual(verdict, "override")
+    def test_config_ahead_of_newest_dock_is_synced_down(self):
+        verdict, eff, _, saved = self._run("058", oc_common.CONFIG_SOURCE, 55, config={"manager_session": "058"})
+        self.assertEqual((verdict, eff, saved["manager_session"]), ("stale", "055", "055"))
+
+    def test_explicit_override_warns_and_writes_nothing(self):
+        verdict, eff, out, saved = self._run("053", "--session", 55)
+        self.assertEqual((verdict, eff), ("override", "053"))
         self.assertIn("explicit --session", out)
+        self.assertNotIn("manager_session", saved)
 
     def test_no_session_docks_is_unchecked(self):
-        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, None)
-        self.assertEqual(verdict, "unchecked")
+        verdict, eff, out, _ = self._run("054", oc_common.CONFIG_SOURCE, None)
+        self.assertEqual((verdict, eff), ("unchecked", "054"))
         self.assertIn("not checked", out)
 
     def test_unreachable_daemon_is_unchecked_not_fatal(self):
-        verdict, out = self._run("054", oc_common.CONFIG_SOURCE, RuntimeError("connection refused"))
-        self.assertEqual(verdict, "unchecked")
+        verdict, eff, out, _ = self._run("054", oc_common.CONFIG_SOURCE, RuntimeError("connection refused"))
+        self.assertEqual((verdict, eff), ("unchecked", "054"))
         self.assertIn("unreadable", out)
 
     def test_steer_reports_the_source(self):

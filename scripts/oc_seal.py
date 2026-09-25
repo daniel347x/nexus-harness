@@ -261,11 +261,11 @@ async def run(args: argparse.Namespace) -> int:
     program = args.program
     if not re.fullmatch(r"\[ap:[A-Z0-9]+\]", program or ""):
         raise SystemExit(f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {program!r})")
-    nnn = session_number(args)
     raw_session, session_source = ((args.session, "--session") if args.session is not None
                                    else (load_config().get("manager_session"), CONFIG_SOURCE))
-    if raw_session is not None:   # the seal's actor is permanent: a stale config stamp refuses before any write
+    if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced to the newest session Dock first
         await verify_manager_session(str(raw_session), session_source)
+    nnn = session_number(args)    # read AFTER the check, so a just-synced config is what gets stamped
     account = read_text_source(args.account) if args.account else "*(no account supplied — `--account FILE` carries the sealing account)*"
 
     root_name, root_note, iface, rows = await read_root(program)

@@ -270,7 +270,7 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 async def run(args: argparse.Namespace) -> int:
     text = read_text_source(args.file)
     nnn, source = manager_session_and_source(args)
-    await verify_manager_session(nnn, source)   # a stale config stamp refuses here, before anything is resolved or sent
+    _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
 
     try:
         sessions = oc_sessions()

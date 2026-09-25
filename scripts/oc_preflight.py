@@ -4,6 +4,7 @@ r"""oc_preflight.py — can this program actually be launched? One line per chec
     python scripts/oc_preflight.py "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
                                    [--estates "[ap:E1]" "[ap:E2]" ...] [--no-estates]
                                    [--worker-clauses "[ap:C1]" ...] [--no-worker-clauses]
+                                   [--conductor-clauses "[ap:C1]" ...] [--no-conductor-clauses]
                                    [--attachments "[ap:N]" "E:\dir\f.md" "uri:https://..." ...] [--no-attachments]
                                    [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
 
@@ -23,6 +24,11 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              honoured), else none. --no-estates skips the check. ([ap:Y4DHSH] §Estate reads · Manager-Session-038)
   clauses  every standing worker clause resolves (point.resolve; no content printed)
            expected: --worker-clauses, else the StageConfiguration's `standing_worker_clauses`, else none
+  conductor every REQUIRED CONDUCTOR worker clause resolves, and the permanent one(s) — PERMANENT_CONDUCTOR_CLAUSES,
+             today [ap:H7FOFB] (seats through the package manager) — are listed. An ABSENT field is a ❌ too: Dan's
+             rule (Manager-Session-057) is that every program carries it; --no-conductor-clauses skips the check
+             (e.g. a legacy program that forks no seats). Entries: {handle: …, note: …} or a bare handle.
+           expected: --conductor-clauses, else the StageConfiguration's `required_conductor_worker_clauses`
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052 — the schema documents all five kinds, this check
              knew only three):
@@ -68,6 +74,9 @@ from oc_common import (
 )
 
 REQUIRED_TAB = "Load GLIMPSE"
+# Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
+# `required_conductor_worker_clauses` (Dan, Manager-Session-057; the Manager Sessions description carries the rule).
+PERMANENT_CONDUCTOR_CLAUSES = ("[ap:H7FOFB]",)   # 📦 seats through the package manager, warm cache first
 
 
 class Report:
@@ -197,6 +206,39 @@ def standing_list_from_note(note: str, key: str) -> list[dict] | None:
         raise ValueError(f"the YAML block holding `{key}` does not parse ({parse_error}); "
                          "write Windows paths in SINGLE quotes")
     return None
+
+
+def conductor_clauses_from_note(note: str) -> list[str] | None:
+    """StageConfiguration → `required_conductor_worker_clauses` → [handle, …]. An entry may be {handle: …, note: …}
+    or a bare handle (quoted, or an unquoted `[ap:X]`, which YAML reads as a one-item list). An entry with no
+    handle is kept as '' so the check can report it. None = the key is nowhere readable (ABSENT) · [] = declared
+    but empty/null. Raises ValueError, like standing_list_from_note, when the only block holding it fails to parse."""
+    import yaml
+
+    key = "required_conductor_worker_clauses"
+    parse_error = ""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if key not in fence:
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception as e:  # noqa: BLE001
+            parse_error = str(e).replace("\n", " ")[:220]
+            continue
+        val = find_yaml_key(doc, key)
+        if isinstance(val, list):
+            return [_handle_str(v.get("handle")) if isinstance(v, dict) else _handle_str(v) for v in val]
+        if val is None:
+            return []
+    if parse_error:
+        raise ValueError(f"the YAML block holding `{key}` does not parse ({parse_error})")
+    return None
+
+
+def missing_permanent_clauses(handles: list[str]) -> list[str]:
+    """The PERMANENT_CONDUCTOR_CLAUSES not among `handles` (compared by AP-ID core, so spelling/quoting never matters)."""
+    have = {ap_core(h) or h for h in handles if h}
+    return [p for p in PERMANENT_CONDUCTOR_CLAUSES if (ap_core(p) or p) not in have]
 
 
 _ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
@@ -519,6 +561,11 @@ async def run(args: argparse.Namespace) -> int:
                 None if args.no_worker_clauses else (list(args.worker_clauses) if args.worker_clauses else None)
             )
             clauses_source = "--worker-clauses" if args.worker_clauses else ""
+            conductor_clauses: list[str] | None = (
+                None if args.no_conductor_clauses
+                else (list(args.conductor_clauses) if args.conductor_clauses else None)
+            )
+            conductor_source = "--conductor-clauses" if args.conductor_clauses else ""
             attachments: list[dict] | None = (
                 None if args.no_attachments
                 else ([parse_attachment_arg(a) for a in args.attachments] if args.attachments else None)
@@ -567,6 +614,16 @@ async def run(args: argparse.Namespace) -> int:
                             if sw:
                                 clauses = [_handle_str(c.get("handle")) for c in sw]
                                 clauses_source = "StageConfiguration.standing_worker_clauses"
+                        if ok and conductor_clauses is None and not args.no_conductor_clauses:
+                            try:
+                                cc = conductor_clauses_from_note(sc_note)
+                            except ValueError as e:
+                                r.bad("StageConfiguration required_conductor_worker_clauses readable", str(e))
+                            else:
+                                conductor_clauses = cc if cc is not None else []
+                                conductor_source = ("StageConfiguration.required_conductor_worker_clauses"
+                                                    if cc is not None else
+                                                    "the StageConfiguration (field ABSENT)")
                         if ok and attachments is None and not args.no_attachments:
                             try:
                                 sa = standing_list_from_note(sc_note, "standing_attachments")
@@ -631,6 +688,25 @@ async def run(args: argparse.Namespace) -> int:
                         continue
                     ok, detail = await resolve_handle(wf, h)
                     (r.ok if ok else r.bad)(f"worker clause {h} resolves", detail)
+
+            # required CONDUCTOR worker clauses — each resolves, and the permanent one(s) are listed
+            if args.no_conductor_clauses:
+                r.note("conductor-clause checks skipped (--no-conductor-clauses)")
+            elif conductor_clauses is not None:
+                if conductor_clauses:
+                    r.note(f"required conductor worker clauses from {conductor_source}",
+                           ", ".join(h or "(no handle)" for h in conductor_clauses))
+                for h in conductor_clauses:
+                    if not h:
+                        r.bad("conductor worker clause entry", "has no handle")
+                        continue
+                    ok, detail = await resolve_handle(wf, h)
+                    (r.ok if ok else r.bad)(f"conductor worker clause {h} resolves", detail)
+                for p in missing_permanent_clauses(conductor_clauses):
+                    r.bad(f"permanent conductor worker clause {p} listed",
+                          f"not in {conductor_source} — every program lists it in required_conductor_worker_clauses "
+                          "(Dan, Manager-Session-057). Add it to the StageConfiguration (by DECISION once accepted), "
+                          "or pass --no-conductor-clauses for a legacy program that forks no seats")
 
             # attachments — node resolves · file exists where the worker reads it · uri never fetched
             if args.no_attachments:
@@ -708,6 +784,11 @@ def main() -> None:
     ap.add_argument("--worker-clauses", nargs="+",
                     help="worker-clause handle(s) that must resolve (default: the StageConfiguration's standing_worker_clauses)")
     ap.add_argument("--no-worker-clauses", action="store_true", help="skip the worker-clause checks")
+    ap.add_argument("--conductor-clauses", nargs="+",
+                    help="required CONDUCTOR worker-clause handle(s) that must resolve (default: the StageConfiguration's "
+                         "required_conductor_worker_clauses); the permanent one(s) must be among them")
+    ap.add_argument("--no-conductor-clauses", action="store_true",
+                    help="skip the required-conductor-clause checks (e.g. a legacy program that forks no seats)")
     ap.add_argument("--attachments", nargs="+",
                     help="attachment(s) to check: a node handle, an Anchor Dock handle, a slice-group NAME, an "
                          "absolute file path (E:\\... or /mnt/e/...), a URI; prefix node:/dock:/slice_group:/file:/uri: "
