@@ -391,6 +391,8 @@ class SessionsView(unittest.TestCase):
 
     def test_parse_age(self):
         import oc_sessions as S
+        p = self._sealed_prog(S, "PTOT01", 1, 1, n_workers=2)               # $1.00 + 2 × $0.50
+        self.assertAlmostEqual(S.total_tracked([p], [{"id": "x", "cost": 0.25}, {"id": "y"}]), 2.25)
         self.assertEqual(S.parse_age("7d"), 7 * 86400)
         self.assertEqual(S.parse_age("7"), 7 * 86400)
         self.assertEqual(S.parse_age("36h"), 36 * 3600)
