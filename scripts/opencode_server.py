@@ -19,6 +19,7 @@ import urllib.request
 HOME = Path.home()
 REPO = Path(__file__).resolve().parents[1]
 PORT = 4096
+OUTPUT_TOKEN_MAX = 128_000  # per-turn output cap for every model (clamped to each model's own limit); see spawn_server
 BASE = f'http://127.0.0.1:{PORT}'
 LOG = Path('/tmp/opencode-serve.log')
 
@@ -105,9 +106,16 @@ def spawn_server(binary, log=LOG):
     `uv run` used to rebuild it as Linux -- [ap:RQZ6AT]); uv has no config-file
     equivalent (astral-sh/uv#12587), so the launcher pins it. ~/.profile carries
     the same export for interactive shells. Manager-Session-022, 2026-09-22.
+
+    OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX raises the per-turn output cap OpenCode sends
+    as max_tokens (default 32,000 -- provider/transform.ts OUTPUT_TOKEN_MAX, the cap that
+    killed four Fable spec writes on 2026-09-24). OpenCode sends min(model limit.output,
+    this), so 128,000 = the full maximum of Opus 5.5 / Fable 5.1 / Astra and is clamped
+    for smaller models. Manager-Session-059, 2026-09-25 (to-do [ap:GQ1MJD]).
     """
     env = dict(os.environ)
     env.setdefault('UV_PROJECT_ENVIRONMENT', '.venv-wsl')
+    env.setdefault('OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX', str(OUTPUT_TOKEN_MAX))
     with log.open('ab', buffering=0) as out:
         return subprocess.Popen([str(binary), 'serve', '--port', str(PORT)],
                                 cwd=HOME, stdin=subprocess.DEVNULL, env=env,
