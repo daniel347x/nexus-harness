@@ -26,8 +26,7 @@
   "plugin": [
     "opencode-token-tracker",
     "./plugins/context-status.ts",
-    "./plugins/tool-output-stub.ts",
-    "./plugins/cache-ttl.ts"
+    "./plugins/tool-output-stub.ts"
   ],
   "tool_output": {
     "max_lines": 1000000
@@ -43,6 +42,11 @@
     "mcp_timeout": 3600000
   },
   "provider": {
+    "anthropic": {
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/v1"
+      }
+    },
     "openrouter": {
       "models": {
         "deepseek/deepseek-v4.1-flash": {
