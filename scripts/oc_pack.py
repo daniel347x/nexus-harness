@@ -39,7 +39,10 @@ REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
 REGISTRY = PKG_DIR / "registry.json"
 DEFAULT_MODEL = "anthropic/claude-opus-5-5"
-TTL_BELIEF_S = 270          # 4.5 min: below Anthropic's nominal 5-min TTL; the counters decide, this only schedules
+# Warmth belief window. With the Payload Extension's 1h TTL feature ([ap:NN279Q], default since 2026-09-25) a base
+# survives ~60 min; we believe 50 to leave margin (Dan: TTLs are inexact). Without the proxy set OC_PACK_TTL_BELIEF_S=270.
+# The belief only decides whether oc_ask warms first; the seat's own counters are the truth and correct it.
+TTL_BELIEF_S = int(os.environ.get("OC_PACK_TTL_BELIEF_S", "3000"))
 SEP = "═" * 8
 
 STANDING = (
@@ -396,7 +399,7 @@ def main() -> int:
     w.add_argument("--program", help="program handle for the session metadata, e.g. [ap:B6900D]")
     w.set_defaults(fn=cmd_warm)
     k = sub.add_parser("keepalive"); k.add_argument("key"); k.add_argument("--agent"); k.add_argument("--model", default=DEFAULT_MODEL)
-    k.add_argument("--every", type=int, default=240); k.add_argument("--minutes", type=int, default=60); k.set_defaults(fn=cmd_keepalive)
+    k.add_argument("--every", type=int, default=2700); k.add_argument("--minutes", type=int, default=480); k.set_defaults(fn=cmd_keepalive)
     a = ap.parse_args()
     return a.fn(a)
 
