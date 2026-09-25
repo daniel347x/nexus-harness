@@ -352,6 +352,68 @@ class SessionsView(unittest.TestCase):
         self.assertNotIn("PROGRM", idx)                                     # the program root is never a socket
         self.assertEqual(idx["DOCKAA"][0]["name"], "🗣️ For the human · audit")
 
+    # --- Manager-Session-056: recent sealed programs in full, older ones collapsed; --prune
+
+    @staticmethod
+    def _sealed_prog(S, core, sealed_at_ms, last_ms, n_workers=1):
+        p = S.Program(core)
+        p.sealed, p.sealed_at = True, sealed_at_ms
+        c = S.Node({"id": f"ses_{core}_c", "title": f"[ap:{core}]-001", "cost": 1.0,
+                    "time": {"created": last_ms, "updated": last_ms}}, "conductor")
+        for i in range(n_workers):
+            w = S.Node({"id": f"ses_{core}_w{i}", "title": "w", "cost": 0.5,
+                        "time": {"created": last_ms, "updated": last_ms}}, "worker")
+            c.children.append(w)
+        p.conductors[1] = c
+        return p
+
+    def test_split_sealed_newest_seal_first(self):
+        import oc_sessions as S
+        day = 86400_000
+        ps = [self._sealed_prog(S, f"P0000{i}", i * day, i * day) for i in range(1, 6)]
+        shown, collapsed = S.split_sealed(ps, 3)
+        self.assertEqual([p.core for p in shown], ["P00005", "P00004", "P00003"])
+        self.assertEqual([p.core for p in collapsed], ["P00002", "P00001"])
+        self.assertEqual(S.split_sealed(ps, 0)[0], [])
+        unknown = self._sealed_prog(S, "PUNKNW", 0, 10 * day)           # no seal node: falls back to last activity
+        self.assertEqual(S.split_sealed(ps + [unknown], 1)[0][0].core, "PUNKNW")
+
+    def test_forest_recent_sealed_in_full_rest_in_one_table(self):
+        import oc_sessions as S
+        day = 86400_000
+        ps = [self._sealed_prog(S, f"P0000{i}", i * day, i * day) for i in range(1, 6)]
+        out = S.forest(ps, [], {}, sealed_detail=False, recent_sealed=3)
+        self.assertEqual(len(out), 4)                                     # 3 program trees + 1 collapsed node
+        self.assertTrue(out[3]["name"].startswith("🔒 Older sealed programs · 2 · 4 sessions"))
+        self.assertIn("**Total · 2 programs**", out[3]["note"])
+        self.assertIn("$3.00", out[3]["name"])                            # 2 × ($1.00 conductor + $0.50 worker)
+        self.assertEqual(len(S.forest(ps, [], {}, sealed_detail=True)), 5)  # --sealed-detail: all in full
+
+    def test_parse_age(self):
+        import oc_sessions as S
+        self.assertEqual(S.parse_age("7d"), 7 * 86400)
+        self.assertEqual(S.parse_age("7"), 7 * 86400)
+        self.assertEqual(S.parse_age("36h"), 36 * 3600)
+        self.assertEqual(S.parse_age("2w"), 14 * 86400)
+        with self.assertRaises(Exception):
+            S.parse_age("soon")
+
+    def test_prune_plan_guards(self):
+        import oc_sessions as S
+        day = 86400_000
+        now = 100 * day
+        old = self._sealed_prog(S, "POLD01", now - 10 * day, now - 11 * day, n_workers=2)
+        young = self._sealed_prog(S, "PYNG01", now - 2 * day, now - 3 * day)
+        unknown = self._sealed_prog(S, "PUNK01", 0, now - 30 * day)
+        busy = self._sealed_prog(S, "PBSY01", now - 20 * day, now - 20 * day)
+        live = self._sealed_prog(S, "PLIV01", 0, now - 50 * day); live.sealed = False
+        targets, skipped = S.prune_plan([old, young, unknown, busy, live], {"ses_PBSY01_w0": "busy"}, 7 * 86400, now)
+        self.assertEqual([p.core for p, _ in targets], ["POLD01"])
+        ids = [n.sid for n in targets[0][1]]
+        self.assertEqual(ids[-1], "ses_POLD01_c")                          # children first, conductor last
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(sorted(p.core for p, _ in skipped), ["PBSY01", "PUNK01", "PYNG01"])  # live never listed
+
 
 if __name__ == "__main__":
     unittest.main()

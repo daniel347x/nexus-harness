@@ -5,6 +5,16 @@
     python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📡 OpenCode MANAGED SESSIONS
     python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
     python -X utf8 scripts\\oc_sessions.py --to-dock --dry-run  # show what would be written/deleted; write nothing
+    python -X utf8 scripts\\oc_sessions.py --prune --dry-run    # which sealed programs' sessions --prune would delete
+    python -X utf8 scripts\\oc_sessions.py --prune --to-dock    # delete them, then write a fresh snapshot
+
+Sealed programs (Dan, Manager-Session-056): the --recent-sealed N (default 3) most recently sealed appear in full,
+like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). "Sealed when"
+is the Program Seal node's creation time (last session activity, marked ≈, if the seal node can't be found).
+
+--prune deletes (DELETE /session/{id}) every OpenCode session of each SEALED program whose seal is at least
+--older-than old (default 7d). Never a live program, never an unattributed session, never a program with any
+busy session, never one whose seal date is unknown. The Workflowy record is untouched; only the tails go.
 
 The shape (program → conductor -NNN → what that conductor started):
 
@@ -49,6 +59,7 @@ from oc_common import (  # noqa: E402
     find_yaml_key,
     note_json,
     oc_messages,
+    oc_request,
     oc_sessions,
     oc_status,
     program_short_name,
@@ -146,6 +157,8 @@ class Program:
         self.core = core
         self.name = f"[ap:{core}]"
         self.sealed = False
+        self.seal_handle = ""                       # program_interface.seal: the Program Seal AP
+        self.sealed_at = 0                          # ms: the seal node's creation time (0 = unknown)
         self.registry: dict[str, int] = {}          # sid -> conductor number
         self.max_n = 0
         self.conductors: dict[int, Node] = {}       # number -> conductor node
@@ -170,6 +183,28 @@ class Program:
 
     def last(self) -> int:
         return max([n.last() for n in self.nodes()] or [0])
+
+    def seal_time(self) -> int:
+        """When it was sealed (ms): the seal node's creation time, else its last session activity (an estimate)."""
+        return self.sealed_at or self.last()
+
+
+async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
+    """The Program Seal node's creation time (ms), from ONE full peek of the program root, where the seal is a
+    direct child ([ap:TE9FXV]). 0 when it can't be found; callers fall back to last session activity."""
+    want_core = ap_core(seal_handle)
+    want_uuid = "" if want_core else seal_handle.strip().lower()[:8]
+    try:
+        j = note_json(await wf.call("anchor", "dock.peek", {"dock_handle": f"[ap:{core}]", "detail": "full"})) or {}
+    except Exception:  # noqa: BLE001
+        return 0
+    for r in j.get("rows") or []:
+        if not isinstance(r, dict) or not r.get("created_at"):
+            continue
+        if (want_core and ap_core(str(r.get("ap_id") or "")) == want_core) or \
+                (want_uuid and str(r.get("uuid") or "").lower().startswith(want_uuid)):
+            return int(r["created_at"]) * 1000
+    return 0
 
 
 # @beacon[
@@ -210,6 +245,10 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
             p.name = program_short_name(name_line, f"[ap:{core}]")
             iface, rows = registry_from_note(note)
             p.sealed = bool((iface or {}).get("seal"))
+            if p.sealed:
+                p.seal_handle = str(iface.get("seal"))
+                async with sem:
+                    p.sealed_at = await seal_created_ms(wf, core, p.seal_handle)
             for r in rows:
                 n = int(r.get("number") or 0)
                 p.max_n = max(p.max_n, n)
@@ -348,9 +387,10 @@ def _workers_of(node: Node) -> list[Node]:
 #   kind=ast,
 #   comment=Worker → socket (the handle its first prompt names) → the socket's #prog-human reports (one headings-only render per program) → their notes, read concurrently.,
 # ]
-async def attach_reports(progs: list[Program], with_sealed: bool) -> None:
-    """Fill p.socket_index, each worker's .socket, and p.texts for live programs (sealed too if with_sealed)."""
-    targets = [p for p in progs if with_sealed or not p.sealed]
+async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str] | None = None) -> None:
+    """Fill p.socket_index, each worker's .socket, and p.texts for live programs (sealed too if with_sealed;
+    `also` = cores of sealed programs shown in full anyway, i.e. the most recently sealed)."""
+    targets = [p for p in progs if with_sealed or not p.sealed or p.core in (also or set())]
     for p in targets:
         sessions_here = [w for c in p.conductors.values() for w in _workers_of(c)] + list(p.orphans)
         for w in sessions_here:
@@ -443,7 +483,7 @@ def program_label(p: Program, status: dict[str, str]) -> str:
     b = p.busy(status)
     dot = "🟢" if b else ("🔒" if p.sealed else "⚪")
     cur = f"current -{p.max_n:03d}" if p.max_n else "no registry"
-    sealed = " · sealed" if p.sealed else ""
+    sealed = f" · sealed {seal_date_txt(p)}" if p.sealed else ""
     err = f" · ⚠️ root unreadable ({p.read_error[:40]})" if p.read_error else ""
     return (f"{dot} {p.name} [ap:{p.core}] · {cur} · {p.count()} sessions · "
             f"{f'{b} busy' if b else 'idle'} · last {ago(p.last())} · ${p.cost():.2f}{sealed}{err}")
@@ -562,21 +602,46 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
     return {"name": program_label(p, status), "children": kids}
 
 
-def sealed_tree(sealed: list[Program], status: dict[str, str]) -> dict | None:
-    """Sealed programs: ONE node; its note is a table (their sessions are history, and gc candidates)."""
+def seal_date_txt(p: Program) -> str:
+    """'2026-09-22 (3d ago)' from the seal node; '≈ 2026-09-20 (last activity)' when the seal node wasn't found."""
+    t = p.seal_time()
+    if not t:
+        return "date unknown"
+    day = f"{datetime.fromtimestamp(t / 1000):%Y-%m-%d}"
+    return f"{day} ({ago(t)})" if p.sealed_at else f"≈ {day} (last activity)"
+
+
+def split_sealed(sealed: list[Program], keep: int) -> tuple[list[Program], list[Program]]:
+    """(the `keep` most recently sealed, shown in full · all older ones, collapsed), each newest first."""
+    ordered = sorted(sealed, key=lambda p: -p.seal_time())
+    k = max(0, keep)
+    return ordered[:k], ordered[k:]
+
+
+def sealed_tree(sealed: list[Program], status: dict[str, str], shown: int = 0) -> dict | None:
+    """Older sealed programs: ONE node; its note is a table, newest seal first, with a totals row."""
     if not sealed:
         return None
-    table = ["| program | conductor sessions | sessions | cost | last activity |", "|---|---|---:|---:|---|"]
+    table = ["| program | sealed | conductor sessions | sessions | cost | last activity |",
+             "|---|---|---|---:|---:|---|"]
     for p in sealed:
-        convs = " · ".join(f"-{n:03d} `{p.conductors[n].sid[:12]}`" for n in sorted(p.conductors))
-        table.append(f"| {p.name} [ap:{p.core}] | {convs} | {p.count()} | ${p.cost():.2f} | {ago(p.last())} |")
+        convs = " · ".join(f"-{n:03d} `{p.conductors[n].sid[:12]}`" for n in sorted(p.conductors)) or "—"
+        table.append(f"| {p.name} [ap:{p.core}] | {seal_date_txt(p)} | {convs} | {p.count()} | ${p.cost():.2f} | "
+                     f"{ago(p.last())} |")
     total = sum(p.count() for p in sealed)
     cost = sum(p.cost() for p in sealed)
-    note = ("Finished programs whose OpenCode sessions are still on the server: the natural first `gc` candidates. "
-            "Full tree for one: `python scripts/oc_sessions.py --program \"[ap:X]\"`; all of them expanded: "
-            "`--sealed-detail`.\n\n" + "\n".join(table))
-    return {"name": f"🔒 Sealed programs · {len(sealed)} · {total} sessions still on the server · ${cost:.2f}",
-            "note": note, "_console": [f"   {p.name} [ap:{p.core}] · {p.count()} sessions · ${p.cost():.2f}" for p in sealed]}
+    convs_total = sum(len(p.conductors) for p in sealed)
+    table.append(f"| **Total · {len(sealed)} programs** | | **{convs_total}** | **{total}** | **${cost:.2f}** | |")
+    above = (f"The {shown} most recently sealed are shown in full above (`--recent-sealed N` changes that). "
+             if shown else "")
+    note = ("Older sealed programs whose OpenCode sessions are still on the server. " + above +
+            "`--prune` deletes the sessions of those sealed at least a week ago (`--older-than`; `--dry-run` "
+            "previews). Full tree for one: `python scripts/oc_sessions.py --program \"[ap:X]\"`; every sealed "
+            "program expanded: `--sealed-detail`.\n\n" + "\n".join(table))
+    return {"name": f"🔒 Older sealed programs · {len(sealed)} · {total} sessions still on the server · ${cost:.2f}",
+            "note": note,
+            "_console": [f"   {p.name} [ap:{p.core}] · sealed {seal_date_txt(p)} · {p.count()} sessions · "
+                         f"${p.cost():.2f}" for p in sealed]}
 
 
 def unattributed_tree(rest: list[dict], status: dict[str, str]) -> dict | None:
@@ -603,15 +668,16 @@ def unattributed_tree(rest: list[dict], status: dict[str, str]) -> dict | None:
 
 
 def forest(progs: list[Program], rest: list[dict], status: dict[str, str], sealed_detail: bool,
-           cap: int = REPORT_CHARS) -> list[dict]:
-    """The snapshot's children, used by BOTH the console view and the Dock write: live programs → sealed programs
-    (one node, or in full with --sealed-detail) → Unattributed (one node)."""
+           cap: int = REPORT_CHARS, recent_sealed: int = 3) -> list[dict]:
+    """The snapshot's children, used by BOTH the console view and the Dock write: live programs → the
+    `recent_sealed` most recently sealed, in full → older sealed programs (one table node; all in full with
+    --sealed-detail) → Unattributed (one node)."""
     live = [p for p in progs if not p.sealed]
     sealed = [p for p in progs if p.sealed]
+    shown, collapsed = split_sealed(sealed, len(sealed) if sealed_detail else recent_sealed)
     out = [to_tree(p, status, cap) for p in live]
-    if sealed_detail:
-        out += [to_tree(p, status, cap) for p in sealed]
-    elif (s := sealed_tree(sealed, status)):
+    out += [to_tree(p, status, cap) for p in shown]
+    if (s := sealed_tree(collapsed, status, len(shown))):
         out.append(s)
     if (u := unattributed_tree(rest, status)):
         out.append(u)
@@ -692,6 +758,84 @@ def _count_nodes(d: dict) -> int:
     return 1 + sum(_count_nodes(c) for c in d.get("children", []))
 
 
+# ----------------------------------------------------------------------------- prune
+
+
+def parse_age(txt: str) -> float:
+    """'7d' / '36h' / '2w' / '7' (days) → seconds."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([hdw]?)\s*", str(txt or ""), flags=re.I)
+    if not m:
+        raise argparse.ArgumentTypeError(f"expected an age like 7d, 36h or 2w, got {txt!r}")
+    return float(m.group(1)) * {"h": 3600, "d": 86400, "w": 604800}[(m.group(2) or "d").lower()]
+
+
+def _postorder(node: Node) -> list[Node]:
+    """Children before parents, so a parent is never deleted while a child still points at it."""
+    out: list[Node] = []
+    for c in node.children:
+        out += _postorder(c)
+    return out + [node]
+
+
+def prune_plan(progs: list[Program], status: dict[str, str], older_than_s: float,
+               now_ms: float) -> tuple[list[tuple[Program, list[Node]]], list[tuple[Program, str]]]:
+    """→ (targets: sealed programs old enough, each with its sessions in delete order · skipped, with why).
+    Live programs are never considered at all."""
+    targets: list[tuple[Program, list[Node]]] = []
+    skipped: list[tuple[Program, str]] = []
+    for p in sorted((p for p in progs if p.sealed), key=lambda p: p.seal_time()):
+        if not p.nodes():
+            continue
+        if not p.sealed_at:
+            skipped.append((p, "seal date unknown (no Program Seal node found under the root)"))
+        elif now_ms - p.sealed_at < older_than_s * 1000:
+            skipped.append((p, f"sealed {seal_date_txt(p)}: younger than the threshold"))
+        elif p.busy(status):
+            skipped.append((p, f"{p.busy(status)} session(s) busy right now"))
+        else:
+            targets.append((p, [n for top in p.nodes() for n in _postorder(top)]))
+    return targets, skipped
+
+
+# @beacon[
+#   id=oc_sessions@run_prune,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=--prune: DELETE /session/{id} for every session of each SEALED program sealed ≥ --older-than ago (default 7d); never live programs, unattributed sessions, busy programs, or unknown seal dates.,
+# ]
+def run_prune(progs: list[Program], status: dict[str, str], older_than_s: float, dry_run: bool) -> tuple[int, int]:
+    """→ (sessions deleted, failures). Prints the plan, then acts on it unless dry_run."""
+    targets, skipped = prune_plan(progs, status, older_than_s, time.time() * 1000)
+    days = older_than_s / 86400
+    n_sessions = sum(len(ns) for _, ns in targets)
+    print(f"{'DRY RUN — ' if dry_run else ''}prune: sealed programs sealed ≥ {days:g} day(s) ago → "
+          f"{len(targets)} program(s), {n_sessions} session(s), ${sum(p.cost() for p, _ in targets):.2f} of history")
+    for p, ns in targets:
+        print(f"   🗑️ {p.name} [ap:{p.core}] · sealed {seal_date_txt(p)} · {len(ns)} sessions · ${p.cost():.2f}")
+    for p, why in skipped:
+        print(f"   ⏭️ {p.name} [ap:{p.core}] · kept: {why}")
+    if dry_run or not targets:
+        return 0, 0
+    deleted = failed = 0
+    for p, ns in targets:
+        _, fresh = oc_status()                       # re-check right before touching this program
+        if p.busy(fresh):
+            print(f"   ⏭️ {p.name}: became busy, skipped")
+            continue
+        here = 0
+        for n in ns:
+            code, body = oc_request("DELETE", f"/session/{n.sid}")
+            if code in (200, 204) or code == 404:       # 404: already gone (a parent's delete took it)
+                here += 1
+            else:
+                failed += 1
+                print(f"      ⚠️ {n.sid[:14]}: HTTP {code} {str(body)[:120]}")
+        deleted += here
+        print(f"   ✅ {p.name}: {here}/{len(ns)} sessions deleted")
+    print(f"prune done: {deleted} session(s) deleted" + (f", {failed} failed" if failed else ""))
+    return deleted, failed
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -706,9 +850,15 @@ def main() -> int:
     ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the MANAGED SESSIONS Dock (replacing the old one)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
     ap.add_argument("--program", help="only this program, e.g. [ap:B6900D] (no Unattributed group)")
-    ap.add_argument("--dry-run", action="store_true", help="with --to-dock: print what would be written/deleted; write nothing")
+    ap.add_argument("--dry-run", action="store_true", help="with --to-dock / --prune: print what would be written/deleted; change nothing")
     ap.add_argument("--quiet", action="store_true", help="with --to-dock: skip the console view")
-    ap.add_argument("--sealed-detail", action="store_true", help="expand sealed programs into their full session trees")
+    ap.add_argument("--sealed-detail", action="store_true", help="expand ALL sealed programs into their full session trees")
+    ap.add_argument("--recent-sealed", type=int, default=3, metavar="N",
+                    help="show the N most recently sealed programs in full; older ones collapse into one table node (default 3)")
+    ap.add_argument("--prune", action="store_true",
+                    help="DELETE the OpenCode sessions of sealed programs sealed at least --older-than ago (never busy ones)")
+    ap.add_argument("--older-than", type=parse_age, default=parse_age("7d"), metavar="AGE",
+                    help="with --prune: minimum age of the seal, e.g. 7d (default), 36h, 2w")
     ap.add_argument("--report-chars", type=int, default=REPORT_CHARS, help=f"cap per human report in a Workers & seats note (default {REPORT_CHARS})")
     ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
     a = ap.parse_args()
@@ -721,10 +871,23 @@ def main() -> int:
     t0 = time.time()
     progs, rest = asyncio.run(build_view(sessions, a.program))
     progs.sort(key=lambda p: (-p.busy(status), -p.last()))
+
+    if a.prune:
+        deleted, failed = run_prune(progs, status, a.older_than, a.dry_run)
+        if not a.to_dock:
+            return 1 if failed else 0
+        if deleted:                                   # the snapshot that follows shows the server as it now is
+            sessions = oc_sessions()
+            _, status = oc_status()
+            progs, rest = asyncio.run(build_view(sessions, a.program))
+            progs.sort(key=lambda p: (-p.busy(status), -p.last()))
+        print()
+
     expand_sealed = a.sealed_detail or bool(a.program)
+    recent, _ = split_sealed([p for p in progs if p.sealed], a.recent_sealed)
     if not a.no_reports:
-        asyncio.run(attach_reports(progs, expand_sealed))
-    trees = forest(progs, rest, status, expand_sealed, a.report_chars)
+        asyncio.run(attach_reports(progs, expand_sealed, {p.core for p in recent}))
+    trees = forest(progs, rest, status, expand_sealed, a.report_chars, a.recent_sealed)
     print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (a.to_dock and a.quiet):
