@@ -28,3 +28,13 @@ scripts/.oc_config.json
 
 # warm-cache base packages + registry (local state, rebuilt from manifests)
 packages/
+
+# Agent scratch / temporary files: never committed (mirrors .nexusignore, Manager-Session-055)
+steer_*.md
+tmp/
+tmp_*
+scratch/
+scratch_*
+*.tmp
+*.bak
+*.orig

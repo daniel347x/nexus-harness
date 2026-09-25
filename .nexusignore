@@ -24,3 +24,14 @@ katex
 .ruff_cache
 .venv-wsl
 .runs
+
+# Agent scratch / temporary files: never mapped (Manager-Session-055).
+# Convention for agents: put throwaway files in tmp/ or scratch/, or prefix them tmp_ / scratch_.
+steer_*.md
+tmp
+tmp_*
+scratch
+scratch_*
+*.tmp
+*.bak
+*.orig
