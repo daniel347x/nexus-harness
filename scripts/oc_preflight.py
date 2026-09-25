@@ -102,6 +102,12 @@ def infer_mode(url: str) -> str:
     return "?"
 
 
+# @beacon[
+#   id=auto-beacon@probe_mode-92wu,
+#   role=probe_mode,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def probe_mode(wf: "Workflowy", alias: str, mode: str) -> tuple[bool, str]:
     """Settle a tab's declared mode by READING it that way, rather than by guessing from its URL.
     modal → render_spec:'modal' (the dock's own projection) · live → a headings-only live DOM read.

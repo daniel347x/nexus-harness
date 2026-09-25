@@ -124,6 +124,12 @@ def ago(ms: int | None) -> str:
     return f"{s // 86400}d ago"
 
 
+# @beacon[
+#   id=auto-beacon@tail_text-4hb1,
+#   role=tail_text,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def tail_text(sid: str, budget: int, show_tools: bool) -> tuple[list[str], int]:
     """Return (lines, total_messages): the most recent TEXT parts up to `budget` bytes, oldest first."""
     msgs = oc_get(f"/session/{sid}/message") or []

@@ -124,6 +124,12 @@ def worker_agent(session: dict) -> str | None:
     return m.group(1) if m else None
 
 
+# @beacon[
+#   id=auto-beacon@find_worker_socket-88kk,
+#   role=find_worker_socket,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def find_worker_socket(program: str, session: dict) -> tuple[str | None, str]:
     """Best-effort: the socket AP the worker is filling, from ConductorState `in_flight` rows.
 

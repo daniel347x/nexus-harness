@@ -105,6 +105,12 @@ def host_path(p: str) -> Path:
         return Path(f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}")
     return Path(p)
 
+# @beacon[
+#   id=auto-beacon@parse_manifest-koae,
+#   role=parse_manifest,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def parse_manifest(text: str) -> tuple[str, list[tuple[str, str]]]:
     purpose, items = "", []
     for raw in text.splitlines():
@@ -231,6 +237,12 @@ def fork_session(source_sid: str, title: str, metadata: dict | None = None) -> s
     patch_session(sid, **fields)
     return sid
 
+# @beacon[
+#   id=auto-beacon@send_parts-f16k,
+#   role=send_parts,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def send_parts(sid: str, parts: list[str], agent: str | None, model: str, variant: str | None = None) -> None:
     provider, model_id = parse_model(model)
     body = {"model": {"providerID": provider, "modelID": model_id}, "parts": [{"type": "text", "text": p} for p in parts]}

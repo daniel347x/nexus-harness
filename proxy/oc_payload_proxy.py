@@ -57,6 +57,12 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 
 # ------------------------------------------------------------------------------------ transforms
 
+# @beacon[
+#   id=auto-beacon@_walk_cache_control-n2is,
+#   role=_walk_cache_control,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 def _walk_cache_control(obj, path: str, found: list[dict], rewrite: bool) -> None:
     """Find every cache_control dict; optionally set ttl=1h. Records (where, ttl) for the log."""
     if isinstance(obj, dict):

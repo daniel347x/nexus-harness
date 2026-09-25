@@ -195,6 +195,12 @@ nothing deleted. That is a deliberate manual edit — not this script.
     return f"# {SEAL_NAME}\n\n{body}"
 
 
+# @beacon[
+#   id=auto-beacon@capture_seal-pez0,
+#   role=capture_seal,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
 async def capture_seal(program: str, note: str) -> tuple[bool, str, str]:
     """Capture the seal AP at the program root → (ok, ap_id, detail)."""
     async with Workflowy() as wf:
