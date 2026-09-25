@@ -95,7 +95,8 @@ if [ "$ROLLBACK" = 1 ]; then
   prev="$(tail -1 "$HISTORY" | cut -f2)"
   say "Rolling back: $current → $prev"
   busy_check
-  "$BIN" upgrade "$prev" -m curl || { say "❌ opencode upgrade $prev failed"; exit 1; }
+  mkdir -p "$STATE"
+  "$BIN" upgrade "$prev" -m curl > "$STATE/upgrade.log" 2>&1 || { tail -20 "$STATE/upgrade.log"; say "❌ opencode upgrade $prev failed"; exit 1; }
   printf '%s\t%s\t%s\trollback\n' "$(date -Is)" "$current" "$prev" >> "$HISTORY"
   restart_and_smoke "$prev"
   [ "$FAILS" = 0 ] && say "✅ rolled back to $prev" || say "⚠️ rolled back, but $FAILS smoke check(s) failed"
@@ -195,8 +196,10 @@ fi
 
 # ───────────────────────────── upgrade ─────────────────────────────
 busy_check
+mkdir -p "$STATE"
 say ""; say "── upgrade $current → $TARGET ──"
-"$BIN" upgrade "$TARGET" -m curl || { say "❌ opencode upgrade failed; nothing restarted"; exit 1; }
+"$BIN" upgrade "$TARGET" -m curl > "$STATE/upgrade.log" 2>&1 || { tail -20 "$STATE/upgrade.log"; say "❌ opencode upgrade failed; nothing restarted (log: $STATE/upgrade.log)"; exit 1; }
+say "  upgraded (installer log: $STATE/upgrade.log)"
 mkdir -p "$STATE"
 printf '%s\t%s\t%s\tupgrade\n' "$(date -Is)" "$current" "$TARGET" >> "$HISTORY"
 FAILS=0
