@@ -304,6 +304,31 @@ class SessionsView(unittest.TestCase):
         import oc_sessions as S
         self.assertEqual(S._clean_title("COMPARATOR A vs B (@astra subagent)"), "COMPARATOR A vs B")
 
+    def test_socket_of_worker_prompt(self):
+        import oc_sessions as S
+        self.assertEqual(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
+        uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
+        self.assertEqual(S.socket_of(f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."), uuid)
+        self.assertIsNone(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI]."))
+
+    def test_index_human_reports_maps_every_ancestor_socket(self):
+        import oc_sessions as S
+        u = lambda n: f"{n:08x}-0000-0000-0000-000000000000"  # noqa: E731
+        md = "\n".join([
+            f"# [{u(1)}] [ap:PROGRM] 📦 Program #prog-root ▸2",
+            f"## [{u(2)}] [ap:DOCKAA] 📁 Spec-set audit #wfy-ns--local ▸1",
+            f"### [{u(3)}] [ap:VERDCT] ⚖️ AMEND #prog-verdict--expand ▸1",
+            f"#### [{u(4)}] [ap:HUMAN1] 🗣️ For the human · audit #prog-human ▸0",
+            f"## [{u(5)}] Candidate 1 of 6 ▸1",
+            f"### [{u(6)}] [ap:HUMAN2] 🗣️ For the human · candidate 1 #prog-human ▸0",
+        ])
+        idx = S.index_human_reports(md)
+        self.assertEqual([r["ap"] for r in idx["DOCKAA"]], ["HUMAN1"])     # a socket two levels above its report
+        self.assertEqual([r["ap"] for r in idx["VERDCT"]], ["HUMAN1"])
+        self.assertEqual([r["ap"] for r in idx[u(5)]], ["HUMAN2"])        # a UUID-only socket (fan-out candidate)
+        self.assertNotIn("PROGRM", idx)                                     # the program root is never a socket
+        self.assertEqual(idx["DOCKAA"][0]["name"], "🗣️ For the human · audit")
+
 
 if __name__ == "__main__":
     unittest.main()

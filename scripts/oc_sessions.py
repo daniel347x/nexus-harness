@@ -48,6 +48,7 @@ from oc_common import (  # noqa: E402
     ap_core,
     find_yaml_key,
     note_json,
+    oc_messages,
     oc_sessions,
     oc_status,
     program_short_name,
@@ -120,6 +121,7 @@ class Node:
         self.s = s
         self.kind = kind
         self.children: list[Node] = []
+        self.socket: str | None = None              # worker: the AP core or UUID its prompt names
 
     @property
     def sid(self) -> str:
@@ -148,6 +150,9 @@ class Program:
         self.conductors: dict[int, Node] = {}       # number -> conductor node
         self.orphans: list[Node] = []               # seats/warms whose conductor is unknown
         self.read_error = ""
+        self.report_of_n: dict[int, str] = {}       # conductor number -> its Conductor Report handle (registry)
+        self.socket_index: dict[str, list[dict]] = {}   # socket AP core / UUID -> its #prog-human reports
+        self.texts: dict[str, str] = {}             # human-report UUID -> note text (read live)
 
     def nodes(self) -> list[Node]:
         return [self.conductors[n] for n in sorted(self.conductors)] + self.orphans
@@ -191,19 +196,27 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
 
     programs: dict[str, Program] = {c: Program(c) for c in sorted(cores)}
     async with Workflowy() as wf:
-        for core, p in programs.items():
-            try:
-                name_line, note = await wf.read_note(f"[ap:{core}]")
-                p.name = program_short_name(name_line, f"[ap:{core}]")
-                iface, rows = registry_from_note(note)
-                p.sealed = bool((iface or {}).get("seal"))
-                for r in rows:
-                    n = int(r.get("number") or 0)
-                    p.max_n = max(p.max_n, n)
-                    if r.get("opencode_session_id"):
-                        p.registry[str(r["opencode_session_id"])] = n
-            except Exception as e:  # noqa: BLE001
-                p.read_error = str(e)[:120]
+        sem = asyncio.Semaphore(READ_CONCURRENCY)
+
+        async def read_root(core: str, p: Program) -> None:
+            async with sem:
+                try:
+                    name_line, note = await wf.read_note(f"[ap:{core}]")
+                except Exception as e:  # noqa: BLE001
+                    p.read_error = str(e)[:120]
+                    return
+            p.name = program_short_name(name_line, f"[ap:{core}]")
+            iface, rows = registry_from_note(note)
+            p.sealed = bool((iface or {}).get("seal"))
+            for r in rows:
+                n = int(r.get("number") or 0)
+                p.max_n = max(p.max_n, n)
+                if r.get("opencode_session_id"):
+                    p.registry[str(r["opencode_session_id"])] = n
+                if r.get("report"):
+                    p.report_of_n[n] = str(r["report"])
+
+        await asyncio.gather(*(read_root(c, p) for c, p in programs.items()))
 
     # 1 · conductors: registry first, then a top-level `[ap:PROG]-NNN` title
     cond_of: dict[str, tuple[str, int]] = {}
@@ -275,6 +288,109 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
     return progs, ([] if only_program else unattributed)
 
 
+# ----------------------------------------------------------------------------- human reports
+
+PRIMARY_CLAUSE = "6EKDRI"   # every worker prompt names the Primary Worker Clause first; the socket is the NEXT handle
+_HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{36})\]\s+(.*?)(?:\s+▸[\d?]+)?\s*$")
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_AP_ANY_RE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
+READ_CONCURRENCY = 8
+
+
+def socket_of(first_prompt: str) -> str | None:
+    """'Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1';
+    a fan-out candidate names its socket by UUID instead → that UUID."""
+    for core in _AP_ANY_RE.findall(first_prompt or ""):
+        if core != PRIMARY_CLAUSE:
+            return core
+    m = _UUID_RE.search(first_prompt or "")
+    return m.group(0) if m else None
+
+
+def index_human_reports(render_md: str) -> dict[str, list[dict]]:
+    """Parse a headings-only `#prog-human` render (every report with its ancestry) into
+    {ancestor AP core or UUID: [report, …]}: a socket maps to every human report beneath it."""
+    index: dict[str, list[dict]] = {}
+    stack: list[tuple[int, str, str | None]] = []
+    for line in render_md.splitlines():
+        m = _HEADING_RE.match(line)
+        if not m:
+            continue
+        level, uuid, rest = len(m.group(1)), m.group(2), m.group(3)
+        ap = _AP_ANY_RE.match(rest)
+        core = ap.group(1) if ap else None
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        if "#prog-human" in rest:
+            name = re.sub(r"\s+#[\w\-]+", "", _AP_ANY_RE.sub("", rest)).strip()
+            rep = {"uuid": uuid, "ap": core, "name": name}
+            for _, a_uuid, a_core in stack[1:]:          # stack[0] is the program root itself
+                for key in (a_uuid, a_core):
+                    if key:
+                        index.setdefault(key, []).append(rep)
+        stack.append((level, uuid, core))
+    return index
+
+
+def _workers_of(node: Node) -> list[Node]:
+    out: list[Node] = []
+    for c in node.children:
+        out.append(c)
+        out.extend(_workers_of(c))
+    return sorted(out, key=lambda n: _t(n.s, "created"))
+
+
+# @beacon[
+#   id=oc_sessions@attach_reports,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Worker → socket (the handle its first prompt names) → the socket's #prog-human reports (one headings-only render per program) → their notes, read concurrently.,
+# ]
+async def attach_reports(progs: list[Program], with_sealed: bool) -> None:
+    """Fill p.socket_index, each worker's .socket, and p.texts for live programs (sealed too if with_sealed)."""
+    targets = [p for p in progs if with_sealed or not p.sealed]
+    for p in targets:
+        for c in p.conductors.values():
+            for w in _workers_of(c):
+                if w.kind != "worker":
+                    continue
+                try:
+                    msgs = oc_messages(w.sid)
+                except Exception:  # noqa: BLE001
+                    continue
+                first = next((m for m in msgs if (m.get("info") or {}).get("role") == "user"), None)
+                text = " ".join(pt.get("text", "") for pt in (first or {}).get("parts", []) if pt.get("type") == "text")
+                w.socket = socket_of(text)
+    async with Workflowy() as wf:
+        for p in targets:
+            try:
+                md = await wf.call("lightning_rod", "render_tags", {
+                    "root_handle": f"[ap:{p.core}]", "tags": ["prog-human"], "postfix_policy": "slice",
+                    "match_scope": "name", "headings_only": True, "descend_policy": "all"})
+                p.socket_index = index_human_reports(md)
+            except Exception as e:  # noqa: BLE001
+                p.read_error = p.read_error or f"human-report render failed: {str(e)[:80]}"
+        wanted: set[str] = set()
+        for p in targets:
+            for n, c in p.conductors.items():
+                wanted.update(r["uuid"] for r in p.socket_index.get(ap_core(p.report_of_n.get(n, "")) or "", []))
+                for w in _workers_of(c):
+                    wanted.update(r["uuid"] for r in p.socket_index.get(w.socket or "", []))
+        sem = asyncio.Semaphore(READ_CONCURRENCY)
+
+        async def one(uuid: str) -> tuple[str, str]:
+            async with sem:
+                try:
+                    _, note = await wf.read_note(uuid)
+                    return uuid, note
+                except Exception as e:  # noqa: BLE001
+                    return uuid, f"*(could not read this report: {str(e)[:120]})*"
+
+        texts = dict(await asyncio.gather(*(one(u) for u in wanted)))
+        for p in targets:
+            p.texts = texts
+
+
 # ----------------------------------------------------------------------------- rendering
 
 
@@ -320,40 +436,124 @@ def program_label(p: Program, status: dict[str, str]) -> str:
             f"{f'{b} busy' if b else 'idle'} · last {ago(p.last())} · ${p.cost():.2f}{sealed}{err}")
 
 
-def to_tree(p: Program, status: dict[str, str]) -> dict:
-    def conv(node: Node, label: str | None = None) -> dict:
-        d: dict = {"name": label or session_line(node, status), "note": session_note(node.s)}
-        if node.children:
-            d["children"] = [conv(c) for c in node.children]
-        return d
+REPORT_CHARS = 6000   # per human report inside a Workers & seats note; longer ones are cut, with the handle to the full text
 
-    kids = [conv(p.conductors[n], conductor_label(p, n, p.conductors[n], status)) for n in sorted(p.conductors)]
+
+def _handle(key: str | None) -> str:
+    if not key:
+        return "—"
+    return f"[ap:{key}]" if re.fullmatch(r"[A-Z0-9]{6}", key) else f"`{key}`"
+
+
+def _demote(text: str) -> str:
+    """Push a report's own headings two levels down so they nest under the worker's `##` section."""
+    return re.sub(r"^(#{1,6})(?=\s)", r"\1##", text, flags=re.M)
+
+
+def report_block(p: Program, reps: list[dict], cap: int) -> str:
+    out = []
+    for r in reps:
+        text = (p.texts.get(r["uuid"]) or "*(report not read)*").strip()
+        full = len(text)
+        if full > cap:
+            text = text[:cap].rstrip() + f"\n\n*… cut at {cap:,} of {full:,} characters; full report: {_handle(r['ap'] or r['uuid'])}*"
+        out.append(f"**{r['name']}** · {_handle(r['ap'] or r['uuid'])}\n\n{_demote(text)}")
+    return "\n\n".join(out)
+
+
+def _row(w: Node, status: dict[str, str]) -> str:
+    s = w.s
+    st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
+    who = f" @{s.get('agent')}" if s.get("agent") else ""
+    arch = " · archived" if _t(s, "archived") else ""
+    return (f"{KIND_EMOJI.get(w.kind, '•')} {_clean_title(s.get('title') or '')} · {w.kind}{who} · {st} · "
+            f"{ago(_t(s, 'updated'))} · ${_cost(s):.2f}{arch}")
+
+
+def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str], cap: int) -> tuple[str, list[str]]:
+    """(rich-Markdown note with one section per worker/seat, console one-liners)."""
+    last_of: dict[str, int] = {}
+    for i, w in enumerate(ws):
+        if w.socket:
+            last_of[w.socket] = i
+    lines = [f"# {title}", "",
+             "One section per session, in the order they ran. Under each, the `🗣️ For the human` report its socket "
+             f"holds (`#prog-human`), read live when this snapshot was made; long reports are cut at {cap:,} "
+             "characters with a handle to the full text.", ""]
+    console = []
+    for i, w in enumerate(ws):
+        reps = p.socket_index.get(w.socket or "", [])
+        lines += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
+                  f"`{w.sid}` · socket {_handle(w.socket)} · model `{_model(w.s)}` · "
+                  f"read it: `python scripts/oc_peek.py --sid {w.sid[:14]} --index`", ""]
+        if w.kind != "worker":
+            body, mark = f"*A {w.kind}: its report is not linked to a socket yet.*", "—"
+        elif not w.socket:
+            body, mark = "*No socket named in its first prompt.*", "?"
+        elif last_of.get(w.socket) != i:
+            body, mark = (f"*Same socket as #{last_of[w.socket] + 1} below (a retry or re-run); its report is shown "
+                          "there.*"), "↓"
+        elif not reps:
+            body, mark = "*No `🗣️ For the human` report under its socket.*", "✗"
+        else:
+            body, mark = report_block(p, reps, cap), "🗣️"
+        lines += [body, ""]
+        console.append(f"{i + 1:>3} {mark} {_row(w, status)}")
+    return "\n".join(lines).rstrip() + "\n", console
+
+
+def conductor_note(p: Program, n: int, c: Node, cap: int) -> str:
+    note = session_note(c.s)
+    rep_core = ap_core(p.report_of_n.get(n, "")) if p.report_of_n.get(n) else None
+    reps = p.socket_index.get(rep_core or "", [])
+    if reps:
+        note += "\n\n## Conductor Report · for the human\n\n" + report_block(p, reps, cap)
+    elif rep_core:
+        note += f"\n\nConductor Report: [ap:{rep_core}] (no `🗣️ For the human` child found)."
+    return note
+
+
+def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict:
+    """Program → one node per conductor session → ONE `🧾 Workers & seats` child whose note holds every session
+    it started (Dan, Manager-Session-055: few nodes, everything readable in the Markdown view)."""
+    kids = []
+    for n in sorted(p.conductors):
+        c = p.conductors[n]
+        ws = _workers_of(c)
+        cnode: dict = {"name": conductor_label(p, n, c, status), "note": conductor_note(p, n, c, cap)}
+        if ws:
+            found = sum(1 for w in ws if p.socket_index.get(w.socket or ""))
+            cost = sum(_cost(w.s) for w in ws)
+            title = f"🧾 Workers & seats · -{n:03d} · {len(ws)} sessions · {found} with a human report · ${cost:.2f}"
+            note, console = workers_note(p, title, ws, status, cap)
+            cnode["children"] = [{"name": title, "note": note, "_console": console}]
+        kids.append(cnode)
     if p.orphans:
-        kids.append({"name": f"❓ not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program",
-                     "children": [conv(o) for o in p.orphans]})
+        title = f"❓ Not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program"
+        note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), status, cap)
+        kids.append({"name": title, "note": note, "_console": console})
     return {"name": program_label(p, status), "children": kids}
 
 
 def sealed_tree(sealed: list[Program], status: dict[str, str]) -> dict | None:
-    """Sealed programs: one line each, no session nodes (their sessions are history, and gc candidates)."""
+    """Sealed programs: ONE node; its note is a table (their sessions are history, and gc candidates)."""
     if not sealed:
         return None
-    kids = []
+    table = ["| program | conductor sessions | sessions | cost | last activity |", "|---|---|---:|---:|---|"]
     for p in sealed:
-        rows = [f"-{n:03d} conductor `{p.conductors[n].sid}` · {p.conductors[n].count() - 1} sessions below · "
-                f"${_cost(p.conductors[n].s) + p.conductors[n].subtree_cost():.2f}" for n in sorted(p.conductors)]
-        kids.append({"name": program_label(p, status),
-                     "note": "\n".join(f"- {r}" for r in rows) + "\n\nFull tree: `python scripts/oc_sessions.py --program "
-                             f"\"[ap:{p.core}]\"`"})
+        convs = " · ".join(f"-{n:03d} `{p.conductors[n].sid[:12]}`" for n in sorted(p.conductors))
+        table.append(f"| {p.name} [ap:{p.core}] | {convs} | {p.count()} | ${p.cost():.2f} | {ago(p.last())} |")
     total = sum(p.count() for p in sealed)
     cost = sum(p.cost() for p in sealed)
+    note = ("Finished programs whose OpenCode sessions are still on the server: the natural first `gc` candidates. "
+            "Full tree for one: `python scripts/oc_sessions.py --program \"[ap:X]\"`; all of them expanded: "
+            "`--sealed-detail`.\n\n" + "\n".join(table))
     return {"name": f"🔒 Sealed programs · {len(sealed)} · {total} sessions still on the server · ${cost:.2f}",
-            "note": "Finished programs whose OpenCode sessions have not been cleaned up. One line each; "
-                    "`--sealed-detail` expands them. These are the natural first `gc` candidates.",
-            "children": kids}
+            "note": note, "_console": [f"   {p.name} [ap:{p.core}] · {p.count()} sessions · ${p.cost():.2f}" for p in sealed]}
 
 
 def unattributed_tree(rest: list[dict], status: dict[str, str]) -> dict | None:
+    """ONE node: counts by name prefix, plus busy / recently active sessions, all in the note."""
     if not rest:
         return None
     counts = Counter(_prefix_key(s.get("title") or "") for s in rest)
@@ -367,25 +567,23 @@ def unattributed_tree(rest: list[dict], status: dict[str, str]) -> dict | None:
     now = time.time() * 1000
     listed = [s for s in rest if _status(s["id"], status) != "idle" or (now - _t(s, "updated")) < RECENT_UNATTRIBUTED_S * 1000]
     listed = sorted(listed, key=lambda s: _t(s, "updated"), reverse=True)[:MAX_UNATTRIBUTED_LISTED]
-    kids = [{"name": session_line(Node(s, "worker" if s.get("parentID") else "session"), status), "note": session_note(s)}
-            for s in listed]
-    note = ("Sessions no program claims: tests, probes, plain sessions, pre-055 warms and seats without a program "
-            f"stamp. Listed as children: busy ones, or active in the last {RECENT_UNATTRIBUTED_S // 3600}h "
-            f"(max {MAX_UNATTRIBUTED_LISTED}).\n\n" + "\n".join(table))
-    d: dict = {"name": f"❔ Unattributed · {len(rest)} sessions · {len(counts)} name groups", "note": note}
-    if kids:
-        d["children"] = kids
-    return d
+    recent = [f"- {_row(Node(s, 'worker' if s.get('parentID') else 'session'), status)} · `{s['id']}`" for s in listed]
+    note = ("Sessions no program claims: tests, probes, plain sessions, and pre-055 warms and seats without a program "
+            "stamp.\n\n" + "\n".join(table)
+            + (f"\n\n## Busy, or active in the last {RECENT_UNATTRIBUTED_S // 3600}h\n\n" + "\n".join(recent) if recent else ""))
+    return {"name": f"❔ Unattributed · {len(rest)} sessions · {len(counts)} name groups", "note": note,
+            "_console": [f"   {c:>3} × {k}" for k, c in counts.most_common()]}
 
 
-def forest(progs: list[Program], rest: list[dict], status: dict[str, str], sealed_detail: bool) -> list[dict]:
-    """The snapshot's children, used by BOTH the console view and the Dock write: live programs in full →
-    sealed programs one line each (or in full with --sealed-detail) → Unattributed."""
+def forest(progs: list[Program], rest: list[dict], status: dict[str, str], sealed_detail: bool,
+           cap: int = REPORT_CHARS) -> list[dict]:
+    """The snapshot's children, used by BOTH the console view and the Dock write: live programs → sealed programs
+    (one node, or in full with --sealed-detail) → Unattributed (one node)."""
     live = [p for p in progs if not p.sealed]
     sealed = [p for p in progs if p.sealed]
-    out = [to_tree(p, status) for p in live]
+    out = [to_tree(p, status, cap) for p in live]
     if sealed_detail:
-        out += [to_tree(p, status) for p in sealed]
+        out += [to_tree(p, status, cap) for p in sealed]
     elif (s := sealed_tree(sealed, status)):
         out.append(s)
     if (u := unattributed_tree(rest, status)):
@@ -393,17 +591,25 @@ def forest(progs: list[Program], rest: list[dict], status: dict[str, str], seale
     return out
 
 
+def etchable(d: dict) -> dict:
+    """Strip console-only keys: node.etch rejects any unknown field with zero writes."""
+    out = {k: v for k, v in d.items() if k in ("name", "note")}
+    if d.get("children"):
+        out["children"] = [etchable(c) for c in d["children"]]
+    return out
+
+
 def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str, str]) -> None:
     def walk(d: dict, depth: int) -> None:
         print("   " * depth + d["name"])
-        if depth == 0 and d["name"].startswith("❔"):
-            for line in d["note"].splitlines()[2:]:
-                print("   " + line)
+        for line in d.get("_console", []):
+            print("   " * (depth + 1) + line)
         for c in d.get("children", []):
             walk(c, depth + 1)
 
     busy = sum(1 for v in status.values() if v != "idle")
     print(f"{total} sessions on the server · {n_programs} program(s) · {busy} busy")
+    print("(in Workers & seats: 🗣️ report shown · ↓ same socket as a later retry · ✗ no report · ? no socket · — seat/warm)")
     print("=" * 100)
     for t in trees:
         walk(t, 0)
@@ -476,6 +682,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="with --to-dock: print what would be written/deleted; write nothing")
     ap.add_argument("--quiet", action="store_true", help="with --to-dock: skip the console view")
     ap.add_argument("--sealed-detail", action="store_true", help="expand sealed programs into their full session trees")
+    ap.add_argument("--report-chars", type=int, default=REPORT_CHARS, help=f"cap per human report in a Workers & seats note (default {REPORT_CHARS})")
+    ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
     a = ap.parse_args()
 
     try:
@@ -483,9 +691,14 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"OpenCode unavailable: {e}")
     _, status = oc_status()
+    t0 = time.time()
     progs, rest = asyncio.run(build_view(sessions, a.program))
     progs.sort(key=lambda p: (-p.busy(status), -p.last()))
-    trees = forest(progs, rest, status, a.sealed_detail or bool(a.program))
+    expand_sealed = a.sealed_detail or bool(a.program)
+    if not a.no_reports:
+        asyncio.run(attach_reports(progs, expand_sealed))
+    trees = forest(progs, rest, status, expand_sealed, a.report_chars)
+    print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (a.to_dock and a.quiet):
         print_text(trees, len(sessions), len(progs), status)
@@ -502,8 +715,9 @@ def main() -> int:
                  "deletes this snapshot and writes a fresh one. Never edit it by hand; regenerate it.\n\n"
                  "Kinds: 🎼 conductor · 🔧 worker (OpenCode task child) · 🪑 seat (top-level fork doing a worker's "
                  "job) · 🔥 warm (package base) · 💬 plain session. 🟢 = busy right now. Costs are the server's "
-                 "`cost` field (USD). Design: [ap:HXRRRB]."),
-        "children": trees,
+                 "`cost` field (USD). Each conductor's `🧾 Workers & seats` child holds every session it started, one "
+                 "section each, with that worker's `🗣️ For the human` report. Design: [ap:HXRRRB]."),
+        "children": [etchable(t) for t in trees],
     }
     return asyncio.run(write_snapshot(root, a.dock, a.dry_run))
 
