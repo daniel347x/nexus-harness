@@ -23,13 +23,19 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              honoured), else none. --no-estates skips the check. ([ap:Y4DHSH] §Estate reads · Manager-Session-038)
   clauses  every standing worker clause resolves (point.resolve; no content printed)
            expected: --worker-clauses, else the StageConfiguration's `standing_worker_clauses`, else none
-  attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040):
+  attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
+             `dock` and `slice_group` added Manager-Session-052 — the schema documents all five kinds, this check
+             knew only three):
              node → resolves (point.resolve / node.read; no content printed)
+             dock → resolves AND the node really IS an Anchor Dock — `anchor.dock.peek`, which refuses anything else
+                    by name; direct children only, no note bodies loaded
+             slice_group → the ref resolves and renders, checked exactly the way the worker's own call does it
+                    (`glimpse(verb='estate')` with the ref passed BARE) — give the group's NAME, not an id
              file → exists as a FILE. `X:\…` and `/mnt/x/…` are the same file and are checked in whichever form this
                     host uses; a Linux-only path (`/tmp/…`) is checked inside WSL with `wsl.exe test -f` from Windows
              uri  → NEVER fetched (the worker's fetch tool and credentials decide); only its shape is checked (· line)
-           expected: --attachments (bare, kind inferred, or 'node:…' / 'file:…' / 'uri:…'), else the
-             StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
+           expected: --attachments (bare, kind inferred, or 'node:…' / 'dock:…' / 'slice_group:…' / 'file:…' / 'uri:…'),
+             else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
   prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6)
@@ -330,10 +336,11 @@ def infer_kind(ref: str) -> str:
 
 
 def parse_attachment_arg(spec: str) -> dict:
-    """'node:[ap:X]' · 'file:E:\\dir\\f.md' · 'uri:https://…' — or bare, with the kind inferred.
-    ('file://…' is a URI, not the file: prefix.)"""
+    """'node:[ap:X]' · 'dock:[ap:X]' · 'slice_group:‹name›' · 'file:E:\\dir\\f.md' · 'uri:https://…' — or bare, with
+    the kind inferred. ('file://…' is a URI, not the file: prefix.) Inference cannot tell a slice-group NAME from a
+    relative path, so a group attachment always writes its kind explicitly — as the schema's own example does."""
     spec = spec.strip()
-    m = re.match(r"^(node|file|uri):(?!//)(.+)$", spec)
+    m = re.match(r"^(node|dock|slice_group|file|uri):(?!//)(.+)$", spec)
     if m:
         return {"ref": m.group(2).strip(), "kind": m.group(1)}
     return {"ref": spec, "kind": infer_kind(spec)}
@@ -377,14 +384,42 @@ def check_file(path: str) -> tuple[str, str]:
     return "bad", f"not found ({local})"
 
 
-async def check_attachment(wf: "Workflowy", ref: str, kind: str) -> tuple[str, str]:
-    """('ok'|'bad'|'note', detail) for one attachment. node → resolves (title only) · file → check_file ·
-    uri → never fetched, shape only (a · line, not a ✅: nothing about reachability was proven)."""
+async def check_dock(wf: "Workflowy", ref: str, descend: bool = False) -> tuple[str, str]:
+    """A `dock` attachment: the handle must resolve AND the node must actually BE an Anchor Dock, which the schema
+    promises ([ap:Y4DHSH] §Attachment reads: "each Dock handle IS a Dock") and which a handle alone cannot tell — an
+    `[ap:X]` is equally an Anchor Dock or an estate Anchor Point. `anchor.dock.peek` answers both in one call and is
+    the authority: it refuses a non-Dock by name. Direct children only, so no note bodies are loaded.
+    `descend` is carried for the dispatch, not checked here (it changes what a WORKER sees, not whether this is one)."""
+    try:
+        txt = await wf.call("anchor", "dock.peek", {"dock_handle": ref})
+    except Exception as e:  # noqa: BLE001
+        return "bad", f"the dock peek failed: {str(e)[:160]}"
+    j = note_json(txt)   # a real Dock answers in compact PLAIN TEXT, so j is None on success; a refusal is JSON
+    if j and j.get("success") is False:
+        err = j.get("error")
+        msg = err.get("message") if isinstance(err, dict) else err
+        return "bad", f"not an Anchor Dock (or it does not resolve): {str(msg or json.dumps(err))[:200]}"
+    head = next(iter((txt or "").strip().splitlines()), "")
+    if not head:
+        return "bad", "no usable reply from anchor.dock.peek"
+    return "ok", f"resolves and IS an Anchor Dock{', descend: true' if descend else ''} — {head[:90]}"
+
+
+async def check_attachment(wf: "Workflowy", ref: str, kind: str, descend: bool = False) -> tuple[str, str]:
+    """('ok'|'bad'|'note', detail) for one attachment — the five kinds the schema documents, each checked where the
+    worker will look. node → resolves (title only) · dock → check_dock (resolves AND is a Dock) · slice_group → the
+    name resolves and renders, via the worker's own bare-ref estate call · file → check_file · uri → never fetched,
+    shape only (a · line, not a ✅: nothing about reachability was proven)."""
     ref = (ref or "").strip()
     if not ref:
         return "bad", "entry has no ref"
     if kind == "node":
         ok, detail = await resolve_handle(wf, ref)
+        return ("ok" if ok else "bad"), detail
+    if kind == "dock":
+        return await check_dock(wf, ref, descend)
+    if kind == "slice_group":
+        ok, detail = await check_estate(wf, ref, None)
         return ("ok" if ok else "bad"), detail
     if kind == "file":
         return check_file(ref)
@@ -392,7 +427,7 @@ async def check_attachment(wf: "Workflowy", ref: str, kind: str) -> tuple[str, s
         if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+$", ref):
             return "note", "not fetched here (the worker's fetch tool and credentials decide); the URI is well-formed"
         return "bad", "not a URI (expected scheme://…)"
-    return "bad", f"unknown kind '{kind}' (node | file | uri)"
+    return "bad", f"unknown kind '{kind}' (node | dock | slice_group | file | uri)"
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -522,7 +557,10 @@ async def run(args: argparse.Namespace) -> int:
                                 for a in sa:
                                     ref = _handle_str(a.get("ref"))
                                     kind = str(a.get("kind") or "").strip().lower() or infer_kind(ref)
-                                    attachments.append({"ref": ref, "kind": kind})
+                                    # `descend` is a Dock-view setting; carried so the report echoes what the
+                                    # dispatch will say, and so nothing in the instance is silently dropped.
+                                    attachments.append({"ref": ref, "kind": kind,
+                                                        "descend": bool(a.get("descend"))})
                                 attachments_source = "StageConfiguration.standing_attachments"
                     else:
                         r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
@@ -577,7 +615,7 @@ async def run(args: argparse.Namespace) -> int:
                 r.note(f"expected attachments from {attachments_source}",
                        ", ".join(f"{a['kind']}:{a['ref'] or '(no ref)'}" for a in attachments))
                 for a in attachments:
-                    verdict, detail = await check_attachment(wf, a["ref"], a["kind"])
+                    verdict, detail = await check_attachment(wf, a["ref"], a["kind"], bool(a.get("descend")))
                     label = f"attachment {a['kind']} {a['ref'] or '(no ref)'}"
                     {"ok": r.ok, "bad": r.bad, "note": r.note}[verdict](label, detail)
 
@@ -647,8 +685,9 @@ def main() -> None:
                     help="worker-clause handle(s) that must resolve (default: the StageConfiguration's standing_worker_clauses)")
     ap.add_argument("--no-worker-clauses", action="store_true", help="skip the worker-clause checks")
     ap.add_argument("--attachments", nargs="+",
-                    help="attachment(s) to check: a node handle, an absolute file path (E:\\... or /mnt/e/...), a URI; "
-                         "prefix node:/file:/uri: to force the kind (default: the StageConfiguration's standing_attachments)")
+                    help="attachment(s) to check: a node handle, an Anchor Dock handle, a slice-group NAME, an "
+                         "absolute file path (E:\\... or /mnt/e/...), a URI; prefix node:/dock:/slice_group:/file:/uri: "
+                         "to force the kind (default: the StageConfiguration's standing_attachments)")
     ap.add_argument("--no-attachments", action="store_true", help="skip the attachment checks")
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")

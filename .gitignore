@@ -25,3 +25,6 @@ scripts/replay_saved_request.py
 
 # Local Manager state: the current Manager-Session number, a fallback label for oc_steer/oc_seal (never authority).
 scripts/.oc_config.json
+
+# warm-cache base packages + registry (local state, rebuilt from manifests)
+packages/

@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""oc_pack.py — the PACKAGE MANAGER for warm-cache base packages ([ap:AOHAS5]).
+
+A package is one deterministic text (no timestamps, LF-normalized) assembled from a MANIFEST of
+Workflowy anchor points, disk files, mapped symbols, renders and literals. WARMING it sends it as the
+only block of a fresh session's first message (the model replies ACK); every SEAT is then a FORK of that
+warm session plus the seat's delta — the prefix is byte-identical by construction, so Anthropic's
+organization-scoped prefix cache serves the whole base as a cache READ. Proven 2026-09-25: two forks of a
+121K-char real base each read 71,677 tokens and wrote ~55 (1.7¢ a seat, answer included).
+(A two-part [package][delta] message also works below ~50K chars but coalesces above it — do not use it.)
+
+    python -X utf8 scripts\\oc_pack.py build --manifest m.txt --name exportimport [--check-stable]
+    python -X utf8 scripts\\oc_pack.py build --manifest-ap "[ap:X]" --name exportimport
+    python -X utf8 scripts\\oc_pack.py warm <id|name> --agent opus55 [--model anthropic/claude-opus-5-5]
+    python -X utf8 scripts\\oc_pack.py keepalive <id|name> --agent opus55 [--every 240] [--minutes 60]
+    python -X utf8 scripts\\oc_pack.py status | show <id|name> [--full]
+
+MANIFEST — one item per line; '#' comments; blank lines ignored:
+    purpose <one line said to the model about what this base is for>
+    ap      [ap:X] | <uuid|prefix>          node.read (name line + note)
+    file    <path>                          disk file (X:\\… or /mnt/x/… both accepted)
+    symbol  <name>                          beacon.snippet by symbol
+    render  <family> <verb> <json params>   any MCP verb whose text result is the section
+    text    <literal line>
+
+Registry: packages/registry.json — belief about warmth per "agent|provider/model"; the seats'
+first-turn cache.read counters (oc_ask) are the truth that updates it. A cold/stale use re-warms.
+"""
+from __future__ import annotations
+
+import argparse, asyncio, hashlib, json, os, re, sys, time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oc_common import Workflowy, oc_request, oc_messages, parse_model  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+PKG_DIR = REPO / "packages"
+REGISTRY = PKG_DIR / "registry.json"
+DEFAULT_MODEL = "anthropic/claude-opus-5-5"
+TTL_BELIEF_S = 270          # 4.5 min: below Anthropic's nominal 5-min TTL; the counters decide, this only schedules
+SEP = "═" * 8
+
+STANDING = (
+    "BASE PACKAGE — shared reference material for one or more seats. It is complete; treat it as already read.\n"
+    "If a TASK block follows this package in the same message, do that task. "
+    "If NOTHING follows this package, reply with exactly one word: ACK, and call no tools.\n"
+)
+
+# ------------------------------------------------------------------------------------ registry
+
+def load_registry() -> dict:
+    if REGISTRY.exists():
+        return json.loads(REGISTRY.read_text(encoding="utf-8"))
+    return {"packages": {}}
+
+def save_registry(reg: dict) -> None:
+    PKG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = REGISTRY.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, REGISTRY)
+
+def resolve_pkg(reg: dict, key: str) -> tuple[str, dict]:
+    pk = reg["packages"]
+    if key in pk:
+        return key, pk[key]
+    hits = [k for k, v in pk.items() if k.startswith(key) or v.get("name") == key]
+    if len(hits) == 1:
+        return hits[0], pk[hits[0]]
+    raise SystemExit(f"❌ package {key!r}: {'ambiguous ' + str(hits) if hits else 'not found'} — see `oc_pack status`")
+
+def warm_key(agent: str | None, model: str) -> str:
+    return f"{agent or 'default'}|{model}"
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def age_s(iso: str | None) -> float | None:
+    if not iso:
+        return None
+    return (datetime.now() - datetime.strptime(iso, "%Y-%m-%d %H:%M:%S")).total_seconds()
+
+def warm_state(entry: dict, key: str) -> tuple[str, dict | None]:
+    w = (entry.get("warm") or {}).get(key)
+    if not w:
+        return "never", None
+    a = age_s(w.get("last_hit_at") or w.get("warmed_at"))
+    if a is None:
+        return "never", w
+    return ("warm" if a < TTL_BELIEF_S else "stale"), w
+
+# ------------------------------------------------------------------------------------ manifest → text
+
+def host_path(p: str) -> Path:
+    m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", p)
+    if m and os.name == "nt":
+        return Path(f"{m.group(1).upper()}:/{m.group(2)}")
+    return Path(p)
+
+def parse_manifest(text: str) -> tuple[str, list[tuple[str, str]]]:
+    purpose, items = "", []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        kind, _, rest = line.partition(" ")
+        kind = kind.lower()
+        if kind == "purpose":
+            purpose = rest.strip()
+        elif kind in ("ap", "file", "symbol", "render", "text"):
+            items.append((kind, rest.strip()))
+        else:
+            raise SystemExit(f"❌ manifest: unknown item kind {kind!r} in line: {raw!r}")
+    if not items:
+        raise SystemExit("❌ manifest has no items")
+    return purpose, items
+
+def _json_or_error(txt: str, what: str) -> None:
+    try:
+        j = json.loads(txt)
+    except json.JSONDecodeError:
+        return
+    if isinstance(j, dict) and (j.get("error") or j.get("success") is False):
+        raise SystemExit(f"❌ {what}: {json.dumps(j.get('error') or j)[:300]}")
+
+async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
+    """[(kind, handle, text)] — every section rendered; any failure aborts the build (a package is all or nothing)."""
+    out: list[tuple[str, str, str]] = []
+    need_wf = any(k in ("ap", "symbol", "render") for k, _ in items)
+    wf = Workflowy() if need_wf else None
+    if wf:
+        await wf.__aenter__()
+    try:
+        for kind, rest in items:
+            if kind == "text":
+                out.append((kind, "", rest))
+            elif kind == "file":
+                p = host_path(rest)
+                if not p.exists():
+                    raise SystemExit(f"❌ file not found: {rest}")
+                out.append((kind, rest, p.read_text(encoding="utf-8", errors="replace")))
+            elif kind == "ap":
+                txt = await wf.call("node", "read", {"node_handle": rest})
+                _json_or_error(txt, f"ap {rest}")
+                out.append((kind, rest, txt))
+            elif kind == "symbol":
+                txt = await wf.call("beacon", "snippet", {"source_handle": rest})
+                _json_or_error(txt, f"symbol {rest}")
+                out.append((kind, rest, txt))
+            elif kind == "render":
+                m = re.match(r"^(\S+)\s+(\S+)\s+(\{.*\})\s*$", rest)
+                if not m:
+                    raise SystemExit(f"❌ render item needs: <family> <verb> <json params> — got {rest!r}")
+                fam, verb, params = m.group(1), m.group(2), json.loads(m.group(3))
+                txt = await wf.call(fam, verb, params)
+                _json_or_error(txt, f"render {fam}.{verb}")
+                out.append((kind, f"{fam}.{verb} {json.dumps(params, sort_keys=True)}", txt))
+    finally:
+        if wf:
+            await wf.__aexit__(None, None, None)
+    return out
+
+def compose(name: str, purpose: str, sections: list[tuple[str, str, str]]) -> str:
+    n = len(sections)
+    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", STANDING]
+    if purpose:
+        parts.append(f"PURPOSE: {purpose}\n")
+    parts.append(f"CONTENTS: {n} section(s) — " + " · ".join(f"{i+1}:{k}{(' ' + h) if h else ''}" for i, (k, h, _) in enumerate(sections)) + "\n")
+    for i, (kind, handle, text) in enumerate(sections, 1):
+        body = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+        parts.append(f"\n{SEP} SECTION {i}/{n} · {kind}{(' · ' + handle) if handle else ''} {SEP}\n{body}\n")
+    parts.append(f"\n{SEP} END OF BASE PACKAGE · {name} {SEP}\n")
+    return "\n".join(parts)
+
+def package_id(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+# ------------------------------------------------------------------------------------ OpenCode seat plumbing (shared with oc_ask)
+
+def create_session(title: str) -> str:
+    code, s = oc_request("POST", "/session", {"title": title})
+    if code != 200 or not isinstance(s, dict) or not s.get("id"):
+        raise SystemExit(f"❌ POST /session → {code}: {str(s)[:300]}")
+    return s["id"]
+
+def fork_session(source_sid: str, title: str) -> str:
+    """Fork the warm session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
+    byte-identical to the cached one by construction (proven 2026-09-25 05:1x: two forks of a 121K-char base,
+    read 71,677 / wrote 56 each). This replaced the two-part [package][delta] shape, which coalesces above ~50K chars."""
+    code, f = oc_request("POST", f"/session/{source_sid}/fork", {})
+    if code != 200 or not isinstance(f, dict) or not f.get("id"):
+        raise SystemExit(f"❌ POST /session/{source_sid[:12]}/fork → {code}: {str(f)[:300]} — the warm session may be gone; re-warm")
+    sid = f["id"]
+    oc_request("PATCH", f"/session/{sid}", {"title": title})
+    return sid
+
+def send_parts(sid: str, parts: list[str], agent: str | None, model: str, variant: str | None = None) -> None:
+    provider, model_id = parse_model(model)
+    body = {"model": {"providerID": provider, "modelID": model_id}, "parts": [{"type": "text", "text": p} for p in parts]}
+    if agent:
+        body["agent"] = agent
+    if variant:
+        body["variant"] = variant
+    code, resp = oc_request("POST", f"/session/{sid}/prompt_async", body)
+    if code != 204:
+        raise SystemExit(f"❌ prompt_async → {code}: {str(resp)[:300]}")
+
+def wait_idle(sid: str, timeout_s: int) -> list[dict]:
+    """Poll until the session is idle and its last assistant message is completed; return assistant messages."""
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        time.sleep(2)
+        code, status = oc_request("GET", "/session/status")
+        busy = isinstance(status, dict) and sid in status
+        msgs = oc_messages(sid)
+        asst = [m for m in msgs if (m.get("info") or {}).get("role") == "assistant"]
+        if asst and (asst[-1]["info"].get("time") or {}).get("completed") and not busy:
+            return asst
+    raise SystemExit(f"⏱️ session {sid} still busy after {timeout_s}s — inspect with oc_peek --sid {sid[:12]}")
+
+def tok(info: dict) -> dict:
+    t = info.get("tokens") or {}
+    c = t.get("cache") or {}
+    return {"input": t.get("input", 0) or 0, "output": t.get("output", 0) or 0, "reasoning": t.get("reasoning", 0) or 0,
+            "cache_read": c.get("read", 0) or 0, "cache_write": c.get("write", 0) or 0, "cost": info.get("cost", 0) or 0}
+
+def fmt_turn(k: int, m: dict) -> str:
+    t = tok(m["info"])
+    tools = [p.get("tool") for p in m.get("parts", []) if p.get("type") == "tool"]
+    return (f"    turn {k:>2}: read={t['cache_read']:>8,}  write={t['cache_write']:>7,}  out={t['output']:>6,}"
+            f"  ${t['cost']:.4f}" + (f"  tools={tools}" if tools else ""))
+
+def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: int | None) -> str:
+    """Classify the seat's FIRST turn against the registry's belief and update it. Returns 'hit'|'miss'|'partial'."""
+    t = tok(first_turn["info"])
+    entry = reg["packages"][pid]
+    w = entry.setdefault("warm", {}).setdefault(key, {"prefix_tokens": None, "warmed_at": None, "last_hit_at": None, "hits": 0, "misses": 0})
+    ref = expect_prefix or w.get("prefix_tokens") or int(entry["est_tokens"])
+    if t["cache_read"] >= 0.9 * ref:
+        verdict = "hit"; w["hits"] += 1; w["last_hit_at"] = now_iso()
+        if not w.get("prefix_tokens"):
+            w["prefix_tokens"] = t["cache_read"]
+    elif t["cache_read"] > 0 and t["cache_write"] >= 0.5 * int(entry["est_tokens"]):
+        verdict = "miss"; w["misses"] += 1; w["last_hit_at"] = None
+    else:
+        verdict = "partial"; w["misses"] += 1
+    save_registry(reg)
+    return verdict
+
+def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300) -> dict:
+    entry = reg["packages"][pid]
+    text = Path(entry["path"]).read_text(encoding="utf-8")
+    key = warm_key(agent, model)
+    sid = create_session(f"pkg-warm · {entry['name']} · {pid}")
+    send_parts(sid, [text], agent, model)
+    asst = wait_idle(sid, timeout_s)
+    t = tok(asst[0]["info"])
+    w = entry.setdefault("warm", {}).setdefault(key, {"prefix_tokens": None, "warmed_at": None, "last_hit_at": None, "hits": 0, "misses": 0})
+    prefix = t["cache_read"] + t["cache_write"]          # a warm on an already-warm base reads instead of writes
+    w["prefix_tokens"] = prefix
+    w["warmed_at"] = now_iso(); w["last_hit_at"] = now_iso()
+    w["sid"] = sid                                        # the FORK SOURCE for every seat on this base
+    w["last_warm"] = {"sid": sid, "cache_write": t["cache_write"], "cache_read": t["cache_read"], "cost": t["cost"]}
+    save_registry(reg)
+    how = "WROTE (was cold)" if t["cache_write"] > t["cache_read"] else "READ (already warm)"
+    print(f"  warm {pid} [{key}] sid={sid[:12]}  prefix={prefix:,} tokens  {how}: write={t['cache_write']:,} read={t['cache_read']:,}  ${t['cost']:.4f}")
+    return w
+
+# ------------------------------------------------------------------------------------ commands
+
+def cmd_build(a) -> int:
+    if a.manifest:
+        mtext = host_path(a.manifest).read_text(encoding="utf-8")
+    else:
+        async def _read():
+            async with Workflowy() as wf:
+                _, note = await wf.read_note(a.manifest_ap)
+                return note
+        mtext = asyncio.run(_read())
+        # a manifest AP may fence its lines; take the first fenced block if present
+        m = re.search(r"```[a-zA-Z]*\n(.*?)```", mtext, re.S)
+        if m:
+            mtext = m.group(1)
+    purpose, items = parse_manifest(mtext)
+    sections = asyncio.run(render_items(items))
+    text = compose(a.name, purpose, sections)
+    pid = package_id(text)
+    if a.check_stable:
+        sections2 = asyncio.run(render_items(items))
+        text2 = compose(a.name, purpose, sections2)
+        if package_id(text2) != pid:
+            bad = [f"{k} {h}" for (k, h, t1), (_, _, t2) in zip(sections, sections2) if t1 != t2]
+            print("❌ UNSTABLE: rendering the manifest twice gave different bytes — a section carries a timestamp or "
+                  f"nondeterministic content: {bad}. Fix the source before relying on this package (its hash would never hit).")
+            return 1
+        print("✅ stable: two renders, identical bytes")
+    PKG_DIR.mkdir(parents=True, exist_ok=True)
+    path = PKG_DIR / f"{a.name}-{pid}.md"
+    path.write_text(text, encoding="utf-8", newline="\n")
+    reg = load_registry()
+    reg["packages"][pid] = {
+        "name": a.name, "path": str(path), "bytes": len(text.encode("utf-8")), "est_tokens": len(text) // 4,
+        "purpose": purpose, "manifest": [f"{k} {r}" for k, r in items],
+        "sections": [{"kind": k, "handle": h, "bytes": len(t.encode('utf-8'))} for k, h, t in sections],
+        "built_at": now_iso(), "warm": reg["packages"].get(pid, {}).get("warm", {}),
+    }
+    save_registry(reg)
+    print(f"📦 built {a.name} · id={pid} · {len(text):,} chars (~{len(text)//4:,} tokens) · {len(sections)} sections → {path}")
+    for i, (k, h, t) in enumerate(sections, 1):
+        print(f"    {i:>2}. {k:<7} {h[:70]:<70} {len(t):>8,} chars")
+    if len(text) // 4 > 180_000:
+        print("⚠️ over ~180K tokens: leaves little room for the delta and the seat's own turns at 1M; consider trimming")
+    return 0
+
+def cmd_status(a) -> int:
+    reg = load_registry()
+    if not reg["packages"]:
+        print("(no packages) — build one: oc_pack build --manifest m.txt --name X"); return 0
+    for pid, e in sorted(reg["packages"].items(), key=lambda kv: kv[1].get("built_at", "")):
+        print(f"{pid}  {e['name']:<24} ~{e['est_tokens']:>7,} tok  {len(e.get('sections', [])):>2} sec  built {e.get('built_at')}")
+        for key, w in (e.get("warm") or {}).items():
+            state, _ = warm_state(e, key)
+            a_ = age_s(w.get("last_hit_at") or w.get("warmed_at"))
+            print(f"      [{key}] {state:<5} prefix={w.get('prefix_tokens') or '?':>8}  hits={w.get('hits',0)} misses={w.get('misses',0)}"
+                  f"  last {int(a_)}s ago" if a_ is not None else f"      [{key}] {state}")
+    return 0
+
+def cmd_show(a) -> int:
+    reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
+    print(f"{pid} · {e['name']} · {e['bytes']:,} bytes · ~{e['est_tokens']:,} tokens · {e['path']}")
+    print(f"purpose: {e.get('purpose') or '—'}")
+    for i, s in enumerate(e.get("sections", []), 1):
+        print(f"  {i:>2}. {s['kind']:<7} {s['handle'][:80]:<80} {s['bytes']:>8,} B")
+    if a.full:
+        print("-" * 100); print(Path(e["path"]).read_text(encoding="utf-8"))
+    return 0
+
+def cmd_warm(a) -> int:
+    reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
+    do_warm(reg, pid, a.agent, a.model, a.timeout)
+    return 0
+
+def cmd_keepalive(a) -> int:
+    reg = load_registry(); pid, e = resolve_pkg(reg, a.key)
+    key = warm_key(a.agent, a.model)
+    end = time.time() + a.minutes * 60
+    print(f"keepalive {pid} [{key}] every {a.every}s for {a.minutes} min — Ctrl+C to stop")
+    try:
+        while time.time() < end:
+            reg = load_registry()
+            do_warm(reg, pid, a.agent, a.model)
+            time.sleep(a.every)
+    except KeyboardInterrupt:
+        print("stopped")
+    return 0
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); g = b.add_mutually_exclusive_group(required=True)
+    g.add_argument("--manifest"); g.add_argument("--manifest-ap")
+    b.add_argument("--name", required=True, help="short slug; the file is packages/<name>-<id>.md")
+    b.add_argument("--check-stable", action="store_true", help="render twice; refuse if the bytes differ")
+    b.set_defaults(fn=cmd_build)
+    s = sub.add_parser("status"); s.set_defaults(fn=cmd_status)
+    sh = sub.add_parser("show"); sh.add_argument("key"); sh.add_argument("--full", action="store_true"); sh.set_defaults(fn=cmd_show)
+    w = sub.add_parser("warm"); w.add_argument("key"); w.add_argument("--agent"); w.add_argument("--model", default=DEFAULT_MODEL)
+    w.add_argument("--timeout", type=int, default=300); w.set_defaults(fn=cmd_warm)
+    k = sub.add_parser("keepalive"); k.add_argument("key"); k.add_argument("--agent"); k.add_argument("--model", default=DEFAULT_MODEL)
+    k.add_argument("--every", type=int, default=240); k.add_argument("--minutes", type=int, default=60); k.set_defaults(fn=cmd_keepalive)
+    a = ap.parse_args()
+    return a.fn(a)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
