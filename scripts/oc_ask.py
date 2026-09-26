@@ -33,7 +33,7 @@ import argparse, asyncio, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import CONFIG_SOURCE, Workflowy, ap_core, current_conductor, load_config, oc_request, today, verify_manager_session  # noqa: E402
+from oc_common import CONFIG_SOURCE, Workflowy, ap_core, current_conductor, load_config, oc_request, split_session_turns, today, verify_manager_session  # noqa: E402
 from oc_pack import (DEFAULT_MODEL, SEP, archive_session, do_warm, fmt_turn, fork_session, load_registry, record_hit,  # noqa: E402
                      resolve_pkg, send_parts, tok, wait_idle, warm_key, warm_state, host_path)
 
@@ -190,7 +190,15 @@ def main() -> int:
         print("   --no-wait: inspect later with  oc_peek --sid", sid[:12]); return 0
 
     asst = wait_idle(sid, a.timeout)
-    asst = asst[1:] if len(asst) > 1 else asst          # drop the inherited ACK turn; the seat's turns follow
+    code, session = oc_request("GET", f"/session/{sid}")
+    if code != 200 or not isinstance(session, dict):
+        raise SystemExit(f"❌ session accounting unavailable (GET → {code}); no seat cost claimed")
+    try:
+        asst, inherited = split_session_turns(session, asst)
+    except ValueError as e:
+        raise SystemExit(f"❌ {e}; no seat cost claimed") from e
+    if not asst:
+        raise SystemExit("❌ no new assistant turn after the fork; inherited history is not an answer")
     total = sum(tok(m["info"])["cost"] for m in asst)
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))

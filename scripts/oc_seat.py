@@ -60,7 +60,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
-                       oc_request)
+                       oc_request, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, SEP, _json_or_error, age_s, archive_session, compose, create_session, do_warm,  # noqa: E402
                      fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
@@ -566,23 +566,31 @@ def do_wait(sid: str, max_s: int) -> int:
             print(f"⏳ {sid} still running after {max_s}s — call `oc_seat wait {sid} --max {max_s}` again")
             return 2
         time.sleep(5)
-    meta = _session_meta(sid)
-    asst = [m for m in msgs if (m.get("info") or {}).get("role") == "assistant"]
-    if meta.get("kind") == "seat" and len(asst) > 1:
-        asst = asst[1:]                                          # drop the inherited ACK of the seat base
+    code, session = oc_request("GET", f"/session/{sid}")
+    if code != 200 or not isinstance(session, dict):
+        raise SystemExit(f"❌ {sid} idle, but session accounting is unavailable (GET → {code}); no cost claimed")
+    meta = session.get("metadata") or {}
+    try:
+        asst, inherited = split_session_turns(session, msgs)
+    except ValueError as e:
+        raise SystemExit(f"❌ {sid} idle, but {e}; no cost claimed") from e
     total = sum(tok(m["info"])["cost"] for m in asst)
     print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f}")
+    if inherited:
+        copied_cost = sum(tok(m["info"])["cost"] for m in inherited)
+        print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))
-    bid = meta.get("seat_base")
-    if meta.get("kind") == "seat" and bid and asst:
+    bid = meta.get("helper_base") if meta.get("kind") == "helper" else meta.get("seat_base")
+    if meta.get("kind") in ("seat", "helper") and bid and asst:
         with reg_lock():
             reg = load_registry()
             b = reg.get("seat_bases", {}).get(bid)
-            if b and b["package"] in reg["packages"]:
+            pid = meta.get("package") or (b or {}).get("package")
+            if b and pid in reg["packages"]:
                 key = warm_key(b["agent"], b["model"])
-                expect = ((reg["packages"][b["package"]].get("warm") or {}).get(key) or {}).get("prefix_tokens")
-                verdict = record_hit(reg, b["package"], key, asst[0], expect)
+                expect = ((reg["packages"][pid].get("warm") or {}).get(key) or {}).get("prefix_tokens")
+                verdict = record_hit(reg, pid, key, asst[0], expect)
                 t0t = tok(asst[0]["info"])
                 print({"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT"}[verdict]
                       + f" on the seat's first turn: read={t0t['cache_read']:,} write={t0t['cache_write']:,}"

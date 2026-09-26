@@ -43,7 +43,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference plumbing
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
-    "oc_request", "oc_messages", "sessions_by_id", "children_of", "resolve_sid_prefix",
+    "oc_request", "oc_messages", "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "ap_core", "registry_rows", "registry_from_note", "newest_live_row", "pick_workers",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
@@ -90,6 +90,36 @@ def oc_messages(sid: str) -> list[dict]:
     (append-only) that oc_peek prints as `#idx`."""
     msgs = oc_get(f"/session/{sid}/message", timeout=120) or []
     return msgs if isinstance(msgs, list) else []
+
+
+# @beacon[
+#   id=oc_common@split_session_turns,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Partition assistant turns into new spend and copied history using the session creation boundary; shared by seat/ask reporting and snapshot rollups.,
+# ]
+def split_session_turns(session: dict, messages: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Return (own assistant turns, inherited assistant turns), without mutating either input.
+
+    OpenCode Session.fork copies message time/cost unchanged into a NEW session (verified against
+    v1.18.32 source and live records). A turn created BEFORE that session is copied history, not
+    a new charge. This covers multi-turn bases and fork-of-fork history, needs no surviving source
+    session, and never discounts a fresh helper merely because its first answer says ACK.
+    Unknown timestamps are NOT permission to guess: callers must withhold corrected accounting.
+    """
+    created = (session.get("time") or {}).get("created")
+    if type(created) is not int or created <= 0:
+        raise ValueError("session creation timestamp unavailable; cannot separate inherited cost")
+    own, inherited = [], []
+    for message in messages:
+        info = message.get("info") or {}
+        if info.get("role") != "assistant":
+            continue
+        at = (info.get("time") or {}).get("created")
+        if type(at) is not int or at <= 0:
+            raise ValueError("assistant creation timestamp unavailable; cannot separate inherited cost")
+        (inherited if at < created else own).append(message)
+    return own, inherited
 
 
 def sessions_by_id(sessions: list[dict] | None = None) -> dict[str, dict]:

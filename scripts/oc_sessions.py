@@ -76,6 +76,7 @@ from oc_common import (  # noqa: E402
     oc_status,
     program_short_name,
     registry_from_note,
+    split_session_turns,
 )
 
 MANAGED_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"   # 📡 OpenCode MANAGED SESSIONS
@@ -137,23 +138,25 @@ def _md_core(v: Any) -> str | None:
     return ap_core(s) or (s if re.fullmatch(r"[A-Z0-9]{6}", s) else None)
 
 
-def _inherited_warm_cost(sid: str) -> float:
-    """The cost of the warm-up ACK a forked seat inherited: its FIRST assistant message, when that message is the
-    bare `ACK` of a seat-base / package warm-up. 0 when there is none, or the messages can't be read."""
+def _account_session(s: dict) -> dict:
+    """A display-only copy with copied-history cost removed (lead, cached/fresh helper, or warm).
+
+    Keep raw_cost so a repeated projection cannot subtract twice. Unknown history/timestamps abort
+    accounting rather than silently presenting an inflated total as corrected. No session is edited.
+    """
+    sid = s["id"]
     try:
+        raw = float(s.get("raw_cost", _cost(s)))
         msgs = oc_messages(sid)
-    except Exception:  # noqa: BLE001
-        return 0.0
-    first = next((m for m in msgs if (m.get("info") or {}).get("role") == "assistant"), None)
-    if not first:
-        return 0.0
-    text = "".join(p.get("text", "") for p in first.get("parts", []) if p.get("type") == "text").strip()
-    if text.rstrip(".!").upper() != "ACK":
-        return 0.0
-    try:
-        return float((first.get("info") or {}).get("cost") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+        if not msgs and raw:
+            raise ValueError("nonzero session cost but no message history")
+        _, inherited = split_session_turns(s, msgs)
+        copied_cost = sum(_cost(m.get("info") or {}) for m in inherited)
+        if copied_cost > raw + 1e-8:
+            raise ValueError("copied-history cost exceeds server total; retry the snapshot")
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"❌ cost accounting unavailable for {sid}: {e}; no corrected snapshot produced") from e
+    return {**s, "raw_cost": raw, "inherited_cost": copied_cost, "cost": max(0.0, raw - copied_cost)}
 
 
 def helper_result(note: str) -> str:
@@ -256,6 +259,7 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 # ]
 async def build_view(sessions: list[dict], only_program: str | None = None) -> tuple[list[Program], list[dict]]:
     """→ (programs with their session trees, unattributed sessions). Reads each program root once."""
+    sessions = [dict(s) for s in sessions]   # cost corrections never mutate a caller's server snapshot
     by_id = {s["id"]: s for s in sessions}
 
     # which programs? every AP core named by a conductor title, a seat/warm title, or metadata.program
@@ -356,6 +360,10 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
             continue
         kind = str(md.get("kind") or (m.group(3).lower() if m else "seat"))
         kind = kind if kind in KIND_EMOJI else "seat"
+        # Cached helpers are top-level forks too. Leave them for step 4 so their work rolls up
+        # under the lead, just like fresh helpers with parentID; never attach them twice.
+        if kind == "helper" and md.get("parent_seat") in by_id:
+            continue
         n = md.get("conductor_n") or (int(m.group(2)) if m else None)
         if not n and md.get("conductor_sid") in cond_of:
             n = cond_of[md["conductor_sid"]][1]
@@ -385,15 +393,15 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
             host.children.append(node)
             grew = True
 
-    # 5 · a seat is a FORK of a warm session: it inherits the warm-up's ACK message together with that message's
-    #     cost, so the server's per-session cost counts the warm-up twice (once on the warm, once on every fork).
-    #     Subtract the inherited ACK from each seat (Manager-Session-058; oc_seat.do_wait drops it the same way).
-    for node in nodes.values():
-        if node.kind == "seat":
-            inherited = _inherited_warm_cost(node.sid)
-            if inherited:
-                node.s["inherited_cost"] = inherited
-                node.s["cost"] = max(0.0, _cost(node.s) - inherited)
+    # 5 · OpenCode forks copy earlier message timestamps AND charges. Discount that history
+    # from all packaged session kinds, including cached helpers and unattributed package seats.
+    # Actual warm-ups keep their own spend. The shared timestamp boundary also handles more
+    # than one inherited turn, without guessing from an ACK or from the session's kind.
+    for s in sessions:
+        node = nodes.get(s["id"])
+        kind = node.kind if node else (s.get("metadata") or {}).get("kind")
+        if kind in SEAT_KINDS or SEAT_TITLE_RE.match(s.get("title") or ""):
+            s.update(_account_session(s))
 
     for n in nodes.values():
         n.children.sort(key=lambda c: _t(c.s, "created"))
@@ -602,7 +610,7 @@ def _row(w: Node, status: dict[str, str]) -> str:
     st = "🟢 BUSY" if _status(w.sid, status) != "idle" else "idle"
     who = f" @{s.get('agent')}" if s.get("agent") else ""
     arch = " · archived" if _t(s, "archived") else ""
-    inh = f" (excl. ${s['inherited_cost']:.2f} inherited warm-up)" if s.get("inherited_cost") else ""
+    inh = f" (excl. ${s['inherited_cost']:.2f} inherited history)" if s.get("inherited_cost") else ""
     ind = "↳ " if w.kind == "helper" else ""
     return (f"{ind}{KIND_EMOJI.get(w.kind, '•')} {_clean_title(s.get('title') or '')} · {w.kind}{who} · {st} · "
             f"{ago(_t(s, 'updated'))} · {_usd(_cost(s))}{inh}{arch}")
