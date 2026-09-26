@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_seatbases  # noqa: E402  — read-only seat-base sizes from packages/registry.json (Manager-Session-063)
 from oc_common import (  # noqa: E402
     Workflowy,
     ago,
@@ -704,6 +705,10 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
         title = f"❓ Not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program"
         note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), status, cap)
         kids.append({"name": title, "note": note, "_console": console})
+    sb = oc_seatbases.rows(f"[ap:{p.core}]")   # the program's seat bases and their snapshot sizes (Manager-Session-063)
+    if sb:
+        tbl = oc_seatbases.table(sb)
+        kids.append({"name": oc_seatbases.summary(sb), "note": "\n".join(tbl), "_console": tbl[:-2]})
     return {"name": program_label(p, status), "children": kids}
 
 

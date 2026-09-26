@@ -76,6 +76,9 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; 
     except Exception:  # noqa: BLE001
         pass
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oc_seatbases  # noqa: E402  — read-only seat-base sizes from packages/registry.json (Manager-Session-063)
+
 OPENCODE_BASE = os.environ.get("OPENCODE_BASE", "http://127.0.0.1:4096").rstrip("/")
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -658,6 +661,8 @@ async def run(args: argparse.Namespace) -> int:
         for l in info.get("state_lines") or []:
             print(l)
         emit_registry(info.get("registry") or [])
+        for l in oc_seatbases.block(info["handle"]):   # seat-base snapshot sizes (Manager-Session-063)
+            print(l)
         print(THIN)
 
         seen: set[str] = set()
