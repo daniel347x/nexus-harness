@@ -412,23 +412,23 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
 
 # ----------------------------------------------------------------------------- human reports
 
-PRIMARY_CLAUSE = "6EKDRI"   # every worker prompt names the Primary Worker Clause; the socket is the NEXT handle
-ESSENTIALS_CLAUSE = "48KFN1"   # since Manager-Session-060 a prompt may open with the AGENT ESSENTIALS page — never the socket
 _HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{36})\]\s+(.*?)(?:\s+▸[\d?]+)?\s*$")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 _AP_ANY_RE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
+# The socket is the handle the prompt says to "read … and follow exactly" (an optional "· entry …" may sit between).
+# No page handle is known here, so a prompt may name any pages before the socket (Manager-Session-069).
+_SOCKET_RE = re.compile(r"read\s+(?:\[ap:([A-Z0-9]{6})\]|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))"
+                        r"(?:\s*·[^\[\n]*?)?\s+and follow it exactly", re.IGNORECASE)
 READ_CONCURRENCY = 8
 
 
 def socket_of(first_prompt: str) -> str | None:
-    """'Read [ap:48KFN1] first … Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1' (the older
-    'Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] …' too); a fan-out candidate names its socket by UUID instead
-    → that UUID."""
-    for core in _AP_ANY_RE.findall(first_prompt or ""):
-        if core not in (PRIMARY_CLAUSE, ESSENTIALS_CLAUSE):
-            return core
-    m = _UUID_RE.search(first_prompt or "")
-    return m.group(0) if m else None
+    """'… then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1', whatever pages the prompt names before it (old and new
+    prompt shapes alike); a fan-out candidate names its socket by UUID instead → that UUID. No such phrase → None."""
+    m = _SOCKET_RE.search(first_prompt or "")
+    if not m:
+        return None
+    return m.group(1) or m.group(2)
 
 
 def index_human_reports(render_md: str) -> dict[str, list[dict]]:

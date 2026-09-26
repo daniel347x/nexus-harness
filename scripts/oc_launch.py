@@ -14,9 +14,9 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed 
      sanity-glance the OpenCode session list: a top-level title already carrying `[ap:PROG]-NNN` → stop, out of sync
      refuse while a registry row's session is still busy (no second active conductor) — --force overrides
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
-  3. compose the FIXED ignition sentence (never varied; Load GLIMPSE retired Manager-Session-060, [ap:48KFN1] read first):
-       Read [ap:48KFN1] first, by itself, and finish it before anything else. You are the CONDUCTOR. Then read [ap:QE4RXD]
-       and follow it. {Seeded program at|Resuming from} [ap:PROG]. Registry session number NNN. human_present: false. Brief: [ap:X].
+  3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
+       You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
+       Registry session number NNN. human_present: false. Brief: [ap:X].
   4. POST /session {title, model} → GET verify the title (PATCH once if it differs, re-verify; no verify → no ignition)
      → prompt_async with the explicit model → GET confirm the ignition landed → bind the sid into the row with a dated comment
   Prints a LAUNCHED block ready to paste into the Manager's LAUNCHED AP.
@@ -35,7 +35,6 @@ import sys
 import time
 
 from oc_common import (
-    AGENT_ESSENTIALS,
     IGNITION_ROOT,
     Workflowy,
     ap_core,
@@ -124,8 +123,7 @@ def compose_row(n: int, entry_action: str, human_present: bool, authority: str, 
 # ]
 def compose_ignition(program: str, resume: bool, n: int, human_present: bool, briefs: list[str]) -> str:
     verb = "Resuming from" if resume else "Seeded program at"
-    s = (f"Read {AGENT_ESSENTIALS} first, by itself, and finish it before anything else. You are the CONDUCTOR. "
-         f"Then read {IGNITION_ROOT} and follow it. "
+    s = (f"You are the CONDUCTOR. Read {IGNITION_ROOT} and follow it. "
          f"{verb} {program}. Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
     if len(briefs) == 1:
         s += f" Brief: {briefs[0]}."

@@ -110,8 +110,7 @@ class RegistryBlock(unittest.TestCase):
 class Ignition(unittest.TestCase):
     def test_seeded_one_brief(self):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"])
-        self.assertEqual(s, "Read [ap:48KFN1] first, by itself, and finish it before anything else. You are the CONDUCTOR. "
-                            "Then read [ap:QE4RXD] and follow it. "
+        self.assertEqual(s, "You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
                             "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. Brief: [ap:X].")
 
     def test_resume_two_briefs_human_present(self):
@@ -356,15 +355,15 @@ class SeatBaseIdentity(unittest.TestCase):
 
     def test_the_one_fork_message_names_what_is_held_and_the_socket(self):
         p = self.S.seat_prompt(sid="ses_x", base="sb-1", role="lead", program="[ap:P]", socket="[ap:SOCK]",
-                               init_clauses=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"])
+                               init_clauses=["[ap:INIT01]", "[ap:INIT02]", "[ap:METH01]"])
         self.assertIn("LEAD SEAT", p)
         self.assertTrue(p.endswith("Now read [ap:SOCK] and follow it exactly."))
         self.assertIn("[ap:METH01]", p)
-        self.assertNotIn("first, by itself", p)                      # the essentials page is held, not fetched
+        self.assertNotIn("first, by itself", p)                      # no page is fetched live: the snapshot holds its clauses
         h = self.S.seat_prompt(sid="ses_h", base="sb-2", role="helper", program="[ap:P]", socket="[ap:H1]",
                                init_clauses=["[ap:FQBBE9]"])
         self.assertIn("HELPER", h)
-        self.assertIn("Read [ap:48KFN1] first, by itself", h)         # not held: loaded live
+        self.assertNotIn("first, by itself", h)                      # the orientation is in the system prompt, not a page
         self.assertNotIn("[ap:6EKDRI]", h)                            # a helper is not sent to the Primary Worker Clause
 
     def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
@@ -465,7 +464,7 @@ class SeatBaseIdentity(unittest.TestCase):
         S = self.S
         parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
                   "metadata": {"kind": "warm", "role": "helper", "agent": "ds41-flash", "model": "p/m",
-                               "program": "[ap:P]", "init_clauses": "[ap:48KFN1] [ap:FQBBE9]"}}
+                               "program": "[ap:P]", "init_clauses": "[ap:INIT01] [ap:FQBBE9]"}}
         ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat="ses_lead", title=None, no_wait=True,
                                 timeout=1)
         with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
@@ -514,11 +513,15 @@ class SessionsView(unittest.TestCase):
     def test_socket_of_worker_prompt(self):
         import oc_sessions as S
         self.assertEqual(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
-        self.assertEqual(S.socket_of("Read [ap:48KFN1] first, by itself, and finish it before anything else. "
+        self.assertEqual(S.socket_of("Read [ap:PAGE01] first, by itself, and finish it before anything else. "
                                      "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
+        self.assertEqual(S.socket_of("Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
+        self.assertEqual(S.socket_of("Read [ap:6EKDRI], then read [ap:VHJ5V1] · entry U2 and follow it exactly"), "VHJ5V1")
+        self.assertEqual(S.socket_of("You are a HELPER … It holds these snapshot init clauses in full: [ap:INIT01]. "
+                                     "…\n\nNow read [ap:TASK01] and follow it exactly."), "TASK01")
         uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
         self.assertEqual(S.socket_of(f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."), uuid)
-        self.assertIsNone(S.socket_of("Read [ap:48KFN1] first. Read [ap:6EKDRI]."))
+        self.assertIsNone(S.socket_of("Read [ap:PAGE01] first. Read [ap:6EKDRI]."))
 
     def test_workers_note_toc_and_seat_paths(self):
         import oc_sessions as S

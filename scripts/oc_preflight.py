@@ -16,7 +16,7 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
                declared mode (`render_spec:'modal'` for modal, a headings-only live GLIMPSE for live);
                `--no-probe-modes` skips that and reports `?` as before
            expected tabs: --tabs, else the program's StageConfiguration `standing_tabs` (if readable), else just listed
-           `Load GLIMPSE` tab present — a note only (not required since Manager-Session-060; agents read [ap:48KFN1])
+           `Load GLIMPSE` tab present — a note only (not required since Manager-Session-060)
   estates  every estate RENDERS: glimpse(verb='estate', headings_only, output_file=‹temp pattern›) → read ONLY the compact
              ack (rendered / failed / failed_entries) — no estate content enters this process's output; the temp files
              are deleted afterwards. One ✅/❌ per estate; a ❌ names each failed entry and its error.
@@ -722,7 +722,7 @@ async def run(args: argparse.Namespace) -> int:
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
                     r.note(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]",
-                           "not required since Manager-Session-060: agents read [ap:48KFN1] instead")
+                           "not required since Manager-Session-060")
 
             # brief / authority handles
             newest = None

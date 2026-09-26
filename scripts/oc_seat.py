@@ -49,9 +49,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
                      render_items, send_parts, tok, warm)
 
 
-# The two UNIVERSAL pages (not method clauses; nothing here names a method clause: the conductor chooses them per base).
-PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
-AGENT_ESSENTIALS = "[ap:48KFN1]"
+# No worker clause is named here: the conductor chooses every seat base's init clauses (Manager-Session-069).
 MAP = PKG_DIR / "seatbases.json"          # handle → parked session id. The ONLY file this script keeps.
 MAP_LOCK = PKG_DIR / "seatbases.lock"
 
@@ -80,14 +78,11 @@ def seat_base_opening(kind: str, init_clauses: list[str]) -> str:
 
 
 def _orientation(init_clauses: list[str]) -> str:
-    """What a forked seat already holds, and the universal orientation page loaded live when the base lacks it."""
-    parts = []
-    if init_clauses:
-        parts.append(f"It holds these snapshot init clauses in full: {', '.join(init_clauses)}. Reading them there counts, so do "
-                     "not fetch them again, but follow them.")
-    if AGENT_ESSENTIALS not in init_clauses:
-        parts.append(f"Read {AGENT_ESSENTIALS} first, by itself, and finish it before anything else.")
-    return " ".join(parts)
+    """What a forked seat already holds: the snapshot init clauses the conductor chose for its base."""
+    if not init_clauses:
+        return ""
+    return (f"It holds these snapshot init clauses in full: {', '.join(init_clauses)}. Reading them there counts, so do "
+            "not fetch them again, but follow them.")
 
 
 # @beacon[
