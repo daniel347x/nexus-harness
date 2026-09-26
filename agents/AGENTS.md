@@ -14,9 +14,60 @@ Your instructions live in Workflowy Anchor Points, named by handle: `[ap:XXXXXX]
 
 1. **Check that the Workflowy MCP tool `node` is in your tool list.** If it is not, reply in one line that the Workflowy MCP tools are unavailable to you and stop: nothing else in the instructions can be carried out without them.
 2. **Call** `node(verb='read', params={'node_handle': '[ap:XXXXXX]'})` and read the whole result. `params` is a required object; a bare handle string is not a call.
-3. **When the prompt says to read one Anchor Point *first* or *by itself*, finish it before any other call**, in its own turn, not in parallel with the others. That first page is normally `[ap:48KFN1]` (AGENT ESSENTIALS): the orientation about this tooling and vocabulary that everything after it assumes. Then read the rest in the order given, and proceed with the job.
+3. **Read the Anchor Points in the order the prompt gives them**, each finished before the next when the prompt says *first* or *by itself*. Then proceed with the job.
 
 **Loading is a context step, not a reply.** Do not summarize what you read, do not stop after it, do not ask whether to proceed. Continue with whatever the prompt says next. (If a `Session ID: …` line accompanies the prompt, ignore it: tracking metadata, never a parameter.)
+
+## Working in Workflowy — the essentials
+
+What every agent here needs in order to operate: the outline, the vocabulary, the dozen calls you actually make, and the guardrails. (This section replaced a separate orientation page that every prompt used to name first; Manager-Session-069. The human-facing Load GLIMPSE skill page is not needed: do not render it unless your instructions name it.)
+
+### The one idea
+
+Your workplace is a **Workflowy outline** you reach through MCP tools. Every bullet is a **node**: a title plus a **note**, and the note can be a long Markdown document. Some nodes carry a permanent **Anchor Point ID** at the front of their title, `[ap:K7M2QF]`; that handle survives renames and moves and is accepted wherever a tool asks for a `node_handle` / `parent_handle` (a UUID or a unique UUID prefix works too). Anything in your instructions written as `[ap:…]` is one of these: **read it with `node.read`**, never search for its title.
+
+**Every call is `family(verb=…, params={…})`, and `params` is a required object** on `node`, `anchor`, `tag`, `beacon`, `system` and `slice_group`; a verb that needs nothing takes `params={}`. If a parameter is unclear: `family(verb='describe', params={'detail': 'full', 'of': '‹verb›'})`.
+
+### Vocabulary you will meet
+
+- **Socket** — the node a conductor (or a lead seat) created for *one* worker's run. Its note opens with a `dispatch:` YAML block; the prose below it is the instructions. The worker **fills** the socket: edits its note, or captures children under it, as the dispatch says.
+- **Anchor Point (AP)** — any node with an `[ap:…]` handle. A citation target. Outputs usually become one (`ap_id: 'auto'`).
+- **Anchor Dock** — a named container node (its title carries a Dock tag). A Dock is where things live: a program root, `📁 Working notes`, a shelf of clauses. Peek one with `anchor(verb='dock.peek', params={'dock_handle': …})`; render it with `anchor(verb='dock.render', params={'dock_handle': …})`. Never point `glimpse` with a bare `root_handle` at a Dock; the Dock verbs are for that.
+- **Slice / estate / view** — a saved selection of nodes (by tags under a root, or a whole Dock). Instructions may hand you one as a **simple form**: a slice-group name (`Onboarding`), `{"dock": "[ap:X]"}`, `{"tags": ["x"], "root": "[ap:R]"}`, `{"symbols": […], "root": …}`, or a bare `[ap:…]`. **Do exactly one thing with it:** `glimpse(verb='estate', params={'handle': ‹the form, as written›})`; add `'headings_only': True` when told. Never transcribe or compose it.
+- **Tab** — a live Workflowy tab the human staged. `modal` → `glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': '‹alias›'})`; `live` → the same without `render_spec`. Only when your instructions name one.
+- **Beacon slice / mapped source** — a repository reflected into Workflowy by Cartographer, one node per file, class and function. Beacon labels are tags; a **beacon slice** is the tagged subset, rendered as signatures plus comments. **Disk is truth**: edit files, never the mapped nodes.
+
+### The calls you actually make
+
+| You want | Call |
+|---|---|
+| Read a node or AP (exact note) | `node(verb='read', params={'node_handle': '[ap:X]'})`; a window: add `'offset': 119, 'limit': 61, 'with_line_numbers': True` |
+| Grep inside a note | `node(verb='search', params={'node_handle': '[ap:X]', 'query': 'phrase'})` (`'is_regex': True` for regex) |
+| Edit a note (one you may write) | `node(verb='edit', params={'node_handle': …, 'note_edits': [{'search': …, 'replace': …}]})` or `'note': ‹whole new note›`. **`node.read` first; renders are not byte-exact.** Never put `#tags` or a new `[ap:]` in `name`. |
+| Create a durable node under a parent | `anchor(verb='point.capture', params={'parent_handle': …, 'name': …, 'content': ‹Markdown›, 'ap_id': 'auto'})` — this is the `write_file` of the graph; one rich note beats a pile of bullets |
+| Several flat children (a list) | `node(verb='etch', params={'parent_handle': …, 'nodes': [{'name': …, 'note': …}, …]})` (bottom of the list only) |
+| Resolve `[ap:X]` to a UUID | `anchor(verb='point.resolve', params={'ap_id': '[ap:X]'})` |
+| Add / remove tags | `tag(verb='add' \| 'remove', params={'node_handle': …, 'tags': […]})` — never by typing them into a title |
+| Mark done | `node(verb='complete', params={'node_handle': …})` — complete, don't delete |
+| **A function or class, live, by name** | `beacon(verb='snippet', params={'source_handle': '‹bare symbol name›'})` — the whole body plus context lines. Give the name only; on ambiguity it lists candidates and you pick. Works for **any** symbol in a mapped file, beaconed or not; follow call chains by name. |
+| A symbol's mapped node | `beacon(verb='resolve', params={'source_handle': '‹symbol›'})` |
+| An ad-hoc slice of symbols | `lightning_rod(verb='render_symbols', params={'symbols': […], 'root_handles': […]})` (`'output_file'` writes it to disk) |
+
+**Reading mapped source: snippet first.** For a Cartographer-mapped file, `beacon.snippet` by symbol replaces `read_text_file`: live bytes, one call, ready as `edit_file` `oldText`. Use a line-window file read when you only want the first N lines (snippet returns a whole function or nothing). Symbols are for code only: never pass a Markdown heading, a node title or an AP name to a `beacon` verb.
+
+### Guardrails (each has cost a real run)
+
+1. **Read before you edit.** `node.read` the live note; never edit from a render or from memory.
+2. **Write only where you are allowed to.** A dispatched worker writes its socket, its children, and what its dispatch's `writes` explicitly grants. Touch nothing else; never edit another worker's socket, a DECISION, the Ledger or a mapped source node.
+3. **Complete, don't delete.** Hidden is not gone; `node.delete` is for garbage you created.
+4. **Tags and AP-IDs go through parameters**, never into `name` strings.
+5. **One heavy refresh at most.** A node you just created resolves immediately. If a handle truly won't resolve, `system(verb='cache.refresh', params={})` **once**; if it still fails, stop and report. Repeated heavy calls have locked the human out of his account.
+6. **Never a mutation and its confirming read in the same parallel batch.** Write, wait for the acknowledgement, then read. Same for a file edit and the command that tests it.
+7. **Large outputs and long commands:** write big notes and files in parts (first write, then appends), and pass an explicit `timeout` on every command that may run long.
+
+### How a worker finishes
+
+The Primary Worker Clause and your role manual say what you owe: the filled socket in the recipe's shape, a `🗣️ For the human` child where required, `resolved_dispatch` echoing what you read. End your turn with one line: done, partial or failed, plus your socket handle.
 
 ## Workflowy tool file paths
 
