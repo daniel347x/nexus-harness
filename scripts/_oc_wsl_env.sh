@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # _oc_wsl_env.sh — shared WSL environment for the companion CLI scripts that need the Workflowy daemon
-# (sourced by oc_ask.sh · oc_pack.sh; the same plumbing oc_self_resume.sh uses inline).
+# (sourced by oc_seat.sh · oc_measure.sh; the same plumbing oc_self_resume.sh uses inline).
 #   • a Python with fastmcp (the nexus repo's .venv-wsl, else $OC_PY, else python3)
 #   • WORKFLOWY_MCP_HTTP_DIAL_HOST from ~/.config/opencode/opencode.json (the conductor's own MCP URL)
 #   • WORKFLOWY_BROKER_TOKEN_FILE = the Windows broker_token through /mnt/c (unless a token is already set)

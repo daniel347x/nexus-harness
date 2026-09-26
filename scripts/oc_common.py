@@ -283,7 +283,7 @@ def save_config(d: dict) -> None:
 #
 # `manager_session` in .oc_config.json is the ACTOR every oc_* script stamps into the permanent record
 # (oc_steer's "(relayed by Manager-Session-NNN)" → the conductor's DECISION `authority:` line · oc_seal's
-# actor · oc_ask's seat title + metadata). A stale number fails nothing and silently misattributes rulings,
+# actor · oc_seat's seat metadata). A stale number fails nothing and silently misattributes rulings,
 # so the scripts check it against the ground truth: the newest `Manager-Session-NNN` Dock among the direct
 # children of the Manager Sessions Dock — the same `anchor.dock.peek` the Manager runs at session start.
 # To-do [ap:HTOWLO] (Manager-Session-054); built Manager-Session-055. Since Manager-Session-057 (Dan's ruling) a

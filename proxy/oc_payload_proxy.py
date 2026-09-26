@@ -22,7 +22,7 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       same. "1h" served the talk-to-a-warm-seat idea (Manager-Session-054); Dan returned it to 5 minutes
                       once runs became sequenced seats (Manager-Session-064). "off" forwards OpenCode's blocks untouched.
                       Legacy key `cache_ttl_1h: true|false` is still honoured (= "1h" | "5m"). The package scripts read
-                      the same file (oc_pack.proxy_cache_ttl) to set their warmth belief and keeper interval.
+                      the same file (oc_pack.proxy_cache_ttl) to price cache writes.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.

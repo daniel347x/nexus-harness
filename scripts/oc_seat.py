@@ -52,16 +52,15 @@ MANIFEST lines (in reading order; grammar in oc_pack.parse_manifest and [ap:H7FO
 """
 from __future__ import annotations
 
-import argparse, asyncio, hashlib, json, os, re, subprocess, sys, time
+import argparse, asyncio, hashlib, json, os, re, sys, time
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
                        oc_request, split_session_turns)
 from oc_registry import missing_notice, warn_missing
-from oc_pack import (PKG_DIR, PROXY_TTL, REPO, SEP, _json_or_error, age_s, archive_session, compose, create_session, do_warm,  # noqa: E402
+from oc_pack import (PKG_DIR, REPO, SEP, _json_or_error, compose, create_session, do_warm,  # noqa: E402
                      fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
 
@@ -468,10 +467,6 @@ def reg_lock(timeout: float = 600):
             LOCK.unlink()
         except FileNotFoundError:
             pass
-
-
-def today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
 
 
 def agent_model(agent: str) -> str:

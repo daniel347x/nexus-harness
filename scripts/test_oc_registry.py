@@ -20,7 +20,6 @@ import oc_seat as S
 import oc_seatbases as B
 import oc_sessions as V
 import oc_measure as M
-import oc_ask as A
 
 NOTICE = "costs, sizes and cache information may be missing"
 
@@ -109,18 +108,15 @@ class RegistryNotices(unittest.TestCase):
         self.assertEqual(V.total_tracked([p], []), 2.5)
         self.assertFalse(self.path.exists())
 
-    def test_pack_status_and_seat_list_report_missing_data(self):
-        self.assertEqual(P.cmd_status(argparse.Namespace()), 0)
+    def test_seat_list_reports_missing_data(self):
         self.assertEqual(S.cmd_list(argparse.Namespace(program=None)), 0)
-        self.assertGreaterEqual(self.out.getvalue().count(NOTICE), 2)
+        self.assertGreaterEqual(self.out.getvalue().count(NOTICE), 1)
 
     def test_missing_package_refuses_runtime_use_before_paid_call(self):
         with patch.object(P, "create_session") as create:
             with self.assertRaisesRegex(SystemExit, NOTICE):
                 P.do_warm({"packages": {}}, "gone", "agent", "model")
             create.assert_not_called()
-        with self.assertRaisesRegex(SystemExit, NOTICE):
-            P.resolve_pkg({"packages": {}}, "gone")
 
     def test_missing_render_file_refuses_before_paid_call(self):
         reg = data(); reg["packages"]["pkg"]["path"] = str(self.path.parent / "gone.md")
@@ -180,20 +176,6 @@ class RegistryNotices(unittest.TestCase):
         self.assertIn(NOTICE, self.err.getvalue())
         self.assertIn("labelled estimate", self.err.getvalue())
         self.assertIn("measurement available", self.out.getvalue())
-
-    def test_ask_missing_feedback_still_reports_own_cost(self):
-        reg = data()
-        s = {"id": "ses_test", "time": {"created": 200}, "metadata": {"kind": "seat"}}
-        with contextlib.ExitStack() as stack:
-            for name, value in {"load_registry": reg, "resolve_pkg": ("pkg", reg["packages"]["pkg"]),
-                                "warm_state": ("warm", {"sid": "ses_warm", "prefix_tokens": 30}),
-                                "load_config": {}, "fork_session": "ses_test", "wait_idle": [turn()],
-                                "oc_request": (200, s), "send_parts": None, "record_hit": "unavailable"}.items():
-                stack.enter_context(patch.object(A, name, return_value=value))
-            stack.enter_context(patch.object(sys, "argv", ["oc_ask", "--package", "pkg", "--delta-text", "task", "--keep"]))
-            self.assertEqual(A.main(), 0)
-        self.assertIn("seat total $0.2500", self.out.getvalue())
-        self.assertIn(NOTICE, self.out.getvalue())
 
 
 if __name__ == "__main__":

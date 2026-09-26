@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_common as C
 import oc_seat as S
 import oc_sessions as V
-import oc_ask as A
 
 
 def turn(at, cost, text="ACK", read=0, write=0):
@@ -177,34 +176,6 @@ class RollupTests(unittest.TestCase):
         self.assertEqual({n.sid for n in lead_node.children}, {"ses_h1", "ses_h2", "ses_fresh"})
         self.assertEqual(progs[0].count(), 7)
         self.assertAlmostEqual(lead_node.subtree_cost(), .04)
-
-
-class AskTests(unittest.TestCase):
-    def run_ask(self, history):
-        reg = {"packages": {"pkg": {"name": "test", "est_tokens": 100000}}}
-        out = io.StringIO()
-        with contextlib.ExitStack() as stack:
-            for name, value in {"load_registry": reg, "resolve_pkg": ("pkg", reg["packages"]["pkg"]),
-                                "warm_state": ("warm", {"sid": "ses_warm", "prefix_tokens": 100000}),
-                                "load_config": {}, "fork_session": "ses_test", "wait_idle": history,
-                                "oc_request": (200, session(kind="seat")), "send_parts": None}.items():
-                stack.enter_context(patch.object(A, name, return_value=value))
-            hit = stack.enter_context(patch.object(A, "record_hit", return_value="hit"))
-            stack.enter_context(patch.object(sys, "argv", ["oc_ask", "--package", "pkg", "--delta-text", "test", "--keep"]))
-            stack.enter_context(contextlib.redirect_stdout(out))
-            result = A.main()
-        return result, out.getvalue(), hit
-
-    def test_ask_uses_same_boundary_and_first_new_turn(self):
-        work = turn(210, .01, "answer", read=100000)
-        rc, out, hit = self.run_ask([turn(100, .1), turn(110, .3), work])
-        self.assertEqual(rc, 0)
-        self.assertIn("seat total $0.0100 over 1 turn(s)", out)
-        self.assertIs(hit.call_args.args[3], work)
-
-    def test_ask_refuses_inherited_ack_as_answer(self):
-        with self.assertRaisesRegex(SystemExit, "no new assistant turn"):
-            self.run_ask([turn(110, .4)])
 
 
 if __name__ == "__main__":

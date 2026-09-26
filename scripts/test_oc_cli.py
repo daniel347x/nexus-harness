@@ -374,12 +374,14 @@ class SeatBaseIdentity(unittest.TestCase):
 
     def test_no_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
-        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_seatbases.py"):
+        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_seatbases.py", "oc_pack.py"):
             text = (root / name).read_text(encoding="utf-8")
             for handle in ("1ZGEO8", "FQBBE9", "GAU75C"):
                 self.assertNotIn(handle, text, f"{name} names method clause {handle}: the conductor chooses those")
-            self.assertIsNone(re.search(r"\blease|keeper|KEEP_EVERY|IDLE_S|ensure_warm", text),
-                              f"{name} still carries lease/keep-warm machinery")
+            self.assertIsNone(re.search(r"\blease|keeper|keepalive|KEEP_EVERY|IDLE_S|ensure_warm|TTL_BELIEF|warm_state|last_hit_at",
+                                        text), f"{name} still carries lease/keep-warm machinery")
+        for gone in ("oc_ask.py", "oc_ask.sh", "oc_pack.sh"):
+            self.assertFalse((root / gone).exists(), f"{gone} was removed in Manager-Session-066")
 
     def test_create_warms_once_and_every_input_changes_the_handle(self):
         import tempfile
