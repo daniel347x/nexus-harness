@@ -157,17 +157,11 @@ class RegistryNotices(unittest.TestCase):
         self.assertGreaterEqual(self.out.getvalue().count(NOTICE), 2)
 
     def test_run_with_missing_base_does_not_fork(self):
-        ns = argparse.Namespace(base="gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1,
-                                no_helpers=True, helper_agent=None, helper_init_clauses=None)
+        ns = argparse.Namespace(base="gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1)
         with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "fork_session") as fork, \
              self.assertRaisesRegex(SystemExit, "Create a new one"):
             S.cmd_run(ns)
         fork.assert_not_called()
-
-    def test_helper_base_missing_reports_fallback(self):
-        with patch.object(S, "reg_lock", contextlib.nullcontext):
-            self.assertIsNone(S.helper_base_for("gone", "agent", "model", ["[ap:X]"], set(), set()))
-        self.assertIn(NOTICE, self.err.getvalue())
 
     def test_measure_without_registry_warns_and_still_estimates(self):
         with patch.object(M, "agent_model", return_value="model"), \

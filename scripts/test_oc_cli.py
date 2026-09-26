@@ -356,21 +356,13 @@ class SeatBaseIdentity(unittest.TestCase):
 
     def test_prompts_name_what_is_held_and_keep_the_socket_phrase(self):
         p = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
-                               init_clauses=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"], helper_agents=[])
+                               init_clauses=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"])
         self.assertIn("Read [ap:6EKDRI], then read [ap:SOCK]", p)   # oc_sessions finds the socket by this phrase
         self.assertIn("[ap:METH01]", p)
-        self.assertIn("NO helpers", p)
         self.assertNotIn("first, by itself", p)                      # the essentials page is held, not fetched
         q = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
-                               init_clauses=["[ap:METH01]"], helper_agents=["ds41-flash"])
+                               init_clauses=["[ap:METH01]"])
         self.assertIn("Read [ap:48KFN1] first, by itself", q)         # not held: loaded live
-        self.assertIn("ds41-flash", q)
-        h = self.S.HELPER_PROMPT.format(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]")
-        self.assertIn("Read [ap:6EKDRI], then read [ap:H1]", h)
-        f = self.S.helper_fork_prompt(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]", base="sb-h",
-                                      init_clauses=["[ap:HELP01]"])
-        self.assertIn("Read [ap:6EKDRI], then read [ap:H1]", f)
-        self.assertIn("[ap:HELP01]", f)
 
     def test_no_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
@@ -420,147 +412,13 @@ class SeatBaseIdentity(unittest.TestCase):
                 handles.add(h)
             self.assertEqual(len(warms), 1 + len(variants))
 
-    def test_run_requires_a_helper_choice_and_refuses_unknown_handles(self):
-        ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1,
-                                no_helpers=False, helper_agent=None, helper_init_clauses=None)
-        with self.assertRaisesRegex(SystemExit, "Nothing is defaulted"):
-            self.S.cmd_run(ns)
-        ns.no_helpers = True
+    def test_run_refuses_unknown_handles(self):
+        ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1)
         with patch.object(self.S, "reg_lock", contextlib.nullcontext), \
              patch.object(self.S, "load_registry", lambda: {"packages": {}, "seat_bases": {}}), \
              patch.object(self.S, "fork_session") as fork, self.assertRaisesRegex(SystemExit, "Create a new one"):
             self.S.cmd_run(ns)
         fork.assert_not_called()
-
-
-class HelperDispatch(unittest.TestCase):
-    """oc_seat.build_helper_dispatch ([ap:OS5834] §3): a helper's dispatch mirrors its lead's, never pastes it."""
-
-    # The trial's real RECON dispatch ([ap:XB1L0U], Manager-Session-057), trimmed.
-    LEAD_NOTE = '''```yaml
-dispatch:
-  role: RECON
-  agent: opus55
-  inputs: ["[ap:P9AXOT]"]
-  estates: []
-  worker_clauses: [{handle: "[ap:1ZGEO8]", load: before}, {handle: "[ap:GLAT7W]", load: before, for: both}, {handle: "[ap:GAU75C]", load: before, for: lead}, {handle: "[ap:FUQ5BQ]", load: before, for: helpers}, {handle: "[ap:OLDONE]", load: before}]
-  attachments:
-    - {ref: "[ap:AOHAS5]", kind: node, read: optional, load: before, how: note, note: "in your seat base sb-328f4acf2162: the snapshot counts as reading it"}
-    - {ref: "[ap:C1AZJS]", kind: dock, read: optional, load: before, descend: false, note: "read only the table"}
-  reads_forbidden: ["[ap:SECRET]"]
-  placement: "this socket"
-  writes:
-    - {where: "this socket", how: fill}
-    - {where: "this socket", how: capture_child}
-  working_directory: null
-  model: "anthropic/claude-opus-5-5"
-```
-
-Reminder: ...
-'''
-
-    HELPER_INIT_CLAUSES = ["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:FQBBE9]"]
-
-    def setUp(self):
-        import oc_seat
-        self.S = oc_seat
-        lead = oc_common.extract_yaml_block(self.LEAD_NOTE, "dispatch")["dispatch"]
-        self.d = oc_seat.build_helper_dispatch(lead, lead_sid="ses_LEAD", lead_socket="[ap:XB1L0U]",
-                                               program="[ap:P9AXOT]", agent="ds41-flash",
-                                               model="openrouter/deepseek/deepseek-v4.1-flash",
-                                               helper_init_clauses=self.HELPER_INIT_CLAUSES)
-
-    def test_identity_and_role(self):
-        d = self.d
-        self.assertEqual((d["role"], d["agent"]), ("HELPER", "ds41-flash"))
-        self.assertEqual(d["helper_of"], {"seat": "ses_LEAD", "socket": "[ap:XB1L0U]", "role": "RECON",
-                                          "program": "[ap:P9AXOT]"})
-        self.assertIsNone(d["role_manual"])
-        self.assertIn("## Task", d["contract"])
-
-    def test_clauses_are_the_chosen_helper_pages_then_those_marked_for_helpers(self):
-        hs = [c["handle"] for c in self.d["worker_clauses"]]
-        self.assertEqual(hs, ["[ap:FQBBE9]", "[ap:GLAT7W]", "[ap:FUQ5BQ]"])   # universal two named by the prompt; lead-only stay
-        self.assertEqual(self.S._clause_for({"handle": "[ap:X]"}), "lead")        # default audience: the lead
-        other = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
-                                             agent="a", model="m", helper_init_clauses=["[ap:OTHER1]"])
-        self.assertEqual(other["worker_clauses"], [{"handle": "[ap:OTHER1]", "load": "before"}])
-
-    def test_blindness_and_inputs_are_inherited(self):
-        self.assertEqual(self.d["reads_forbidden"], ["[ap:SECRET]"])
-        self.assertEqual(self.d["inputs"], ["[ap:P9AXOT]"])
-
-    def test_seat_base_notes_are_dropped_and_become_required(self):
-        a0, a1 = self.d["attachments"]
-        self.assertNotIn("note", a0)                       # true only for the lead
-        self.assertEqual(a0["read"], "required")
-        self.assertEqual(a1["note"], "read only the table")   # an ordinary note survives
-        self.assertEqual(a1["read"], "optional")
-
-    def test_writes_are_the_helper_socket_and_the_ceiling_names_the_lead_socket(self):
-        self.assertEqual(self.d["writes"][0], {"where": "this socket", "how": "fill"})
-        ceiling = " ".join(w["where"] for w in self.d["writes_ceiling"])
-        self.assertNotIn("this socket", ceiling)
-        self.assertIn("[ap:XB1L0U]", ceiling)
-
-    def test_context_regime_is_the_helper_model(self):
-        self.assertEqual(self.d["context_regime"]["window"], 1_048_576)
-        self.assertEqual(self.S.helper_context_regime("xai/grok-4.7")["land_by"], 0.90)
-
-    def test_socket_note_round_trips_and_gates_the_task(self):
-        note = self.S.helper_socket_note(self.d, when="now")
-        back = oc_common.extract_yaml_block(note, "dispatch")["dispatch"]
-        self.assertEqual(back["helper_of"]["seat"], "ses_LEAD")
-        self.assertEqual(back["worker_clauses"][0]["handle"], "[ap:FQBBE9]")
-        self.assertFalse(self.S.task_ready(note))           # placeholder: --fire refuses
-        self.assertEqual(self.S.resources_of(note), [])      # the skeleton is all comments: nothing selected yet
-        filled = note.replace(self.S.TASK_PLACEHOLDER, "Write a joke about caches.")
-        self.assertTrue(self.S.task_ready(filled))
-        self.assertEqual(self.S.task_of(filled), "Write a joke about caches.")
-
-    def test_resources_section_parses_in_order_with_notes_and_clauses(self):
-        note = self.S.helper_socket_note(self.d, when="now")
-        filled = note.replace(self.S.RESOURCES_SKELETON,
-                              "```\nnote the spec under review\nap [ap:SPEC01]\nclause [ap:FUQ5BQ]\n"
-                              "dock [ap:D0CK01] descend\n```")
-        items = self.S.resources_of(filled)
-        self.assertEqual(items, [("ap", "[ap:SPEC01]", "the spec under review"), ("clause", "[ap:FUQ5BQ]", ""),
-                                 ("dock", "[ap:D0CK01] descend", "")])
-        after = self.S.helper_socket_note(self.d, when="later", task="do it", resources_received=["ap [ap:SPEC01] — the spec"],
-                                          result="pending")
-        self.assertIn("## Resources (as received)", after)
-        self.assertNotIn("# note What this is", after)         # the skeleton is gone once fired
-        self.assertEqual(self.S.task_of(after), "do it")
-        self.assertEqual(self.S.resources_of(after), [])        # a plain list is not a manifest
-
-    def test_forked_helper_keeps_seat_base_material_optional(self):
-        lead = oc_common.extract_yaml_block(self.LEAD_NOTE, "dispatch")["dispatch"]
-        d = self.S.build_helper_dispatch(lead, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]", agent="ds41-flash",
-                                         model="m", helper_init_clauses=self.HELPER_INIT_CLAUSES, helper_base="sb-helperbase01")
-        self.assertEqual(d["helper_base"], "sb-helperbase01")
-        a0 = d["attachments"][0]
-        self.assertEqual(a0["read"], "optional")
-        self.assertIn("sb-helperbase01", a0["note"])
-
-    def test_helper_base_forwards_clauses_affirmatively(self):
-        # A manifest clause reaches helpers ONLY if the lead's dispatch marks it for helpers/both. A clause the dispatch
-        # never mentions (the SEED clause here) must not leak into a helper hired to run tests.
-        lb = {"resources": ["clause [ap:GAU75C]", "clause [ap:GLAT7W]", "clause [ap:FUQ5BQ]", "clause [ap:LEADX1]",
-                            "ap [ap:LEADX1]", "ap [ap:AOHAS5]", "symbol reconcile_tree"],
-              "notes": ["seed", "large outputs", "beacon reads", "angle", "angle again", "design", ""]}
-        lead_only, forwarded = {"[ap:LEADX1]"}, {"[ap:GLAT7W]", "[ap:FUQ5BQ]"}
-        canon, notes = self.S._helper_lines(lb, lead_only, forwarded)
-        self.assertEqual(canon, ["clause [ap:GLAT7W]", "clause [ap:FUQ5BQ]", "ap [ap:AOHAS5]", "symbol reconcile_tree"])
-        self.assertEqual(notes, ["large outputs", "beacon reads", "design", ""])
-        self.assertEqual(self.S._helper_lines(lb, set(), set())[0], ["ap [ap:LEADX1]", "ap [ap:AOHAS5]",
-                                                                     "symbol reconcile_tree"])  # unparsed lead: no clauses
-
-    def test_unparsed_lead_points_at_its_socket(self):
-        d = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
-                                         agent="ds41-flash", model="m", helper_init_clauses=self.HELPER_INIT_CLAUSES)
-        self.assertEqual(d["inputs"], ["[ap:L]"])
-        self.assertIn("UNPARSED", d["lead_dispatch"])
-        self.assertEqual(d["worker_clauses"], [{"handle": "[ap:FQBBE9]", "load": "before"}])
 
 
 class SessionsView(unittest.TestCase):

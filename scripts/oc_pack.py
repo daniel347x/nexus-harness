@@ -18,7 +18,7 @@ made of:
 """
 from __future__ import annotations
 
-import asyncio, hashlib, json, os, re, sys, time
+import hashlib, json, os, re, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -131,7 +131,7 @@ def block_under(note: str, heading: str, where: str = "the note") -> str:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-ITEM_KINDS = ("ap", "file", "symbol", "render", "text", "estate", "dock", "clause")
+ITEM_KINDS = ("ap", "file", "symbol", "render", "text", "estate", "dock")
 
 
 def parse_manifest(text: str, full: bool = False):
@@ -141,7 +141,7 @@ def parse_manifest(text: str, full: bool = False):
         preface ‹one line›  |  preface … end   framing paragraphs, rendered FIRST; part of the base's identity
         preface-ap [ap:X]                  the same, taken from an Anchor Point's note at build time
         note ‹one line›  |  note … end       introduces the NEXT item (what it is, why it is here)
-        ap · file · dock · estate · symbol · render · text · clause   one resource each (`clause` = a worker clause AP)
+        ap · file · dock · estate · symbol · render · text   one resource each (a worker clause is an `ap` line)
     Returns (purpose, items) with items = [(kind, arg, note)], or with full=True the dict
     {purpose, preface, preface_ap, items}. `#` lines are comments; blank lines are skipped."""
     purpose, preface, preface_ap, items = "", "", None, []
@@ -204,12 +204,12 @@ def _json_or_error(txt: str, what: str) -> None:
 
 async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str, str]]:
     """[(kind, handle, text, note)] — every section rendered IN ORDER; any failure aborts the build (a package is all or
-    nothing). Items are (kind, arg) or (kind, arg, note); a `clause` item renders exactly like an `ap`.
+    nothing). Items are (kind, arg) or (kind, arg, note).
     `wf`: an already-open Workflowy connection to reuse (oc_measure renders item by item on one connection); the
     caller keeps ownership and it is not closed here. Default: open and close one for this call."""
     out: list[tuple[str, str, str, str]] = []
     items = [(it[0], it[1], (it[2] if len(it) > 2 else "")) for it in items]
-    need_wf = any(k in ("ap", "clause", "symbol", "render", "estate", "dock") for k, _, _ in items)
+    need_wf = any(k in ("ap", "symbol", "render", "estate", "dock") for k, _, _ in items)
     owned = wf is None and need_wf
     if owned:
         wf = Workflowy()
@@ -223,7 +223,7 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                 if not p.exists():
                     raise SystemExit(f"❌ file not found: {rest}")
                 out.append((kind, rest, p.read_text(encoding="utf-8", errors="replace"), note))
-            elif kind in ("ap", "clause"):
+            elif kind == "ap":
                 txt = await wf.call("node", "read", {"node_handle": rest})
                 _json_or_error(txt, f"{kind} {rest}")
                 out.append((kind, rest, txt, note))
