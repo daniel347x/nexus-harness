@@ -166,7 +166,7 @@ class RegistryNotices(unittest.TestCase):
 
     def test_helper_base_missing_reports_fallback(self):
         with patch.object(S, "reg_lock", contextlib.nullcontext):
-            self.assertIsNone(S.helper_base_for("gone", "agent", "model", ["[ap:X]"], set()))
+            self.assertIsNone(S.helper_base_for("gone", "agent", "model", ["[ap:X]"], set(), set()))
         self.assertIn(NOTICE, self.err.getvalue())
 
     def test_measure_without_registry_warns_and_still_estimates(self):

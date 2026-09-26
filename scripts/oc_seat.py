@@ -687,34 +687,42 @@ def cmd_create(a) -> int:
 
 # ------------------------------------------------------------------------------------ helper bases (060)
 
-def _helper_lines(lb: dict, exclude: set[str]) -> tuple[list[str], list[str]]:
-    """The lead base's ordered lines minus lead-only clauses (any `clause`/`ap` line whose handle is in `exclude`)."""
+def _helper_lines(lb: dict, lead_only: set[str], forwarded: set[str]) -> tuple[list[str], list[str]]:
+    """The lead base's ordered lines as a helper base carries them. Instructions are forwarded AFFIRMATIVELY: a `clause`
+    line survives only if the lead's dispatch marks that clause `for: helpers | both`; a clause the dispatch never
+    mentions stays with the lead (a seed or angle clause must never reach a helper hired to run tests). An `ap` line
+    naming a lead-only clause is dropped too. Everything else is reference material and is kept."""
     canon, notes = [], []
     for c, n in zip(lb.get("resources") or [], lb.get("notes") or [""] * len(lb.get("resources") or [])):
         kind, _, arg = c.partition(" ")
-        if kind in ("clause", "ap") and canon_handle(arg.split()[0]) in exclude:
+        handle = canon_handle(arg.split()[0]) if arg.split() else ""
+        if kind == "clause" and handle not in forwarded:
+            continue
+        if kind == "ap" and handle in lead_only:
             continue
         canon.append(c)
         notes.append(n)
     return canon, notes
 
 
-def helper_base_for(lead_bid: str, agent: str, model: str, standing: list[str], exclude: set[str]) -> str | None:
-    """The HELPER BASE for one helper configuration of a lead base: the lead base's material (minus lead-only clauses)
-    with the helpers' standing pages, for the helper's agent|model. The lead base HOLDS the handle of each helper base
-    it has made (`helper_bases`), so later helpers of the same configuration fork from it. None when the lead base is
-    unknown (the helper then starts fresh, and says why)."""
+def helper_base_for(lead_bid: str, agent: str, model: str, standing: list[str], lead_only: set[str],
+                    forwarded: set[str]) -> str | None:
+    """The HELPER BASE for one helper configuration of a lead base: the lead base's material (only the clauses the lead's
+    dispatch forwards) with the helpers' standing pages, for the helper's agent|model. The lead base HOLDS the handle of
+    each helper base it has made (`helper_bases`), keyed by exactly what goes into it, so later helpers of the same
+    configuration fork from it. None when the lead base is unknown (the helper then starts fresh, and says why)."""
     with reg_lock():
         lb = load_registry().get("seat_bases", {}).get(lead_bid)
     if not lb:
         warn_missing(f"Lead-base entry {lead_bid} is missing; helper will start fresh without a cached base")
         return None
-    slot = f"{agent}|{model}|{' '.join(standing)}|{' '.join(sorted(exclude))}"
+    canon, notes = _helper_lines(lb, lead_only, forwarded)
+    recipe = "\n".join([agent, model, " ".join(standing)] + [f"{c} :: {n}" for c, n in zip(canon, notes)])
+    slot = hashlib.sha256(recipe.encode("utf-8")).hexdigest()[:16]
     held = (lb.get("helper_bases") or {}).get(slot)
     with reg_lock():
         if held and (load_registry().get("seat_bases", {}).get(held) or {}).get("sid"):
             return held
-    canon, notes = _helper_lines(lb, exclude)
     print(f"🔧 creating a helper base · {agent}|{model} · from lead base {lead_bid} · standing {' '.join(standing)}")
     bid, _ = create_base(program=lb.get("program"), agent=agent, model=model, kind="helper", standing=standing,
                          lines=list(zip(canon, notes)), preface=lb.get("preface") or "", preface_ap=lb.get("preface_ap"),
@@ -836,8 +844,10 @@ def _spawn_prepare(a) -> int:
     lead_bid = meta.get("seat_base")
     helper_base = None
     if lead_bid and not getattr(a, "fresh", False):
-        exclude = {_clause_handle(c) for c in ((lead or {}).get("worker_clauses") or []) if _clause_for(c) == "lead"}
-        helper_base = helper_base_for(lead_bid, a.agent, model, helper_standing, exclude)
+        clauses = (lead or {}).get("worker_clauses") or []
+        lead_only = {_clause_handle(c) for c in clauses if _clause_for(c) == "lead"}
+        forwarded = {_clause_handle(c) for c in clauses if _clause_for(c) in ("helpers", "both")}
+        helper_base = helper_base_for(lead_bid, a.agent, model, helper_standing, lead_only, forwarded)
     d = build_helper_dispatch(lead, lead_sid=a.parent_seat, lead_socket=lead_socket, program=program,
                               agent=a.agent, model=model, helper_standing=helper_standing, helper_base=helper_base)
     if lead_bid:

@@ -542,6 +542,19 @@ Reminder: ...
         self.assertEqual(a0["read"], "optional")
         self.assertIn("sb-helperbase01", a0["note"])
 
+    def test_helper_base_forwards_clauses_affirmatively(self):
+        # A manifest clause reaches helpers ONLY if the lead's dispatch marks it for helpers/both. A clause the dispatch
+        # never mentions (the SEED clause here) must not leak into a helper hired to run tests.
+        lb = {"resources": ["clause [ap:GAU75C]", "clause [ap:GLAT7W]", "clause [ap:FUQ5BQ]", "clause [ap:LEADX1]",
+                            "ap [ap:LEADX1]", "ap [ap:AOHAS5]", "symbol reconcile_tree"],
+              "notes": ["seed", "large outputs", "beacon reads", "angle", "angle again", "design", ""]}
+        lead_only, forwarded = {"[ap:LEADX1]"}, {"[ap:GLAT7W]", "[ap:FUQ5BQ]"}
+        canon, notes = self.S._helper_lines(lb, lead_only, forwarded)
+        self.assertEqual(canon, ["clause [ap:GLAT7W]", "clause [ap:FUQ5BQ]", "ap [ap:AOHAS5]", "symbol reconcile_tree"])
+        self.assertEqual(notes, ["large outputs", "beacon reads", "design", ""])
+        self.assertEqual(self.S._helper_lines(lb, set(), set())[0], ["ap [ap:LEADX1]", "ap [ap:AOHAS5]",
+                                                                     "symbol reconcile_tree"])  # unparsed lead: no clauses
+
     def test_unparsed_lead_points_at_its_socket(self):
         d = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
                                          agent="ds41-flash", model="m", helper_standing=self.HELPER_STANDING)
