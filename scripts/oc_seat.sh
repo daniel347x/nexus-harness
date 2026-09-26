@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # oc_seat.sh — SEAT BASES and SEATS from WSL: the conductor's (and a lead seat's) one script. Docs: the conductor's
 # seats clause (StageConfiguration required_conductor_worker_clauses) · design [ap:8X6X8D] · handles only, nothing kept
-# warm: Manager-Session-066; no registry, one handle → session map: Manager-Session-068.
+# warm: Manager-Session-066; no registry, one handle → session map: Manager-Session-068; the manifest opens with the
+# snapshot map, then the SkyView, and no worker clause is passed on the command line: Manager-Session-069 ([ap:QBMHEQ]).
 #
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh create --program "[ap:PROG]" \
-#        --agent opus55 --role lead --init-clauses "[ap:A]" "[ap:B]" … --manifest-ap "[ap:M]" --label NAME   # → sb-… : HOLD IT
+#        --agent opus55 --role lead --manifest-ap "[ap:M]" --label NAME   # → sb-… : HOLD IT
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:S]" --no-wait            # a lead seat
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:T]" --parent-seat ses_… --no-wait   # a lead forking a helper
 #   bash …/oc_seat.sh wait ses_… --max 540          # exit 0 done · 2 still running

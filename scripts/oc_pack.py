@@ -91,29 +91,33 @@ def block_under(note: str, heading: str, where: str = "the note") -> str:
 ITEM_KINDS = ("ap", "file", "symbol", "render", "text", "estate", "dock")
 
 
+RETIRED_KINDS = ("purpose", "preface", "preface-ap")   # Manager-Session-069: the snapshot map is the framing
+
+
 def parse_manifest(text: str, full: bool = False):
-    """The manifest grammar (Manager-Session-060, [ap:37O657]; conductor side [ap:H7FOFB] §5). ORDER IS MEANING: items
-    render in the order written. Lines:
-        purpose ‹one line›                 short framing (kept for old manifests)
-        preface ‹one line›  |  preface … end   framing paragraphs, rendered FIRST; part of the base's identity
-        preface-ap [ap:X]                  the same, taken from an Anchor Point's note at build time
-        note ‹one line›  |  note … end       introduces the NEXT item (what it is, why it is here)
-        ap · file · dock · estate · symbol · render · text   one resource each (a worker clause is an `ap` line)
-    Returns (purpose, items) with items = [(kind, arg, note)], or with full=True the dict
-    {purpose, preface, preface_ap, items}. `#` lines are comments; blank lines are skipped."""
-    purpose, preface, preface_ap, items = "", "", None, []
+    """The manifest grammar (Manager-Session-069; the snapshot map: Schema · SNAPSHOT MAP [ap:QBMHEQ]). Lines:
+        map [ap:X]                         the SNAPSHOT MAP note(s), one or more, in order: rendered FIRST.
+                                           `oc_seat create` requires at least one (a RECON's proposed lines need none)
+        skyview [ap:Y]                     the program's SkyView, at most one: rendered right after the map(s)
+        note ‹one line›  |  note … end       introduces the NEXT item or the skyview (what it is, why it is here)
+        ap · file · dock · estate · symbol · render · text   the material, one resource each, in reading order
+    The rendered order is fixed: map(s) → SkyView → the material in the order written. Worker clauses do not go in a
+    manifest (each seat's dispatch lists them). `purpose` / `preface` / `preface-ap` are retired: a loud error.
+    Returns ("", items) with items = [(kind, arg, note)], or with full=True the dict
+    {maps, skyview, skyview_note, items}. `#` lines are comments; blank lines are skipped."""
+    maps: list[str] = []
+    skyview: str | None = None
+    skyview_note = ""
+    items: list[tuple[str, str, str]] = []
     pending_note: list[str] = []
-    block: str | None = None            # 'preface' | 'note' while inside a block
+    in_note = False
     buf: list[str] = []
     for raw in text.splitlines():
         line = raw.rstrip()
-        if block:
+        if in_note:
             if line.strip().lower() == "end":
-                if block == "preface":
-                    preface = (preface + "\n\n" if preface else "") + "\n".join(buf).strip()
-                else:
-                    pending_note.append("\n".join(buf).strip())
-                block, buf = None, []
+                pending_note.append("\n".join(buf).strip())
+                in_note, buf = False, []
             else:
                 buf.append(line)
             continue
@@ -122,34 +126,49 @@ def parse_manifest(text: str, full: bool = False):
             continue
         kind, _, rest = line.partition(" ")
         kind, rest = kind.lower(), rest.strip()
-        if kind == "purpose":
-            purpose = rest
-        elif kind == "preface":
-            if rest:
-                preface = (preface + "\n\n" if preface else "") + rest
-            else:
-                block, buf = "preface", []
-        elif kind == "preface-ap":
-            preface_ap = rest
+        if kind in RETIRED_KINDS:
+            raise SystemExit(f"❌ manifest: `{kind}` lines are retired (Manager-Session-069). The framing is the snapshot "
+                             "map: write it as its own Anchor Point and name it on a `map [ap:…]` line "
+                             f"(Schema · SNAPSHOT MAP [ap:QBMHEQ]). Line: {raw!r}")
+        if kind == "map":
+            if pending_note:
+                raise SystemExit("❌ manifest: a `note` cannot introduce a `map` line (the map is itself the framing)")
+            if not rest:
+                raise SystemExit("❌ manifest: `map` needs a handle")
+            maps.append(rest)
+        elif kind == "skyview":
+            if skyview is not None:
+                raise SystemExit("❌ manifest: more than one `skyview` line")
+            if not rest:
+                raise SystemExit("❌ manifest: `skyview` needs a handle")
+            skyview, skyview_note = rest, "\n\n".join(n for n in pending_note if n)
+            pending_note = []
         elif kind == "note":
             if rest:
                 pending_note.append(rest)
             else:
-                block, buf = "note", []
+                in_note, buf = True, []
         elif kind in ITEM_KINDS:
             items.append((kind, rest, "\n\n".join(n for n in pending_note if n)))
             pending_note = []
         else:
             raise SystemExit(f"❌ manifest: unknown item kind {kind!r} in line: {raw!r}")
-    if block:
-        raise SystemExit(f"❌ manifest: a `{block}` block was never closed with `end`")
+    if in_note:
+        raise SystemExit("❌ manifest: a `note` block was never closed with `end`")
     if pending_note:
         raise SystemExit("❌ manifest: a `note` has no resource line after it")
-    if not items:
-        raise SystemExit("❌ manifest has no items")
+    if skyview and any(k == "ap" and _same_handle(a, skyview) for k, a, _ in items):
+        raise SystemExit(f"❌ manifest: the SkyView {skyview} also appears as an `ap` line; it goes on the `skyview` line only")
+    if not (maps or skyview or items):
+        raise SystemExit("❌ manifest has no lines")
     if full:
-        return {"purpose": purpose, "preface": preface, "preface_ap": preface_ap, "items": items}
-    return purpose, items
+        return {"maps": maps, "skyview": skyview, "skyview_note": skyview_note, "items": items}
+    return "", items
+
+
+def _same_handle(a: str, b: str) -> bool:
+    norm = lambda h: re.sub(r"^\[ap:([A-Za-z0-9]{6})\]$", lambda m: m.group(1).upper(), h.strip().strip('"').strip("'"))
+    return norm(a) == norm(b)
 
 def _json_or_error(txt: str, what: str) -> None:
     try:
@@ -223,16 +242,13 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def compose(name: str, purpose: str, sections: list[tuple], opening: str, preface: str = "") -> str:
-    """The package text, in manifest order. `opening`: the opening instructions (oc_seat.seat_base_opening); `preface` (the manifest's framing paragraphs) comes right after them, before any section; a section's
-    note (4th tuple element) is printed as its road sign, just under the section header."""
+def compose(name: str, sections: list[tuple], opening: str) -> str:
+    """The package text, in the order given (oc_seat renders the map note(s) first, then the SkyView, then the
+    material). `opening`: one short line from oc_seat.seat_base_opening; a section's note (4th tuple element) is
+    printed as its road sign, just under the section header."""
     sections = [(s[0], s[1], s[2], (s[3] if len(s) > 3 else "")) for s in sections]
     n = len(sections)
     parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", opening]
-    if purpose:
-        parts.append(f"PURPOSE: {purpose}\n")
-    if preface:
-        parts.append(f"\n{SEP} PREFACE — read this first: what follows and why {SEP}\n{preface.strip()}\n")
     parts.append(f"CONTENTS: {n} section(s) — " + " · ".join(f"{i+1}:{k}{(' ' + h) if h else ''}" for i, (k, h, _, _) in enumerate(sections)) + "\n")
     for i, (kind, handle, text, note) in enumerate(sections, 1):
         body = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")

@@ -313,8 +313,9 @@ class ManagerSessionStamp(unittest.TestCase):
 
 
 class SeatBaseIdentity(unittest.TestCase):
-    """oc_seat.py (Manager-Session-066): a seat base is a HANDLE the conductor holds, hashed from the exact snapshot
-    bytes + agent|model; snapshot init clauses are chosen per base; no leases, no keeper, no hard-coded method clauses."""
+    """oc_seat.py (Manager-Sessions 066–069): a seat base is a HANDLE the conductor holds, hashed from the exact snapshot
+    bytes + agent|model; the snapshot opens with the snapshot map, then the SkyView, then the material; no worker clause
+    is rendered into a snapshot or passed on the command line; no leases, no keeper."""
 
     def setUp(self):
         import oc_seat
@@ -328,12 +329,30 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertNotEqual(h, self.S.base_id("snapshot text", "fable51", "m"))
         self.assertNotEqual(h, self.S.base_id("snapshot text", "opus55", "m2"))
 
-    def test_init_clauses_are_explicit_ordered_and_checked(self):
-        self.assertEqual(self.S.canon_init_clauses(["[ap:bbbbbb]", "[ap:AAAAAA]"]), ["[ap:BBBBBB]", "[ap:AAAAAA]"])
-        with self.assertRaisesRegex(SystemExit, "required"):
-            self.S.canon_init_clauses([])
+    def test_manifest_map_first_skyview_named_retired_lines_loud(self):
+        import oc_pack as P
+        mf = P.parse_manifest("# comment\nmap [ap:MAP001]\nnote before the SkyView\nskyview [ap:SKY001]\n"
+                              "note the design\nap [ap:R00001]\nsymbol foo\n", full=True)
+        self.assertEqual(mf["maps"], ["[ap:MAP001]"])
+        self.assertEqual((mf["skyview"], mf["skyview_note"]), ("[ap:SKY001]", "before the SkyView"))
+        self.assertEqual(mf["items"], [("ap", "[ap:R00001]", "the design"), ("symbol", "foo", "")])
+        for bad, msg in (("preface hello\nap [ap:R00001]", "retired"), ("purpose x\nap [ap:R00001]", "retired"),
+                         ("preface-ap [ap:P00001]\nap [ap:R00001]", "retired"),
+                         ("map [ap:M00001]\nskyview [ap:S00001]\nskyview [ap:S00002]", "more than one"),
+                         ("map [ap:M00001]\nskyview [ap:S00001]\nap [ap:s00001]", "skyview` line only"),
+                         ("note hi\nmap [ap:M00001]", "cannot introduce")):
+            with self.assertRaisesRegex(SystemExit, msg):
+                P.parse_manifest(bad, full=True)
+        self.assertEqual(P.parse_manifest("symbol foo", full=True)["maps"], [])      # a RECON's proposed lines: no map
+
+    def test_a_seat_base_requires_a_map(self):
+        with self.assertRaisesRegex(SystemExit, "SNAPSHOT MAP"):
+            self.S.canon_manifest({"maps": [], "skyview": None, "items": [("symbol", "foo", "")]}, "manifest [ap:M]")
+        maps, sky, note, lines = self.S.canon_manifest(
+            {"maps": ["[ap:map001]"], "skyview": "[ap:sky001]", "skyview_note": "n", "items": [("symbol", "foo", "")]}, "m")
+        self.assertEqual((maps, sky, note, lines), (["[ap:MAP001]"], "[ap:SKY001]", "n", [("symbol foo", "")]))
         with self.assertRaisesRegex(SystemExit, "more than once"):
-            self.S.canon_init_clauses(["[ap:AAAAAA]", "[ap:aaaaaa]"])
+            self.S.canon_manifest({"maps": ["[ap:M00001]", "[ap:m00001]"], "items": []}, "m")
 
     def test_json_forms_key_and_tag_order(self):
         x = self.S.canon_item("estate", '{"root": "[ap:r00t01]", "tags": ["b", "a"]}')
@@ -347,31 +366,31 @@ class SeatBaseIdentity(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.S.canon_item("tab", "Load GLIMPSE")
 
-    def test_opening_wording_names_exactly_the_chosen_pages(self):
-        t = self.S.seat_base_opening("lead", ["[ap:AAAAAA]", "[ap:BBBBBB]"])
-        self.assertIn("[ap:AAAAAA], [ap:BBBBBB]", t)
+    def test_opening_line_names_no_clause_and_points_at_the_map(self):
+        t = self.S.seat_base_opening("lead")
+        self.assertIn("SNAPSHOT MAP", t)
         self.assertIn("LEAD SEATS", t)
-        self.assertIn("HELPER SEATS", self.S.seat_base_opening("helper", ["[ap:AAAAAA]"]))
+        self.assertNotIn("[ap:", t)
+        self.assertIn("HELPER SEATS", self.S.seat_base_opening("helper"))
 
-    def test_the_one_fork_message_names_what_is_held_and_the_socket(self):
-        p = self.S.seat_prompt(sid="ses_x", base="sb-1", role="lead", program="[ap:P]", socket="[ap:SOCK]",
-                               init_clauses=["[ap:INIT01]", "[ap:INIT02]", "[ap:METH01]"])
+    def test_the_one_fork_message_is_the_ordinary_worker_prompt(self):
+        p = self.S.seat_prompt(sid="ses_x", base="sb-1", role="lead", program="[ap:P]", socket="[ap:SOCK01]")
         self.assertIn("LEAD SEAT", p)
-        self.assertTrue(p.endswith("Now read [ap:SOCK] and follow it exactly."))
-        self.assertIn("[ap:METH01]", p)
-        self.assertNotIn("first, by itself", p)                      # no page is fetched live: the snapshot holds its clauses
-        h = self.S.seat_prompt(sid="ses_h", base="sb-2", role="helper", program="[ap:P]", socket="[ap:H1]",
-                               init_clauses=["[ap:FQBBE9]"])
+        self.assertTrue(p.endswith("Read [ap:6EKDRI], then read [ap:SOCK01] and follow it exactly."))
+        h = self.S.seat_prompt(sid="ses_h", base="sb-2", role="helper", program="[ap:P]", socket="[ap:H1]")
         self.assertIn("HELPER", h)
-        self.assertNotIn("first, by itself", h)                      # the orientation is in the system prompt, not a page
-        self.assertNotIn("[ap:6EKDRI]", h)                            # a helper is not sent to the Primary Worker Clause
+        self.assertTrue(h.endswith("Read [ap:6EKDRI], then read [ap:H1] and follow it exactly."))
+        self.assertEqual(re.findall(r"\[ap:([A-Z0-9]{6})\]", h.replace("[ap:P]", "")), ["6EKDRI"] + [])  # no other clause
+        import oc_sessions
+        self.assertEqual(oc_sessions.socket_of(p), "SOCK01")
 
     def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
         for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_pack.py"):
             text = (root / name).read_text(encoding="utf-8")
-            for handle in ("1ZGEO8", "FQBBE9", "GAU75C"):
-                self.assertNotIn(handle, text, f"{name} names method clause {handle}: the conductor chooses those")
+            for handle in ("1ZGEO8", "FQBBE9", "GAU75C", "FUQ5BQ", "KL9T98", "GLAT7W", "H7FOFB"):
+                self.assertNotIn(handle, text, f"{name} names worker clause {handle}: the conductor chooses those")
+            self.assertNotIn("init-clauses", text, f"{name} still passes worker clauses on the command line")
             self.assertIsNone(re.search(r"\blease|keeper|keepalive|KEEP_EVERY|IDLE_S|ensure_warm|TTL_BELIEF|warm_state|last_hit_at",
                                         text), f"{name} still carries lease/keep-warm machinery")
             self.assertIsNone(re.search(r"\b(load|save)_registry\b|\brecord_hit\b|\breg_lock\b|seatbase-", text),
@@ -417,23 +436,23 @@ class SeatBaseIdentity(unittest.TestCase):
             st.enter_context(patch.object(S, "warm", fake_warm))
             st.enter_context(patch.object(S, "session_of", lambda sid: {"id": sid} if sid and alive["yes"] else None))
             st.enter_context(patch.object(S, "manager_session", lambda: "068"))
-            base = dict(program="[ap:P]", agent="opus55", model="m", role="lead", init_clauses=["[ap:AAAAAA]"],
-                        lines=[("ap [ap:R00001]", "the design")], preface="", preface_ap=None, purpose="",
+            base = dict(program="[ap:P]", agent="opus55", model="m", role="lead", maps=["[ap:MAP001]"],
+                        skyview="[ap:SKY001]", skyview_note="", lines=[("ap [ap:R00001]", "the design")],
                         label="x", parent=None)
             h1, sid1, new1 = S.create_base(**base)
             h2, sid2, new2 = S.create_base(**base)
             self.assertEqual((h2, sid2, new1, new2), (h1, sid1, True, False))   # byte-identical + alive: reused
             self.assertEqual(len(parked), 1)
             self.assertEqual(S.read_map(), {h1: sid1})                           # handle → session id, nothing else
-            self.assertEqual((parked[0]["kind"], parked[0]["role"], parked[0]["init_clauses"], parked[0]["seat_base"]),
-                             ("warm", "lead", "[ap:AAAAAA]", h1))
+            self.assertEqual((parked[0]["kind"], parked[0]["role"], parked[0]["maps"], parked[0]["skyview"],
+                              parked[0]["seat_base"]), ("warm", "lead", "[ap:MAP001]", "[ap:SKY001]", h1))
             alive["yes"] = False                                                  # its parked session is gone:
             h3, sid3, new3 = S.create_base(**base)                                # parked again, same handle
             self.assertEqual((h3, new3, len(parked)), (h1, True, 2))
             self.assertEqual(S.read_map(), {h1: sid3})
             alive["yes"] = True
-            variants = [dict(init_clauses=["[ap:BBBBBB]"]), dict(lines=[("ap [ap:R00001]", "another note")]),
-                        dict(purpose="why"), dict(label="y"), dict(preface="read first"), dict(role="helper"),
+            variants = [dict(maps=["[ap:MAP002]"]), dict(skyview=None), dict(skyview_note="read me"),
+                        dict(lines=[("ap [ap:R00001]", "another note")]), dict(label="y"), dict(role="helper"),
                         dict(agent="fable51"), dict(model="m2")]
             handles = {h1}
             for v in variants:
@@ -464,7 +483,7 @@ class SeatBaseIdentity(unittest.TestCase):
         S = self.S
         parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
                   "metadata": {"kind": "warm", "role": "helper", "agent": "ds41-flash", "model": "p/m",
-                               "program": "[ap:P]", "init_clauses": "[ap:INIT01] [ap:FQBBE9]"}}
+                               "program": "[ap:P]", "maps": "[ap:MAP001]"}}
         ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat="ses_lead", title=None, no_wait=True,
                                 timeout=1)
         with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
@@ -477,7 +496,7 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertEqual(fork.call_args.args[0], "ses_w")
         sid, parts, agent, model = send.call_args.args
         self.assertEqual((sid, len(parts), agent, model), ("ses_f", 1, "ds41-flash", "p/m"))
-        self.assertTrue(parts[0].endswith("Now read [ap:TASK01] and follow it exactly."))
+        self.assertTrue(parts[0].endswith("Read [ap:6EKDRI], then read [ap:TASK01] and follow it exactly."))
 
 
 class SessionsView(unittest.TestCase):

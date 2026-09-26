@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-r"""oc_seat.py — SEAT BASES and FORKS: many seats share one warm prompt cache (Dan, Manager-Session-068).
+r"""oc_seat.py — SEAT BASES and FORKS: many seats share one warm prompt cache (Dan, Manager-Sessions 068–069).
 
-  SEAT BASE  one PARKED OpenCode session holding a snapshot: the session init clauses the conductor chose, then the
-             manifest's material in reading order, each item under its note. `create` renders it, sends it as the
-             session's only message (the model answers ACK) and prints a HANDLE `sb-…`.
-  FORK       `fork --base sb-… --socket "[ap:S]"` forks the parked session and sends ONE message: read your socket.
-             Everything specific to the seat (its task, role manual, worker clauses, a helper handle) is in that
-             socket. A lead seat and a helper are forked the same way; they differ only in which base (created with
-             --role lead or --role helper) and which socket.
+  SEAT BASE  one PARKED OpenCode session holding a snapshot of MATERIAL, identical for every seat: the SNAPSHOT MAP
+             note(s) first (the program's shape and roles, and why a seat is told its role only at the end: prompt
+             caching — Schema · SNAPSHOT MAP [ap:QBMHEQ]), then the SkyView, then the manifest's material in reading
+             order, each item under its note. `create` renders it, sends it as the session's only message (the model
+             answers ACK) and prints a HANDLE `sb-…`. No worker clause is ever rendered into a snapshot.
+  FORK       `fork --base sb-… --socket "[ap:S]"` forks the parked session and sends ONE message, the same one line
+             every worker gets: read the Primary Worker Clause, then read your socket. Everything specific to the seat
+             (its role, task, role manual, worker clauses, a helper handle) is in that socket's dispatch and prose. A
+             lead seat and a helper are forked the same way; they differ only in which base and which socket.
 
 STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page [ap:MCC7MG]):
   packages/seatbases.json   handle → parked session id, nothing else. Deleting it only makes the handles unknown.
-  session metadata          the parked session: kind=warm, role, agent, model, program, init_clauses, seat_base.
+  session metadata          the parked session: kind=warm, role, agent, model, program, maps, skyview, seat_base.
                             A fork: kind (seat | helper), seat_base, warm_sid, program, socket, parent_seat (a helper's
                             lead, when given), conductor. The boom and the managed-sessions snapshot use it to place
                             sessions under their program; `wait` uses warm_sid for the cache check.
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
-  create  --program "[ap:PROG]" --agent AGENT --role lead|helper --init-clauses H1 H2 … --manifest-ap "[ap:M]"
-          [--model P/M] [--label L]                        → renders, parks once, prints `SEAT BASE READY · sb-…`
+  create  --program "[ap:PROG]" --agent AGENT --role lead|helper --manifest-ap "[ap:M]" [--model P/M] [--label L]
+                                                           → renders, parks once, prints `SEAT BASE READY · sb-…`
   fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540]
                                                            → forks one seat and tells it to read its socket
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
@@ -32,8 +34,9 @@ together share the cache (~5 min); a later fork pays the cache write again on it
 A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
 warns and `list` marks it stale.
 
-MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest;
-[ap:H7FOFB] §6): preface · note · ap · file · dock · estate · symbol · render · text.
+MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
+`map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
+estate · symbol · render · text, in reading order. Rendered: map(s) → SkyView → material.
 """
 from __future__ import annotations
 
@@ -43,13 +46,14 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (Workflowy, ap_core, current_conductor, load_config, oc_messages,  # noqa: E402
-                       oc_request, split_session_turns)
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, current_conductor, load_config,  # noqa: E402
+                       oc_messages, oc_request, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, send_parts, tok, warm)
 
 
-# No worker clause is named here: the conductor chooses every seat base's init clauses (Manager-Session-069).
+# No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
+# material; every seat's worker clauses are in its socket's dispatch. The fork message names only the Primary Worker Clause.
 MAP = PKG_DIR / "seatbases.json"          # handle → parked session id. The ONLY file this script keeps.
 MAP_LOCK = PKG_DIR / "seatbases.lock"
 
@@ -59,30 +63,18 @@ MAP_LOCK = PKG_DIR / "seatbases.lock"
 #   role=seat_base_opening,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The opening text of every snapshot: shared material for LEAD or HELPER seats · the session init clauses first · reply ACK when nothing follows.,
+#   comment=The one short line that opens every snapshot: shared material for LEAD or HELPER seats · map → SkyView → material · reply ACK when nothing follows.,
 # ]
-def seat_base_opening(kind: str, init_clauses: list[str]) -> str:
-    """The snapshot's opening instructions, generated from what this base actually holds."""
+def seat_base_opening(kind: str) -> str:
+    """The script's one line before the snapshot map: what this is, and ACK if nothing follows. Everything else that
+    frames the snapshot is the map, written for this program."""
     who = "LEAD SEATS" if kind == "lead" else "HELPER SEATS"
-    pages = ", ".join(init_clauses) if init_clauses else "none"
     return (
-        f"SEAT BASE — shared reference material for one or more {who} (forks of this session). "
-        "It is complete; treat it as already read. Its sections are in READING ORDER; a PREFACE (if any) frames them, "
-        "and a NOTE under a section header says what that section is and why it is here.\n"
-        "It is a SNAPSHOT: every section was rendered once, when this seat base was created, and may be somewhat stale "
-        "by the time you read it. That is deliberate: a snapshot that never changes is what keeps it cached and cheap.\n"
-        f"SNAPSHOT INIT CLAUSES, first, in this order: {pages}. They are the instructions selected for these seats; follow them.\n"
-        "Your instructions arrive in the NEXT message. If NOTHING follows this package, reply with exactly one word: "
-        "ACK, and call no tools.\n"
+        f"SEAT BASE — a snapshot of shared material for several {who}, identical for every one of them: first the "
+        "SNAPSHOT MAP (read it first: it explains this program and why your own role comes only at the end), then the "
+        "SkyView, then the material in reading order. Your instructions arrive in the NEXT message. If NOTHING follows "
+        "this package, reply with exactly one word: ACK, and call no tools.\n"
     )
-
-
-def _orientation(init_clauses: list[str]) -> str:
-    """What a forked seat already holds: the snapshot init clauses the conductor chose for its base."""
-    if not init_clauses:
-        return ""
-    return (f"It holds these snapshot init clauses in full: {', '.join(init_clauses)}. Reading them there counts, so do "
-            "not fetch them again, but follow them.")
 
 
 # @beacon[
@@ -90,15 +82,16 @@ def _orientation(init_clauses: list[str]) -> str:
 #   role=seat_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The ONE message a fork receives (lead or helper alike): the snapshot is above · now read your socket and follow it.,
+#   comment=The ONE message a fork receives (lead or helper alike): the snapshot is above · the same one line every worker gets: read the Primary Worker Clause, then your socket.,
 # ]
-def seat_prompt(*, sid: str, base: str, role: str, program: str | None, socket: str, init_clauses: list[str]) -> str:
-    """The one message a fork receives. Lead seats and helpers alike: the snapshot is above; now read the socket."""
+def seat_prompt(*, sid: str, base: str, role: str, program: str | None, socket: str) -> str:
+    """The one message a fork receives. Lead seats and helpers alike: the snapshot is above; then the same one line every
+    worker gets."""
     who = "LEAD SEAT" if role == "lead" else "HELPER"
     return (f"You are a {who} (session {sid}), forked from seat base {base} for program {program}. "
-            "Everything above this message is the seat base: shared reference material, rendered as a snapshot when the "
-            f"seat base was created, in reading order. {_orientation(init_clauses)}\n\n"
-            f"Now read {socket} and follow it exactly.")
+            "Everything above this message is the seat base: shared material, a snapshot, opened by its map. Treat it as "
+            "already read. Your role and your instructions are in your socket.\n\n"
+            f"Read {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly.")
 
 # ------------------------------------------------------------------------------------ identity (pure)
 
@@ -176,16 +169,19 @@ def canon_lines(items: list[tuple]) -> list[tuple[str, str]]:
     return [(canon_item(k, a), (n[0] if n else "") or "") for k, a, *n in items]
 
 
-def canon_init_clauses(handles: list[str] | None, what: str = "--init-clauses") -> list[str]:
-    """The snapshot init clauses as given, in order, one spelling each. Empty or duplicated is refused."""
-    out = [canon_handle(h) for h in (handles or []) if str(h).strip()]
-    if not out:
-        raise SystemExit(f"❌ {what} is required: the snapshot init clauses for these seats, in reading order "
-                         "(the conductor chooses them; nothing is defaulted)")
-    dup = sorted({h for h in out if out.count(h) > 1})
+def canon_manifest(mf: dict, where: str) -> tuple[list[str], str | None, str, list[tuple[str, str]]]:
+    """A parsed manifest → (map handles, SkyView handle or None, SkyView note, canonical material lines).
+    A seat base REQUIRES at least one snapshot map: a loud stop without one."""
+    maps = [canon_handle(h) for h in mf.get("maps") or []]
+    if not maps:
+        raise SystemExit(f"❌ {where} has no `map [ap:…]` line. Every seat base opens with the SNAPSHOT MAP: the program's "
+                         "shape and roles, and why a seat learns its role only at the end (prompt caching). Write it at "
+                         "the program root (Schema · SNAPSHOT MAP [ap:QBMHEQ]) and name it on the manifest's first line.")
+    dup = sorted({h for h in maps if maps.count(h) > 1})
     if dup:
-        raise SystemExit(f"❌ {what} lists {', '.join(dup)} more than once")
-    return out
+        raise SystemExit(f"❌ {where} names the map {', '.join(dup)} more than once")
+    sky = canon_handle(mf["skyview"]) if mf.get("skyview") else None
+    return maps, sky, mf.get("skyview_note") or "", canon_lines(mf["items"])
 
 
 def base_id(text: str, agent: str, model: str) -> str:
@@ -364,20 +360,18 @@ def cache_verdict(first_turn: dict, prefix: int) -> str:
 
 # ------------------------------------------------------------------------------------ create
 
-def render_snapshot(lines: list[tuple[str, str]], *, role: str, init_clauses: list[str], preface: str,
-                    preface_ap: str | None, purpose: str, label: str | None) -> str:
-    """The snapshot text, rendered ONCE in reading order: the session init clauses, then every manifest line with its
-    note; the preface (text, or an AP's note) framed at the top. Holds no handle, program or time: identical bytes are
-    shared. Nothing is written to disk."""
-    render_list = [("ap", h, "") for h in init_clauses] + [(*split_item(c), n) for c, n in lines]
-    if preface_ap:
-        render_list.insert(0, ("ap", preface_ap, ""))
+def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str], skyview: str | None,
+                    skyview_note: str, label: str | None) -> str:
+    """The snapshot text, rendered ONCE in its fixed order: the map note(s), then the SkyView, then every manifest line
+    with its note. Holds no handle of this base, no program and no time: identical bytes are shared. Nothing is written
+    to disk."""
+    head = [("ap", h, "") for h in maps] + ([("ap", skyview, skyview_note)] if skyview else [])
+    render_list = head + [(*split_item(c), n) for c, n in lines]
     sections = asyncio.run(render_items(render_list))          # any failure aborts: a snapshot is all or nothing
-    if preface_ap:
-        pre, sections = sections[0], sections[1:]
-        preface = pre[2].strip() + ("\n\n" + preface if preface else "")
+    kinds = ["map"] * len(maps) + (["skyview"] if skyview else [])
+    sections = [((kinds[i] if i < len(kinds) else s[0]),) + tuple(s[1:]) for i, s in enumerate(sections)]
     name = re.sub(r"[^A-Za-z0-9_-]+", "-", label or "seat-base").strip("-")[:40] or "seat-base"
-    text = compose(name, purpose or "", sections, opening=seat_base_opening(role, init_clauses), preface=preface)
+    text = compose(name, sections, opening=seat_base_opening(role))
     print(f"   snapshot: {len(text):,} chars (~{len(text)//4:,} tokens), {len(sections)} sections")
     return text
 
@@ -387,15 +381,14 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, init_clauses: li
 #   role=create_base,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Render the snapshot · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/init clauses on the parked session.,
+#   comment=Render the snapshot (map → SkyView → material) · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/maps/skyview on the parked session.,
 # ]
-def create_base(*, program: str, agent: str, model: str, role: str, init_clauses: list[str],
-                lines: list[tuple[str, str]], preface: str, preface_ap: str | None, purpose: str, label: str | None,
+def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
+                skyview_note: str, lines: list[tuple[str, str]], label: str | None,
                 parent: str | None) -> tuple[str, str, bool]:
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
     map line. → (handle, parked session id, newly parked?)."""
-    text = render_snapshot(lines, role=role, init_clauses=init_clauses, preface=preface, preface_ap=preface_ap,
-                           purpose=purpose, label=label)
+    text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
     bid = base_id(text, agent, model)
     with map_lock():
         sid = read_map().get(bid)
@@ -403,7 +396,7 @@ def create_base(*, program: str, agent: str, model: str, role: str, init_clauses
         print(f"   byte-identical to seat base {bid}, whose parked session is alive: reusing it, no second warm-up")
         return bid, sid, False
     meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "program": program,
-            "init_clauses": " ".join(init_clauses), "seat_base": bid, "manager_session": manager_session()}
+            "maps": " ".join(maps), "skyview": skyview or "", "seat_base": bid, "manager_session": manager_session()}
     title = f"{title_prefix(program, None)} ▸ warm · {label or bid}".strip()
     sid, _ = warm(text, agent, model, title=title, parent=parent, metadata=meta)
     with map_lock():
@@ -428,19 +421,17 @@ def read_manifest(handle: str) -> dict:
 #   role=cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat create`: the conductor's seat-base node (## Manifest) + --role + --init-clauses → prints the handle sb-…,
+#   comment=`oc_seat create`: the conductor's seat-base node (## Manifest: map · skyview · material) + --role → prints the handle sb-…,
 # ]
 def cmd_create(a) -> int:
     mf = read_manifest(a.manifest_ap)
-    init_clauses = canon_init_clauses(a.init_clauses)
-    lines = canon_lines(mf["items"])
+    maps, sky, sky_note, lines = canon_manifest(mf, f"manifest {a.manifest_ap}")
     model = a.model or agent_model(a.agent)
     cond = conductor_of(a.program)
-    print(f"🪑 creating a {a.role} seat base · {a.agent}|{model} · init clauses {' '.join(init_clauses)} · "
+    print(f"🪑 creating a {a.role} seat base · {a.agent}|{model} · map {' '.join(maps)} · SkyView {sky or '—'} · "
           f"{len(lines)} resource(s) from {a.manifest_ap}")
-    bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, init_clauses=init_clauses,
-                                lines=lines, preface=mf["preface"], preface_ap=mf["preface_ap"], purpose=mf["purpose"],
-                                label=a.label, parent=cond[0] if cond else None)
+    bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, maps=maps, skyview=sky,
+                                skyview_note=sky_note, lines=lines, label=a.label, parent=cond[0] if cond else None)
     print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · parked session {sid}" + ("" if new else " (reused)"))
     print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Forks run close together share the "
           "cache; after ~5 min idle the next fork's first turn pays the cache write again. Nothing is kept warm.")
@@ -475,8 +466,7 @@ def cmd_fork(a) -> int:
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
     sid = fork_session(s["id"], title, metadata=meta)
-    prompt = seat_prompt(sid=sid, base=a.base, role=role, program=program, socket=a.socket,
-                         init_clauses=(md.get("init_clauses") or "").split())
+    prompt = seat_prompt(sid=sid, base=a.base, role=role, program=program, socket=a.socket)
     send_parts(sid, [prompt], md["agent"], md["model"])
     print(f"🚀 {kind.upper()} {sid} · forked from {a.base} ({md['agent']}|{md['model']}) · socket {a.socket}"
           + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
@@ -561,7 +551,7 @@ def cmd_list(a) -> int:
         stale = " · STALE: parked on an earlier day, its first fork misses" if day and day.date() != today else ""
         print(f"{bid} · {md.get('role') or '?'} · {md.get('agent')}|{md.get('model')} · {md.get('program')} · "
               f"parked {day:%Y-%m-%d %H:%M} · session {sid}{stale}" if day else f"{bid} · session {sid}")
-        print(f"      init clauses: {md.get('init_clauses') or '—'}")
+        print(f"      map: {md.get('maps') or '—'} · SkyView: {md.get('skyview') or '—'}")
     return 0
 
 
@@ -571,8 +561,8 @@ def main() -> int:
     c = sub.add_parser("create")
     c.add_argument("--program", required=True); c.add_argument("--agent", required=True); c.add_argument("--model")
     c.add_argument("--role", required=True, choices=("lead", "helper"), help="whose base this is (its opening wording)")
-    c.add_argument("--init-clauses", nargs="+", required=True, help="the session init clauses, in reading order")
-    c.add_argument("--manifest-ap", required=True, help="the conductor's seat-base node (its ## Manifest block)")
+    c.add_argument("--manifest-ap", required=True, help="the conductor's seat-base node (its ## Manifest block: map · "
+                                                        "skyview · material)")
     c.add_argument("--label"); c.set_defaults(fn=cmd_create)
     f = sub.add_parser("fork")
     f.add_argument("--base", required=True); f.add_argument("--socket", required=True)

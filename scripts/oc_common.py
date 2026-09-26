@@ -53,6 +53,9 @@ __all__ = [
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
 IGNITION_ROOT = "[ap:QE4RXD]"
+# The ONE worker clause code may name (Dan, Manager-Session-069): every worker's one-line prompt names it, and so does
+# every fork message. Every other clause reaches a worker through its dispatch, chosen by the conductor.
+PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
 
 
 # ----------------------------------------------------------------------------- OpenCode (send side)
