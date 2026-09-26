@@ -48,6 +48,7 @@ from oc_common import Workflowy  # noqa: E402
 from oc_pack import PKG_DIR, PROXY_TTL, compose, host_path, parse_manifest, render_items  # noqa: E402
 from oc_seat import STANDING_ITEMS, agent_model, seat_base_standing  # noqa: E402
 import oc_seatbases as SB  # noqa: E402
+from oc_registry import missing_notice, read_registry
 
 OVERHEAD = SB.OVERHEAD_TOKENS
 # Fallback bytes/token when the registry holds no warmed base for the agent (substring of the agent name → ratio).
@@ -404,7 +405,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     global USE_CACHE
     USE_CACHE = not a.no_cache
-    bpt, how = bytes_per_token(a.agent, SB.load())
+    reg, notices = read_registry(SB.REGISTRY)
+    bpt, how = bytes_per_token(a.agent, reg)
+    for notice in notices:
+        print(notice, file=sys.stderr)
+    if how.startswith(("default", "generic default")):
+        print(missing_notice(f"No saved warm-prefix calibration for {a.agent}; using a labelled estimate"), file=sys.stderr)
     mf, source = load_manifest(a) if (a.manifest_ap or a.manifest or a.resource) else (None, "")
     out, status = asyncio.run(_run(a, mf, source, bpt, how))
     print("\n".join(out))

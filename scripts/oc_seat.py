@@ -61,6 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
                        oc_request, split_session_turns)
+from oc_registry import missing_notice, warn_missing
 from oc_pack import (PKG_DIR, PROXY_TTL, REPO, SEP, _json_or_error, age_s, archive_session, compose, create_session, do_warm,  # noqa: E402
                      fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
@@ -474,8 +475,11 @@ def base_warm(reg: dict, b: dict, max_age_s: float | None = None) -> bool:
     """True when the base's fork source exists, was warmed/hit within the TTL belief (or max_age_s), and TODAY
     (the system prompt carries the date, so every base goes cold at midnight)."""
     from oc_pack import TTL_BELIEF_S
-    pkg = reg["packages"].get(b["package"]) or {}
-    w = (pkg.get("warm") or {}).get(warm_key(b["agent"], b["model"])) or {}
+    pkg = (reg.get("packages") or {}).get(b.get("package")) or {}
+    if not pkg:
+        warn_missing(f"Package entry for seat base {b.get('id') or '?'} is missing")
+        return False
+    w = (pkg.get("warm") or {}).get(warm_key(b.get("agent"), b.get("model") or "")) or {}
     if not w.get("sid"):
         return False
     if (w.get("warmed_at") or "")[:10] != today_str():
@@ -490,8 +494,10 @@ def ensure_warm(bid: str, max_age_s: float | None = None, force: bool = False) -
     with reg_lock():
         reg = load_registry()
         b = reg.get("seat_bases", {}).get(bid)
-        if not b:
-            raise SystemExit(f"❌ unknown seat base {bid} — see `oc_seat list`")
+        if not b or any(b.get(k) is None for k in ("package", "agent", "model")):
+            raise SystemExit(missing_notice(f"Seat-base entry {bid} is missing or incomplete") + " Run `oc_seat ensure` to rebuild.")
+        if b["package"] not in reg["packages"]:
+            raise SystemExit(missing_notice(f"Package entry {b['package']} for {bid} is missing") + " Run `oc_seat ensure` to rebuild.")
         key = warm_key(b["agent"], b["model"])
         if not force and base_warm(reg, b, max_age_s):
             return reg["packages"][b["package"]]["warm"][key]
@@ -515,6 +521,8 @@ def touch_lease(bid: str) -> None:
                 lease["since"] = now_iso()
             lease.update({"active": True, "last_used_at": now_iso()})
             save_registry(reg)
+        else:
+            warn_missing(f"Seat-base entry {bid} is missing; lease not updated")
 
 
 def manager_session() -> str:
@@ -592,11 +600,17 @@ def do_wait(sid: str, max_s: int) -> int:
             if b and pid in reg["packages"]:
                 key = warm_key(b["agent"], b["model"])
                 expect = ((reg["packages"][pid].get("warm") or {}).get(key) or {}).get("prefix_tokens")
-                verdict = record_hit(reg, pid, key, asst[0], expect)
-                t0t = tok(asst[0]["info"])
-                print({"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT"}[verdict]
-                      + f" on the seat's first turn: read={t0t['cache_read']:,} write={t0t['cache_write']:,}"
-                      + f" (seat base prefix ≈ {expect or '?'})")
+                if expect is None:
+                    print(missing_notice(f"Warm-prefix entry for {bid} is missing; cache feedback unavailable"))
+                else:
+                    verdict = record_hit(reg, pid, key, asst[0], expect)
+                    t0t = tok(asst[0]["info"])
+                    print({"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT",
+                           "unavailable": missing_notice("Cache feedback unavailable")}[verdict]
+                          + f" on the seat's first turn: read={t0t['cache_read']:,} write={t0t['cache_write']:,}"
+                          + f" (seat base prefix ≈ {expect})")
+            else:
+                print(missing_notice(f"Registry entry for {bid} is missing; session cost above is still available"))
     final = "\n".join(p.get("text", "") for p in (asst[-1].get("parts", []) if asst else []) if p.get("type") == "text").strip()
     if final:
         print("-" * 96)
@@ -770,6 +784,7 @@ def ensure_helper_base(lead_bid: str, agent: str, model: str, exclude: set[str])
     with reg_lock():
         lb = load_registry().get("seat_bases", {}).get(lead_bid)
     if not lb:
+        warn_missing(f"Lead-base entry {lead_bid} is missing; helper will start fresh without its cached base")
         return None
     canon, notes = _helper_lines(lb, exclude)
     bid = base_id(canon, agent, model, preface=_preface_key(lb.get("preface"), lb.get("preface_ap")), role="helper",
@@ -814,7 +829,7 @@ def cmd_run(a) -> int:
     with reg_lock():
         b = load_registry().get("seat_bases", {}).get(a.base)
     if not b:
-        raise SystemExit(f"❌ unknown seat base {a.base} — `oc_seat ensure` first; `oc_seat list` shows them")
+        raise SystemExit(missing_notice(f"Seat-base entry {a.base} is missing") + " Run `oc_seat ensure` to rebuild.")
     w = ensure_warm(a.base)
     cond = conductor_of(b.get("program"))
     prefix = title_prefix(b.get("program"), cond)
@@ -897,6 +912,8 @@ def _spawn_prepare(a) -> int:
     helper_base = None
     with reg_lock():
         lb = load_registry().get("seat_bases", {}).get(lead_bid) if lead_bid else None
+    if lead_bid and not lb:
+        warn_missing(f"Lead-base entry {lead_bid} is missing; cached helper context is unavailable")
     if lb and not getattr(a, "fresh", False):
         exclude = {_clause_handle(c) for c in ((lead or {}).get("worker_clauses") or []) if _clause_for(c) == "lead"}
         helper_base = helper_base_id(lb, a.agent, model, exclude)
@@ -957,7 +974,7 @@ def _spawn_fire(a) -> int:
                 d["helper_base"] = helper_base
     elif helper_base:
         helper_base = None
-    if getattr(a, "fresh", False) and d.get("helper_base"):
+    if not helper_base and d.get("helper_base"):
         d.pop("helper_base", None)
         for k in ("estates", "attachments"):
             if isinstance(d.get(k), list):
@@ -1016,7 +1033,8 @@ def cmd_release(a) -> int:
         reg = load_registry()
         b = reg.get("seat_bases", {}).get(a.base)
         if not b:
-            raise SystemExit(f"❌ unknown seat base {a.base}")
+            print(missing_notice(f"Seat-base entry {a.base} is already absent; no lease to release"))
+            return 0
         b.setdefault("lease", {}).update({"active": False, "released_at": now_iso(), "released_by": a.why or "release"})
         save_registry(reg)
     print(f"🔓 lease on {a.base} released — the keeper stops keeping it warm; `ensure` takes a new lease")
@@ -1027,10 +1045,15 @@ def cmd_list(a) -> int:
     reg = load_registry()
     bases = [b for b in reg.get("seat_bases", {}).values() if not a.program or ap_core(b.get("program") or "") == ap_core(a.program)]
     if not bases:
-        print("(no seat bases" + (f" for {a.program}" if a.program else "") + ")")
+        print(missing_notice("No saved seat-base entries" + (f" for {a.program}" if a.program else "")))
     for b in bases:
+        if any(b.get(k) is None for k in ("id", "package", "agent", "model")):
+            print(missing_notice(f"Seat-base entry {b.get('id') or '?'} is incomplete"))
+            continue
         pkg = reg["packages"].get(b["package"]) or {}
         w = (pkg.get("warm") or {}).get(warm_key(b["agent"], b["model"])) or {}
+        if not w:
+            print(missing_notice(f"Saved warm-up entry for {b['id']} is unavailable"))
         lease = b.get("lease") or {}
         warm = "warm" if base_warm(reg, b) else "cold"
         print(f"{b['id']} · {b.get('label') or '—'} · {b.get('program')} · {b['agent']}|{b['model']} · {warm} · "
@@ -1048,6 +1071,9 @@ def cmd_keeper(a) -> int:
     me = os.getpid()
     with reg_lock():
         reg = load_registry()
+        if not reg.get("seat_bases"):
+            print(missing_notice("No seat-base entries; keeper exiting without recreating registry state"))
+            return 0
         k = reg.get("keeper") or {}
         if k.get("pid") and k.get("pid") != me and (age_s(k.get("heartbeat_at")) or 1e9) < KEEPER_ALIVE_S:
             print(f"[{now_iso()}] another keeper (pid {k['pid']}) is alive — exiting")
@@ -1059,6 +1085,9 @@ def cmd_keeper(a) -> int:
     while True:
         with reg_lock():
             reg = load_registry()
+            if not reg.get("seat_bases"):
+                print(missing_notice("Seat-base entries disappeared; keeper stopping"), flush=True)
+                return 0
             if (reg.get("keeper") or {}).get("pid") not in (None, me):
                 print(f"[{now_iso()}] superseded by keeper {reg['keeper']['pid']} — exiting", flush=True)
                 return 0

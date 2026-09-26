@@ -205,7 +205,8 @@ def main() -> int:
     verdict = record_hit(reg, pid, key, asst[0], expect)
     t0 = tok(asst[0]["info"])
     mark = {"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS — base rewritten; marked cold (next seat re-warms). Check: same agent/model? date rolled? package rebuilt?",
-            "partial": "⚠️ PARTIAL — first turn read less than expected; inspect"}[verdict]
+            "partial": "⚠️ PARTIAL — first turn read less than expected; inspect",
+            "unavailable": "⚠️ Cache registry entry unavailable; some costs, sizes and cache information may be missing"}[verdict]
     print(f"{mark}: first turn read={t0['cache_read']:,} write={t0['cache_write']:,} (expected prefix ≈ {expect or entry['est_tokens']:,})")
     print(f"💵 seat total ${total:.4f} over {len(asst)} turn(s)")
 

@@ -705,15 +705,17 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
         title = f"❓ Not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program"
         note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), status, cap)
         kids.append({"name": title, "note": note, "_console": console})
-    sb = oc_seatbases.rows(f"[ap:{p.core}]")   # the program's seat bases and their snapshot sizes (Manager-Session-063)
-    if sb:
+    sb, notices = oc_seatbases.diagnostics(
+        f"[ap:{p.core}]", oc_seatbases.session_base_ids([n.s for n in _all_nodes(p)]))
+    if sb or notices:
         tbl = oc_seatbases.table(sb)
-        note = list(tbl)
-        console = tbl[:-2]
+        note = [*notices, *tbl]
+        console = [*notices, *tbl[:-2]]
         for r in sb:                             # every resource in the note; the five largest on the console
             note += ["", *oc_seatbases.breakdown(r)]
             console += ["", *oc_seatbases.breakdown(r, 5)[:-2]]
-        kids.append({"name": oc_seatbases.summary(sb), "note": "\n".join(note), "_console": console})
+        kids.append({"name": oc_seatbases.summary(sb) if sb else "⚠️ Seat-base information unavailable",
+                     "note": "\n".join(note), "_console": console})
     return {"name": program_label(p, status), "children": kids}
 
 

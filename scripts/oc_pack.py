@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, oc_request, oc_messages, parse_model  # noqa: E402
+from oc_registry import missing_notice, read_registry, warn_missing
 
 REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
@@ -73,9 +74,19 @@ STANDING = (
 # ------------------------------------------------------------------------------------ registry
 
 def load_registry() -> dict:
-    if REGISTRY.exists():
-        return json.loads(REGISTRY.read_text(encoding="utf-8"))
-    return {"packages": {}}
+    reg, notices = read_registry(REGISTRY)
+    for notice in notices:
+        print(notice, file=sys.stderr)
+    return reg if reg is not None else {"packages": {}, "seat_bases": {}}
+
+
+def require_package(reg: dict, pid: str) -> dict:
+    """A missing runtime package is a clear rebuild request, never a KeyError or invented cost."""
+    entry = (reg.get("packages") or {}).get(pid)
+    if not isinstance(entry, dict) or any(entry.get(k) is None for k in ("name", "path", "bytes", "est_tokens")):
+        raise SystemExit(missing_notice(f"Package entry {pid} is missing or incomplete")
+                         + " Rebuild the package before using it.")
+    return entry
 
 def save_registry(reg: dict) -> None:
     PKG_DIR.mkdir(parents=True, exist_ok=True)
@@ -84,13 +95,15 @@ def save_registry(reg: dict) -> None:
     os.replace(tmp, REGISTRY)
 
 def resolve_pkg(reg: dict, key: str) -> tuple[str, dict]:
-    pk = reg["packages"]
+    pk = reg.get("packages") or {}
     if key in pk:
-        return key, pk[key]
+        return key, require_package(reg, key)
     hits = [k for k, v in pk.items() if k.startswith(key) or v.get("name") == key]
     if len(hits) == 1:
-        return hits[0], pk[hits[0]]
-    raise SystemExit(f"❌ package {key!r}: {'ambiguous ' + str(hits) if hits else 'not found'} — see `oc_pack status`")
+        return hits[0], require_package(reg, hits[0])
+    if hits:
+        raise SystemExit(f"❌ package {key!r}: ambiguous {hits} — see `oc_pack status`")
+    raise SystemExit(missing_notice(f"Package registry entry {key!r} is missing") + " Rebuild the package to use it.")
 
 def warm_key(agent: str | None, model: str) -> str:
     return f"{agent or 'default'}|{model}"
@@ -106,6 +119,7 @@ def age_s(iso: str | None) -> float | None:
 def warm_state(entry: dict, key: str) -> tuple[str, dict | None]:
     w = (entry.get("warm") or {}).get(key)
     if not w:
+        warn_missing(f"Warm registry entry {key} is unavailable")
         return "never", None
     a = age_s(w.get("last_hit_at") or w.get("warmed_at"))
     if a is None:
@@ -384,19 +398,29 @@ def fmt_turn(k: int, m: dict) -> str:
 #   kind=ast,
 # ]
 def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: int | None) -> str:
-    """Classify the seat's FIRST turn against the registry's belief and update it. Returns 'hit'|'miss'|'partial'."""
+    """Classify the first turn when bookkeeping exists; never recreate a deleted registry from a stale copy."""
+    reg = load_registry()
+    entry = (reg.get("packages") or {}).get(pid)
+    if not entry:
+        warn_missing(f"Package entry {pid} is missing; cache feedback unavailable")
+        return "unavailable"
+    w = (entry.get("warm") or {}).get(key)
+    if not isinstance(w, dict):
+        warn_missing(f"Warm entry {pid}/{key} is missing; cache feedback unavailable")
+        return "unavailable"
+    ref = expect_prefix or w.get("prefix_tokens") or entry.get("est_tokens")
+    if not ref:
+        warn_missing(f"Prefix measurement for {pid}/{key} is missing; cache feedback unavailable")
+        return "unavailable"
     t = tok(first_turn["info"])
-    entry = reg["packages"][pid]
-    w = entry.setdefault("warm", {}).setdefault(key, {"prefix_tokens": None, "warmed_at": None, "last_hit_at": None, "hits": 0, "misses": 0})
-    ref = expect_prefix or w.get("prefix_tokens") or int(entry["est_tokens"])
     if t["cache_read"] >= 0.9 * ref:
-        verdict = "hit"; w["hits"] += 1; w["last_hit_at"] = now_iso()
+        verdict = "hit"; w["hits"] = w.get("hits", 0) + 1; w["last_hit_at"] = now_iso()
         if not w.get("prefix_tokens"):
             w["prefix_tokens"] = t["cache_read"]
-    elif t["cache_read"] > 0 and t["cache_write"] >= 0.5 * int(entry["est_tokens"]):
-        verdict = "miss"; w["misses"] += 1; w["last_hit_at"] = None
+    elif t["cache_read"] > 0 and t["cache_write"] >= 0.5 * int(entry.get("est_tokens") or ref):
+        verdict = "miss"; w["misses"] = w.get("misses", 0) + 1; w["last_hit_at"] = None
     else:
-        verdict = "partial"; w["misses"] += 1
+        verdict = "partial"; w["misses"] = w.get("misses", 0) + 1
     save_registry(reg)
     return verdict
 
@@ -408,8 +432,12 @@ def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: i
 # ]
 def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300,
             parent: str | None = None, program: str | None = None) -> dict:
-    entry = reg["packages"][pid]
-    text = host_path(entry["path"]).read_text(encoding="utf-8")
+    entry = require_package(reg, pid)
+    try:
+        text = host_path(entry["path"]).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(missing_notice(f"Rendered package {pid} is unavailable")
+                         + " Rebuild it before warming.") from exc
     key = warm_key(agent, model)
     meta = {"kind": "warm", "package": pid, "package_name": entry["name"], "agent": agent or "default", "model": model}
     if program:
@@ -494,9 +522,14 @@ def cmd_build(a) -> int:
 def cmd_status(a) -> int:
     reg = load_registry()
     if not reg["packages"]:
-        print("(no packages) — build one: oc_pack build --manifest m.txt --name X"); return 0
+        print(missing_notice("No saved package entries") + " Build one with oc_pack build."); return 0
     for pid, e in sorted(reg["packages"].items(), key=lambda kv: kv[1].get("built_at", "")):
-        print(f"{pid}  {e['name']:<24} ~{e['est_tokens']:>7,} tok  {len(e.get('sections', [])):>2} sec  built {e.get('built_at')}")
+        if any(e.get(k) is None for k in ("name", "est_tokens")):
+            print(missing_notice(f"Package entry {pid} is incomplete"))
+        tokens = f"{e['est_tokens']:,}" if isinstance(e.get("est_tokens"), int) else "?"
+        print(f"{pid}  {e.get('name') or '?':<24} ~{tokens:>7} tok  {len(e.get('sections') or []):>2} sec  built {e.get('built_at')}")
+        if not e.get("warm"):
+            print(missing_notice(f"No saved warm-up entry for {pid}"))
         for key, w in (e.get("warm") or {}).items():
             state, _ = warm_state(e, key)
             a_ = age_s(w.get("last_hit_at") or w.get("warmed_at"))

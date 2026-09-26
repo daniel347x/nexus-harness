@@ -24,6 +24,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from oc_registry import missing_notice, read_registry
 
 REGISTRY = Path(__file__).resolve().parent.parent / "packages" / "registry.json"
 OVERHEAD_TOKENS = 26_000        # OpenCode system prompt + tool definitions in a warm prefix (calibrated, see above)
@@ -37,11 +38,35 @@ def _core(handle: str | None) -> str | None:
 
 
 def load(path: Path | None = None) -> dict | None:
-    """The registry as a dict, or None when it is absent or unreadable (never raises)."""
-    try:
-        return json.loads((path or REGISTRY).read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
+    """Read disposable registry data; rendered reports carry the notices, not a traceback."""
+    return read_registry(path or REGISTRY)[0]
+
+
+# @beacon[
+#   id=seat-base-diagnostics,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render current cache metadata with explicit missing-data notices in CLI, boom, and snapshot outputs.,
+# ]
+def diagnostics(program: str | None = None, expected_bases: list[str] | None = None) -> tuple[list[dict], list[str]]:
+    """Current rows and explicit data-loss notices, shared by CLI, boom, and Workflowy snapshot."""
+    reg, notices = read_registry(REGISTRY)
+    rs = rows(program, reg=reg or {})
+    if reg is not None and not rs:
+        notices.append(missing_notice("No saved seat-base entries" + (f" for {program}" if program else "")))
+    known = {r["id"] for r in rs}
+    if reg is not None:
+        for bid in sorted(set(expected_bases or []) - known):
+            notices.append(missing_notice(f"Seat-base registry entry {bid} is missing"))
+    for r in rs:
+        notices.extend(r["notices"])
+    return rs, list(dict.fromkeys(notices))
+
+
+def session_base_ids(sessions: list[dict]) -> list[str]:
+    """Base references held by server sessions still reveal individually deleted registry rows."""
+    return sorted({str(md[key]) for s in sessions for md in [s.get("metadata") or {}]
+                   for key in ("seat_base", "helper_base") if md.get(key)})
 
 
 def rows(program: str | None = None, reg: dict | None = None) -> list[dict[str, Any]]:
@@ -55,7 +80,18 @@ def rows(program: str | None = None, reg: dict | None = None) -> list[dict[str, 
         if want and _core(b.get("program")) != want:
             continue
         pkg = (reg.get("packages") or {}).get(b.get("package")) or {}
-        w = (pkg.get("warm") or {}).get(f"{b.get('agent')}|{b.get('model')}") or {}
+        warm = pkg.get("warm") if isinstance(pkg.get("warm"), dict) else {}
+        w = warm.get(f"{b.get('agent')}|{b.get('model')}") or {}
+        if not isinstance(w, dict):
+            w = {}
+        last = w.get("last_warm") if isinstance(w.get("last_warm"), dict) else {}
+        notices = []
+        if not pkg:
+            notices.append(missing_notice(f"Package entry {b.get('package') or '?'} for {b.get('id') or '?'} is missing"))
+        elif any(pkg.get(k) is None for k in ("bytes", "sections")):
+            notices.append(missing_notice(f"Package size/section information for {b.get('id') or '?'} is incomplete"))
+        if not w or w.get("prefix_tokens") is None or last.get("cost") is None:
+            notices.append(missing_notice(f"Saved warm-up information for {b.get('id') or '?'} is unavailable"))
         out.append({
             "id": b.get("id") or "?",
             "role": b.get("role") or "lead",
@@ -64,12 +100,13 @@ def rows(program: str | None = None, reg: dict | None = None) -> list[dict[str, 
             "agent": b.get("agent") or "?",
             "bytes": pkg.get("bytes"),
             "est_tokens": pkg.get("est_tokens"),
-            "sections": len(pkg.get("sections") or []),
+            "sections": len(pkg["sections"]) if isinstance(pkg.get("sections"), list) else None,
             "section_list": list(pkg.get("sections") or []),
             "prefix_tokens": w.get("prefix_tokens"),
-            "warm_cost": (w.get("last_warm") or {}).get("cost"),
-            "hits": w.get("hits", 0),
-            "misses": w.get("misses", 0),
+            "warm_cost": last.get("cost"),
+            "hits": w.get("hits"),
+            "misses": w.get("misses"),
+            "notices": notices,
             "created": b.get("created_at") or "",
             "lead_base": b.get("helper_of_base"),
             "lease": bool((b.get("lease") or {}).get("active")),
@@ -116,8 +153,8 @@ def table(rs: list[dict], show_program: bool = False) -> list[str]:
         if r["rebuilds"]:
             kind += f" · rebuilt ×{r['rebuilds']}"
         cells = [f"`{r['id']}`", kind, r["label"] or "—"] + ([r["program"] or "—"] if show_program else []) + [
-            r["agent"], f"{_kb(r['bytes'])} · {r['sections']} sections", _k(r["est_tokens"]),
-            _n(r["prefix_tokens"]), _usd(r["warm_cost"]), f"{r['hits']} / {r['misses']}", r["created"][5:16] or "—"]
+            r["agent"], f"{_kb(r['bytes'])} · {_n(r['sections'])} sections", _k(r["est_tokens"]),
+            _n(r["prefix_tokens"]), _usd(r["warm_cost"]), f"{_n(r['hits'])} / {_n(r['misses'])}", r["created"][5:16] or "—"]
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     lines.append("*Snapshot = the rendered package text (≈ tokens at 4 characters each). Warm prefix = the measured cache "
@@ -171,12 +208,11 @@ def breakdown(r: dict, top: int | None = None) -> list[str]:
     return lines
 
 
-def block(program: str | None = None, show_program: bool = False, top: int | None = 12) -> list[str]:
-    """Summary line + table + each base's per-resource breakdown, for the console ([] when there are no seat bases)."""
-    rs = rows(program)
-    if not rs:
-        return []
-    out = [summary(rs), *table(rs, show_program)]
+def block(program: str | None = None, show_program: bool = False, top: int | None = 12,
+          expected_bases: list[str] | None = None) -> list[str]:
+    """Console report; missing bookkeeping is visible even when there are no rows to render."""
+    rs, notices = diagnostics(program, expected_bases)
+    out = [*notices, summary(rs), *table(rs, show_program)] if rs else list(notices)
     for r in rs:
         out += ["", *breakdown(r, top)]
     return out

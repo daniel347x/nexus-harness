@@ -661,7 +661,11 @@ async def run(args: argparse.Namespace) -> int:
         for l in info.get("state_lines") or []:
             print(l)
         emit_registry(info.get("registry") or [])
-        for l in oc_seatbases.block(info["handle"]):   # seat-base snapshot sizes (Manager-Session-063)
+        core = info.get("ap_core")
+        relevant = [s for s in sessions if core and (
+            oc_seatbases._core(str((s.get("metadata") or {}).get("program") or "")) == core.upper()
+            or (s.get("title") or "").startswith(f"[ap:{core}]"))]
+        for l in oc_seatbases.block(info["handle"], expected_bases=oc_seatbases.session_base_ids(relevant)):
             print(l)
         print(THIN)
 
