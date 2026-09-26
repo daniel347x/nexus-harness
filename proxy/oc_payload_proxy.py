@@ -16,9 +16,13 @@ installed by the restart script). The SDK appends /v1/messages etc.; headers (x-
 anthropic-beta) pass through untouched; responses — including SSE streams — are relayed byte-for-byte.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
-  cache_ttl_1h        every cache_control block in /v1/messages bodies gets "ttl": "1h" (uniform TTL, so
-                      Anthropic's mixed-TTL ordering rule never applies). Creation costs 2× base instead of
-                      1.25×; reads unchanged; an entry survives an hour of thinking instead of five minutes.
+  cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
+                      /v1/messages bodies gets that explicit "ttl" (uniform, so Anthropic's mixed-TTL ordering rule never
+                      applies; OUR setting, not OpenCode's). 5m writes cost 1.25× base input, 1h writes 2×; reads are the
+                      same. "1h" served the talk-to-a-warm-seat idea (Manager-Session-054); Dan returned it to 5 minutes
+                      once runs became sequenced seats (Manager-Session-064). "off" forwards OpenCode's blocks untouched.
+                      Legacy key `cache_ttl_1h: true|false` is still honoured (= "1h" | "5m"). The package scripts read
+                      the same file (oc_pack.proxy_cache_ttl) to set their warmth belief and keeper interval.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
@@ -44,13 +48,19 @@ LOG_PATH = STATE_DIR / "requests.jsonl"
 DUMP_DIR = STATE_DIR / "dumps"
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
-FEATURES = {"cache_ttl_1h": True, "log_summary": True, "dump_bodies": False}
+FEATURES = {"cache_ttl": "5m", "log_summary": True, "dump_bodies": False}
 try:
-    FEATURES.update(json.loads((HERE / "features.json").read_text(encoding="utf-8")))
+    _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
+    if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
+        _loaded["cache_ttl"] = "1h" if _loaded.pop("cache_ttl_1h") else "5m"
+    FEATURES.update(_loaded)
 except FileNotFoundError:
     pass
 except Exception as e:  # noqa: BLE001
     print(f"[proxy] features.json unreadable ({e}); using defaults", file=sys.stderr)
+if FEATURES.get("cache_ttl") not in ("5m", "1h", "off"):
+    print(f"[proxy] cache_ttl {FEATURES.get('cache_ttl')!r} not one of 5m|1h|off; using 5m", file=sys.stderr)
+    FEATURES["cache_ttl"] = "5m"
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
@@ -63,13 +73,14 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def _walk_cache_control(obj, path: str, found: list[dict], rewrite: bool) -> None:
-    """Find every cache_control dict; optionally set ttl=1h. Records (where, ttl) for the log."""
+def _walk_cache_control(obj, path: str, found: list[dict], rewrite) -> None:
+    """Find every cache_control dict; when `rewrite` is a TTL string ("5m" | "1h") set it explicitly. Records (where,
+    ttl) for the log."""
     if isinstance(obj, dict):
         cc = obj.get("cache_control")
         if isinstance(cc, dict) and cc.get("type") == "ephemeral":
             if rewrite:
-                cc["ttl"] = "1h"
+                cc["ttl"] = rewrite
             found.append({"where": path, "ttl": cc.get("ttl", "5m")})
         for k, v in obj.items():
             if k != "cache_control":
@@ -93,7 +104,7 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         return body, {"parse": "not-json"}
     if not isinstance(j, dict):
         return body, {"parse": "not-object"}
-    rewrite = bool(FEATURES.get("cache_ttl_1h"))
+    rewrite = FEATURES.get("cache_ttl") if FEATURES.get("cache_ttl") in ("5m", "1h") else None
     breakpoints: list[dict] = []
     _walk_cache_control(j.get("system"), "system", breakpoints, rewrite)
     _walk_cache_control(j.get("tools"), "tools", breakpoints, rewrite)
@@ -116,7 +127,7 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         "system_blocks": (len(sysv) if isinstance(sysv, list) else (1 if sysv else 0)),
         "system_chars": (sum(len(b.get("text", "")) for b in sysv if isinstance(b, dict)) if isinstance(sysv, list) else len(sysv or "")),
         "tools": len(j.get("tools") or []), "messages": len(msgs),
-        "breakpoints": breakpoints, "ttl_rewritten": rewrite,
+        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False,
         "last_user_blocks": block_sizes(last_user) if last_user else [],
         "top_level_keys": list(j.keys()),
     }

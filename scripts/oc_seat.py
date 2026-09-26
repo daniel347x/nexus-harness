@@ -61,7 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
                        oc_request, split_session_turns)
-from oc_pack import (PKG_DIR, REPO, SEP, _json_or_error, age_s, archive_session, compose, create_session, do_warm,  # noqa: E402
+from oc_pack import (PKG_DIR, PROXY_TTL, REPO, SEP, _json_or_error, age_s, archive_session, compose, create_session, do_warm,  # noqa: E402
                      fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
 
@@ -72,7 +72,9 @@ CONDUCTOR_SEAT_CLAUSE = "[ap:H7FOFB]"
 AGENT_ESSENTIALS = "[ap:48KFN1]"          # the orientation page every base opens with (replaces Load GLIMPSE for workers)
 STANDING_ITEMS = {"lead": (AGENT_ESSENTIALS, PRIMARY_WORKER_CLAUSE, LEAD_SEAT_CLAUSE),
                   "helper": (AGENT_ESSENTIALS, PRIMARY_WORKER_CLAUSE, HELPER_SEAT_CLAUSE)}
-KEEP_EVERY_S = int(os.environ.get("OC_SEAT_KEEP_EVERY_S", "2700"))     # re-warm a leased base every 45 min (1 h TTL)
+# Re-warm a leased base every 45 min under the proxy's 1 h TTL, every 4 min under 5 m (the default since Manager-Session-064;
+# a keep-warm ping of a warm base is a cache READ, ~2¢ per 100K tokens on Opus). OC_SEAT_KEEP_EVERY_S overrides.
+KEEP_EVERY_S = int(os.environ.get("OC_SEAT_KEEP_EVERY_S", "2700" if PROXY_TTL == "1h" else "240"))
 IDLE_S = int(os.environ.get("OC_SEAT_IDLE_S", "10800"))                # a lease lapses after 3 h without a seat (Dan)
 KEEPER_TICK_S = 60
 KEEPER_ALIVE_S = 180                                                   # a heartbeat older than this = no keeper

@@ -93,8 +93,15 @@ class Costs(unittest.TestCase):
     def test_cost_line_uses_the_agents_rates(self):
         line = M.cost_line(100_000, "opus55")
         self.assertIn("$0.020", line)       # 100K × $0.20/M per turn
-        self.assertIn("$0.80", line)        # 100K × $8/M warm-up (1-hour write)
+        w = M.RATES["opus55"][1]
+        self.assertIn(f"${100_000 * w / 1e6:.2f}", line)   # warm-up at the proxy TTL's write rate ($5/M at 5m, $8/M at 1h)
+        self.assertIn(w, (5.0, 8.0))
         self.assertIn("no rate table", M.cost_line(1, "mystery"))
+
+
+class Framing(unittest.TestCase):
+    def test_body_bytes_matches_compose_normalization(self):
+        self.assertEqual(M.body_bytes("\n\nab\r\ncd\n\n"), len("ab\ncd"))
 
 
 if __name__ == "__main__":

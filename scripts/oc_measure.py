@@ -40,22 +40,30 @@ import asyncio
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
-from oc_pack import compose, host_path, parse_manifest, render_items  # noqa: E402
+from oc_pack import PKG_DIR, PROXY_TTL, compose, host_path, parse_manifest, render_items  # noqa: E402
 from oc_seat import STANDING_ITEMS, agent_model, seat_base_standing  # noqa: E402
 import oc_seatbases as SB  # noqa: E402
 
 OVERHEAD = SB.OVERHEAD_TOKENS
 # Fallback bytes/token when the registry holds no warmed base for the agent (substring of the agent name → ratio).
 DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), ("qwen", 3.3))
-# $ per million tokens: (cache read, cache write AS BILLED here). Anthropic writes go through the payload proxy with a
-# 1-hour TTL, billed at 2× base input ([ap:QS2ZHC]); OpenRouter models list their own. Estimates for orientation.
-RATES = {"opus55": (0.20, 8.00), "opus55-or": (0.20, 8.00), "fable51": (0.25, 20.0), "fable51-or": (0.25, 20.0),
-         "qwen3-max": (0.25, 2.50), "ds41-flash": (0.006, 0.30)}
+# $ per million tokens: (cache read, cache write AS BILLED here). Anthropic writes go through the payload proxy, whose
+# TTL sets the write price: 5m = 1.25× base input (default since Manager-Session-064), 1h = 2× ([ap:QS2ZHC]); OpenRouter
+# models list their own. Estimates for orientation.
+_W = 2.0 if PROXY_TTL == "1h" else 1.25
+RATES = {"opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
+         "fable51-or": (0.25, 10.0 * _W), "qwen3-max": (0.25, 2.50), "ds41-flash": (0.006, 0.30)}
 MIN_POINT_TOKENS = OVERHEAD + 5_000       # a warm prefix smaller than this is not a usable calibration point
+# Render cache: byte counts of rendered items, keyed by the exact manifest line, kept CACHE_TTL_S. The daemon resolves
+# symbol names at ~0.9 s each (a 70-symbol render takes about a minute), so re-measuring an unchanged line (RECON's
+# render line when the conductor measures the full manifest) should cost nothing. --no-cache bypasses it.
+CACHE_PATH = PKG_DIR / "measure_cache.json"
+CACHE_TTL_S = 1800
 
 
 # ----------------------------------------------------------------------------------------------- pure helpers
@@ -155,23 +163,58 @@ def load_manifest(a) -> tuple[dict, str]:
 
 PARALLEL = 6                              # concurrent reads on the one daemon connection (pure reads; order is kept)
 _SEM: asyncio.Semaphore | None = None
+_CACHE: dict | None = None
+USE_CACHE = True
 
 
-async def _gather(items: list[tuple], wf) -> list[tuple[str | None, str | None]]:
+def _cache() -> dict:
+    global _CACHE
+    if _CACHE is None:
+        try:
+            raw = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            raw = {}
+        now = time.time()
+        _CACHE = {k: v for k, v in raw.items() if isinstance(v, dict) and now - v.get("at", 0) < CACHE_TTL_S}
+    return _CACHE
+
+
+def _cache_save() -> None:
+    if _CACHE is None:
+        return
+    try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CACHE_PATH.write_text(json.dumps(_CACHE), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def body_bytes(text: str) -> int:
+    """Bytes of a section body exactly as oc_pack.compose writes it (newlines normalized, outer blank lines stripped)."""
+    return len(text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").encode("utf-8"))
+
+
+async def _gather(items: list[tuple], wf) -> list[tuple[int | None, str | None]]:
     """render_one for every item, up to PARALLEL at a time, results in the items' order."""
     return list(await asyncio.gather(*(render_one(it, wf) for it in items)))
 
 
-async def render_one(item: tuple, wf) -> tuple[str | None, str | None]:
-    """(text, None) or (None, error) for one manifest item, through oc_pack.render_items (the path `ensure` uses), on
-    the shared connection `wf`; one item at a time so a failure is reported instead of aborting the measurement."""
+async def render_one(item: tuple, wf) -> tuple[int | None, str | None]:
+    """(body bytes, None) or (None, error) for one manifest item, through oc_pack.render_items (the path `ensure` uses),
+    on the shared connection `wf`; one item at a time so a failure is reported instead of aborting the measurement.
+    Served from the render cache when the same line was rendered in the last CACHE_TTL_S."""
+    key = f"{item[0]} {item[1]}"
+    if USE_CACHE and key in _cache():
+        return _cache()[key]["bytes"], None
     try:
         global _SEM
         if _SEM is None:
             _SEM = asyncio.Semaphore(PARALLEL)
         async with _SEM:
             out = await render_items([item], wf=wf)
-        return out[0][2], None
+        n = body_bytes(out[0][2])
+        _cache()[key] = {"bytes": n, "at": time.time()}
+        return n, None
     except SystemExit as e:
         return None, str(e)
     except Exception as e:  # noqa: BLE001
@@ -185,7 +228,7 @@ async def tier_sizes(name: str, roots: list[str], wf) -> dict:
     for key, ho in (("t1", True), ("t2", False)):
         params = {"root_handles": roots, "symbols": [name], "headings_only": ho}
         txt, err = await render_one(("render", f"lightning_rod render_symbols {json.dumps(params)}", ""), wf)
-        out[key] = len(txt.encode("utf-8")) if txt is not None else None
+        out[key] = txt
         if err:
             out[key + "_err"] = err[:160]
     return out
@@ -213,19 +256,17 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
     print(f"   rendering {len(todo)} section(s) as `ensure` would …", file=sys.stderr, flush=True)
     sections, errors = [], []
     results = await _gather([(kd, arg, note) for kd, arg, note, _ in todo], wf)
-    for (kd, arg, note, standing), (txt, err) in zip(todo, results):
+    for (kd, arg, note, standing), (nbytes, err) in zip(todo, results):
         if err:
             errors.append(f"- `{kd} {label(kd, arg)}`: {err[:200]}")
             continue
-        sections.append((kd, arg, txt, note))
-        rows.append({"kind": kd, "arg": arg, "bytes": len(txt.encode("utf-8")) + len((note or "").encode("utf-8")),
-                     "standing": standing, "text": txt})
+        sections.append((kd, arg, "", note))
+        rows.append({"kind": kd, "arg": arg, "bytes": nbytes, "standing": standing})
     preface = mf.get("preface") or ""
-    if mf.get("preface_ap") and sections and sections[0][1] == mf["preface_ap"]:
-        pass  # rendered as a section above; `ensure` folds it into the preface — same bytes either way
-    full = compose("measure", mf.get("purpose") or "", sections, standing=seat_base_standing(role), preface=preface)
-    total_bytes = len(full.encode("utf-8"))
-    framing = total_bytes - sum(r["bytes"] for r in rows)
+    # the framing (standing text, preface, contents line, section headers, notes) = compose() with empty bodies
+    framing = len(compose("measure", mf.get("purpose") or "", sections, standing=seat_base_standing(role),
+                          preface=preface).encode("utf-8"))
+    total_bytes = framing + sum(r["bytes"] for r in rows)
     content_tokens = total_bytes / bpt
     total_tokens = content_tokens + OVERHEAD
     in_map = mapped_symbols(mf["items"])
@@ -260,6 +301,12 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
         verdict = (f" · target {a.target:,} → **{pct:.0f}% of target, "
                    + (f"OVER by {k(diff)}**" if diff > 0 else f"under by {k(-diff)}**"))
     L.append(f"## Total ≈ {total_tokens:,.0f} tokens (content {k(content_tokens)} + fixed {k(OVERHEAD)}){verdict}")
+    kb = total_bytes / 1024
+    kb_verdict = ""
+    if a.target_kb:
+        kb_verdict = (f" · target {a.target_kb:,} KB → **{100 * kb / a.target_kb:.0f}%, "
+                      + (f"OVER by {kb - a.target_kb:,.1f} KB**" if kb > a.target_kb else f"under by {a.target_kb - kb:,.1f} KB**"))
+    L.append(f"Rendered size: **{kb:,.1f} KB** (the snapshot text, without the fixed overhead){kb_verdict}")
     L += ["", cost_line(total_tokens, a.agent), ""]
 
     # cut candidates: the largest non-standing items; symbol bodies get their tier-2 size beside them
@@ -298,7 +345,8 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
     L += ["", "*Estimates: bytes ÷ the calibration above; tier-1/2 renders include their folder and file headers, which "
           "are shared when several symbols render together, so they read slightly high. The measured prefix after a "
           "real warm-up is the truth (`oc_seatbases.py`).*"]
-    return L, (total_tokens if not errors else float("nan"))
+    return L, (float("nan") if errors else (3.0 if ((a.target and total_tokens > a.target)
+                                                     or (a.target_kb and kb > a.target_kb)) else 0.0))
 
 
 async def measure_symbols(a, bpt: float, roots: list[str], wf) -> list[str]:
@@ -308,7 +356,7 @@ async def measure_symbols(a, bpt: float, roots: list[str], wf) -> list[str]:
     for name in a.symbols:
         body, err = await render_one(("symbol", name, ""), wf)
         t = {} if err else (await tier_sizes(name, roots, wf) if roots else {})
-        res.append((name, t, len(body.encode("utf-8")) if body is not None else None, err))
+        res.append((name, t, body, err))
     for name, t, body, err in sorted(res, key=lambda x: -(x[2] or 0)):
         f = lambda b: k(b / bpt) if isinstance(b, int) else "—"  # noqa: E731
         note = f" ⚠️ {err[:80]}" if err else ""
@@ -340,6 +388,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--map-root", help="Cartographer map root UUID for tier renders (default: the manifest's render_symbols root)")
     p.add_argument("--agent", default="opus55", help="the agent that will read the base (calibration + rates); default opus55")
     p.add_argument("--target", type=int, help="target prefix in tokens on that agent, e.g. 100000")
+    p.add_argument("--target-kb", type=int, help="target rendered size in KB (the snapshot text, fixed overhead excluded)")
+    p.add_argument("--no-cache", action="store_true", help=f"re-render everything (default: reuse renders of identical "
+                                                           f"lines from the last {CACHE_TTL_S // 60} min)")
     p.add_argument("--role", choices=("lead", "helper"), default="lead", help="which standing items to include")
     p.add_argument("--cut", type=int, default=10, help="how many largest items to list as cut candidates (default 10)")
     p.add_argument("--tiers", action="store_true", help="size every symbol line at tiers 1 and 2 (one render each)")
@@ -351,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as e:
         print(f"❌ {e}")
         return 1
+    global USE_CACHE
+    USE_CACHE = not a.no_cache
     bpt, how = bytes_per_token(a.agent, SB.load())
     mf, source = load_manifest(a) if (a.manifest_ap or a.manifest or a.resource) else (None, "")
     out, status = asyncio.run(_run(a, mf, source, bpt, how))
@@ -363,15 +416,16 @@ async def _run(a, mf: dict | None, source: str, bpt: float, how: str) -> tuple[l
     status = 0
     async with Workflowy() as wf:                     # ONE daemon connection for every render
         if mf is not None:
-            lines, total = await measure_manifest(a, mf, source, bpt, how, wf)
+            lines, verdict = await measure_manifest(a, mf, source, bpt, how, wf)
             out += lines
-            if total != total:          # NaN: render errors
+            if verdict != verdict:          # NaN: render errors
                 status = 1
-            elif a.target and total > a.target:
+            elif verdict:
                 status = 3
         if a.symbols:
             roots = [a.map_root] if a.map_root else (map_roots(mf["items"]) if mf else [])
             out += ([""] if out else []) + await measure_symbols(a, bpt, roots, wf)
+    _cache_save()
     return out, status
 
 

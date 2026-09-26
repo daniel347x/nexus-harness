@@ -39,10 +39,29 @@ REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
 REGISTRY = PKG_DIR / "registry.json"
 DEFAULT_MODEL = "anthropic/claude-opus-5-5"
-# Warmth belief window. With the Payload Extension's 1h TTL feature ([ap:NN279Q], default since 2026-09-25) a base
-# survives ~60 min; we believe 50 to leave margin (Dan: TTLs are inexact). Without the proxy set OC_PACK_TTL_BELIEF_S=270.
-# The belief only decides whether oc_ask warms first; the seat's own counters are the truth and correct it.
-TTL_BELIEF_S = int(os.environ.get("OC_PACK_TTL_BELIEF_S", "3000"))
+
+
+def proxy_cache_ttl() -> str:
+    """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off'), read from proxy/features.json the way
+    the proxy reads it (legacy `cache_ttl_1h` honoured); the proxy's default '5m' when the file is absent or unreadable.
+    Dan returned the TTL to 5 minutes in Manager-Session-064 ([ap:NN279Q])."""
+    try:
+        f = json.loads((REPO / "proxy" / "features.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return "5m"
+    if f.get("cache_ttl") in ("5m", "1h", "off"):
+        return f["cache_ttl"]
+    if "cache_ttl_1h" in f:
+        return "1h" if f["cache_ttl_1h"] else "5m"
+    return "5m"
+
+
+PROXY_TTL = proxy_cache_ttl()
+# Warmth belief window: how long we BELIEVE a warmed base stays cached. It follows the proxy's TTL: 1h -> believe 50 min;
+# 5m (default since Manager-Session-064) -> believe 4.5 min. TTLs are inexact (Dan), so the belief leaves margin, and it
+# only decides whether oc_ask/ensure warms first: the seat's own counters are the truth and correct it.
+# OC_PACK_TTL_BELIEF_S overrides.
+TTL_BELIEF_S = int(os.environ.get("OC_PACK_TTL_BELIEF_S", "3000" if PROXY_TTL == "1h" else "270"))
 SEP = "═" * 8
 
 STANDING = (
