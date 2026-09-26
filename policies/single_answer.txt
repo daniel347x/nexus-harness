@@ -1,9 +1,0 @@
-# single_answer — a zero-tool frontier seat: read the base, think, answer once.
-tool_budget: 0
-snippet_budget: 0
-output_cap_tokens: 6000
-stop_at_context_pct: 30
-tests: never
-deliver: reply
-output_shape: decision-first prose for a skilled colleague; handles always with a few words of what they are
-must_not: restate the base package; invent facts about code you did not see in the package; ask clarifying questions instead of answering

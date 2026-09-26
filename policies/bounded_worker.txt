@@ -1,9 +1,0 @@
-# bounded_worker — a frontier seat allowed a few verifying reads, then one answer.
-tool_budget: 10
-snippet_budget: 4
-output_cap_tokens: 12000
-stop_at_context_pct: 40
-tests: prescribe
-deliver: reply
-output_shape: the deliverable first, then a short "verified / assumed" list naming each premise you checked or could not
-must_not: re-read material already in the base package; run tests, builds or long commands; write to disk or Workflowy
