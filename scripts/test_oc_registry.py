@@ -158,7 +158,7 @@ class RegistryNotices(unittest.TestCase):
 
     def test_run_with_missing_base_does_not_fork(self):
         ns = argparse.Namespace(base="gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1,
-                                no_helpers=True, helper_agent=None, helper_standing=None)
+                                no_helpers=True, helper_agent=None, helper_init_clauses=None)
         with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "fork_session") as fork, \
              self.assertRaisesRegex(SystemExit, "Create a new one"):
             S.cmd_run(ns)

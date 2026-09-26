@@ -4,7 +4,7 @@ tiers, so RECON can trim a package to the conductor's target (Dan, Manager-Sessi
 plan [ap:Y6S16M]). Read-only: no seat base is created, nothing is warmed, no model is called, the registry is never
 written. It costs MCP reads only.
 
-WHAT IT DOES. Renders the manifest exactly as `oc_seat create` would (the standing pages given with --standing, the
+WHAT IT DOES. Renders the manifest exactly as `oc_seat create` would (the snapshot init clauses given with --init-clauses, the
 preface, every line in reading order, with notes, through the same render path), then reports per resource: bytes,
 ≈ tokens, share, and a running total; the fixed overhead (OpenCode's system prompt + tools, ~26K); the total against
 a target; what every seat turn and one warm-up would cost at the agent's rates; and the largest items as cut
@@ -26,8 +26,8 @@ USAGE (Windows: python -X utf8 scripts\oc_measure.py …  ·  WSL / RECON: bash 
   a file: the whole file), or a RECON's PROPOSED LINES (its socket: the ONE fenced block under `## Proposed lines`;
   RECON drafts lines, only the conductor writes the manifest). No fallback: a missing heading is an error.
       --manifest-ap "[ap:X]" | --proposed-ap "[ap:RECON socket]" | --manifest FILE | --resource "KIND ARG" [--resource …]
-      --standing H1 H2 … [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
-  (--standing: the same standing pages, in the same order, that `oc_seat create --standing` will get.)
+      --init-clauses H1 H2 … [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
+  (--init-clauses: the same snapshot init clauses, in the same order, that `oc_seat create --init-clauses` will get.)
   Size candidate symbols BEFORE including them (three tiers each; needs a map root: --map-root, or the root_handles of
   the manifest's `render lightning_rod render_symbols` line):
       --symbols NAME [NAME …] --map-root UUID [--agent opus55]
@@ -48,7 +48,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
 from oc_pack import PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items  # noqa: E402
-from oc_seat import agent_model, canon_standing, seat_base_standing  # noqa: E402
+from oc_seat import agent_model, canon_init_clauses, seat_base_opening  # noqa: E402
 import oc_seatbases as SB  # noqa: E402
 from oc_registry import missing_notice, read_registry
 
@@ -241,23 +241,23 @@ def cost_line(total_tokens: float, agent: str) -> str:
 
 async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -> tuple[list[str], float]:
     role = a.role
-    std_pages = canon_standing(a.standing)
+    init_clauses = canon_init_clauses(a.is_init_clause)
     rows: list[dict] = []
-    std = [("ap", h, "", True) for h in std_pages]
+    std = [("ap", h, "", True) for h in init_clauses]
     extra = [("ap", mf["preface_ap"], "", True)] if mf.get("preface_ap") else []
     todo = std + extra + [(kd, arg, note, False) for kd, arg, note in mf["items"]]
     print(f"   rendering {len(todo)} section(s) as `create` would …", file=sys.stderr, flush=True)
     sections, errors = [], []
     results = await _gather([(kd, arg, note) for kd, arg, note, _ in todo], wf)
-    for (kd, arg, note, standing), (nbytes, err) in zip(todo, results):
+    for (kd, arg, note, is_init_clause), (nbytes, err) in zip(todo, results):
         if err:
             errors.append(f"- `{kd} {label(kd, arg)}`: {err[:200]}")
             continue
         sections.append((kd, arg, "", note))
-        rows.append({"kind": kd, "arg": arg, "bytes": nbytes, "standing": standing})
+        rows.append({"kind": kd, "arg": arg, "bytes": nbytes, "is_init_clause": is_init_clause})
     preface = mf.get("preface") or ""
-    # the framing (standing text, preface, contents line, section headers, notes) = compose() with empty bodies
-    framing = len(compose("measure", mf.get("purpose") or "", sections, standing=seat_base_standing(role, std_pages),
+    # the framing (opening text, preface, contents line, section headers, notes) = compose() with empty bodies
+    framing = len(compose("measure", mf.get("purpose") or "", sections, opening=seat_base_opening(role, init_clauses),
                           preface=preface).encode("utf-8"))
     total_bytes = framing + sum(r["bytes"] for r in rows)
     content_tokens = total_bytes / bpt
@@ -273,12 +273,12 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
     if framing > 0 or preface:
         t = framing / bpt
         run += t
-        L.append(f"| — | framing | standing instructions · preface · section headers and notes | {framing / 1024:,.1f} | "
+        L.append(f"| — | framing | opening instructions · preface · section headers and notes | {framing / 1024:,.1f} | "
                  f"{k(t)} | {100 * t / total_tokens:.1f}% | {k(run)} |")
     for i, r in enumerate(rows, 1):
         t = r["bytes"] / bpt
         run += t
-        tag = " *(standing)*" if r["standing"] else ""
+        tag = " *(init clause)*" if r["is_init_clause"] else ""
         dup = " *(also in the symbol map)*" if r["kind"] == "symbol" and r["arg"] in in_map else ""
         L.append(f"| {i} | {r['kind']} | `{label(r['kind'], r['arg'])}`{tag}{dup} | {r['bytes'] / 1024:,.1f} | {k(t)} | "
                  f"{100 * t / total_tokens:.1f}% | {k(run)} |")
@@ -302,9 +302,9 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
     L.append(f"Rendered size: **{kb:,.1f} KB** (the snapshot text, without the fixed overhead){kb_verdict}")
     L += ["", cost_line(total_tokens, a.agent), ""]
 
-    # cut candidates: the largest non-standing items; symbol bodies get their tier-2 size beside them
+    # cut candidates: the largest non-init-clause items; symbol bodies get their tier-2 size beside them
     roots = [a.map_root] if a.map_root else map_roots(mf["items"])
-    cands = sorted((r for r in rows if not r["standing"]), key=lambda r: -r["bytes"])[: a.cut]
+    cands = sorted((r for r in rows if not r["is_init_clause"]), key=lambda r: -r["bytes"])[: a.cut]
     tiers_for = {r["arg"] for r in rows if r["kind"] == "symbol"} if a.tiers else {r["arg"] for r in cands if r["kind"] == "symbol"}
     tiers: dict[str, dict] = {}
     if roots and tiers_for:
@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-cache", action="store_true", help=f"re-render everything (default: reuse renders of identical "
                                                            f"lines from the last {CACHE_TTL_S // 60} min)")
     p.add_argument("--role", choices=("lead", "helper"), default="lead", help="lead or helper base (its opening wording)")
-    p.add_argument("--standing", nargs="+", help="the standing pages, in order, exactly as `oc_seat create --standing` "
+    p.add_argument("--init-clauses", nargs="+", help="the snapshot init clauses, in order, exactly as `oc_seat create --init-clauses` "
                    "will get them (required when measuring a manifest)")
     p.add_argument("--cut", type=int, default=10, help="how many largest items to list as cut candidates (default 10)")
     p.add_argument("--tiers", action="store_true", help="size every symbol line at tiers 1 and 2 (one render each)")

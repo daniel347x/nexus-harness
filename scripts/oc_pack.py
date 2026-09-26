@@ -49,7 +49,7 @@ def proxy_cache_ttl() -> str:
 PROXY_TTL = proxy_cache_ttl()
 SEP = "═" * 8
 
-STANDING = (
+OPENING = (
     "BASE PACKAGE — shared reference material for one or more seats. It is complete; treat it as already read.\n"
     "If a TASK block follows this package in the same message, do that task. "
     "If NOTHING follows this package, reply with exactly one word: ACK, and call no tools.\n"
@@ -266,13 +266,13 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def compose(name: str, purpose: str, sections: list[tuple], standing: str | None = None, preface: str = "") -> str:
-    """The package text, in manifest order. `standing` replaces the opening instructions (oc_seat's seat bases use
+def compose(name: str, purpose: str, sections: list[tuple], opening: str | None = None, preface: str = "") -> str:
+    """The package text, in manifest order. `opening` replaces the default opening instructions (oc_seat's seat bases use
     their own); `preface` (the manifest's framing paragraphs) comes right after them, before any section; a section's
     note (4th tuple element) is printed as its road sign, just under the section header."""
     sections = [(s[0], s[1], s[2], (s[3] if len(s) > 3 else "")) for s in sections]
     n = len(sections)
-    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", standing or STANDING]
+    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", opening or OPENING]
     if purpose:
         parts.append(f"PURPOSE: {purpose}\n")
     if preface:

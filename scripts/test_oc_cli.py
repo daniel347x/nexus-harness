@@ -315,7 +315,7 @@ class ManagerSessionStamp(unittest.TestCase):
 
 class SeatBaseIdentity(unittest.TestCase):
     """oc_seat.py (Manager-Session-066): a seat base is a HANDLE the conductor holds, hashed from the exact snapshot
-    bytes + agent|model; standing pages are chosen per base; no leases, no keeper, no hard-coded method clauses."""
+    bytes + agent|model; snapshot init clauses are chosen per base; no leases, no keeper, no hard-coded method clauses."""
 
     def setUp(self):
         import oc_seat
@@ -329,12 +329,12 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertNotEqual(h, self.S.base_id("snapshot text", "fable51", "m"))
         self.assertNotEqual(h, self.S.base_id("snapshot text", "opus55", "m2"))
 
-    def test_standing_is_explicit_ordered_and_checked(self):
-        self.assertEqual(self.S.canon_standing(["[ap:bbbbbb]", "[ap:AAAAAA]"]), ["[ap:BBBBBB]", "[ap:AAAAAA]"])
+    def test_init_clauses_are_explicit_ordered_and_checked(self):
+        self.assertEqual(self.S.canon_init_clauses(["[ap:bbbbbb]", "[ap:AAAAAA]"]), ["[ap:BBBBBB]", "[ap:AAAAAA]"])
         with self.assertRaisesRegex(SystemExit, "required"):
-            self.S.canon_standing([])
+            self.S.canon_init_clauses([])
         with self.assertRaisesRegex(SystemExit, "more than once"):
-            self.S.canon_standing(["[ap:AAAAAA]", "[ap:aaaaaa]"])
+            self.S.canon_init_clauses(["[ap:AAAAAA]", "[ap:aaaaaa]"])
 
     def test_json_forms_key_and_tag_order(self):
         x = self.S.canon_item("estate", '{"root": "[ap:r00t01]", "tags": ["b", "a"]}')
@@ -349,26 +349,26 @@ class SeatBaseIdentity(unittest.TestCase):
             self.S.canon_item("tab", "Load GLIMPSE")
 
     def test_opening_wording_names_exactly_the_chosen_pages(self):
-        t = self.S.seat_base_standing("lead", ["[ap:AAAAAA]", "[ap:BBBBBB]"])
+        t = self.S.seat_base_opening("lead", ["[ap:AAAAAA]", "[ap:BBBBBB]"])
         self.assertIn("[ap:AAAAAA], [ap:BBBBBB]", t)
         self.assertIn("LEAD SEATS", t)
-        self.assertIn("HELPER SEATS", self.S.seat_base_standing("helper", ["[ap:AAAAAA]"]))
+        self.assertIn("HELPER SEATS", self.S.seat_base_opening("helper", ["[ap:AAAAAA]"]))
 
     def test_prompts_name_what_is_held_and_keep_the_socket_phrase(self):
         p = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
-                               standing=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"], helper_agents=[])
+                               init_clauses=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"], helper_agents=[])
         self.assertIn("Read [ap:6EKDRI], then read [ap:SOCK]", p)   # oc_sessions finds the socket by this phrase
         self.assertIn("[ap:METH01]", p)
         self.assertIn("NO helpers", p)
         self.assertNotIn("first, by itself", p)                      # the essentials page is held, not fetched
         q = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
-                               standing=["[ap:METH01]"], helper_agents=["ds41-flash"])
+                               init_clauses=["[ap:METH01]"], helper_agents=["ds41-flash"])
         self.assertIn("Read [ap:48KFN1] first, by itself", q)         # not held: loaded live
         self.assertIn("ds41-flash", q)
         h = self.S.HELPER_PROMPT.format(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]")
         self.assertIn("Read [ap:6EKDRI], then read [ap:H1]", h)
         f = self.S.helper_fork_prompt(sid="ses_h", parent="ses_x", program="[ap:P]", socket="[ap:H1]", base="sb-h",
-                                      standing=["[ap:HELP01]"])
+                                      init_clauses=["[ap:HELP01]"])
         self.assertIn("Read [ap:6EKDRI], then read [ap:H1]", f)
         self.assertIn("[ap:HELP01]", f)
 
@@ -401,16 +401,16 @@ class SeatBaseIdentity(unittest.TestCase):
              patch.object(S, "render_items", fake_render), patch.object(S, "do_warm", fake_warm), \
              patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "load_registry", lambda: reg), \
              patch.object(S, "save_registry", lambda r: None), patch.object(S, "manager_session", lambda: "066"):
-            base = dict(program="[ap:P]", agent="opus55", model="m", kind="lead", standing=["[ap:AAAAAA]"],
+            base = dict(program="[ap:P]", agent="opus55", model="m", kind="lead", init_clauses=["[ap:AAAAAA]"],
                         lines=[("ap [ap:R00001]", "the design")], preface="", preface_ap=None, purpose="",
                         label="x", manifest=None, parent=None)
             h1, b1 = S.create_base(**base)
             h2, _ = S.create_base(**base)
             self.assertEqual(h1, h2)
             self.assertEqual(len(warms), 1)                         # byte-identical: reused, not warmed twice
-            self.assertEqual(b1["standing"], ["[ap:AAAAAA]"])
+            self.assertEqual(b1["init_clauses"], ["[ap:AAAAAA]"])
             self.assertEqual(b1["sid"], f"ses_{warms[0]}")
-            variants = [dict(standing=["[ap:BBBBBB]"]), dict(lines=[("ap [ap:R00001]", "another note")]),
+            variants = [dict(init_clauses=["[ap:BBBBBB]"]), dict(lines=[("ap [ap:R00001]", "another note")]),
                         dict(purpose="why"), dict(label="y"), dict(preface="read first"), dict(kind="helper"),
                         dict(agent="fable51"), dict(model="m2")]
             handles = {h1}
@@ -422,7 +422,7 @@ class SeatBaseIdentity(unittest.TestCase):
 
     def test_run_requires_a_helper_choice_and_refuses_unknown_handles(self):
         ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1,
-                                no_helpers=False, helper_agent=None, helper_standing=None)
+                                no_helpers=False, helper_agent=None, helper_init_clauses=None)
         with self.assertRaisesRegex(SystemExit, "Nothing is defaulted"):
             self.S.cmd_run(ns)
         ns.no_helpers = True
@@ -459,7 +459,7 @@ dispatch:
 Reminder: ...
 '''
 
-    HELPER_STANDING = ["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:FQBBE9]"]
+    HELPER_INIT_CLAUSES = ["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:FQBBE9]"]
 
     def setUp(self):
         import oc_seat
@@ -468,7 +468,7 @@ Reminder: ...
         self.d = oc_seat.build_helper_dispatch(lead, lead_sid="ses_LEAD", lead_socket="[ap:XB1L0U]",
                                                program="[ap:P9AXOT]", agent="ds41-flash",
                                                model="openrouter/deepseek/deepseek-v4.1-flash",
-                                               helper_standing=self.HELPER_STANDING)
+                                               helper_init_clauses=self.HELPER_INIT_CLAUSES)
 
     def test_identity_and_role(self):
         d = self.d
@@ -483,7 +483,7 @@ Reminder: ...
         self.assertEqual(hs, ["[ap:FQBBE9]", "[ap:GLAT7W]", "[ap:FUQ5BQ]"])   # universal two named by the prompt; lead-only stay
         self.assertEqual(self.S._clause_for({"handle": "[ap:X]"}), "lead")        # default audience: the lead
         other = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
-                                             agent="a", model="m", helper_standing=["[ap:OTHER1]"])
+                                             agent="a", model="m", helper_init_clauses=["[ap:OTHER1]"])
         self.assertEqual(other["worker_clauses"], [{"handle": "[ap:OTHER1]", "load": "before"}])
 
     def test_blindness_and_inputs_are_inherited(self):
@@ -536,7 +536,7 @@ Reminder: ...
     def test_forked_helper_keeps_seat_base_material_optional(self):
         lead = oc_common.extract_yaml_block(self.LEAD_NOTE, "dispatch")["dispatch"]
         d = self.S.build_helper_dispatch(lead, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]", agent="ds41-flash",
-                                         model="m", helper_standing=self.HELPER_STANDING, helper_base="sb-helperbase01")
+                                         model="m", helper_init_clauses=self.HELPER_INIT_CLAUSES, helper_base="sb-helperbase01")
         self.assertEqual(d["helper_base"], "sb-helperbase01")
         a0 = d["attachments"][0]
         self.assertEqual(a0["read"], "optional")
@@ -557,7 +557,7 @@ Reminder: ...
 
     def test_unparsed_lead_points_at_its_socket(self):
         d = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",
-                                         agent="ds41-flash", model="m", helper_standing=self.HELPER_STANDING)
+                                         agent="ds41-flash", model="m", helper_init_clauses=self.HELPER_INIT_CLAUSES)
         self.assertEqual(d["inputs"], ["[ap:L]"])
         self.assertIn("UNPARSED", d["lead_dispatch"])
         self.assertEqual(d["worker_clauses"], [{"handle": "[ap:FQBBE9]", "load": "before"}])

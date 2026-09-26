@@ -9,14 +9,14 @@ Vocabulary (Dan, Manager-Sessions 057–058):
                side: its seats clause (named in StageConfiguration required_conductor_worker_clauses).
   HELPER SEAT  a session a lead seat spawns for legwork, only when the conductor allowed helpers for THAT lead
                seat (`run --helper-agent …`). By default a fork of a HELPER BASE (the lead base's material with the
-               helper's own standing pages), plus the resources the lead selects in `## Resources` and the task in
+               helper's own snapshot init clauses), plus the resources the lead selects in `## Resources` and the task in
                `## Task`.
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
-  create   --program "[ap:PROG]" --agent AGENT --standing H1 H2 …
+  create   --program "[ap:PROG]" --agent AGENT --init-clauses H1 H2 …
            (--manifest-ap "[ap:M]" | --manifest FILE | --resource "KIND ARG" …) [--model P/M] [--label L]
                                                           → renders, warms once, prints `SEAT BASE READY · sb-…`
-  run      --base sb-… --socket "[ap:S]" (--no-helpers | --helper-agent A [A …] --helper-standing J1 J2 …)
+  run      --base sb-… --socket "[ap:S]" (--no-helpers | --helper-agent A [A …] --helper-init-clauses J1 J2 …)
            [--prompt "…"] [--title T] [--no-wait] [--timeout 540]
                                                           → forks a LEAD SEAT from that handle into that socket
   spawn    --parent-seat ses_… --agent AGENT [--model P/M] [--title T]
@@ -41,11 +41,11 @@ NO LEASES, NO KEEPER, NO KEEP-WARM (Dan, Manager-Session-066). A base is warmed 
 from that session whenever they are run. Forks run close together read the cache; a fork after the cache has expired
 (~5 min) simply pays the cache write again on its first turn. Nothing runs in the background and nothing tracks time.
 
-STANDING PAGES. The conductor chooses them for each base (`--standing`, in order): nothing is hard-coded here. They
+SNAPSHOT INIT CLAUSES. The conductor chooses them for each base (`--init-clauses`, in order): nothing is hard-coded here. They
 are rendered first, and the fork prompts name exactly the ones present. The two universal pages the ordinary worker
 prompt names (AGENT ESSENTIALS, the Primary Worker Clause) are loaded live when a base does not hold them.
 
-MANIFEST lines (in reading order; grammar in oc_pack.parse_manifest and [ap:H7FOFB] §5):
+MANIFEST lines (in reading order, the ONE fenced block under `## Manifest`; grammar in oc_pack.parse_manifest and [ap:H7FOFB] §6):
   preface … | preface … end | preface-ap [ap:X]   ·   note … | note … end (introduces the next item)
   ap [ap:X] · file E:\… | /mnt/e/… · dock [ap:X] [descend] · estate ‹simple form | group name | handle›
   symbol NAME · render FAMILY VERB {json} · text LITERAL · clause [ap:X]
@@ -72,41 +72,41 @@ UNIVERSAL_PAGES = (AGENT_ESSENTIALS, PRIMARY_WORKER_CLAUSE)
 LOCK = PKG_DIR / "registry.lock"
 
 
-def seat_base_standing(kind: str, standing: list[str]) -> str:
+def seat_base_opening(kind: str, init_clauses: list[str]) -> str:
     """The snapshot's opening instructions, generated from what this base actually holds."""
     who = "LEAD SEATS" if kind == "lead" else "HELPER SEATS"
-    pages = ", ".join(standing) if standing else "none"
+    pages = ", ".join(init_clauses) if init_clauses else "none"
     return (
         f"SEAT BASE — shared reference material for one or more {who} (forks of this session). "
         "It is complete; treat it as already read. Its sections are in READING ORDER; a PREFACE (if any) frames them, "
         "and a NOTE under a section header says what that section is and why it is here.\n"
         "It is a SNAPSHOT: every section was rendered once, when this seat base was created, and may be somewhat stale "
         "by the time you read it. That is deliberate: a snapshot that never changes is what keeps it cached and cheap.\n"
-        f"STANDING PAGES, first, in this order: {pages}. They are the instructions selected for these seats; follow them.\n"
+        f"SNAPSHOT INIT CLAUSES, first, in this order: {pages}. They are the instructions selected for these seats; follow them.\n"
         "Your instructions arrive in the NEXT message. If NOTHING follows this package, reply with exactly one word: "
         "ACK, and call no tools.\n"
     )
 
 
-def _orientation(standing: list[str]) -> str:
+def _orientation(init_clauses: list[str]) -> str:
     """What a forked seat already holds, and the universal orientation page loaded live when the base lacks it."""
     parts = []
-    if standing:
-        parts.append(f"It holds these standing pages in full: {', '.join(standing)}. Reading them there counts, so do "
+    if init_clauses:
+        parts.append(f"It holds these snapshot init clauses in full: {', '.join(init_clauses)}. Reading them there counts, so do "
                      "not fetch them again, but follow them.")
-    if AGENT_ESSENTIALS not in standing:
+    if AGENT_ESSENTIALS not in init_clauses:
         parts.append(f"Read {AGENT_ESSENTIALS} first, by itself, and finish it before anything else.")
     return " ".join(parts)
 
 
-def lead_prompt(*, sid: str, base: str, program: str | None, socket: str, standing: list[str],
+def lead_prompt(*, sid: str, base: str, program: str | None, socket: str, init_clauses: list[str],
                 helper_agents: list[str]) -> str:
     helpers = (f"Helpers are allowed for you: agent(s) {', '.join(helper_agents)} "
                f"(`oc_seat spawn --parent-seat {sid} --agent …`)." if helper_agents
                else "You have NO helpers: do not run `oc_seat spawn`.")
     return (f"You are a LEAD SEAT (session {sid}), forked from seat base {base} for program {program}. "
             "Everything above this message is the seat base: shared reference material, rendered as a snapshot when the "
-            f"seat base was created, in reading order. {_orientation(standing)} {helpers}\n\n"
+            f"seat base was created, in reading order. {_orientation(init_clauses)} {helpers}\n\n"
             f"Read {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly.")
 
 # A FRESH helper (no helper base) gets the ordinary worker prompt: the essentials page first, by itself, then the
@@ -118,11 +118,11 @@ HELPER_PROMPT = (
 )
 
 def helper_fork_prompt(*, sid: str, parent: str, program: str | None, socket: str, base: str,
-                       standing: list[str]) -> str:
+                       init_clauses: list[str]) -> str:
     """The same, for a helper forked from a helper base: its shared material is already above."""
     return (f"You are a HELPER SEAT (session {sid}), spawned by the lead seat {parent} in program {program}, forked "
             f"from helper base {base}. Everything above this message is shared reference material your lead also holds, "
-            f"rendered as a snapshot. {_orientation(standing)} Below this message come the resources your lead selected "
+            f"rendered as a snapshot. {_orientation(init_clauses)} Below this message come the resources your lead selected "
             "for this task, each introduced by a note.\n\n"
             f"Read {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly.")
 
@@ -214,10 +214,10 @@ def _clause_for(c) -> str:
 
 
 def build_helper_dispatch(lead: dict | None, *, lead_sid: str, lead_socket: str, program: str, agent: str,
-                          model: str, helper_standing: list[str], helper_base: str | None = None) -> dict:
+                          model: str, helper_init_clauses: list[str], helper_base: str | None = None) -> dict:
     """The helper's `dispatch:` mapping from its lead's parsed one (pure). lead=None: the lead's dispatch could not
-    be parsed — the helper is pointed at the lead's socket instead (the caller warns). helper_standing: the standing
-    pages the conductor chose for this lead seat's helpers (`run --helper-standing`). helper_base: the helper base the
+    be parsed — the helper is pointed at the lead's socket instead (the caller warns). helper_init_clauses: the snapshot init
+    clauses the conductor chose for this lead seat's helpers (`run --helper-init-clauses`). helper_base: the helper base the
     helper will be forked from (its shared material is then already in context), or None for a fresh session."""
     lead = lead if isinstance(lead, dict) else None
     d: dict = {
@@ -248,9 +248,9 @@ def build_helper_dispatch(lead: dict | None, *, lead_sid: str, lead_socket: str,
         d["lead_dispatch"] = (f"UNPARSED — read the dispatch block at the top of {lead_socket} and take its inputs, "
                               "tabs, estates, attachments and reads_forbidden as yours (render them fresh; ignore any "
                               "note about a seat base, and skip its lead-seat clause)")
-    # Clauses: the helpers' chosen standing pages (the universal two are named by the worker prompt itself), then the
+    # Clauses: the helpers' chosen snapshot init clauses (the universal two are named by the worker prompt itself), then the
     # lead's clauses the conductor marked for helpers (`for: helpers | both`), each once. Nothing is filtered by handle.
-    clauses = [{"handle": canon_handle(h), "load": "before"} for h in helper_standing
+    clauses = [{"handle": canon_handle(h), "load": "before"} for h in helper_init_clauses
                if canon_handle(h) not in UNIVERSAL_PAGES]
     have = {c["handle"] for c in clauses}
     for c in ((lead or {}).get("worker_clauses") or []):
@@ -407,11 +407,11 @@ def canon_lines(items: list[tuple]) -> list[tuple[str, str]]:
     return [(canon_item(k, a), (n[0] if n else "") or "") for k, a, *n in items]
 
 
-def canon_standing(handles: list[str] | None, what: str = "--standing") -> list[str]:
-    """The standing pages as given, in order, one spelling each. Empty or duplicated is refused."""
+def canon_init_clauses(handles: list[str] | None, what: str = "--init-clauses") -> list[str]:
+    """The snapshot init clauses as given, in order, one spelling each. Empty or duplicated is refused."""
     out = [canon_handle(h) for h in (handles or []) if str(h).strip()]
     if not out:
-        raise SystemExit(f"❌ {what} is required: the standing pages for these seats, in reading order "
+        raise SystemExit(f"❌ {what} is required: the snapshot init clauses for these seats, in reading order "
                          "(the conductor chooses them; nothing is defaulted)")
     dup = sorted({h for h in out if out.count(h) > 1})
     if dup:
@@ -484,7 +484,7 @@ def base_of(bid: str | None) -> dict:
     """The registry entry for a handle, with its fork source; an unknown or incomplete handle is refused."""
     with reg_lock():
         b = load_registry().get("seat_bases", {}).get(bid or "")
-    if not b or not b.get("sid") or not b.get("standing") or any(b.get(k) is None for k in ("agent", "model")):
+    if not b or not b.get("sid") or not b.get("init_clauses") or any(b.get(k) is None for k in ("agent", "model")):
         raise unknown_base(bid)
     return b
 
@@ -610,12 +610,12 @@ def load_resources(a) -> tuple[dict, str | None]:
     raise SystemExit("❌ give --manifest-ap, --manifest or --resource")
 
 
-def render_snapshot(lines: list[tuple[str, str]], *, kind: str, standing: list[str], preface: str,
+def render_snapshot(lines: list[tuple[str, str]], *, kind: str, init_clauses: list[str], preface: str,
                     preface_ap: str | None, purpose: str, label: str | None) -> tuple[str, str]:
-    """Render a seat base's snapshot ONCE, in reading order: the chosen standing pages, then every manifest line with
+    """Render a seat base's snapshot ONCE, in reading order: the chosen snapshot init clauses, then every manifest line with
     its note; the preface (text, or an AP's note) framed at the top. Store it as a package, register it;
     → (package id, text). The snapshot never contains its own handle or the program: identical bytes may be shared."""
-    render_list = [("ap", h, "") for h in standing] + [(*split_item(c), n) for c, n in lines]
+    render_list = [("ap", h, "") for h in init_clauses] + [(*split_item(c), n) for c, n in lines]
     if preface_ap:
         render_list.insert(0, ("ap", preface_ap, ""))
     sections = asyncio.run(render_items(render_list))          # any failure aborts: a snapshot is all or nothing
@@ -623,7 +623,7 @@ def render_snapshot(lines: list[tuple[str, str]], *, kind: str, standing: list[s
         pre, sections = sections[0], sections[1:]
         preface = pre[2].strip() + ("\n\n" + preface if preface else "")
     name = re.sub(r"[^A-Za-z0-9_-]+", "-", label or "seat-base").strip("-")[:40] or "seat-base"
-    text = compose(name, purpose or "", sections, standing=seat_base_standing(kind, standing), preface=preface)
+    text = compose(name, purpose or "", sections, opening=seat_base_opening(kind, init_clauses), preface=preface)
     pid = package_id(text)
     PKG_DIR.mkdir(parents=True, exist_ok=True)
     path = PKG_DIR / f"seatbase-{name}-{pid}.md"
@@ -633,7 +633,7 @@ def render_snapshot(lines: list[tuple[str, str]], *, kind: str, standing: list[s
         reg["packages"].setdefault(pid, {
             "name": f"seatbase-{name}", "path": str(path), "bytes": len(text.encode("utf-8")),
             "est_tokens": len(text) // 4, "purpose": purpose, "preface": preface, "role": kind,
-            "standing": list(standing), "manifest": [c for c, _ in lines],
+            "init_clauses": list(init_clauses), "manifest": [c for c, _ in lines],
             "sections": [{"kind": k, "handle": h, "bytes": len(t.encode("utf-8"))} for k, h, t, _ in sections],
             "built_at": now_iso(), "warm": {}})
         save_registry(reg)
@@ -641,12 +641,12 @@ def render_snapshot(lines: list[tuple[str, str]], *, kind: str, standing: list[s
     return pid, text
 
 
-def create_base(*, program: str | None, agent: str, model: str, kind: str, standing: list[str],
+def create_base(*, program: str | None, agent: str, model: str, kind: str, init_clauses: list[str],
                 lines: list[tuple[str, str]], preface: str, preface_ap: str | None, purpose: str, label: str | None,
                 manifest: str | None, parent: str | None, extra: dict | None = None) -> tuple[str, dict]:
     """Render, warm ONCE, register; → (handle, registry entry). Byte-identical snapshot + agent|model = the same
     handle, so a repeated create reuses that entry and its warm session instead of paying a second warm-up."""
-    pid, text = render_snapshot(lines, kind=kind, standing=standing, preface=preface, preface_ap=preface_ap,
+    pid, text = render_snapshot(lines, kind=kind, init_clauses=init_clauses, preface=preface, preface_ap=preface_ap,
                                 purpose=purpose, label=label)
     bid = base_id(text, agent, model)
     with reg_lock():
@@ -657,7 +657,7 @@ def create_base(*, program: str | None, agent: str, model: str, kind: str, stand
             return bid, b
         w = do_warm(reg, pid, agent, model, parent=parent, program=program)
         b = {"id": bid, "label": label or "", "program": program, "agent": agent, "model": model, "role": kind,
-             "standing": list(standing), "resources": [c for c, _ in lines], "notes": [n for _, n in lines],
+             "init_clauses": list(init_clauses), "resources": [c for c, _ in lines], "notes": [n for _, n in lines],
              "preface": preface, "preface_ap": preface_ap, "purpose": purpose, "manifest": manifest, "package": pid,
              "sid": w.get("sid"), "prefix_tokens": w.get("prefix_tokens"), "parent": parent,
              "created_at": now_iso(), "created_by_manager_session": manager_session(), **(extra or {})}
@@ -668,13 +668,13 @@ def create_base(*, program: str | None, agent: str, model: str, kind: str, stand
 
 def cmd_create(a) -> int:
     mf, manifest = load_resources(a)
-    standing = canon_standing(a.standing)
+    init_clauses = canon_init_clauses(a.init_clauses)
     lines = canon_lines(mf["items"])
     model = a.model or agent_model(a.agent)
     cond = conductor_of(a.program)
-    print(f"🪑 creating a seat base · {a.agent}|{model} · standing {' '.join(standing)} · {len(lines)} resource(s), "
+    print(f"🪑 creating a seat base · {a.agent}|{model} · init clauses {' '.join(init_clauses)} · {len(lines)} resource(s), "
           "in reading order — rendering the snapshot")
-    bid, b = create_base(program=a.program, agent=a.agent, model=model, kind="lead", standing=standing, lines=lines,
+    bid, b = create_base(program=a.program, agent=a.agent, model=model, kind="lead", init_clauses=init_clauses, lines=lines,
                          preface=mf["preface"], preface_ap=mf["preface_ap"], purpose=mf["purpose"], label=a.label,
                          manifest=manifest, parent=cond[0] if cond else None)
     print(f"SEAT BASE READY · {bid} · {a.agent}|{model} · prefix ≈ {b.get('prefix_tokens') or '?'} tokens · "
@@ -704,10 +704,10 @@ def _helper_lines(lb: dict, lead_only: set[str], forwarded: set[str]) -> tuple[l
     return canon, notes
 
 
-def helper_base_for(lead_bid: str, agent: str, model: str, standing: list[str], lead_only: set[str],
+def helper_base_for(lead_bid: str, agent: str, model: str, init_clauses: list[str], lead_only: set[str],
                     forwarded: set[str]) -> str | None:
     """The HELPER BASE for one helper configuration of a lead base: the lead base's material (only the clauses the lead's
-    dispatch forwards) with the helpers' standing pages, for the helper's agent|model. The lead base HOLDS the handle of
+    dispatch forwards) with the helpers' snapshot init clauses, for the helper's agent|model. The lead base HOLDS the handle of
     each helper base it has made (`helper_bases`), keyed by exactly what goes into it, so later helpers of the same
     configuration fork from it. None when the lead base is unknown (the helper then starts fresh, and says why)."""
     with reg_lock():
@@ -716,14 +716,14 @@ def helper_base_for(lead_bid: str, agent: str, model: str, standing: list[str], 
         warn_missing(f"Lead-base entry {lead_bid} is missing; helper will start fresh without a cached base")
         return None
     canon, notes = _helper_lines(lb, lead_only, forwarded)
-    recipe = "\n".join([agent, model, " ".join(standing)] + [f"{c} :: {n}" for c, n in zip(canon, notes)])
+    recipe = "\n".join([agent, model, " ".join(init_clauses)] + [f"{c} :: {n}" for c, n in zip(canon, notes)])
     slot = hashlib.sha256(recipe.encode("utf-8")).hexdigest()[:16]
     held = (lb.get("helper_bases") or {}).get(slot)
     with reg_lock():
         if held and (load_registry().get("seat_bases", {}).get(held) or {}).get("sid"):
             return held
-    print(f"🔧 creating a helper base · {agent}|{model} · from lead base {lead_bid} · standing {' '.join(standing)}")
-    bid, _ = create_base(program=lb.get("program"), agent=agent, model=model, kind="helper", standing=standing,
+    print(f"🔧 creating a helper base · {agent}|{model} · from lead base {lead_bid} · init clauses {' '.join(init_clauses)}")
+    bid, _ = create_base(program=lb.get("program"), agent=agent, model=model, kind="helper", init_clauses=init_clauses,
                          lines=list(zip(canon, notes)), preface=lb.get("preface") or "", preface_ap=lb.get("preface_ap"),
                          purpose=lb.get("purpose") or "", label=((lb.get("label") or "seat-base") + "-helpers")[:40],
                          manifest=lb.get("manifest"), parent=lb.get("parent"), extra={"helper_of_base": lead_bid})
@@ -750,10 +750,10 @@ def compose_resources(sections: list[tuple]) -> str:
 def cmd_run(a) -> int:
     if bool(a.no_helpers) == bool(a.helper_agent):
         raise SystemExit("❌ say what THIS seat's helpers are: --no-helpers, or --helper-agent AGENT […] with "
-                         "--helper-standing H1 H2 … (the helpers' standing pages, in order). Nothing is defaulted.")
-    helper_standing = canon_standing(a.helper_standing, "--helper-standing") if a.helper_agent else []
-    if a.no_helpers and a.helper_standing:
-        raise SystemExit("❌ --no-helpers and --helper-standing contradict each other")
+                         "--helper-init-clauses H1 H2 … (the helpers' snapshot init clauses, in order). Nothing is defaulted.")
+    helper_init_clauses = canon_init_clauses(a.helper_init_clauses, "--helper-init-clauses") if a.helper_agent else []
+    if a.no_helpers and a.helper_init_clauses:
+        raise SystemExit("❌ --no-helpers and --helper-init-clauses contradict each other")
     b = base_of(a.base)
     cond = conductor_of(b.get("program"))
     prefix = title_prefix(b.get("program"), cond)
@@ -761,17 +761,17 @@ def cmd_run(a) -> int:
     meta = {"kind": "seat", "seat_role": "lead", "seat_base": a.base, "package": b["package"],
             "program": b.get("program"), "socket": a.socket, "manager_session": manager_session(),
             "helpers": "none" if a.no_helpers else "allowed",
-            "helper_agents": ",".join(a.helper_agent or []), "helper_standing": " ".join(helper_standing)}
+            "helper_agents": ",".join(a.helper_agent or []), "helper_init_clauses": " ".join(helper_init_clauses)}
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
     sid = fork_from(b, title, meta)
-    prompt = lead_prompt(sid=sid, base=a.base, program=b.get("program"), socket=a.socket, standing=b["standing"],
+    prompt = lead_prompt(sid=sid, base=a.base, program=b.get("program"), socket=a.socket, init_clauses=b["init_clauses"],
                          helper_agents=list(a.helper_agent or []))
     if a.prompt:
         prompt += "\n\n" + a.prompt.strip()
     send_parts(sid, [prompt], b["agent"], b["model"])
     print(f"🚀 LEAD SEAT {sid} · forked from {a.base} ({b['agent']}|{b['model']}) · socket {a.socket} · "
-          + ("no helpers" if a.no_helpers else f"helpers: {', '.join(a.helper_agent)} · standing {' '.join(helper_standing)}"))
+          + ("no helpers" if a.no_helpers else f"helpers: {', '.join(a.helper_agent)} · init clauses {' '.join(helper_init_clauses)}"))
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
@@ -822,12 +822,12 @@ def _spawn_prepare(a) -> int:
         raise SystemExit(f"❌ lead seat {a.parent_seat} has no helpers: its conductor started it with --no-helpers "
                          "(or gave no helper choice). Do the work yourself.")
     allowed = [x for x in (meta.get("helper_agents") or "").split(",") if x]
-    helper_standing = (meta.get("helper_standing") or "").split()
+    helper_init_clauses = (meta.get("helper_init_clauses") or "").split()
     if a.agent not in allowed:
         raise SystemExit(f"❌ helper agent {a.agent!r} is not allowed for this lead seat; allowed: {', '.join(allowed)}")
-    if not helper_standing:
-        raise SystemExit(f"❌ lead seat {a.parent_seat} carries no helper standing pages — its conductor must fire it "
-                         "with --helper-standing")
+    if not helper_init_clauses:
+        raise SystemExit(f"❌ lead seat {a.parent_seat} carries no helper snapshot init clauses — its conductor must fire it "
+                         "with --helper-init-clauses")
     _, lead_note = asyncio.run(_read_node(lead_socket))
     parsed = extract_yaml_block(lead_note or "", "dispatch")
     lead = parsed.get("dispatch") if isinstance(parsed, dict) else None
@@ -838,7 +838,7 @@ def _spawn_prepare(a) -> int:
         print(f"⚠️  could not parse the `dispatch:` block in the lead's socket {lead_socket} — the helper is pointed at "
               "that socket instead (see lead_dispatch in its dispatch)")
         lead = None
-    # The helper base: the lead base's material minus the clauses addressed to the lead only, with the helpers' standing
+    # The helper base: the lead base's material minus the clauses addressed to the lead only, with the helpers' init_clauses
     # pages. Made now (rendered + warmed once) and held on the lead base, so every later helper of this kind forks from it.
     lead_bid = meta.get("seat_base")
     helper_base = None
@@ -846,9 +846,9 @@ def _spawn_prepare(a) -> int:
         clauses = (lead or {}).get("worker_clauses") or []
         lead_only = {_clause_handle(c) for c in clauses if _clause_for(c) == "lead"}
         forwarded = {_clause_handle(c) for c in clauses if _clause_for(c) in ("helpers", "both")}
-        helper_base = helper_base_for(lead_bid, a.agent, model, helper_standing, lead_only, forwarded)
+        helper_base = helper_base_for(lead_bid, a.agent, model, helper_init_clauses, lead_only, forwarded)
     d = build_helper_dispatch(lead, lead_sid=a.parent_seat, lead_socket=lead_socket, program=program,
-                              agent=a.agent, model=model, helper_standing=helper_standing, helper_base=helper_base)
+                              agent=a.agent, model=model, helper_init_clauses=helper_init_clauses, helper_base=helper_base)
     if lead_bid:
         d["lead_base"] = lead_bid
     title = (a.title or "task").strip()[:60]
@@ -894,7 +894,7 @@ def _spawn_fire(a) -> int:
     if helper_base:
         with reg_lock():
             hb = load_registry().get("seat_bases", {}).get(helper_base)
-        if not (hb and hb.get("sid") and hb.get("standing")):
+        if not (hb and hb.get("sid") and hb.get("init_clauses")):
             warn_missing(f"Helper base {helper_base} is not known (the registry is disposable); this helper starts fresh")
             helper_base, hb = None, None
     if not helper_base and d.get("helper_base"):
@@ -910,7 +910,7 @@ def _spawn_fire(a) -> int:
         try:
             sid = fork_session(hb["sid"], f"{prefix} ▸ helper · {short}".strip(), metadata=meta)
             prompt = helper_fork_prompt(sid=sid, parent=lead_sid, program=program, socket=a.socket, base=helper_base,
-                                        standing=hb["standing"])
+                                        init_clauses=hb["init_clauses"])
         except SystemExit as e:
             print(f"   fork of helper base {helper_base} failed ({str(e)[:120]}); this helper starts fresh")
             meta.pop("helper_base", None)
@@ -966,7 +966,7 @@ def cmd_list(a) -> int:
         print(f"{b['id']} · {b.get('role') or 'lead'} · {b.get('label') or '—'} · {b.get('program')} · "
               f"{b['agent']}|{b['model']} · created {b.get('created_at') or '—'} · prefix {b.get('prefix_tokens') or '?'} · "
               f"fork source {str(b.get('sid') or '—')[:14]} · manifest {b.get('manifest') or '—'}")
-        print(f"      standing: {' '.join(b.get('standing') or []) or '—'}")
+        print(f"      init clauses: {' '.join(b.get('init_clauses') or []) or '—'}")
         for r in b.get("resources", []):
             print(f"      {r}")
     return 0
@@ -977,7 +977,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")
     c.add_argument("--program", required=True); c.add_argument("--agent", required=True); c.add_argument("--model")
-    c.add_argument("--standing", nargs="+", required=True, help="the standing pages for these seats, in reading order")
+    c.add_argument("--init-clauses", nargs="+", required=True, help="the snapshot init clauses for these seats, in reading order")
     g = c.add_mutually_exclusive_group(required=True)
     g.add_argument("--manifest-ap"); g.add_argument("--manifest"); g.add_argument("--resource", action="append")
     c.add_argument("--label"); c.set_defaults(fn=cmd_create)
@@ -985,7 +985,7 @@ def main() -> int:
     r.add_argument("--base", required=True); r.add_argument("--socket", required=True); r.add_argument("--prompt")
     r.add_argument("--no-helpers", action="store_true", help="this seat may not spawn helpers")
     r.add_argument("--helper-agent", nargs="+", help="the helper agent(s) this seat may spawn")
-    r.add_argument("--helper-standing", nargs="+", help="the helpers' standing pages, in reading order")
+    r.add_argument("--helper-init-clauses", nargs="+", help="the helpers' snapshot init clauses, in reading order")
     r.add_argument("--title"); r.add_argument("--no-wait", action="store_true"); r.add_argument("--timeout", type=int, default=540)
     r.set_defaults(fn=cmd_run)
     s = sub.add_parser("spawn")

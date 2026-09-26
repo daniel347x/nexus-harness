@@ -5,7 +5,7 @@ snapshots are when I boom or snapshot, and what inside them takes the space".
 
 Two sizes per base, because they answer different questions:
   snapshot  the rendered package text itself: bytes on disk, and an estimate at ~4 characters per token. What the
-            manifest pulled in (RECON's symbols, docs, the SkyView, the three standing items).
+            manifest pulled in (RECON's symbols, docs, the SkyView, the snapshot init clauses).
   prefix    the MEASURED warm prefix: the cache write of the base's warm-up turn (tokens.cache.write). It also counts
             OpenCode's system prompt and tool definitions, so it is larger than the snapshot estimate. It is what every
             fork of the base actually re-reads, and what a warm-up is billed for.
