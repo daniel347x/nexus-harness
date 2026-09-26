@@ -106,7 +106,8 @@ class RegistryBlock(unittest.TestCase):
 class Ignition(unittest.TestCase):
     def test_seeded_one_brief(self):
         s = oc_launch.compose_ignition("[ap:PROG]", False, 1, False, ["[ap:X]"])
-        self.assertEqual(s, "Load GLIMPSE. You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. "
+        self.assertEqual(s, "Read [ap:48KFN1] first, by itself, and finish it before anything else. You are the CONDUCTOR. "
+                            "Then read [ap:QE4RXD] and follow it. "
                             "Seeded program at [ap:PROG]. Registry session number 001. human_present: false. Brief: [ap:X].")
 
     def test_resume_two_briefs_human_present(self):
@@ -507,9 +508,11 @@ class SessionsView(unittest.TestCase):
     def test_socket_of_worker_prompt(self):
         import oc_sessions as S
         self.assertEqual(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
+        self.assertEqual(S.socket_of("Read [ap:48KFN1] first, by itself, and finish it before anything else. "
+                                     "Then: Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly."), "VHJ5V1")
         uuid = "83987e2a-66ec-4faa-98af-a9efdb990939"
         self.assertEqual(S.socket_of(f"Load GLIMPSE. Read [ap:6EKDRI], then read {uuid} and follow it exactly."), uuid)
-        self.assertIsNone(S.socket_of("Load GLIMPSE. Read [ap:6EKDRI]."))
+        self.assertIsNone(S.socket_of("Read [ap:48KFN1] first. Read [ap:6EKDRI]."))
 
     def test_workers_note_toc_and_seat_paths(self):
         import oc_sessions as S

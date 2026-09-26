@@ -53,6 +53,7 @@ __all__ = [
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
 IGNITION_ROOT = "[ap:QE4RXD]"
+AGENT_ESSENTIALS = "[ap:48KFN1]"   # read FIRST, by itself, by every agent (Load GLIMPSE retired, Manager-Session-060)
 
 
 # ----------------------------------------------------------------------------- OpenCode (send side)

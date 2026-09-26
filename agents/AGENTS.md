@@ -5,23 +5,18 @@
 The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy — the permanent, cross-session record of the work. Chat transcripts die with their sessions; Workflowy persists. Operating principles:
 
 - Durable findings, decisions, and deliverables belong in Workflowy as **Anchor Points**, captured under the relevant **Anchor Dock** and cited everywhere by handle: `[ap:XXXXXX]`.
-- **Read by handle:** a dispatch that names Anchor Points means GLIMPSE / `point.resolve` / `node.read` them. Never rely on a prompt's restatement of a document when the handle is available — the handle is the source of truth.
+- **Read by handle:** a prompt or dispatch that names Anchor Points means `node.read` them (`point.resolve` for the UUID). Never rely on a prompt's restatement of a document when the handle is available — the handle is the source of truth.
 - The tools' own descriptions tell you *how*; this paragraph is *why*: Workflowy is how one agent hands off to the next — including a future you, in a fresh session.
 
-## Load GLIMPSE
+## Loading an Anchor Point — how every job here begins
 
-When given **Load GLIMPSE** (a following keyphrase is only a label), immediately render the view in the Markdown modal from the dedicated Workflowy tab named `Load GLIMPSE`:
+Your instructions live in Workflowy Anchor Points, named by handle: `[ap:XXXXXX]`. A prompt that says **"Read [ap:XXXXXX]"** (or *load*, or *follow*) means exactly this:
 
-```
-glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': 'Load GLIMPSE'})
-```
+1. **Check that the Workflowy MCP tool `node` is in your tool list.** If it is not, reply in one line that the Workflowy MCP tools are unavailable to you and stop: nothing else in the instructions can be carried out without them.
+2. **Call** `node(verb='read', params={'node_handle': '[ap:XXXXXX]'})` and read the whole result. `params` is a required object; a bare handle string is not a call.
+3. **When the prompt says to read one Anchor Point *first* or *by itself*, finish it before any other call**, in its own turn, not in parallel with the others. That first page is normally `[ap:48KFN1]` (AGENT ESSENTIALS): the orientation about this tooling and vocabulary that everything after it assumes. Then read the rest in the order given, and proceed with the job.
 
-⚠️ Both `params` keys are mandatory — verify the full nested `params` object is present *before* emitting the call. A bare `glimpse(verb='run')` silently degrades to a live-DOM dump of whatever happens to be expanded in the target tab at that instant — an unbounded payload that can blow out the context window.
-
-**Then proceed.** Load GLIMPSE is a context-loading step, not a reply. Do not summarize the glimpse; do not stop after it; do not ask whether to run it. Continue with whatever other instructions accompanied or follow the command.
-
-- **Session ID note:** if a `Session ID: ...` line accompanies Load GLIMPSE, ignore it — tracking metadata only; never pass it as a glimpse parameter.
-- **If no tab named `Load GLIMPSE` exists:** report that prominently in your next output (and in your final message), then continue with the remaining instructions as far as possible.
+**Loading is a context step, not a reply.** Do not summarize what you read, do not stop after it, do not ask whether to proceed. Continue with whatever the prompt says next. (If a `Session ID: …` line accompanies the prompt, ignore it: tracking metadata, never a parameter.)
 
 ## Workflowy tool file paths
 

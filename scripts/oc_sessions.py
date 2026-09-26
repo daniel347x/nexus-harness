@@ -404,7 +404,8 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
 
 # ----------------------------------------------------------------------------- human reports
 
-PRIMARY_CLAUSE = "6EKDRI"   # every worker prompt names the Primary Worker Clause first; the socket is the NEXT handle
+PRIMARY_CLAUSE = "6EKDRI"   # every worker prompt names the Primary Worker Clause; the socket is the NEXT handle
+ESSENTIALS_CLAUSE = "48KFN1"   # since Manager-Session-060 a prompt may open with the AGENT ESSENTIALS page — never the socket
 _HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{36})\]\s+(.*?)(?:\s+▸[\d?]+)?\s*$")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 _AP_ANY_RE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -412,10 +413,11 @@ READ_CONCURRENCY = 8
 
 
 def socket_of(first_prompt: str) -> str | None:
-    """'Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1';
-    a fan-out candidate names its socket by UUID instead → that UUID."""
+    """'Read [ap:48KFN1] first … Read [ap:6EKDRI], then read [ap:VHJ5V1] and follow it exactly.' → 'VHJ5V1' (the older
+    'Load GLIMPSE. Read [ap:6EKDRI], then read [ap:VHJ5V1] …' too); a fan-out candidate names its socket by UUID instead
+    → that UUID."""
     for core in _AP_ANY_RE.findall(first_prompt or ""):
-        if core != PRIMARY_CLAUSE:
+        if core not in (PRIMARY_CLAUSE, ESSENTIALS_CLAUSE):
             return core
     m = _UUID_RE.search(first_prompt or "")
     return m.group(0) if m else None

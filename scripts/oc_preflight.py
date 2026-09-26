@@ -16,7 +16,7 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
                declared mode (`render_spec:'modal'` for modal, a headings-only live GLIMPSE for live);
                `--no-probe-modes` skips that and reports `?` as before
            expected tabs: --tabs, else the program's StageConfiguration `standing_tabs` (if readable), else just listed
-           `Load GLIMPSE` tab present — always
+           `Load GLIMPSE` tab present — a note only (not required since Manager-Session-060; agents read [ap:48KFN1])
   estates  every estate RENDERS: glimpse(verb='estate', headings_only, output_file=‹temp pattern›) → read ONLY the compact
              ack (rendered / failed / failed_entries) — no estate content enters this process's output; the temp files
              are deleted afterwards. One ✅/❌ per estate; a ❌ names each failed entry and its error.
@@ -73,7 +73,7 @@ from oc_common import (
     sessions_by_id,
 )
 
-REQUIRED_TAB = "Load GLIMPSE"
+REQUIRED_TAB = "Load GLIMPSE"   # no longer required (Load GLIMPSE retired, Manager-Session-060); reported as a note when present
 # Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
 # `required_conductor_worker_clauses` (Dan, Manager-Session-057; the Manager Sessions description carries the rule).
 PERMANENT_CONDUCTOR_CLAUSES = ("[ap:H7FOFB]",)   # 📦 seats through the package manager, warm cache first
@@ -721,9 +721,8 @@ async def run(args: argparse.Namespace) -> int:
 
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
-                    r.ok(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]")
-            else:
-                r.bad(f"tab '{REQUIRED_TAB}' present", "every ignition starts with Load GLIMPSE — this tab must be open and aliased")
+                    r.note(f"tab '{REQUIRED_TAB}' present [{infer_mode(live_tabs[REQUIRED_TAB].get('url', ''))}]",
+                           "not required since Manager-Session-060: agents read [ap:48KFN1] instead")
 
             # brief / authority handles
             newest = None

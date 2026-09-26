@@ -107,9 +107,11 @@ LEAD_PROMPT = (
     f"Read {PRIMARY_WORKER_CLAUSE}, then read {{socket}} and follow it exactly."
 )
 
-# A helper gets the ORDINARY worker prompt (oc_sessions finds a socket by the "Read [ap:6EKDRI], then read X" phrase).
+# A FRESH helper (no helper base) gets the ordinary worker prompt: the essentials page first, by itself, then the
+# Primary Worker Clause, then its socket (oc_sessions finds a socket by the "Read [ap:6EKDRI], then read X" phrase).
 HELPER_PROMPT = (
     "You are a HELPER SEAT (session {sid}), spawned by the lead seat {parent} in program {program}. "
+    f"Read {AGENT_ESSENTIALS} first, by itself, and finish it before anything else. Then: "
     f"Read {PRIMARY_WORKER_CLAUSE}, then read {{socket}} and follow it exactly."
 )
 
