@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_measure as M  # noqa: E402
+from oc_pack import block_under  # noqa: E402
 
 
 RECON_NOTE = """## Dispatch
@@ -22,8 +23,9 @@ inputs: [a, b]
 ## Report
 prose
 
-## Manifest
+## Proposed lines
 ```text
+# a comment line inside the block is not a heading
 ap [ap:S9Y9AA]
 symbol reconcile_tree
 ```
@@ -35,17 +37,32 @@ not this one
 """
 
 
-class ManifestText(unittest.TestCase):
-    def test_takes_the_block_under_the_manifest_heading_not_the_dispatch(self):
-        self.assertEqual(M.manifest_text(RECON_NOTE).strip(), "ap [ap:S9Y9AA]\nsymbol reconcile_tree")
+class BlockUnder(unittest.TestCase):
+    """No fallback, ever (Dan, Manager-Session-067): the ONE block under the exact heading, or a loud stop."""
 
-    def test_heading_without_fence_takes_the_section(self):
-        note = "## Manifest\nap [ap:X]\nsymbol f\n\n## After\nnope\n"
-        self.assertEqual(M.manifest_text(note).strip(), "ap [ap:X]\nsymbol f")
+    def test_takes_the_block_under_the_heading_not_the_dispatch(self):
+        self.assertEqual(block_under(RECON_NOTE, "Proposed lines").strip(),
+                         "# a comment line inside the block is not a heading\nap [ap:S9Y9AA]\nsymbol reconcile_tree")
 
-    def test_no_heading_takes_first_fence_then_whole_note(self):
-        self.assertEqual(M.manifest_text("x\n```\nap [ap:Y]\n```\n").strip(), "ap [ap:Y]")
-        self.assertEqual(M.manifest_text("ap [ap:Z]\n").strip(), "ap [ap:Z]")
+    def test_missing_heading_stops_never_takes_the_dispatch(self):
+        with self.assertRaises(SystemExit):
+            block_under(RECON_NOTE, "Manifest")
+
+    def test_heading_without_a_block_stops(self):
+        with self.assertRaises(SystemExit):
+            block_under("## Manifest\nap [ap:X]\n", "Manifest")
+
+    def test_two_blocks_under_the_heading_stop(self):
+        with self.assertRaises(SystemExit):
+            block_under("## Manifest\n```\nap [ap:X]\n```\n```\nap [ap:Y]\n```\n", "Manifest")
+
+    def test_unclosed_block_stops(self):
+        with self.assertRaises(SystemExit):
+            block_under("## Manifest\n```\nap [ap:X]\n", "Manifest")
+
+    def test_near_miss_heading_is_not_accepted(self):
+        with self.assertRaises(SystemExit):
+            block_under("## Manifest draft\n```\nap [ap:X]\n```\n", "Manifest")
 
 
 def _reg(points: list[tuple[str, int, int]]) -> dict:

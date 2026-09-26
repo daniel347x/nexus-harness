@@ -96,6 +96,35 @@ def host_path(p: str) -> Path:
         return Path(f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}")
     return Path(p)
 
+
+def block_under(note: str, heading: str, where: str = "the note") -> str:
+    """The ONE fenced block under the exact heading `## ‹heading›` in a note, e.g. `## Manifest` (the conductor's seat-base
+    node) or `## Proposed lines` (a RECON socket). NO FALLBACK, by rule (Dan, Manager-Session-067): a missing heading,
+    no fenced block under it, or more than one is a loud error naming the fix. Never "the first block in the note" (in a
+    socket that is the dispatch YAML) and never "the whole note"."""
+    m = re.search(r"^##[ \t]+" + re.escape(heading) + r"[ \t]*$", note or "", re.M)
+    if not m:
+        raise SystemExit(f"❌ {where} has no `## {heading}` heading. Put the lines in ONE fenced block directly under a "
+                         f"`## {heading}` heading; nothing else is read.")
+    blocks, cur, in_fence = [], [], False
+    for line in note[m.end():].split("\n")[1:]:
+        if line.startswith("```"):
+            if in_fence:
+                blocks.append("\n".join(cur) + "\n")
+                cur = []
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            cur.append(line)
+        elif re.match(r"^#{1,2}[ \t]", line):          # the next heading, outside any fence, ends the section
+            break
+    if in_fence:
+        raise SystemExit(f"❌ {where}: the fenced block under `## {heading}` is never closed with ```.")
+    if len(blocks) != 1:
+        raise SystemExit(f"❌ {where}: `## {heading}` must hold exactly ONE fenced block; found {len(blocks)}.")
+    return blocks[0]
+
+
 # @beacon[
 #   id=auto-beacon@parse_manifest-koae,
 #   role=parse_manifest,

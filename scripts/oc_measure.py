@@ -22,9 +22,10 @@ bytes/token on this code-heavy content, DeepSeek ≈ 4.6), so a target is always
 With no warmed base for the agent a labelled default is used.
 
 USAGE (Windows: python -X utf8 scripts\oc_measure.py …  ·  WSL / RECON: bash scripts/oc_measure.sh …)
-  Measure a manifest (a RECON socket: the fenced block under its `## Manifest` heading is taken; any AP: its first
-  fenced block; a file: the whole file):
-      --manifest-ap "[ap:X]" | --manifest FILE | --resource "KIND ARG" [--resource …]
+  Measure a manifest (the conductor's `🪑 Seat base · …` node: the ONE fenced block under its `## Manifest` heading;
+  a file: the whole file), or a RECON's PROPOSED LINES (its socket: the ONE fenced block under `## Proposed lines`;
+  RECON drafts lines, only the conductor writes the manifest). No fallback: a missing heading is an error.
+      --manifest-ap "[ap:X]" | --proposed-ap "[ap:RECON socket]" | --manifest FILE | --resource "KIND ARG" [--resource …]
       --standing H1 H2 … [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
   (--standing: the same standing pages, in the same order, that `oc_seat create --standing` will get.)
   Size candidate symbols BEFORE including them (three tiers each; needs a map root: --map-root, or the root_handles of
@@ -46,7 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
-from oc_pack import PKG_DIR, PROXY_TTL, compose, host_path, parse_manifest, render_items  # noqa: E402
+from oc_pack import PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items  # noqa: E402
 from oc_seat import agent_model, canon_standing, seat_base_standing  # noqa: E402
 import oc_seatbases as SB  # noqa: E402
 from oc_registry import missing_notice, read_registry
@@ -69,21 +70,6 @@ CACHE_TTL_S = 1800
 
 
 # ----------------------------------------------------------------------------------------------- pure helpers
-
-def manifest_text(note: str) -> str:
-    """The manifest inside a note: the first fenced block under a `## Manifest` heading (RECON's socket shape, where a
-    dispatch block sits above it); else, under such a heading with no fence, the text up to the next heading of the
-    same or higher level; else the note's first fenced block; else the whole note."""
-    h = re.search(r"^(#{1,6})\s*Manifest\b[^\n]*$", note, re.M | re.I)
-    if h:
-        scope = note[h.end():]
-        nxt = re.search(r"^#{1,%d}\s" % len(h.group(1)), scope, re.M)
-        section = scope[:nxt.start()] if nxt else scope
-        f = re.search(r"```[a-zA-Z]*\n(.*?)```", section, re.S)
-        return f.group(1) if f else section
-    f = re.search(r"```[a-zA-Z]*\n(.*?)```", note, re.S)
-    return f.group(1) if f else note
-
 
 def bytes_per_token(agent: str, reg: dict | None) -> tuple[float, str]:
     """(bytes per token, how it was obtained) for `agent`: a byte-weighted fit over the registry's warmed bases of that
@@ -155,8 +141,12 @@ async def _read_note(handle: str) -> str:
 
 def load_manifest(a) -> tuple[dict, str]:
     """→ ({purpose, preface, preface_ap, items}, where it came from)."""
+    if a.proposed_ap:
+        text = block_under(asyncio.run(_read_note(a.proposed_ap)), "Proposed lines", f"RECON socket {a.proposed_ap}")
+        return parse_manifest(text, full=True), a.proposed_ap
     if a.manifest_ap:
-        return parse_manifest(manifest_text(asyncio.run(_read_note(a.manifest_ap))), full=True), a.manifest_ap
+        text = block_under(asyncio.run(_read_note(a.manifest_ap)), "Manifest", f"manifest node {a.manifest_ap}")
+        return parse_manifest(text, full=True), a.manifest_ap
     if a.manifest:
         return parse_manifest(host_path(a.manifest).read_text(encoding="utf-8"), full=True), a.manifest
     items = [(r.partition(" ")[0].lower(), r.partition(" ")[2].strip(), "") for r in (a.resource or [])]
@@ -384,7 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Measure a seat-base manifest before building it; size candidate symbols "
                                             "at the three read tiers. Read-only.")
     src = p.add_mutually_exclusive_group()
-    src.add_argument("--manifest-ap", help="AP holding the manifest (a RECON socket: the block under `## Manifest`)")
+    src.add_argument("--manifest-ap", help="the conductor's seat-base manifest node (the block under `## Manifest`)")
+    src.add_argument("--proposed-ap", help="a RECON socket: its PROPOSED LINES (the block under `## Proposed lines`)")
     src.add_argument("--manifest", help="manifest file")
     src.add_argument("--resource", action="append", help='one manifest line, e.g. "symbol reconcile_tree" (repeatable)')
     p.add_argument("--symbols", nargs="+", help="candidate symbols to size at tiers 1–3 (no manifest needed)")
@@ -400,8 +391,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cut", type=int, default=10, help="how many largest items to list as cut candidates (default 10)")
     p.add_argument("--tiers", action="store_true", help="size every symbol line at tiers 1 and 2 (one render each)")
     a = p.parse_args(argv)
-    if not (a.manifest_ap or a.manifest or a.resource or a.symbols):
-        p.error("give a manifest (--manifest-ap / --manifest / --resource) and/or --symbols")
+    if not (a.manifest_ap or a.proposed_ap or a.manifest or a.resource or a.symbols):
+        p.error("give a manifest (--manifest-ap / --proposed-ap / --manifest / --resource) and/or --symbols")
     try:
         agent_model(a.agent)
     except SystemExit as e:
@@ -415,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         print(notice, file=sys.stderr)
     if how.startswith(("default", "generic default")):
         print(missing_notice(f"No saved warm-prefix calibration for {a.agent}; using a labelled estimate"), file=sys.stderr)
-    mf, source = load_manifest(a) if (a.manifest_ap or a.manifest or a.resource) else (None, "")
+    mf, source = load_manifest(a) if (a.manifest_ap or a.proposed_ap or a.manifest or a.resource) else (None, "")
     out, status = asyncio.run(_run(a, mf, source, bpt, how))
     print("\n".join(out))
     return status

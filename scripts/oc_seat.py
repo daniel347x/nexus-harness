@@ -60,7 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, extract_yaml_block, load_config, oc_messages,  # noqa: E402
                        oc_request, split_session_turns)
 from oc_registry import missing_notice, warn_missing
-from oc_pack import (PKG_DIR, REPO, SEP, _json_or_error, compose, create_session, do_warm,  # noqa: E402
+from oc_pack import (PKG_DIR, REPO, SEP, _json_or_error, block_under, compose, create_session, do_warm,  # noqa: E402
                      fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
                      render_items, save_registry, send_parts, tok, warm_key)
 
@@ -601,8 +601,7 @@ def load_resources(a) -> tuple[dict, str | None]:
                 _, note = await wf.read_note(a.manifest_ap)
                 return note
         text = asyncio.run(_read())
-        m = re.search(r"```[a-zA-Z]*\n(.*?)```", text, re.S)
-        return parse_manifest(m.group(1) if m else text, full=True), a.manifest_ap
+        return parse_manifest(block_under(text, "Manifest", f"manifest node {a.manifest_ap}"), full=True), a.manifest_ap
     if a.manifest:
         return parse_manifest(host_path(a.manifest).read_text(encoding="utf-8"), full=True), a.manifest
     if a.resource:
