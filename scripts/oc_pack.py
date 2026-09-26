@@ -182,14 +182,17 @@ def _json_or_error(txt: str, what: str) -> None:
     if isinstance(j, dict) and (j.get("error") or j.get("success") is False):
         raise SystemExit(f"❌ {what}: {json.dumps(j.get('error') or j)[:300]}")
 
-async def render_items(items: list[tuple]) -> list[tuple[str, str, str, str]]:
+async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str, str]]:
     """[(kind, handle, text, note)] — every section rendered IN ORDER; any failure aborts the build (a package is all or
-    nothing). Items are (kind, arg) or (kind, arg, note); a `clause` item renders exactly like an `ap`."""
+    nothing). Items are (kind, arg) or (kind, arg, note); a `clause` item renders exactly like an `ap`.
+    `wf`: an already-open Workflowy connection to reuse (oc_measure renders item by item on one connection); the
+    caller keeps ownership and it is not closed here. Default: open and close one for this call."""
     out: list[tuple[str, str, str, str]] = []
     items = [(it[0], it[1], (it[2] if len(it) > 2 else "")) for it in items]
     need_wf = any(k in ("ap", "clause", "symbol", "render", "estate", "dock") for k, _, _ in items)
-    wf = Workflowy() if need_wf else None
-    if wf:
+    owned = wf is None and need_wf
+    if owned:
+        wf = Workflowy()
         await wf.__aenter__()
     try:
         for kind, rest, note in items:
@@ -233,7 +236,7 @@ async def render_items(items: list[tuple]) -> list[tuple[str, str, str, str]]:
                 _json_or_error(txt, f"dock {rest}")
                 out.append((kind, rest, txt, note))
     finally:
-        if wf:
+        if owned:
             await wf.__aexit__(None, None, None)
     return out
 
