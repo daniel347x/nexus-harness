@@ -159,6 +159,23 @@ class Preflight(unittest.TestCase):
         with self.assertRaises(ValueError):
             oc_preflight.conductor_clauses_from_note("```yaml\nrequired_conductor_worker_clauses: [\n```")
 
+    def test_seats_from_note(self):
+        note = ("```yaml\nstage_configuration:\n  seats:\n    seat_clause: \"[ap:1ZGEO8]\"\n"
+                "    helpers: {agent: ds41-flash, worker_clauses: [\"[ap:FQBBE9]\", {handle: \"[ap:GLAT7W]\", load: before}]}\n```")
+        self.assertEqual(oc_preflight.seats_from_note(note),
+                         {"seat_clause": "[ap:1ZGEO8]",
+                          "helpers": {"agent": "ds41-flash", "worker_clauses": ["[ap:FQBBE9]", "[ap:GLAT7W]"]}})
+        none_helpers = "```yaml\nstage_configuration:\n  seats:\n    seat_clause: [ap:1ZGEO8]\n    helpers: none\n```"
+        self.assertEqual(oc_preflight.seats_from_note(none_helpers), {"seat_clause": "[ap:1ZGEO8]", "helpers": None})
+        absent = "```yaml\nstage_configuration:\n  standing_worker_clauses: []  # lead seats: none\n```"
+        self.assertIsNone(oc_preflight.seats_from_note(absent))
+        empty = "```yaml\nstage_configuration:\n  seats: null\n```"
+        self.assertEqual(oc_preflight.seats_from_note(empty), {})
+        with self.assertRaises(ValueError):
+            oc_preflight.seats_from_note("```yaml\nstage_configuration:\n  seats:\n    seat_clause: x\n    helpers: 3\n```")
+        with self.assertRaises(ValueError):
+            oc_preflight.seats_from_note("```yaml\nseats: [\n```")
+
     def test_missing_permanent_clauses(self):
         self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", "[ap:H7FOFB]"]), [])
         self.assertEqual(oc_preflight.missing_permanent_clauses([]), ["[ap:H7FOFB]"])

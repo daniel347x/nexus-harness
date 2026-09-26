@@ -29,6 +29,11 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              rule (Manager-Session-057) is that every program carries it; --no-conductor-clauses skips the check
              (e.g. a legacy program that forks no seats). Entries: {handle: …, note: …} or a bare handle.
            expected: --conductor-clauses, else the StageConfiguration's `required_conductor_worker_clauses`
+  seats    the StageConfiguration's `seats` field (Dan, Manager-Session-070): which worker clause every LEAD SEAT gets
+             (`seat_clause`) and what its helpers get (`helpers: none | {agent, worker_clauses}`). The conductor copies
+             it into each lead seat's dispatch and has no other source. ABSENT = a note (the program forks no seats);
+             present: `seat_clause` must be given and resolve, `helpers` must be `none` or name an agent and at least
+             one clause, and every helper clause must resolve. --no-seats skips the check.
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052 — the schema documents all five kinds, this check
              knew only three):
@@ -239,6 +244,46 @@ def missing_permanent_clauses(handles: list[str]) -> list[str]:
     """The PERMANENT_CONDUCTOR_CLAUSES not among `handles` (compared by AP-ID core, so spelling/quoting never matters)."""
     have = {ap_core(h) or h for h in handles if h}
     return [p for p in PERMANENT_CONDUCTOR_CLAUSES if (ap_core(p) or p) not in have]
+
+
+def seats_from_note(note: str) -> dict | None:
+    """StageConfiguration → `seats` (Manager-Session-070). None = the key is nowhere readable (ABSENT: the program
+    forks no lead seats) · {} = declared but empty/null · else {'seat_clause': str, 'helpers': None | {'agent': str,
+    'worker_clauses': [str, …]}}, handles normalised as in the other readers (a clause entry may be {handle, load} or
+    a bare handle). Raises ValueError when the only block holding it fails to parse, or when it has the wrong shape."""
+    import yaml
+
+    key = "seats"
+    parse_error = ""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if not re.search(r"^\s*seats\s*:", fence, flags=re.M):
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception as e:  # noqa: BLE001
+            parse_error = str(e).replace("\n", " ")[:220]
+            continue
+        val = find_yaml_key(doc, key)
+        if val is None:
+            return {}
+        if not isinstance(val, dict):
+            raise ValueError("`seats` must be a mapping: {seat_clause: \"[ap:…]\", helpers: none | {agent, worker_clauses}}")
+        out: dict = {"seat_clause": _handle_str(val.get("seat_clause"))}
+        h = val.get("helpers")
+        if h is None or (isinstance(h, str) and h.strip().lower() == "none"):
+            out["helpers"] = None
+        elif isinstance(h, dict):
+            wc = h.get("worker_clauses") or []
+            wc = wc if isinstance(wc, list) else [wc]
+            out["helpers"] = {"agent": str(h.get("agent") or "").strip(),
+                              "worker_clauses": [_handle_str(c.get("handle")) if isinstance(c, dict) else _handle_str(c)
+                                                 for c in wc]}
+        else:
+            raise ValueError("`seats.helpers` must be `none` or {agent: ‹registered agent›, worker_clauses: […]}")
+        return out
+    if parse_error:
+        raise ValueError(f"the YAML block holding `{key}` does not parse ({parse_error})")
+    return None
 
 
 _ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
@@ -566,6 +611,8 @@ async def run(args: argparse.Namespace) -> int:
                 else (list(args.conductor_clauses) if args.conductor_clauses else None)
             )
             conductor_source = "--conductor-clauses" if args.conductor_clauses else ""
+            seats_cfg: dict | None = None
+            seats_read = False
             attachments: list[dict] | None = (
                 None if args.no_attachments
                 else ([parse_attachment_arg(a) for a in args.attachments] if args.attachments else None)
@@ -624,6 +671,12 @@ async def run(args: argparse.Namespace) -> int:
                                 conductor_source = ("StageConfiguration.required_conductor_worker_clauses"
                                                     if cc is not None else
                                                     "the StageConfiguration (field ABSENT)")
+                        if ok and not args.no_seats:
+                            try:
+                                seats_cfg = seats_from_note(sc_note)
+                                seats_read = True
+                            except ValueError as e:
+                                r.bad("StageConfiguration seats readable", str(e))
                         if ok and attachments is None and not args.no_attachments:
                             try:
                                 sa = standing_list_from_note(sc_note, "standing_attachments")
@@ -708,6 +761,37 @@ async def run(args: argparse.Namespace) -> int:
                           "(Dan, Manager-Session-057). Add it to the StageConfiguration (by DECISION once accepted), "
                           "or pass --no-conductor-clauses for a legacy program that forks no seats")
 
+            # seats — the lead seats' seat clause and the helpers' agent and clauses (Manager-Session-070)
+            if args.no_seats:
+                r.note("seats checks skipped (--no-seats)")
+            elif seats_read and seats_cfg is None:
+                r.note("StageConfiguration has no seats field",
+                       "fine if the program forks no lead seats; if it does, fill `seats` (seat_clause + helpers)")
+            elif seats_read and not seats_cfg:
+                r.bad("StageConfiguration seats", "declared but empty: give seat_clause and helpers (or remove the field)")
+            elif seats_read:
+                sc_h = seats_cfg.get("seat_clause") or ""
+                if not sc_h:
+                    r.bad("seats.seat_clause given", "missing: the worker clause every lead seat lists (options: the "
+                          "Seat clauses table on the human's Worker Clauses shelf [ap:X4QGQO])")
+                else:
+                    ok, detail = await resolve_handle(wf, sc_h)
+                    (r.ok if ok else r.bad)(f"seats.seat_clause {sc_h} resolves", detail)
+                hp = seats_cfg.get("helpers")
+                if hp is None:
+                    r.ok("seats.helpers", "none: lead seats start no helpers")
+                else:
+                    (r.ok if hp["agent"] else r.bad)("seats.helpers.agent given", hp["agent"] or "missing")
+                    if not hp["worker_clauses"]:
+                        r.bad("seats.helpers.worker_clauses given",
+                              "empty: name the helper clause (options: the Seat clauses table on [ap:X4QGQO])")
+                    for h in hp["worker_clauses"]:
+                        if not h:
+                            r.bad("seats.helpers worker clause entry", "has no handle")
+                            continue
+                        ok, detail = await resolve_handle(wf, h)
+                        (r.ok if ok else r.bad)(f"seats.helpers worker clause {h} resolves", detail)
+
             # attachments — node resolves · file exists where the worker reads it · uri never fetched
             if args.no_attachments:
                 r.note("attachment checks skipped (--no-attachments)")
@@ -788,6 +872,8 @@ def main() -> None:
                          "required_conductor_worker_clauses); the permanent one(s) must be among them")
     ap.add_argument("--no-conductor-clauses", action="store_true",
                     help="skip the required-conductor-clause checks (e.g. a legacy program that forks no seats)")
+    ap.add_argument("--no-seats", action="store_true",
+                    help="skip the StageConfiguration `seats` check (the lead seats' seat clause and helpers)")
     ap.add_argument("--attachments", nargs="+",
                     help="attachment(s) to check: a node handle, an Anchor Dock handle, a slice-group NAME, an "
                          "absolute file path (E:\\... or /mnt/e/...), a URI; prefix node:/dock:/slice_group:/file:/uri: "
