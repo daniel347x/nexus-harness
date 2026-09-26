@@ -1,34 +1,26 @@
 #!/usr/bin/env python3
 """oc_pack.py — the shared PLUMBING under oc_seat (and oc_measure): a library, not a command.
 
-Since Manager-Session-066 it has no commands of its own: the old package-manager commands and oc_ask were removed
-with the seat-warming machinery. What stays is what seat bases are
-made of:
+  manifest → text   parse_manifest, block_under, render_items (every section rendered in order; any failure aborts),
+                    compose (one deterministic text: no timestamps, LF-normalized)
+  OpenCode          create_session, fork_session, send_parts, wait_idle, tok, fmt_turn
+  park              warm: send the snapshot ONCE as the only message of a fresh session (the model replies ACK); every
+                    seat is a FORK of that session, so its prefix is byte-identical by construction and the provider's
+                    prefix cache serves it as a cache READ
 
-  manifest → text   parse_manifest, render_items (every section rendered in order; any failure aborts),
-                    compose (one deterministic text: no timestamps, LF-normalized), package_id (a content hash)
-  OpenCode          create_session, fork_session, send_parts, wait_idle, archive_session, tok, fmt_turn
-  warm-up           do_warm: send the snapshot ONCE as the only block of a fresh session's first message (the
-                    model replies ACK); every seat is a FORK of that session, so its prefix is byte-identical by
-                    construction and the provider's prefix cache serves it as a cache READ
-  bookkeeping       load_registry / save_registry (packages/registry.json: disposable), record_hit (first-turn
-                    HIT / MISS feedback from the seat's own counters)
-
+It keeps no state. (Until Manager-Session-068 it kept packages/registry.json; removed on Dan's ruling.)
 (A two-part [package][delta] message coalesces above ~50K chars — forks replaced it.)
 """
 from __future__ import annotations
 
-import hashlib, json, os, re, sys, time
-from datetime import datetime
+import json, os, re, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, oc_request, oc_messages, parse_model  # noqa: E402
-from oc_registry import missing_notice, read_registry, warn_missing
 
 REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
-REGISTRY = PKG_DIR / "registry.json"
 
 
 def proxy_cache_ttl() -> str:
@@ -49,45 +41,10 @@ def proxy_cache_ttl() -> str:
 PROXY_TTL = proxy_cache_ttl()
 SEP = "═" * 8
 
-OPENING = (
-    "BASE PACKAGE — shared reference material for one or more seats. It is complete; treat it as already read.\n"
-    "If a TASK block follows this package in the same message, do that task. "
-    "If NOTHING follows this package, reply with exactly one word: ACK, and call no tools.\n"
-)
-
-# ------------------------------------------------------------------------------------ registry
-
-def load_registry() -> dict:
-    reg, notices = read_registry(REGISTRY)
-    for notice in notices:
-        print(notice, file=sys.stderr)
-    return reg if reg is not None else {"packages": {}, "seat_bases": {}}
-
-
-def require_package(reg: dict, pid: str) -> dict:
-    """A missing runtime package is a clear rebuild request, never a KeyError or invented cost."""
-    entry = (reg.get("packages") or {}).get(pid)
-    if not isinstance(entry, dict) or any(entry.get(k) is None for k in ("name", "path", "bytes", "est_tokens")):
-        raise SystemExit(missing_notice(f"Package entry {pid} is missing or incomplete")
-                         + " Rebuild the package before using it.")
-    return entry
-
-def save_registry(reg: dict) -> None:
-    PKG_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = REGISTRY.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, REGISTRY)
-
-def warm_key(agent: str | None, model: str) -> str:
-    return f"{agent or 'default'}|{model}"
-
-def now_iso() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
 # ------------------------------------------------------------------------------------ manifest → text
 
 def host_path(p: str) -> Path:
-    """Translate a path into this host's spelling: '/mnt/x/…' ↔ 'X:\…' (the registry stores whatever host built it)."""
+    """Translate a path into this host's spelling: '/mnt/x/…' ↔ 'X:\…' (manifests may be written on either host)."""
     m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", p)
     if m and os.name == "nt":
         return Path(f"{m.group(1).upper()}:/{m.group(2)}")
@@ -266,13 +223,12 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def compose(name: str, purpose: str, sections: list[tuple], opening: str | None = None, preface: str = "") -> str:
-    """The package text, in manifest order. `opening` replaces the default opening instructions (oc_seat's seat bases use
-    their own); `preface` (the manifest's framing paragraphs) comes right after them, before any section; a section's
+def compose(name: str, purpose: str, sections: list[tuple], opening: str, preface: str = "") -> str:
+    """The package text, in manifest order. `opening`: the opening instructions (oc_seat.seat_base_opening); `preface` (the manifest's framing paragraphs) comes right after them, before any section; a section's
     note (4th tuple element) is printed as its road sign, just under the section header."""
     sections = [(s[0], s[1], s[2], (s[3] if len(s) > 3 else "")) for s in sections]
     n = len(sections)
-    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", opening or OPENING]
+    parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", opening]
     if purpose:
         parts.append(f"PURPOSE: {purpose}\n")
     if preface:
@@ -284,9 +240,6 @@ def compose(name: str, purpose: str, sections: list[tuple], opening: str | None 
         parts.append(f"\n{SEP} SECTION {i}/{n} · {kind}{(' · ' + handle) if handle else ''} {SEP}\n{sign}{body}\n")
     parts.append(f"\n{SEP} END OF BASE PACKAGE · {name} {SEP}\n")
     return "\n".join(parts)
-
-def package_id(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 # ------------------------------------------------------------------------------------ OpenCode seat plumbing
 
@@ -303,10 +256,6 @@ def create_session(title: str, parent: str | None = None, metadata: dict | None 
 
 def patch_session(sid: str, **fields) -> None:
     oc_request("PATCH", f"/session/{sid}", fields)
-
-def archive_session(sid: str) -> None:
-    """Mark a finished seat archived (stays queryable by GET/oc_peek; hidden from lists that honour the flag)."""
-    patch_session(sid, time={"archived": int(time.time() * 1000)})
 
 # @beacon[
 #   id=auto-beacon@fork_session-i7go,
@@ -379,67 +328,22 @@ def fmt_turn(k: int, m: dict) -> str:
             f"  ${t['cost']:.4f}" + (f"  tools={tools}" if tools else ""))
 
 # @beacon[
-#   id=auto-beacon@record_hit-mdie,
-#   role=record_hit,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def record_hit(reg: dict, pid: str, key: str, first_turn: dict, expect_prefix: int | None) -> str:
-    """Classify the first turn when bookkeeping exists; never recreate a deleted registry from a stale copy."""
-    reg = load_registry()
-    entry = (reg.get("packages") or {}).get(pid)
-    if not entry:
-        warn_missing(f"Package entry {pid} is missing; cache feedback unavailable")
-        return "unavailable"
-    w = (entry.get("warm") or {}).get(key)
-    if not isinstance(w, dict):
-        warn_missing(f"Warm entry {pid}/{key} is missing; cache feedback unavailable")
-        return "unavailable"
-    ref = expect_prefix or w.get("prefix_tokens") or entry.get("est_tokens")
-    if not ref:
-        warn_missing(f"Prefix measurement for {pid}/{key} is missing; cache feedback unavailable")
-        return "unavailable"
-    t = tok(first_turn["info"])
-    if t["cache_read"] >= 0.9 * ref:
-        verdict = "hit"; w["hits"] = w.get("hits", 0) + 1
-        if not w.get("prefix_tokens"):
-            w["prefix_tokens"] = t["cache_read"]
-    elif t["cache_read"] > 0 and t["cache_write"] >= 0.5 * int(entry.get("est_tokens") or ref):
-        verdict = "miss"; w["misses"] = w.get("misses", 0) + 1
-    else:
-        verdict = "partial"; w["misses"] = w.get("misses", 0) + 1
-    save_registry(reg)
-    return verdict
-
-# @beacon[
 #   id=auto-beacon@do_warm-kttq,
-#   role=do_warm,
+#   role=warm,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Park a snapshot: a fresh session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
 # ]
-def do_warm(reg: dict, pid: str, agent: str | None, model: str, timeout_s: int = 300,
-            parent: str | None = None, program: str | None = None) -> dict:
-    entry = require_package(reg, pid)
-    try:
-        text = host_path(entry["path"]).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise SystemExit(missing_notice(f"Rendered package {pid} is unavailable")
-                         + " Rebuild it before warming.") from exc
-    key = warm_key(agent, model)
-    meta = {"kind": "warm", "package": pid, "package_name": entry["name"], "agent": agent or "default", "model": model}
-    if program:
-        meta["program"] = program
-    sid = create_session(f"pkg-warm · {entry['name']} · {pid}", parent=parent, metadata=meta)
+def warm(text: str, agent: str | None, model: str, *, title: str, parent: str | None = None,
+         metadata: dict | None = None, timeout_s: int = 600) -> tuple[str, dict]:
+    """PARK a snapshot: a fresh session whose only message is `text`; the model replies ACK and the session stays as it
+    is. Every seat forks from it, so a fork's prefix is byte-identical by construction and served as a cache READ.
+    → (session id, token counts of the ACK turn). Keeps no state: the caller records the id."""
+    sid = create_session(title, parent=parent, metadata=metadata)
     send_parts(sid, [text], agent, model)
     asst = wait_idle(sid, timeout_s)
     t = tok(asst[0]["info"])
-    w = entry.setdefault("warm", {}).setdefault(key, {"prefix_tokens": None, "hits": 0, "misses": 0})
-    prefix = t["cache_read"] + t["cache_write"]          # a warm on an already-warm base reads instead of writes
-    w["prefix_tokens"] = prefix
-    w["warmed_at"] = now_iso()
-    w["sid"] = sid                                        # the FORK SOURCE for every seat on this base
-    w["last_warm"] = {"sid": sid, "cache_write": t["cache_write"], "cache_read": t["cache_read"], "cost": t["cost"]}
-    save_registry(reg)
     how = "WROTE (was cold)" if t["cache_write"] > t["cache_read"] else "READ (already warm)"
-    print(f"  warm {pid} [{key}] sid={sid[:12]}  prefix={prefix:,} tokens  {how}: write={t['cache_write']:,} read={t['cache_read']:,}  ${t['cost']:.4f}")
-    return w
+    print(f"   parked {sid} · prefix {t['cache_read'] + t['cache_write']:,} tokens · {how}: "
+          f"write={t['cache_write']:,} read={t['cache_read']:,} · ${t['cost']:.4f}")
+    return sid, t

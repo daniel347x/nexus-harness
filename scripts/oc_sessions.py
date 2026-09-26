@@ -64,7 +64,6 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import oc_seatbases  # noqa: E402  — read-only seat-base sizes from packages/registry.json (Manager-Session-063)
 from oc_common import (  # noqa: E402
     Workflowy,
     ago,
@@ -705,17 +704,6 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
         title = f"❓ Not tied to a conductor session · {len(p.orphans)} seat/warm session(s) of this program"
         note, console = workers_note(p, title, sorted(p.orphans, key=lambda o: _t(o.s, "created")), status, cap)
         kids.append({"name": title, "note": note, "_console": console})
-    sb, notices = oc_seatbases.diagnostics(
-        f"[ap:{p.core}]", oc_seatbases.session_base_ids([n.s for n in _all_nodes(p)]))
-    if sb or notices:
-        tbl = oc_seatbases.table(sb)
-        note = [*notices, *tbl]
-        console = [*notices, *tbl[:-2]]
-        for r in sb:                             # every resource in the note; the five largest on the console
-            note += ["", *oc_seatbases.breakdown(r)]
-            console += ["", *oc_seatbases.breakdown(r, 5)[:-2]]
-        kids.append({"name": oc_seatbases.summary(sb) if sb else "⚠️ Seat-base information unavailable",
-                     "note": "\n".join(note), "_console": console})
     return {"name": program_label(p, status), "children": kids}
 
 

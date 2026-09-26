@@ -1,64 +1,68 @@
 #!/usr/bin/env python3
-r"""oc_seat.py — SEAT BASES and SEATS: forking frontier work off a warm prompt cache ([ap:8X6X8D]).
+r"""oc_seat.py — SEAT BASES and FORKS: many seats share one warm prompt cache (Dan, Manager-Session-068).
 
-Vocabulary (Dan, Manager-Sessions 057–058):
-  SEAT BASE    one warm OpenCode session that seats fork from, so N parallel seats pay for the shared material
-               ONCE. Made by `create` from the material the conductor lists: rendered once into a snapshot, sent
-               once (the warm-up), and handed back as a HANDLE `sb-…`.
-  LEAD SEAT    a fork of a seat base that fills a conductor's socket instead of a `task` worker. The conductor's
-               side: its seats clause (named in StageConfiguration required_conductor_worker_clauses).
-  (Helpers: being rebuilt, Manager-Session-068. A helper will be one more fork of a seat base the conductor made for
-  helpers, its handle in the lead's dispatch. The old spawn machinery is removed.)
+  SEAT BASE  one PARKED OpenCode session holding a snapshot: the session init clauses the conductor chose, then the
+             manifest's material in reading order, each item under its note. `create` renders it, sends it as the
+             session's only message (the model answers ACK) and prints a HANDLE `sb-…`.
+  FORK       `fork --base sb-… --socket "[ap:S]"` forks the parked session and sends ONE message: read your socket.
+             Everything specific to the seat (its task, role manual, worker clauses, a helper handle) is in that
+             socket. A lead seat and a helper are forked the same way; they differ only in which base (created with
+             --role lead or --role helper) and which socket.
+
+STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page [ap:MCC7MG]):
+  packages/seatbases.json   handle → parked session id, nothing else. Deleting it only makes the handles unknown.
+  session metadata          the parked session: kind=warm, role, agent, model, program, init_clauses, seat_base.
+                            A fork: kind (seat | helper), seat_base, warm_sid, program, socket, parent_seat (a helper's
+                            lead, when given), conductor. The boom and the managed-sessions snapshot use it to place
+                            sessions under their program; `wait` uses warm_sid for the cache check.
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
-  create   --program "[ap:PROG]" --agent AGENT --init-clauses H1 H2 …
-           (--manifest-ap "[ap:M]" | --manifest FILE | --resource "KIND ARG" …) [--model P/M] [--label L]
-                                                          → renders, warms once, prints `SEAT BASE READY · sb-…`
-  run      --base sb-… --socket "[ap:S]" [--prompt "…"] [--title T] [--no-wait] [--timeout 540]
-                                                          → forks a LEAD SEAT from that handle into that socket
-  wait     SID [--max 540]                                → exit 0 done · 2 still running (call again)
-  list     [--program "[ap:PROG]"]
+  create  --program "[ap:PROG]" --agent AGENT --role lead|helper --init-clauses H1 H2 … --manifest-ap "[ap:M]"
+          [--model P/M] [--label L]                        → renders, parks once, prints `SEAT BASE READY · sb-…`
+  fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540]
+                                                           → forks one seat and tells it to read its socket
+  wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
+  list    [--program "[ap:PROG]"]                          → every known handle: alive or gone, and when parked
 
-HANDLES, NOT LOOKUPS (Dan, Manager-Session-066). The conductor calls `create` when it wants a base, holds the handle,
-and passes it to every `run`. Nothing is looked up by a key built from the material, so there is nothing to leave out
-of a key. The handle is a hash of the exact snapshot bytes plus agent|model: two creates with byte-identical results
-share one entry, anything different is a different base. An unknown handle (the registry is disposable) is refused
-with "create a new one"; the conductor makes the same `create` call again and uses the new handle.
+THE HANDLE is a hash of the exact snapshot bytes plus agent|model. A `create` with byte-identical results gets the same
+handle, and if its parked session is still alive it is reused (no second warm-up). An unknown handle, or one whose
+session is gone, is a loud stop: run `create` again and use the handle it prints. Nothing is kept warm: forks run close
+together share the cache (~5 min); a later fork pays the cache write again on its first turn.
 
-NO LEASES, NO KEEPER, NO KEEP-WARM (Dan, Manager-Session-066). A base is warmed exactly once, by `create`. Seats fork
-from that session whenever they are run. Forks run close together read the cache; a fork after the cache has expired
-(~5 min) simply pays the cache write again on its first turn. Nothing runs in the background and nothing tracks time.
+A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
+warns and `list` marks it stale.
 
-SNAPSHOT INIT CLAUSES. The conductor chooses them for each base (`--init-clauses`, in order): nothing is hard-coded here. They
-are rendered first, and the fork prompts name exactly the ones present. The two universal pages the ordinary worker
-prompt names (AGENT ESSENTIALS, the Primary Worker Clause) are loaded live when a base does not hold them.
-
-MANIFEST lines (in reading order, the ONE fenced block under `## Manifest`; grammar in oc_pack.parse_manifest and [ap:H7FOFB] §6):
-  preface … | preface … end | preface-ap [ap:X]   ·   note … | note … end (introduces the next item)
-  ap [ap:X] · file E:\… | /mnt/e/… · dock [ap:X] [descend] · estate ‹simple form | group name | handle›
-  symbol NAME · render FAMILY VERB {json} · text LITERAL      (a worker clause in the manifest is an `ap` line)
+MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest;
+[ap:H7FOFB] §6): preface · note · ap · file · dock · estate · symbol · render · text.
 """
 from __future__ import annotations
 
 import argparse, asyncio, hashlib, json, os, re, sys, time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (Workflowy, ap_core, current_conductor, load_config, oc_messages,  # noqa: E402
                        oc_request, split_session_turns)
-from oc_registry import missing_notice
-from oc_pack import (PKG_DIR, REPO, block_under, compose, do_warm,  # noqa: E402
-                     fmt_turn, fork_session, host_path, load_registry, now_iso, package_id, parse_manifest, record_hit,
-                     render_items, save_registry, send_parts, tok, warm_key)
+from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
+                     render_items, send_parts, tok, warm)
 
-# The two UNIVERSAL pages the ordinary worker prompt names for every worker (not method clauses; nothing here names a
-# method clause — the conductor selects those per base, Manager-Session-066).
+
+# The two UNIVERSAL pages (not method clauses; nothing here names a method clause: the conductor chooses them per base).
 PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
 AGENT_ESSENTIALS = "[ap:48KFN1]"
-LOCK = PKG_DIR / "registry.lock"
+MAP = PKG_DIR / "seatbases.json"          # handle → parked session id. The ONLY file this script keeps.
+MAP_LOCK = PKG_DIR / "seatbases.lock"
 
 
+# @beacon[
+#   id=oc-seat@seat_base_opening,
+#   role=seat_base_opening,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The opening text of every snapshot: shared material for LEAD or HELPER seats · the session init clauses first · reply ACK when nothing follows.,
+# ]
 def seat_base_opening(kind: str, init_clauses: list[str]) -> str:
     """The snapshot's opening instructions, generated from what this base actually holds."""
     who = "LEAD SEATS" if kind == "lead" else "HELPER SEATS"
@@ -86,11 +90,20 @@ def _orientation(init_clauses: list[str]) -> str:
     return " ".join(parts)
 
 
-def lead_prompt(*, sid: str, base: str, program: str | None, socket: str, init_clauses: list[str]) -> str:
-    return (f"You are a LEAD SEAT (session {sid}), forked from seat base {base} for program {program}. "
+# @beacon[
+#   id=oc-seat@seat_prompt,
+#   role=seat_prompt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The ONE message a fork receives (lead or helper alike): the snapshot is above · now read your socket and follow it.,
+# ]
+def seat_prompt(*, sid: str, base: str, role: str, program: str | None, socket: str, init_clauses: list[str]) -> str:
+    """The one message a fork receives. Lead seats and helpers alike: the snapshot is above; now read the socket."""
+    who = "LEAD SEAT" if role == "lead" else "HELPER"
+    return (f"You are a {who} (session {sid}), forked from seat base {base} for program {program}. "
             "Everything above this message is the seat base: shared reference material, rendered as a snapshot when the "
             f"seat base was created, in reading order. {_orientation(init_clauses)}\n\n"
-            f"Read {PRIMARY_WORKER_CLAUSE}, then read {socket} and follow it exactly.")
+            f"Now read {socket} and follow it exactly.")
 
 # ------------------------------------------------------------------------------------ identity (pure)
 
@@ -186,49 +199,18 @@ def base_id(text: str, agent: str, model: str) -> str:
     return "sb-" + hashlib.sha256(f"{text}\n#agent|model {agent}|{model}".encode("utf-8")).hexdigest()[:12]
 
 
-def unknown_base(bid: str | None) -> SystemExit:
-    return SystemExit(
-        f"❌ seat base {bid} is not known, or its warm session is gone (the registry is disposable and may have been "
-        "cleared). Create a new one: run the same `oc_seat create …` with the material you want, then pass the NEW "
-        "handle it prints.")
-
-
 def split_item(line: str) -> tuple[str, str]:
     kind, _, rest = line.strip().partition(" ")
     return kind.lower(), rest.strip()
 
 
-# ------------------------------------------------------------------------------------ registry lock + helpers
+def unknown_base(bid: str | None) -> SystemExit:
+    return SystemExit(
+        f"❌ seat base {bid} is not in {MAP.name}, or its parked session is gone. Create a new one: run the same "
+        "`oc_seat create …` with the material you want, then pass the NEW handle it prints.")
 
-@contextmanager
-def reg_lock(timeout: float = 600):
-    """A cross-process lock on packages/registry.json (O_EXCL lockfile; a lock older than 15 min is broken)."""
-    PKG_DIR.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
-    while True:
-        try:
-            fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
-            os.close(fd)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - LOCK.stat().st_mtime > 900:
-                    LOCK.unlink()
-                    continue
-            except FileNotFoundError:
-                continue
-            if time.time() - t0 > timeout:
-                raise SystemExit(f"❌ registry lock busy for {timeout:.0f}s ({LOCK}) — is another oc_seat stuck?")
-            time.sleep(0.5)
-    try:
-        yield
-    finally:
-        try:
-            LOCK.unlink()
-        except FileNotFoundError:
-            pass
 
+# ------------------------------------------------------------------------------------ small helpers
 
 def agent_model(agent: str) -> str:
     """The model pinned in the agent's definition file (agents/agent/<agent>.md) — seats must use exactly it."""
@@ -239,24 +221,6 @@ def agent_model(agent: str) -> str:
     if not m:
         raise SystemExit(f"❌ {f} has no `model:` line — give --model")
     return m.group(1)
-
-
-def base_of(bid: str | None) -> dict:
-    """The registry entry for a handle, with its fork source; an unknown or incomplete handle is refused."""
-    with reg_lock():
-        b = load_registry().get("seat_bases", {}).get(bid or "")
-    if not b or not b.get("sid") or not b.get("init_clauses") or any(b.get(k) is None for k in ("agent", "model")):
-        raise unknown_base(bid)
-    return b
-
-
-def fork_from(b: dict, title: str, meta: dict) -> str:
-    """Fork a seat from the base's warm session. A missing fork source is the same answer as an unknown handle."""
-    try:
-        return fork_session(b["sid"], title, metadata=meta)
-    except SystemExit as e:
-        print(f"   fork failed: {str(e)[:160]}")
-        raise unknown_base(b.get("id")) from e
 
 
 def manager_session() -> str:
@@ -280,13 +244,6 @@ def title_prefix(program: str | None, cond: tuple[str, int] | None) -> str:
     return f"[ap:{core}]" if core else ""
 
 
-# ------------------------------------------------------------------------------------ waiting
-
-def _session_meta(sid: str) -> dict:
-    code, s = oc_request("GET", f"/session/{sid}")
-    return (s.get("metadata") or {}) if code == 200 and isinstance(s, dict) else {}
-
-
 def poll_done(sid: str) -> tuple[bool, list[dict]]:
     """Done = the newest message is a COMPLETED assistant message and the server does not list the session busy.
     (Checking only 'last assistant completed' would return at once on a fork, whose inherited ACK is complete.)"""
@@ -299,6 +256,250 @@ def poll_done(sid: str) -> tuple[bool, list[dict]]:
     return (info.get("role") == "assistant" and bool((info.get("time") or {}).get("completed")) and not busy), msgs
 
 
+# ------------------------------------------------------------------------------------ the map: handle → session id
+
+@contextmanager
+def map_lock(timeout: float = 120):
+    """A cross-process lock on packages/seatbases.json (O_EXCL lockfile; a lock older than 15 min is broken)."""
+    PKG_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    while True:
+        try:
+            fd = os.open(str(MAP_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {time.time():.0f}".encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - MAP_LOCK.stat().st_mtime > 900:
+                    MAP_LOCK.unlink()
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.time() - t0 > timeout:
+                raise SystemExit(f"❌ {MAP_LOCK.name} busy for {timeout:.0f}s — is another oc_seat stuck?")
+            time.sleep(0.5)
+    try:
+        yield
+    finally:
+        try:
+            MAP_LOCK.unlink()
+        except FileNotFoundError:
+            pass
+
+
+# @beacon[
+#   id=oc-seat@read_map,
+#   role=read_map,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=packages/seatbases.json: handle → parked session id and NOTHING else · the only file oc_seat keeps · a bad file is a loud stop.,
+# ]
+def read_map() -> dict[str, str]:
+    """{handle: parked session id}. Absent file = no handles. Anything else in the file is a loud stop."""
+    try:
+        d = json.loads(MAP.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"❌ {MAP} is not valid JSON ({e}); fix or delete it (deleting only forgets the handles)")
+    if not isinstance(d, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in d.items()):
+        raise SystemExit(f"❌ {MAP} must be a flat {{handle: session id}} map; fix or delete it")
+    return d
+
+
+def write_map(d: dict[str, str]) -> None:
+    PKG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MAP.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, MAP)
+
+
+def session_of(sid: str | None) -> dict | None:
+    """The OpenCode session, or None when it does not exist."""
+    if not sid:
+        return None
+    code, s = oc_request("GET", f"/session/{sid}")
+    return s if code == 200 and isinstance(s, dict) and s.get("id") else None
+
+
+# @beacon[
+#   id=oc-seat@base_session,
+#   role=base_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Handle → the live parked session (map + OpenCode) · unknown handle or gone session = loud stop: run create again.,
+# ]
+def base_session(bid: str | None) -> dict:
+    """The parked session behind a handle: in the map, alive, and stamped by `create`. Anything else stops loudly."""
+    with map_lock():
+        sid = read_map().get(bid or "")
+    s = session_of(sid)
+    md = (s or {}).get("metadata") or {}
+    if not s or md.get("kind") != "warm" or not md.get("agent") or not md.get("model"):
+        raise unknown_base(bid)
+    return s
+
+
+def parked_day(s: dict) -> datetime | None:
+    ms = (s.get("time") or {}).get("created")
+    return datetime.fromtimestamp(ms / 1000) if ms else None
+
+
+def prefix_of(warm_sid: str | None) -> int | None:
+    """What the parked session's ACK turn put in the cache (read + write): what every fork should read back."""
+    if not session_of(warm_sid):
+        return None
+    asst = [m for m in oc_messages(warm_sid) if (m.get("info") or {}).get("role") == "assistant"]
+    if not asst:
+        return None
+    t = tok(asst[0]["info"])
+    return (t["cache_read"] + t["cache_write"]) or None
+
+
+def cache_verdict(first_turn: dict, prefix: int) -> str:
+    """A fork's first new turn against its base's prefix: hit (read ≥ 90%) · miss (read < 10%) · partial."""
+    read = tok(first_turn["info"])["cache_read"]
+    if read >= 0.9 * prefix:
+        return "hit"
+    if read < 0.1 * prefix:
+        return "miss"
+    return "partial"
+
+
+# ------------------------------------------------------------------------------------ create
+
+def render_snapshot(lines: list[tuple[str, str]], *, role: str, init_clauses: list[str], preface: str,
+                    preface_ap: str | None, purpose: str, label: str | None) -> str:
+    """The snapshot text, rendered ONCE in reading order: the session init clauses, then every manifest line with its
+    note; the preface (text, or an AP's note) framed at the top. Holds no handle, program or time: identical bytes are
+    shared. Nothing is written to disk."""
+    render_list = [("ap", h, "") for h in init_clauses] + [(*split_item(c), n) for c, n in lines]
+    if preface_ap:
+        render_list.insert(0, ("ap", preface_ap, ""))
+    sections = asyncio.run(render_items(render_list))          # any failure aborts: a snapshot is all or nothing
+    if preface_ap:
+        pre, sections = sections[0], sections[1:]
+        preface = pre[2].strip() + ("\n\n" + preface if preface else "")
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", label or "seat-base").strip("-")[:40] or "seat-base"
+    text = compose(name, purpose or "", sections, opening=seat_base_opening(role, init_clauses), preface=preface)
+    print(f"   snapshot: {len(text):,} chars (~{len(text)//4:,} tokens), {len(sections)} sections")
+    return text
+
+
+# @beacon[
+#   id=oc-seat@create_base,
+#   role=create_base,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Render the snapshot · reuse a live byte-identical base or park a new one (oc_pack.warm) · write one map line · stamp role/agent/model/program/init clauses on the parked session.,
+# ]
+def create_base(*, program: str, agent: str, model: str, role: str, init_clauses: list[str],
+                lines: list[tuple[str, str]], preface: str, preface_ap: str | None, purpose: str, label: str | None,
+                parent: str | None) -> tuple[str, str, bool]:
+    """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
+    map line. → (handle, parked session id, newly parked?)."""
+    text = render_snapshot(lines, role=role, init_clauses=init_clauses, preface=preface, preface_ap=preface_ap,
+                           purpose=purpose, label=label)
+    bid = base_id(text, agent, model)
+    with map_lock():
+        sid = read_map().get(bid)
+    if session_of(sid):
+        print(f"   byte-identical to seat base {bid}, whose parked session is alive: reusing it, no second warm-up")
+        return bid, sid, False
+    meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "program": program,
+            "init_clauses": " ".join(init_clauses), "seat_base": bid, "manager_session": manager_session()}
+    title = f"{title_prefix(program, None)} ▸ warm · {label or bid}".strip()
+    sid, _ = warm(text, agent, model, title=title, parent=parent, metadata=meta)
+    with map_lock():
+        m = read_map()
+        m[bid] = sid
+        write_map(m)
+    return bid, sid, True
+
+
+def read_manifest(handle: str) -> dict:
+    """The conductor's seat-base node → the parsed manifest (the ONE fenced block under `## Manifest`)."""
+    async def _read():
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(handle)
+            return note
+    note = asyncio.run(_read())
+    return parse_manifest(block_under(note, "Manifest", f"manifest node {handle}"), full=True)
+
+
+# @beacon[
+#   id=oc-seat@cmd_create,
+#   role=cmd_create,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat create`: the conductor's seat-base node (## Manifest) + --role + --init-clauses → prints the handle sb-…,
+# ]
+def cmd_create(a) -> int:
+    mf = read_manifest(a.manifest_ap)
+    init_clauses = canon_init_clauses(a.init_clauses)
+    lines = canon_lines(mf["items"])
+    model = a.model or agent_model(a.agent)
+    cond = conductor_of(a.program)
+    print(f"🪑 creating a {a.role} seat base · {a.agent}|{model} · init clauses {' '.join(init_clauses)} · "
+          f"{len(lines)} resource(s) from {a.manifest_ap}")
+    bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, init_clauses=init_clauses,
+                                lines=lines, preface=mf["preface"], preface_ap=mf["preface_ap"], purpose=mf["purpose"],
+                                label=a.label, parent=cond[0] if cond else None)
+    print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · parked session {sid}" + ("" if new else " (reused)"))
+    print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Forks run close together share the "
+          "cache; after ~5 min idle the next fork's first turn pays the cache write again. Nothing is kept warm.")
+    return 0
+
+
+# ------------------------------------------------------------------------------------ fork
+
+# @beacon[
+#   id=oc-seat@cmd_fork,
+#   role=cmd_fork,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat fork`: fork the parked session behind a handle · stamp kind/socket/warm_sid/parent_seat · send one message: read your socket · warns on a base parked on an earlier day.,
+# ]
+def cmd_fork(a) -> int:
+    s = base_session(a.base)
+    md = s["metadata"]
+    role = md.get("role") or "lead"
+    day = parked_day(s)
+    if day and day.date() != datetime.now().date():
+        print(f"⚠️  seat base {a.base} was parked on {day:%Y-%m-%d}; OpenCode's system prompt carries today's date, so "
+              "this fork's first turn will MISS the cache. For a hit, run `create` again today.")
+    program = md.get("program")
+    cond = conductor_of(program)
+    kind = "seat" if role == "lead" else "helper"
+    title = f"{title_prefix(program, cond)} ▸ {kind} · {a.title or a.socket}".strip()
+    meta = {"kind": kind, "seat_base": a.base, "warm_sid": s["id"], "program": program, "socket": a.socket,
+            "manager_session": manager_session()}
+    if a.parent_seat:
+        meta["parent_seat"] = a.parent_seat
+    if cond:
+        meta["conductor_sid"], meta["conductor_n"] = cond
+    sid = fork_session(s["id"], title, metadata=meta)
+    prompt = seat_prompt(sid=sid, base=a.base, role=role, program=program, socket=a.socket,
+                         init_clauses=(md.get("init_clauses") or "").split())
+    send_parts(sid, [prompt], md["agent"], md["model"])
+    print(f"🚀 {kind.upper()} {sid} · forked from {a.base} ({md['agent']}|{md['model']}) · socket {a.socket}"
+          + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
+    if a.no_wait:
+        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
+        return 0
+    return do_wait(sid, a.timeout)
+
+
+# ------------------------------------------------------------------------------------ wait
+
+# @beacon[
+#   id=oc-seat@do_wait,
+#   role=do_wait,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat wait`: poll to idle · new turns and cost from the OpenCode API (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
+# ]
 def do_wait(sid: str, max_s: int) -> int:
     t0 = time.time()
     time.sleep(3)
@@ -325,26 +526,14 @@ def do_wait(sid: str, max_s: int) -> int:
         print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))
-    bid = meta.get("helper_base") if meta.get("kind") == "helper" else meta.get("seat_base")
-    if meta.get("kind") in ("seat", "helper") and bid and asst:
-        with reg_lock():
-            reg = load_registry()
-            b = reg.get("seat_bases", {}).get(bid)
-            pid = meta.get("package") or (b or {}).get("package")
-            if b and pid in reg["packages"]:
-                key = warm_key(b["agent"], b["model"])
-                expect = ((reg["packages"][pid].get("warm") or {}).get(key) or {}).get("prefix_tokens")
-                if expect is None:
-                    print(missing_notice(f"Warm-prefix entry for {bid} is missing; cache feedback unavailable"))
-                else:
-                    verdict = record_hit(reg, pid, key, asst[0], expect)
-                    t0t = tok(asst[0]["info"])
-                    print({"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT",
-                           "unavailable": missing_notice("Cache feedback unavailable")}[verdict]
-                          + f" on the seat's first turn: read={t0t['cache_read']:,} write={t0t['cache_write']:,}"
-                          + f" (seat base prefix ≈ {expect})")
-            else:
-                print(missing_notice(f"Registry entry for {bid} is missing; session cost above is still available"))
+    if meta.get("kind") in ("seat", "helper") and asst:
+        prefix = prefix_of(meta.get("warm_sid"))
+        if prefix is None:
+            print("   cache check unavailable: the fork carries no live parked session to compare with")
+        else:
+            t = tok(asst[0]["info"])
+            label = {"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT"}[cache_verdict(asst[0], prefix)]
+            print(f"{label} on the first turn: read={t['cache_read']:,} write={t['cache_write']:,} (parked prefix {prefix:,})")
     final = "\n".join(p.get("text", "") for p in (asst[-1].get("parts", []) if asst else []) if p.get("type") == "text").strip()
     if final:
         print("-" * 96)
@@ -352,139 +541,32 @@ def do_wait(sid: str, max_s: int) -> int:
     return 0
 
 
-# ------------------------------------------------------------------------------------ commands
-
-def load_resources(a) -> tuple[dict, str | None]:
-    """→ (manifest dict {purpose, preface, preface_ap, items=[(kind, arg, note)]}, manifest handle)."""
-    if a.manifest_ap:
-        async def _read():
-            async with Workflowy() as wf:
-                _, note = await wf.read_note(a.manifest_ap)
-                return note
-        text = asyncio.run(_read())
-        return parse_manifest(block_under(text, "Manifest", f"manifest node {a.manifest_ap}"), full=True), a.manifest_ap
-    if a.manifest:
-        return parse_manifest(host_path(a.manifest).read_text(encoding="utf-8"), full=True), a.manifest
-    if a.resource:
-        items = [(*split_item(r), "") for r in a.resource]
-        return {"purpose": "", "preface": "", "preface_ap": None, "items": items}, None
-    raise SystemExit("❌ give --manifest-ap, --manifest or --resource")
-
-
-def render_snapshot(lines: list[tuple[str, str]], *, kind: str, init_clauses: list[str], preface: str,
-                    preface_ap: str | None, purpose: str, label: str | None) -> tuple[str, str]:
-    """Render a seat base's snapshot ONCE, in reading order: the chosen snapshot init clauses, then every manifest line with
-    its note; the preface (text, or an AP's note) framed at the top. Store it as a package, register it;
-    → (package id, text). The snapshot never contains its own handle or the program: identical bytes may be shared."""
-    render_list = [("ap", h, "") for h in init_clauses] + [(*split_item(c), n) for c, n in lines]
-    if preface_ap:
-        render_list.insert(0, ("ap", preface_ap, ""))
-    sections = asyncio.run(render_items(render_list))          # any failure aborts: a snapshot is all or nothing
-    if preface_ap:
-        pre, sections = sections[0], sections[1:]
-        preface = pre[2].strip() + ("\n\n" + preface if preface else "")
-    name = re.sub(r"[^A-Za-z0-9_-]+", "-", label or "seat-base").strip("-")[:40] or "seat-base"
-    text = compose(name, purpose or "", sections, opening=seat_base_opening(kind, init_clauses), preface=preface)
-    pid = package_id(text)
-    PKG_DIR.mkdir(parents=True, exist_ok=True)
-    path = PKG_DIR / f"seatbase-{name}-{pid}.md"
-    path.write_text(text, encoding="utf-8", newline="\n")
-    with reg_lock():
-        reg = load_registry()
-        reg["packages"].setdefault(pid, {
-            "name": f"seatbase-{name}", "path": str(path), "bytes": len(text.encode("utf-8")),
-            "est_tokens": len(text) // 4, "purpose": purpose, "preface": preface, "role": kind,
-            "init_clauses": list(init_clauses), "manifest": [c for c, _ in lines],
-            "sections": [{"kind": k, "handle": h, "bytes": len(t.encode("utf-8"))} for k, h, t, _ in sections],
-            "built_at": now_iso(), "warm": {}})
-        save_registry(reg)
-    print(f"   snapshot {pid}: {len(text):,} chars (~{len(text)//4:,} tokens), {len(sections)} sections → {path}")
-    return pid, text
-
-
-def create_base(*, program: str | None, agent: str, model: str, kind: str, init_clauses: list[str],
-                lines: list[tuple[str, str]], preface: str, preface_ap: str | None, purpose: str, label: str | None,
-                manifest: str | None, parent: str | None, extra: dict | None = None) -> tuple[str, dict]:
-    """Render, warm ONCE, register; → (handle, registry entry). Byte-identical snapshot + agent|model = the same
-    handle, so a repeated create reuses that entry and its warm session instead of paying a second warm-up."""
-    pid, text = render_snapshot(lines, kind=kind, init_clauses=init_clauses, preface=preface, preface_ap=preface_ap,
-                                purpose=purpose, label=label)
-    bid = base_id(text, agent, model)
-    with reg_lock():
-        reg = load_registry()
-        b = reg.get("seat_bases", {}).get(bid)
-        if b and b.get("sid"):
-            print(f"   byte-identical to existing seat base {bid} (same agent|model) — reusing it, no second warm-up")
-            return bid, b
-        w = do_warm(reg, pid, agent, model, parent=parent, program=program)
-        b = {"id": bid, "label": label or "", "program": program, "agent": agent, "model": model, "role": kind,
-             "init_clauses": list(init_clauses), "resources": [c for c, _ in lines], "notes": [n for _, n in lines],
-             "preface": preface, "preface_ap": preface_ap, "purpose": purpose, "manifest": manifest, "package": pid,
-             "sid": w.get("sid"), "prefix_tokens": w.get("prefix_tokens"), "parent": parent,
-             "created_at": now_iso(), "created_by_manager_session": manager_session(), **(extra or {})}
-        reg.setdefault("seat_bases", {})[bid] = b
-        save_registry(reg)
-    return bid, b
-
-
-def cmd_create(a) -> int:
-    mf, manifest = load_resources(a)
-    init_clauses = canon_init_clauses(a.init_clauses)
-    lines = canon_lines(mf["items"])
-    model = a.model or agent_model(a.agent)
-    cond = conductor_of(a.program)
-    print(f"🪑 creating a seat base · {a.agent}|{model} · init clauses {' '.join(init_clauses)} · {len(lines)} resource(s), "
-          "in reading order — rendering the snapshot")
-    bid, b = create_base(program=a.program, agent=a.agent, model=model, kind="lead", init_clauses=init_clauses, lines=lines,
-                         preface=mf["preface"], preface_ap=mf["preface_ap"], purpose=mf["purpose"], label=a.label,
-                         manifest=manifest, parent=cond[0] if cond else None)
-    print(f"SEAT BASE READY · {bid} · {a.agent}|{model} · prefix ≈ {b.get('prefix_tokens') or '?'} tokens · "
-          f"fork source {str(b.get('sid'))[:14]}")
-    print(f"   hold this handle and pass it to each `oc_seat run --base {bid} …`. Seats run close together share the "
-          "cache; after ~5 min idle the next seat's first turn pays the cache write again. Nothing is kept warm.")
-    return 0
-
-
-def cmd_run(a) -> int:
-    b = base_of(a.base)
-    cond = conductor_of(b.get("program"))
-    prefix = title_prefix(b.get("program"), cond)
-    title = f"{prefix} ▸ seat · {a.title or a.socket}".strip()
-    meta = {"kind": "seat", "seat_role": "lead", "seat_base": a.base, "package": b["package"],
-            "program": b.get("program"), "socket": a.socket, "manager_session": manager_session()}
-    if cond:
-        meta["conductor_sid"], meta["conductor_n"] = cond
-    sid = fork_from(b, title, meta)
-    prompt = lead_prompt(sid=sid, base=a.base, program=b.get("program"), socket=a.socket, init_clauses=b["init_clauses"])
-    if a.prompt:
-        prompt += "\n\n" + a.prompt.strip()
-    send_parts(sid, [prompt], b["agent"], b["model"])
-    print(f"🚀 LEAD SEAT {sid} · forked from {a.base} ({b['agent']}|{b['model']}) · socket {a.socket}")
-    if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
-        return 0
-    return do_wait(sid, a.timeout)
-
-
 def cmd_wait(a) -> int:
     return do_wait(a.sid, a.max)
 
 
+# ------------------------------------------------------------------------------------ list
+
 def cmd_list(a) -> int:
-    reg = load_registry()
-    bases = [b for b in reg.get("seat_bases", {}).values() if not a.program or ap_core(b.get("program") or "") == ap_core(a.program)]
-    if not bases:
-        print(missing_notice("No saved seat-base entries" + (f" for {a.program}" if a.program else "")))
-    for b in bases:
-        if any(b.get(k) is None for k in ("id", "package", "agent", "model")):
-            print(missing_notice(f"Seat-base entry {b.get('id') or '?'} is incomplete"))
+    with map_lock():
+        m = read_map()
+    if not m:
+        print(f"no seat bases ({MAP} is empty or absent)")
+        return 0
+    today = datetime.now().date()
+    for bid, sid in sorted(m.items()):
+        s = session_of(sid)
+        if not s:
+            print(f"{bid} · GONE (parked session {sid} no longer exists)")
             continue
-        print(f"{b['id']} · {b.get('role') or 'lead'} · {b.get('label') or '—'} · {b.get('program')} · "
-              f"{b['agent']}|{b['model']} · created {b.get('created_at') or '—'} · prefix {b.get('prefix_tokens') or '?'} · "
-              f"fork source {str(b.get('sid') or '—')[:14]} · manifest {b.get('manifest') or '—'}")
-        print(f"      init clauses: {' '.join(b.get('init_clauses') or []) or '—'}")
-        for r in b.get("resources", []):
-            print(f"      {r}")
+        md = s.get("metadata") or {}
+        if a.program and ap_core(str(md.get("program") or "")) != ap_core(a.program):
+            continue
+        day = parked_day(s)
+        stale = " · STALE: parked on an earlier day, its first fork misses" if day and day.date() != today else ""
+        print(f"{bid} · {md.get('role') or '?'} · {md.get('agent')}|{md.get('model')} · {md.get('program')} · "
+              f"parked {day:%Y-%m-%d %H:%M} · session {sid}{stale}" if day else f"{bid} · session {sid}")
+        print(f"      init clauses: {md.get('init_clauses') or '—'}")
     return 0
 
 
@@ -493,14 +575,15 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")
     c.add_argument("--program", required=True); c.add_argument("--agent", required=True); c.add_argument("--model")
-    c.add_argument("--init-clauses", nargs="+", required=True, help="the snapshot init clauses for these seats, in reading order")
-    g = c.add_mutually_exclusive_group(required=True)
-    g.add_argument("--manifest-ap"); g.add_argument("--manifest"); g.add_argument("--resource", action="append")
+    c.add_argument("--role", required=True, choices=("lead", "helper"), help="whose base this is (its opening wording)")
+    c.add_argument("--init-clauses", nargs="+", required=True, help="the session init clauses, in reading order")
+    c.add_argument("--manifest-ap", required=True, help="the conductor's seat-base node (its ## Manifest block)")
     c.add_argument("--label"); c.set_defaults(fn=cmd_create)
-    r = sub.add_parser("run")
-    r.add_argument("--base", required=True); r.add_argument("--socket", required=True); r.add_argument("--prompt")
-    r.add_argument("--title"); r.add_argument("--no-wait", action="store_true"); r.add_argument("--timeout", type=int, default=540)
-    r.set_defaults(fn=cmd_run)
+    f = sub.add_parser("fork")
+    f.add_argument("--base", required=True); f.add_argument("--socket", required=True)
+    f.add_argument("--parent-seat", help="a lead forking a helper: its own session id (places the helper under it)")
+    f.add_argument("--title"); f.add_argument("--no-wait", action="store_true"); f.add_argument("--timeout", type=int, default=540)
+    f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     a = ap.parse_args()

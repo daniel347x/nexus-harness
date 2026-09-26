@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fork cost regression checks: no server, model calls, registry writes or Workflowy mutations.
+"""Fork cost regression checks: no server, model calls, file writes or Workflowy mutations.
 Run: python -B -m unittest discover -s scripts -p test_oc_costs.py -v
 """
 from __future__ import annotations
@@ -70,33 +70,32 @@ class PartitionTests(unittest.TestCase):
 
 
 class WaitTests(unittest.TestCase):
-    def run_wait(self, s, msgs, registry=None):
+    def run_wait(self, s, msgs, prefix=None):
         out = io.StringIO()
-        reg = registry or {"seat_bases": {}, "packages": {}}
         with patch.object(S, "poll_done", return_value=(True, msgs)), \
-             patch.object(S, "oc_request", return_value=(200, s)), \
-             patch.object(S.time, "sleep"), patch.object(S, "reg_lock", contextlib.nullcontext), \
-             patch.object(S, "load_registry", return_value=reg), \
-             patch.object(S, "record_hit", return_value="hit") as hit, contextlib.redirect_stdout(out):
+             patch.object(S, "oc_request", return_value=(200, s)), patch.object(S.time, "sleep"), \
+             patch.object(S, "prefix_of", return_value=prefix) as pre, contextlib.redirect_stdout(out):
             self.assertEqual(S.do_wait(s["id"], 1), 0)
-        return out.getvalue(), hit
+        return out.getvalue(), pre
 
-    def test_cached_helper_reports_own_cost_and_uses_own_first_turn_for_cache(self):
-        s = session(helper_base="sb-helper", package="pkg")
+    def test_forked_helper_reports_own_cost_and_checks_its_first_turn_against_the_parked_prefix(self):
         warm, work = turn(110, .4, write=100000), turn(210, .01, "done", read=100000)
-        reg = {"seat_bases": {"sb-helper": {"agent": "cheap", "model": "p/m", "package": "pkg"}},
-               "packages": {"pkg": {"warm": {"cheap|p/m": {"prefix_tokens": 100000}}}}}
-        out, hit = self.run_wait(s, [warm, work], reg)
+        out, pre = self.run_wait(session(warm_sid="ses_warm"), [warm, work], prefix=100000)
         self.assertIn("1 turn(s) · $0.0100", out)
         self.assertIn("excludes $0.4000", out)
         self.assertIn("CACHE HIT", out)
-        self.assertIs(hit.call_args.args[3], work)
+        pre.assert_called_once_with("ses_warm")
 
-    def test_fresh_helper_keeps_ack_and_has_no_cache_feedback(self):
-        out, hit = self.run_wait(session(cost=.01), [turn(210, .01)])
+    def test_a_first_turn_that_writes_the_prefix_again_is_a_miss(self):
+        warm, work = turn(110, .4, write=100000), turn(210, .5, "done", read=0, write=100000)
+        out, _ = self.run_wait(session(kind="seat", warm_sid="ses_warm"), [warm, work], prefix=100000)
+        self.assertIn("CACHE MISS", out)
+
+    def test_no_live_parked_session_says_the_check_is_unavailable(self):
+        out, _ = self.run_wait(session(cost=.01), [turn(210, .01)])
         self.assertIn("1 turn(s) · $0.0100", out)
         self.assertNotIn("excludes", out)
-        hit.assert_not_called()
+        self.assertIn("cache check unavailable", out)
 
     def test_lead_reports_multiple_own_turns_after_multiple_warm_turns(self):
         out, _ = self.run_wait(session(kind="seat", cost=.43),
@@ -104,10 +103,10 @@ class WaitTests(unittest.TestCase):
         self.assertIn("2 turn(s) · $0.0300", out)
         self.assertIn("excludes $0.4000", out)
 
-    def test_no_new_turn_is_not_warm_cache_feedback(self):
-        out, hit = self.run_wait(session(helper_base="sb-helper"), [turn(110, .4)])
+    def test_no_new_turn_is_not_cache_feedback(self):
+        out, pre = self.run_wait(session(warm_sid="ses_warm"), [turn(110, .4)])
         self.assertIn("0 turn(s) · $0.0000", out)
-        hit.assert_not_called()
+        pre.assert_not_called()
 
     def test_unavailable_metadata_does_not_claim_cost(self):
         out = io.StringIO()

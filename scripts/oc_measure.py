@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""oc_measure.py — MEASURE a seat-base manifest BEFORE it is built, and size candidate symbols at the three read
 tiers, so RECON can trim a package to the conductor's target (Dan, Manager-Sessions 063–064; design [ap:X8OVJJ],
-plan [ap:Y6S16M]). Read-only: no seat base is created, nothing is warmed, no model is called, the registry is never
+plan [ap:Y6S16M]). Read-only: no seat base is created, nothing is warmed, no model is called, nothing is
 written. It costs MCP reads only.
 
 WHAT IT DOES. Renders the manifest exactly as `oc_seat create` would (the snapshot init clauses given with --init-clauses, the
@@ -16,10 +16,9 @@ THE THREE READ TIERS for a mapped symbol (Dan, [ap:Y6S16M]):
           slurped from beside the definition (the "why", without the code)
   tier 3  the whole body, comments included                                             beacon.snippet  (= `symbol` line)
 
-TOKENS are estimated: bytes ÷ bytes-per-token, calibrated PER AGENT from the registry's own warmed seat bases (each
-warm-up is a measured data point: prefix − ~26K fixed overhead vs snapshot bytes). Tokenizers differ (Opus ≈ 2.8–3.0
-bytes/token on this code-heavy content, DeepSeek ≈ 4.6), so a target is always "on the agent that will read it".
-With no warmed base for the agent a labelled default is used.
+TOKENS are estimated: bytes ÷ a fixed bytes-per-token figure per model family (Opus ≈ 2.8 on this code-heavy
+content, DeepSeek ≈ 4.6, Qwen ≈ 3.3; fitted from earlier warm-ups). Tokenizers differ, so a target is always "on the
+agent that will read it". The real number is the parked prefix `oc_seat create` prints after its warm-up.
 
 USAGE (Windows: python -X utf8 scripts\oc_measure.py …  ·  WSL / RECON: bash scripts/oc_measure.sh …)
   Measure a manifest (the conductor's `🪑 Seat base · …` node: the ONE fenced block under its `## Manifest` heading;
@@ -40,7 +39,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import re
 import sys
 import time
 from pathlib import Path
@@ -49,11 +47,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
 from oc_pack import PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items  # noqa: E402
 from oc_seat import agent_model, canon_init_clauses, seat_base_opening  # noqa: E402
-import oc_seatbases as SB  # noqa: E402
-from oc_registry import missing_notice, read_registry
 
-OVERHEAD = SB.OVERHEAD_TOKENS
-# Fallback bytes/token when the registry holds no warmed base for the agent (substring of the agent name → ratio).
+OVERHEAD = 26_000        # OpenCode's system prompt + tool definitions in every warm prefix (measured on earlier warm-ups)
+# Bytes per token by model family (substring of the agent name → ratio), fitted from earlier warm-ups.
 DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), ("qwen", 3.3))
 # $ per million tokens: (cache read, cache write AS BILLED here). Anthropic writes go through the payload proxy, whose
 # TTL sets the write price: 5m = 1.25× base input (default since Manager-Session-064), 1h = 2× ([ap:QS2ZHC]); OpenRouter
@@ -61,7 +57,6 @@ DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), 
 _W = 2.0 if PROXY_TTL == "1h" else 1.25
 RATES = {"opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
          "fable51-or": (0.25, 10.0 * _W), "qwen3-max": (0.25, 2.50), "ds41-flash": (0.006, 0.30)}
-MIN_POINT_TOKENS = OVERHEAD + 5_000       # a warm prefix smaller than this is not a usable calibration point
 # Render cache: byte counts of rendered items, keyed by the exact manifest line, kept CACHE_TTL_S. The daemon resolves
 # symbol names at ~0.9 s each (a 70-symbol render takes about a minute), so re-measuring an unchanged line (RECON's
 # render line when the conductor measures the full manifest) should cost nothing. --no-cache bypasses it.
@@ -71,20 +66,12 @@ CACHE_TTL_S = 1800
 
 # ----------------------------------------------------------------------------------------------- pure helpers
 
-def bytes_per_token(agent: str, reg: dict | None) -> tuple[float, str]:
-    """(bytes per token, how it was obtained) for `agent`: a byte-weighted fit over the registry's warmed bases of that
-    agent (prefix − fixed overhead vs snapshot bytes), else a labelled default."""
-    pts = [(r["bytes"], r["prefix_tokens"]) for r in SB.rows(reg=reg or {})
-           if r["agent"] == agent and isinstance(r["bytes"], int) and isinstance(r["prefix_tokens"], int)
-           and r["prefix_tokens"] > MIN_POINT_TOKENS]
-    if pts:
-        b = sum(p[0] for p in pts)
-        t = sum(p[1] - OVERHEAD for p in pts)
-        return b / t, f"calibrated from {len(pts)} warmed {agent} base(s) in the registry"
+def bytes_per_token(agent: str) -> tuple[float, str]:
+    """(bytes per token, how it was obtained) for `agent`, from its model family; 3.0 for an unknown family."""
     for key, v in DEFAULT_BPT:
         if key in agent:
-            return v, f"default for '{key}' models (no warmed {agent} base to calibrate from yet)"
-    return 3.0, f"generic default (no warmed {agent} base, no known family)"
+            return v, f"fixed figure for '{key}' models"
+    return 3.0, f"generic figure (no known family in '{agent}')"
 
 
 def map_roots(items: list[tuple]) -> list[str]:
@@ -336,8 +323,8 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
     if errors:
         L += ["", f"## ⚠️ {len(errors)} section(s) failed to render (not counted; `ensure` would refuse this manifest)", *errors]
     L += ["", "*Estimates: bytes ÷ the calibration above; tier-1/2 renders include their folder and file headers, which "
-          "are shared when several symbols render together, so they read slightly high. The measured prefix after a "
-          "real warm-up is the truth (`oc_seatbases.py`).*"]
+          "are shared when several symbols render together, so they read slightly high. The parked prefix `oc_seat create` "
+          "prints after its warm-up is the truth.*"]
     return L, (float("nan") if errors else (3.0 if ((a.target and total_tokens > a.target)
                                                      or (a.target_kb and kb > a.target_kb)) else 0.0))
 
@@ -400,12 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     global USE_CACHE
     USE_CACHE = not a.no_cache
-    reg, notices = read_registry(SB.REGISTRY)
-    bpt, how = bytes_per_token(a.agent, reg)
-    for notice in notices:
-        print(notice, file=sys.stderr)
-    if how.startswith(("default", "generic default")):
-        print(missing_notice(f"No saved warm-prefix calibration for {a.agent}; using a labelled estimate"), file=sys.stderr)
+    bpt, how = bytes_per_token(a.agent)
     mf, source = load_manifest(a) if (a.manifest_ap or a.proposed_ap or a.manifest or a.resource) else (None, "")
     out, status = asyncio.run(_run(a, mf, source, bpt, how))
     print("\n".join(out))

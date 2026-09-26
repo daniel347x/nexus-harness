@@ -354,71 +354,131 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertIn("LEAD SEATS", t)
         self.assertIn("HELPER SEATS", self.S.seat_base_opening("helper", ["[ap:AAAAAA]"]))
 
-    def test_prompts_name_what_is_held_and_keep_the_socket_phrase(self):
-        p = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
+    def test_the_one_fork_message_names_what_is_held_and_the_socket(self):
+        p = self.S.seat_prompt(sid="ses_x", base="sb-1", role="lead", program="[ap:P]", socket="[ap:SOCK]",
                                init_clauses=["[ap:48KFN1]", "[ap:6EKDRI]", "[ap:METH01]"])
-        self.assertIn("Read [ap:6EKDRI], then read [ap:SOCK]", p)   # oc_sessions finds the socket by this phrase
+        self.assertIn("LEAD SEAT", p)
+        self.assertTrue(p.endswith("Now read [ap:SOCK] and follow it exactly."))
         self.assertIn("[ap:METH01]", p)
         self.assertNotIn("first, by itself", p)                      # the essentials page is held, not fetched
-        q = self.S.lead_prompt(sid="ses_x", base="sb-1", program="[ap:P]", socket="[ap:SOCK]",
-                               init_clauses=["[ap:METH01]"])
-        self.assertIn("Read [ap:48KFN1] first, by itself", q)         # not held: loaded live
+        h = self.S.seat_prompt(sid="ses_h", base="sb-2", role="helper", program="[ap:P]", socket="[ap:H1]",
+                               init_clauses=["[ap:FQBBE9]"])
+        self.assertIn("HELPER", h)
+        self.assertIn("Read [ap:48KFN1] first, by itself", h)         # not held: loaded live
+        self.assertNotIn("[ap:6EKDRI]", h)                            # a helper is not sent to the Primary Worker Clause
 
-    def test_no_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
+    def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
-        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_seatbases.py", "oc_pack.py"):
+        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_pack.py"):
             text = (root / name).read_text(encoding="utf-8")
             for handle in ("1ZGEO8", "FQBBE9", "GAU75C"):
                 self.assertNotIn(handle, text, f"{name} names method clause {handle}: the conductor chooses those")
             self.assertIsNone(re.search(r"\blease|keeper|keepalive|KEEP_EVERY|IDLE_S|ensure_warm|TTL_BELIEF|warm_state|last_hit_at",
                                         text), f"{name} still carries lease/keep-warm machinery")
-        for gone in ("oc_ask.py", "oc_ask.sh", "oc_pack.sh"):
-            self.assertFalse((root / gone).exists(), f"{gone} was removed in Manager-Session-066")
+            self.assertIsNone(re.search(r"\b(load|save)_registry\b|\brecord_hit\b|\breg_lock\b|seatbase-", text),
+                              f"{name} still carries registry machinery")
+        for gone in ("oc_ask.py", "oc_ask.sh", "oc_pack.sh", "oc_registry.py", "oc_seatbases.py"):
+            self.assertFalse((root / gone).exists(), f"{gone} was removed")
 
-    def test_create_warms_once_and_every_input_changes_the_handle(self):
+    def _map_in(self, tmp):
+        S = self.S
+        return (patch.object(S, "PKG_DIR", Path(tmp)), patch.object(S, "MAP", Path(tmp) / "seatbases.json"),
+                patch.object(S, "MAP_LOCK", Path(tmp) / "seatbases.lock"))
+
+    def test_the_map_is_a_flat_handle_to_session_map_and_a_bad_file_is_loud(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+            for cm in self._map_in(tmp):
+                st.enter_context(cm)
+            self.assertEqual(self.S.read_map(), {})
+            self.S.write_map({"sb-1": "ses_1"})
+            self.assertEqual(self.S.read_map(), {"sb-1": "ses_1"})
+            (Path(tmp) / "seatbases.json").write_text('{"sb-1": {"sid": "ses_1"}}', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "flat"):
+                self.S.read_map()
+
+    def test_create_parks_once_reuses_a_live_base_and_every_input_changes_the_handle(self):
         import tempfile
         S = self.S
-        reg = {"packages": {}, "seat_bases": {}}
 
         async def fake_render(items, wf=None):
-            return [(k, a, f"body of {a}", (n if len(it) > 2 else "")) for it in items for k, a, n in [it + ("",) * (3 - len(it))]]
+            return [(k, a, f"body of {a}", n) for k, a, n in [(it + ("",))[:3] for it in items]]
 
-        warms = []
+        parked = []
 
-        def fake_warm(r, pid, agent, model, **kw):
-            warms.append(pid)
-            return {"sid": f"ses_{pid}", "prefix_tokens": 1000}
+        def fake_warm(text, agent, model, **kw):
+            parked.append(kw["metadata"])
+            return f"ses_{len(parked)}", {}
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(S, "PKG_DIR", Path(tmp)), \
-             patch.object(S, "render_items", fake_render), patch.object(S, "do_warm", fake_warm), \
-             patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "load_registry", lambda: reg), \
-             patch.object(S, "save_registry", lambda r: None), patch.object(S, "manager_session", lambda: "066"):
-            base = dict(program="[ap:P]", agent="opus55", model="m", kind="lead", init_clauses=["[ap:AAAAAA]"],
+        alive = {"yes": True}
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+            for cm in self._map_in(tmp):
+                st.enter_context(cm)
+            st.enter_context(patch.object(S, "render_items", fake_render))
+            st.enter_context(patch.object(S, "warm", fake_warm))
+            st.enter_context(patch.object(S, "session_of", lambda sid: {"id": sid} if sid and alive["yes"] else None))
+            st.enter_context(patch.object(S, "manager_session", lambda: "068"))
+            base = dict(program="[ap:P]", agent="opus55", model="m", role="lead", init_clauses=["[ap:AAAAAA]"],
                         lines=[("ap [ap:R00001]", "the design")], preface="", preface_ap=None, purpose="",
-                        label="x", manifest=None, parent=None)
-            h1, b1 = S.create_base(**base)
-            h2, _ = S.create_base(**base)
-            self.assertEqual(h1, h2)
-            self.assertEqual(len(warms), 1)                         # byte-identical: reused, not warmed twice
-            self.assertEqual(b1["init_clauses"], ["[ap:AAAAAA]"])
-            self.assertEqual(b1["sid"], f"ses_{warms[0]}")
+                        label="x", parent=None)
+            h1, sid1, new1 = S.create_base(**base)
+            h2, sid2, new2 = S.create_base(**base)
+            self.assertEqual((h2, sid2, new1, new2), (h1, sid1, True, False))   # byte-identical + alive: reused
+            self.assertEqual(len(parked), 1)
+            self.assertEqual(S.read_map(), {h1: sid1})                           # handle → session id, nothing else
+            self.assertEqual((parked[0]["kind"], parked[0]["role"], parked[0]["init_clauses"], parked[0]["seat_base"]),
+                             ("warm", "lead", "[ap:AAAAAA]", h1))
+            alive["yes"] = False                                                  # its parked session is gone:
+            h3, sid3, new3 = S.create_base(**base)                                # parked again, same handle
+            self.assertEqual((h3, new3, len(parked)), (h1, True, 2))
+            self.assertEqual(S.read_map(), {h1: sid3})
+            alive["yes"] = True
             variants = [dict(init_clauses=["[ap:BBBBBB]"]), dict(lines=[("ap [ap:R00001]", "another note")]),
-                        dict(purpose="why"), dict(label="y"), dict(preface="read first"), dict(kind="helper"),
+                        dict(purpose="why"), dict(label="y"), dict(preface="read first"), dict(role="helper"),
                         dict(agent="fable51"), dict(model="m2")]
             handles = {h1}
             for v in variants:
-                h, _ = S.create_base(**{**base, **v})
+                h, _, new = S.create_base(**{**base, **v})
+                self.assertTrue(new)
                 self.assertNotIn(h, handles, f"changing {v} did not change the handle")
                 handles.add(h)
-            self.assertEqual(len(warms), 1 + len(variants))
+            self.assertEqual(len(S.read_map()), 1 + len(variants))
 
-    def test_run_refuses_unknown_handles(self):
-        ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1)
-        with patch.object(self.S, "reg_lock", contextlib.nullcontext), \
-             patch.object(self.S, "load_registry", lambda: {"packages": {}, "seat_bases": {}}), \
-             patch.object(self.S, "fork_session") as fork, self.assertRaisesRegex(SystemExit, "Create a new one"):
-            self.S.cmd_run(ns)
+    def test_fork_refuses_unknown_or_gone_handles_and_never_forks(self):
+        import tempfile
+        S = self.S
+        ns = argparse.Namespace(base="sb-gone", socket="[ap:S]", parent_seat=None, title=None, no_wait=True, timeout=1)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+            for cm in self._map_in(tmp):
+                st.enter_context(cm)
+            fork = st.enter_context(patch.object(S, "fork_session"))
+            st.enter_context(patch.object(S, "session_of", lambda sid: None))
+            with self.assertRaisesRegex(SystemExit, "Create a new one"):
+                S.cmd_fork(ns)                                   # not in the map
+            S.write_map({"sb-gone": "ses_gone"})
+            with self.assertRaisesRegex(SystemExit, "Create a new one"):
+                S.cmd_fork(ns)                                   # in the map, parked session gone
         fork.assert_not_called()
+
+    def test_fork_stamps_the_seat_and_sends_one_message_naming_the_socket(self):
+        import time as _t
+        S = self.S
+        parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
+                  "metadata": {"kind": "warm", "role": "helper", "agent": "ds41-flash", "model": "p/m",
+                               "program": "[ap:P]", "init_clauses": "[ap:48KFN1] [ap:FQBBE9]"}}
+        ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat="ses_lead", title=None, no_wait=True,
+                                timeout=1)
+        with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
+             patch.object(S, "manager_session", return_value="068"), \
+             patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send_parts") as send:
+            self.assertEqual(S.cmd_fork(ns), 0)
+        meta = fork.call_args.kwargs["metadata"]
+        self.assertEqual((meta["kind"], meta["seat_base"], meta["warm_sid"], meta["socket"], meta["parent_seat"]),
+                         ("helper", "sb-h", "ses_w", "[ap:TASK01]", "ses_lead"))
+        self.assertEqual(fork.call_args.args[0], "ses_w")
+        sid, parts, agent, model = send.call_args.args
+        self.assertEqual((sid, len(parts), agent, model), ("ses_f", 1, "ds41-flash", "p/m"))
+        self.assertTrue(parts[0].endswith("Now read [ap:TASK01] and follow it exactly."))
 
 
 class SessionsView(unittest.TestCase):
