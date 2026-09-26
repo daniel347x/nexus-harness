@@ -309,7 +309,8 @@ class ManagerSessionStamp(unittest.TestCase):
 
 
 class SeatBaseIdentity(unittest.TestCase):
-    """oc_seat.py ([ap:8X6X8D]): a seat base is the canonical SET of resource references + agent|model."""
+    """oc_seat.py ([ap:8X6X8D]; 060 [ap:37O657]): a seat base is the ORDERED canonical resource list + notes + preface
+    + standing set + agent|model. canon_set (sorted) survives for old callers."""
 
     def setUp(self):
         import oc_seat
@@ -320,6 +321,19 @@ class SeatBaseIdentity(unittest.TestCase):
         b = self.S.canon_set([("file", "/mnt/e/x/y.txt"), ("dock", "[ap:c1azjs]"), ("ap", "[ap:AOHAS5]"), ("ap", "[ap:AOHAS5]")])
         self.assertEqual(a, b)
         self.assertEqual(self.S.base_id(a, "opus55", "m"), self.S.base_id(b, "opus55", "m"))
+
+    def test_order_notes_preface_and_role_are_identity_since_060(self):
+        items_ab = [("ap", "[ap:AOHAS5]", ""), ("dock", "[ap:C1AZJS]", "")]
+        items_ba = [("dock", "[ap:C1AZJS]", ""), ("ap", "[ap:AOHAS5]", "")]
+        la, lb = self.S.canon_lines(items_ab), self.S.canon_lines(items_ba)
+        ida = self.S.base_id([c for c, _ in la], "opus55", "m", notes=[n for _, n in la])
+        idb = self.S.base_id([c for c, _ in lb], "opus55", "m", notes=[n for _, n in lb])
+        self.assertNotEqual(ida, idb)                                           # order is meaning
+        noted = self.S.canon_lines([("ap", "[ap:AOHAS5]", "the design"), ("dock", "[ap:C1AZJS]", "")])
+        self.assertNotEqual(ida, self.S.base_id([c for c, _ in noted], "opus55", "m", notes=[n for _, n in noted]))
+        self.assertNotEqual(ida, self.S.base_id([c for c, _ in la], "opus55", "m", preface="Read this first."))
+        self.assertNotEqual(ida, self.S.base_id([c for c, _ in la], "opus55", "m", role="helper"))
+        self.assertEqual(self.S.canon_item("clause", "[ap:gau75c]"), "clause [ap:GAU75C]")
 
     def test_json_forms_key_and_tag_order(self):
         x = self.S.canon_item("estate", '{"root": "[ap:r00t01]", "tags": ["b", "a"]}')
@@ -359,7 +373,7 @@ dispatch:
   agent: opus55
   inputs: ["[ap:P9AXOT]"]
   estates: []
-  worker_clauses: [{handle: "[ap:1ZGEO8]", load: before}, {handle: "[ap:GLAT7W]", load: before}]
+  worker_clauses: [{handle: "[ap:1ZGEO8]", load: before}, {handle: "[ap:GLAT7W]", load: before, for: both}, {handle: "[ap:GAU75C]", load: before, for: lead}, {handle: "[ap:FUQ5BQ]", load: before, for: helpers}, {handle: "[ap:OLDONE]", load: before}]
   attachments:
     - {ref: "[ap:AOHAS5]", kind: node, read: optional, load: before, how: note, note: "in your seat base sb-328f4acf2162: the snapshot counts as reading it"}
     - {ref: "[ap:C1AZJS]", kind: dock, read: optional, load: before, descend: false, note: "read only the table"}
@@ -391,9 +405,10 @@ Reminder: ...
         self.assertIsNone(d["role_manual"])
         self.assertIn("## Task", d["contract"])
 
-    def test_clauses_swap_lead_for_helper_and_keep_the_rest(self):
+    def test_clauses_swap_lead_for_helper_and_forward_only_those_marked_for_helpers(self):
         hs = [c["handle"] for c in self.d["worker_clauses"]]
-        self.assertEqual(hs, ["[ap:FQBBE9]", "[ap:GLAT7W]"])
+        self.assertEqual(hs, ["[ap:FQBBE9]", "[ap:GLAT7W]", "[ap:FUQ5BQ]"])   # both + helpers; lead-only and unmarked stay
+        self.assertEqual(self.S._clause_for({"handle": "[ap:X]"}), "lead")        # default audience: the lead
 
     def test_blindness_and_inputs_are_inherited(self):
         self.assertEqual(self.d["reads_forbidden"], ["[ap:SECRET]"])
@@ -422,9 +437,34 @@ Reminder: ...
         self.assertEqual(back["helper_of"]["seat"], "ses_LEAD")
         self.assertEqual(back["worker_clauses"][0]["handle"], "[ap:FQBBE9]")
         self.assertFalse(self.S.task_ready(note))           # placeholder: --fire refuses
+        self.assertEqual(self.S.resources_of(note), [])      # the skeleton is all comments: nothing selected yet
         filled = note.replace(self.S.TASK_PLACEHOLDER, "Write a joke about caches.")
         self.assertTrue(self.S.task_ready(filled))
         self.assertEqual(self.S.task_of(filled), "Write a joke about caches.")
+
+    def test_resources_section_parses_in_order_with_notes_and_clauses(self):
+        note = self.S.helper_socket_note(self.d, when="now")
+        filled = note.replace(self.S.RESOURCES_SKELETON,
+                              "```\nnote the spec under review\nap [ap:SPEC01]\nclause [ap:FUQ5BQ]\n"
+                              "dock [ap:D0CK01] descend\n```")
+        items = self.S.resources_of(filled)
+        self.assertEqual(items, [("ap", "[ap:SPEC01]", "the spec under review"), ("clause", "[ap:FUQ5BQ]", ""),
+                                 ("dock", "[ap:D0CK01] descend", "")])
+        after = self.S.helper_socket_note(self.d, when="later", task="do it", resources_received=["ap [ap:SPEC01] — the spec"],
+                                          result="pending")
+        self.assertIn("## Resources (as received)", after)
+        self.assertNotIn("# note What this is", after)         # the skeleton is gone once fired
+        self.assertEqual(self.S.task_of(after), "do it")
+        self.assertEqual(self.S.resources_of(after), [])        # a plain list is not a manifest
+
+    def test_forked_helper_keeps_seat_base_material_optional(self):
+        lead = oc_common.extract_yaml_block(self.LEAD_NOTE, "dispatch")["dispatch"]
+        d = self.S.build_helper_dispatch(lead, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]", agent="ds41-flash",
+                                         model="m", helper_base="sb-helperbase01")
+        self.assertEqual(d["helper_base"], "sb-helperbase01")
+        a0 = d["attachments"][0]
+        self.assertEqual(a0["read"], "optional")
+        self.assertIn("sb-helperbase01", a0["note"])
 
     def test_unparsed_lead_points_at_its_socket(self):
         d = self.S.build_helper_dispatch(None, lead_sid="s", lead_socket="[ap:L]", program="[ap:P]",

@@ -111,22 +111,67 @@ def host_path(p: str) -> Path:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def parse_manifest(text: str) -> tuple[str, list[tuple[str, str]]]:
-    purpose, items = "", []
+ITEM_KINDS = ("ap", "file", "symbol", "render", "text", "estate", "dock", "clause")
+
+
+def parse_manifest(text: str, full: bool = False):
+    """The manifest grammar (Manager-Session-060, [ap:37O657]; conductor side [ap:H7FOFB] §5). ORDER IS MEANING: items
+    render in the order written. Lines:
+        purpose ‹one line›                 short framing (kept for old manifests)
+        preface ‹one line›  |  preface … end   framing paragraphs, rendered FIRST; part of the base's identity
+        preface-ap [ap:X]                  the same, taken from an Anchor Point's note at build time
+        note ‹one line›  |  note … end       introduces the NEXT item (what it is, why it is here)
+        ap · file · dock · estate · symbol · render · text · clause   one resource each (`clause` = a worker clause AP)
+    Returns (purpose, items) with items = [(kind, arg, note)], or with full=True the dict
+    {purpose, preface, preface_ap, items}. `#` lines are comments; blank lines are skipped."""
+    purpose, preface, preface_ap, items = "", "", None, []
+    pending_note: list[str] = []
+    block: str | None = None            # 'preface' | 'note' while inside a block
+    buf: list[str] = []
     for raw in text.splitlines():
-        line = raw.strip()
+        line = raw.rstrip()
+        if block:
+            if line.strip().lower() == "end":
+                if block == "preface":
+                    preface = (preface + "\n\n" if preface else "") + "\n".join(buf).strip()
+                else:
+                    pending_note.append("\n".join(buf).strip())
+                block, buf = None, []
+            else:
+                buf.append(line)
+            continue
+        line = line.strip()
         if not line or line.startswith("#"):
             continue
         kind, _, rest = line.partition(" ")
-        kind = kind.lower()
+        kind, rest = kind.lower(), rest.strip()
         if kind == "purpose":
-            purpose = rest.strip()
-        elif kind in ("ap", "file", "symbol", "render", "text", "estate", "dock"):
-            items.append((kind, rest.strip()))
+            purpose = rest
+        elif kind == "preface":
+            if rest:
+                preface = (preface + "\n\n" if preface else "") + rest
+            else:
+                block, buf = "preface", []
+        elif kind == "preface-ap":
+            preface_ap = rest
+        elif kind == "note":
+            if rest:
+                pending_note.append(rest)
+            else:
+                block, buf = "note", []
+        elif kind in ITEM_KINDS:
+            items.append((kind, rest, "\n\n".join(n for n in pending_note if n)))
+            pending_note = []
         else:
             raise SystemExit(f"❌ manifest: unknown item kind {kind!r} in line: {raw!r}")
+    if block:
+        raise SystemExit(f"❌ manifest: a `{block}` block was never closed with `end`")
+    if pending_note:
+        raise SystemExit("❌ manifest: a `note` has no resource line after it")
     if not items:
         raise SystemExit("❌ manifest has no items")
+    if full:
+        return {"purpose": purpose, "preface": preface, "preface_ap": preface_ap, "items": items}
     return purpose, items
 
 def _json_or_error(txt: str, what: str) -> None:
@@ -137,30 +182,32 @@ def _json_or_error(txt: str, what: str) -> None:
     if isinstance(j, dict) and (j.get("error") or j.get("success") is False):
         raise SystemExit(f"❌ {what}: {json.dumps(j.get('error') or j)[:300]}")
 
-async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
-    """[(kind, handle, text)] — every section rendered; any failure aborts the build (a package is all or nothing)."""
-    out: list[tuple[str, str, str]] = []
-    need_wf = any(k in ("ap", "symbol", "render", "estate", "dock") for k, _ in items)
+async def render_items(items: list[tuple]) -> list[tuple[str, str, str, str]]:
+    """[(kind, handle, text, note)] — every section rendered IN ORDER; any failure aborts the build (a package is all or
+    nothing). Items are (kind, arg) or (kind, arg, note); a `clause` item renders exactly like an `ap`."""
+    out: list[tuple[str, str, str, str]] = []
+    items = [(it[0], it[1], (it[2] if len(it) > 2 else "")) for it in items]
+    need_wf = any(k in ("ap", "clause", "symbol", "render", "estate", "dock") for k, _, _ in items)
     wf = Workflowy() if need_wf else None
     if wf:
         await wf.__aenter__()
     try:
-        for kind, rest in items:
+        for kind, rest, note in items:
             if kind == "text":
-                out.append((kind, "", rest))
+                out.append((kind, "", rest, note))
             elif kind == "file":
                 p = host_path(rest)
                 if not p.exists():
                     raise SystemExit(f"❌ file not found: {rest}")
-                out.append((kind, rest, p.read_text(encoding="utf-8", errors="replace")))
-            elif kind == "ap":
+                out.append((kind, rest, p.read_text(encoding="utf-8", errors="replace"), note))
+            elif kind in ("ap", "clause"):
                 txt = await wf.call("node", "read", {"node_handle": rest})
-                _json_or_error(txt, f"ap {rest}")
-                out.append((kind, rest, txt))
+                _json_or_error(txt, f"{kind} {rest}")
+                out.append((kind, rest, txt, note))
             elif kind == "symbol":
                 txt = await wf.call("beacon", "snippet", {"source_handle": rest})
                 _json_or_error(txt, f"symbol {rest}")
-                out.append((kind, rest, txt))
+                out.append((kind, rest, txt, note))
             elif kind == "render":
                 m = re.match(r"^(\S+)\s+(\S+)\s+(\{.*\})\s*$", rest)
                 if not m:
@@ -168,14 +215,14 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
                 fam, verb, params = m.group(1), m.group(2), json.loads(m.group(3))
                 txt = await wf.call(fam, verb, params)
                 _json_or_error(txt, f"render {fam}.{verb}")
-                out.append((kind, f"{fam}.{verb} {json.dumps(params, sort_keys=True)}", txt))
+                out.append((kind, f"{fam}.{verb} {json.dumps(params, sort_keys=True)}", txt, note))
             elif kind == "estate":
                 # `estate <view as written>` — a StageConfiguration estates entry copied verbatim: a simple form
                 # (JSON object), a slice-group name, or a handle. Rendered by the same call a worker makes.
                 view = json.loads(rest) if rest.startswith("{") else rest
                 txt = await wf.call("glimpse", "estate", {"handle": view})
                 _json_or_error(txt, f"estate {rest}")
-                out.append((kind, rest, txt))
+                out.append((kind, rest, txt, note))
             elif kind == "dock":
                 # `dock <handle> [descend]` — an Anchor Dock view, stopping at child Docks unless `descend`.
                 parts = rest.split()
@@ -184,7 +231,7 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
                     view["descend"] = True
                 txt = await wf.call("glimpse", "estate", {"handle": view})
                 _json_or_error(txt, f"dock {rest}")
-                out.append((kind, rest, txt))
+                out.append((kind, rest, txt, note))
     finally:
         if wf:
             await wf.__aexit__(None, None, None)
@@ -196,16 +243,22 @@ async def render_items(items: list[tuple[str, str]]) -> list[tuple[str, str, str
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def compose(name: str, purpose: str, sections: list[tuple[str, str, str]], standing: str | None = None) -> str:
-    """The package text. `standing` replaces the opening instructions (oc_seat's seat bases use their own)."""
+def compose(name: str, purpose: str, sections: list[tuple], standing: str | None = None, preface: str = "") -> str:
+    """The package text, in manifest order. `standing` replaces the opening instructions (oc_seat's seat bases use
+    their own); `preface` (the manifest's framing paragraphs) comes right after them, before any section; a section's
+    note (4th tuple element) is printed as its road sign, just under the section header."""
+    sections = [(s[0], s[1], s[2], (s[3] if len(s) > 3 else "")) for s in sections]
     n = len(sections)
     parts = [f"{SEP} BASE PACKAGE · {name} {SEP}", standing or STANDING]
     if purpose:
         parts.append(f"PURPOSE: {purpose}\n")
-    parts.append(f"CONTENTS: {n} section(s) — " + " · ".join(f"{i+1}:{k}{(' ' + h) if h else ''}" for i, (k, h, _) in enumerate(sections)) + "\n")
-    for i, (kind, handle, text) in enumerate(sections, 1):
+    if preface:
+        parts.append(f"\n{SEP} PREFACE — read this first: what follows and why {SEP}\n{preface.strip()}\n")
+    parts.append(f"CONTENTS: {n} section(s) — " + " · ".join(f"{i+1}:{k}{(' ' + h) if h else ''}" for i, (k, h, _, _) in enumerate(sections)) + "\n")
+    for i, (kind, handle, text, note) in enumerate(sections, 1):
         body = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-        parts.append(f"\n{SEP} SECTION {i}/{n} · {kind}{(' · ' + handle) if handle else ''} {SEP}\n{body}\n")
+        sign = f"NOTE: {note.strip()}\n\n" if note and note.strip() else ""
+        parts.append(f"\n{SEP} SECTION {i}/{n} · {kind}{(' · ' + handle) if handle else ''} {SEP}\n{sign}{body}\n")
     parts.append(f"\n{SEP} END OF BASE PACKAGE · {name} {SEP}\n")
     return "\n".join(parts)
 
@@ -375,15 +428,19 @@ def cmd_build(a) -> int:
         m = re.search(r"```[a-zA-Z]*\n(.*?)```", mtext, re.S)
         if m:
             mtext = m.group(1)
-    purpose, items = parse_manifest(mtext)
+    mf = parse_manifest(mtext, full=True)
+    purpose, items, preface = mf["purpose"], mf["items"], mf["preface"]
+    if mf["preface_ap"]:
+        pre = asyncio.run(render_items([("ap", mf["preface_ap"])]))
+        preface = (pre[0][2].strip() + ("\n\n" + preface if preface else ""))
     sections = asyncio.run(render_items(items))
-    text = compose(a.name, purpose, sections)
+    text = compose(a.name, purpose, sections, preface=preface)
     pid = package_id(text)
     if a.check_stable:
         sections2 = asyncio.run(render_items(items))
-        text2 = compose(a.name, purpose, sections2)
+        text2 = compose(a.name, purpose, sections2, preface=preface)
         if package_id(text2) != pid:
-            bad = [f"{k} {h}" for (k, h, t1), (_, _, t2) in zip(sections, sections2) if t1 != t2]
+            bad = [f"{k} {h}" for (k, h, t1, _), (_, _, t2, _) in zip(sections, sections2) if t1 != t2]
             print("❌ UNSTABLE: rendering the manifest twice gave different bytes — a section carries a timestamp or "
                   f"nondeterministic content: {bad}. Fix the source before relying on this package (its hash would never hit).")
             return 1
@@ -394,13 +451,13 @@ def cmd_build(a) -> int:
     reg = load_registry()
     reg["packages"][pid] = {
         "name": a.name, "path": str(path), "bytes": len(text.encode("utf-8")), "est_tokens": len(text) // 4,
-        "purpose": purpose, "manifest": [f"{k} {r}" for k, r in items],
-        "sections": [{"kind": k, "handle": h, "bytes": len(t.encode('utf-8'))} for k, h, t in sections],
+        "purpose": purpose, "preface": preface, "manifest": [f"{k} {r}" for k, r, _ in items],
+        "sections": [{"kind": k, "handle": h, "bytes": len(t.encode('utf-8'))} for k, h, t, _ in sections],
         "built_at": now_iso(), "warm": reg["packages"].get(pid, {}).get("warm", {}),
     }
     save_registry(reg)
     print(f"📦 built {a.name} · id={pid} · {len(text):,} chars (~{len(text)//4:,} tokens) · {len(sections)} sections → {path}")
-    for i, (k, h, t) in enumerate(sections, 1):
+    for i, (k, h, t, _) in enumerate(sections, 1):
         print(f"    {i:>2}. {k:<7} {h[:70]:<70} {len(t):>8,} chars")
     if len(text) // 4 > 180_000:
         print("⚠️ over ~180K tokens: leaves little room for the delta and the seat's own turns at 1M; consider trimming")
