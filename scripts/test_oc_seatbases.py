@@ -70,6 +70,32 @@ class SeatBaseView(unittest.TestCase):
             self.assertIsNone(SB.load(bad))
         self.assertEqual(SB.rows(None, reg={}), [])
 
+    def test_breakdown_shares_the_measured_prefix_by_bytes(self):
+        reg = {"packages": {"p": {"bytes": 300_000, "sections": [
+                    {"kind": "symbol", "handle": "big_fn", "bytes": 200_000},
+                    {"kind": "ap", "handle": "[ap:X]", "bytes": 60_000},
+                    {"kind": "render", "handle": 'lightning_rod.render_symbols {"root_handles": ["r"], "symbols": ["a", "b", "c"]}', "bytes": 40_000}],
+                    "warm": {"opus55|m": {"prefix_tokens": 126_000}}}},
+               "seat_bases": {"sb": {"id": "sb", "program": "[ap:P]", "agent": "opus55", "model": "m", "package": "p"}}}
+        (r,) = SB.rows("[ap:P]", reg=reg)
+        tpb, how = SB.tokens_per_byte(r)                        # (126,000 - 26,000) / 300,000
+        self.assertAlmostEqual(tpb, 1 / 3)
+        self.assertIn("measured prefix 126,000", how)
+        b = SB.breakdown(r)
+        self.assertIn("symbol 195.3 KB (67%)", b[0])
+        self.assertIn("| 1 | symbol | `big_fn` | 195.3 KB | ≈66.7K | 66.7% |", b)
+        self.assertIn("`lightning_rod.render_symbols (3 symbols)`", b[6])
+        top1 = SB.breakdown(r, top=1)
+        self.assertIn("| … | | 2 more resources | 97.7 KB | ≈33.3K | 33.3% |", top1)
+
+    def test_breakdown_of_an_unwarmed_base_uses_the_ratio(self):
+        r = {"id": "sb", "label": "", "bytes": 2800, "prefix_tokens": None,
+             "section_list": [{"kind": "ap", "handle": "[ap:X]", "bytes": 2800}]}
+        tpb, how = SB.tokens_per_byte(r)
+        self.assertAlmostEqual(tpb, 1 / SB.BYTES_PER_TOKEN)
+        self.assertIn("not warmed yet", how)
+        self.assertIn("≈1.0K", SB.breakdown(r)[4])
+
 
 if __name__ == "__main__":
     unittest.main()

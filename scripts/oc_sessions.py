@@ -708,7 +708,12 @@ def to_tree(p: Program, status: dict[str, str], cap: int = REPORT_CHARS) -> dict
     sb = oc_seatbases.rows(f"[ap:{p.core}]")   # the program's seat bases and their snapshot sizes (Manager-Session-063)
     if sb:
         tbl = oc_seatbases.table(sb)
-        kids.append({"name": oc_seatbases.summary(sb), "note": "\n".join(tbl), "_console": tbl[:-2]})
+        note = list(tbl)
+        console = tbl[:-2]
+        for r in sb:                             # every resource in the note; the five largest on the console
+            note += ["", *oc_seatbases.breakdown(r)]
+            console += ["", *oc_seatbases.breakdown(r, 5)[:-2]]
+        kids.append({"name": oc_seatbases.summary(sb), "note": "\n".join(note), "_console": console})
     return {"name": program_label(p, status), "children": kids}
 
 
