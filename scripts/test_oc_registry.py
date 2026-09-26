@@ -161,32 +161,16 @@ class RegistryNotices(unittest.TestCase):
         self.assertGreaterEqual(self.out.getvalue().count(NOTICE), 2)
 
     def test_run_with_missing_base_does_not_fork(self):
+        ns = argparse.Namespace(base="gone", socket="[ap:S]", prompt=None, title=None, no_wait=True, timeout=1,
+                                no_helpers=True, helper_agent=None, helper_standing=None)
         with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "fork_session") as fork, \
-             self.assertRaisesRegex(SystemExit, NOTICE):
-            S.cmd_run(argparse.Namespace(base="gone"))
+             self.assertRaisesRegex(SystemExit, "Create a new one"):
+            S.cmd_run(ns)
         fork.assert_not_called()
-
-    def test_missing_package_does_not_warm(self):
-        reg = data(); reg["packages"].clear(); self.put(reg)
-        with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "do_warm") as warm, \
-             self.assertRaisesRegex(SystemExit, NOTICE):
-            S.ensure_warm("sb-test")
-        warm.assert_not_called()
-
-    def test_missing_lease_release_is_reported_noop(self):
-        with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "save_registry") as save:
-            self.assertEqual(S.cmd_release(argparse.Namespace(base="gone")), 0)
-            save.assert_not_called()
-        self.assertIn(NOTICE, self.out.getvalue())
-
-    def test_keeper_does_not_recreate_absent_registry(self):
-        with patch.object(S, "reg_lock", contextlib.nullcontext), patch.object(S, "save_registry") as save:
-            self.assertEqual(S.cmd_keeper(argparse.Namespace()), 0)
-            save.assert_not_called()
 
     def test_helper_base_missing_reports_fallback(self):
         with patch.object(S, "reg_lock", contextlib.nullcontext):
-            self.assertIsNone(S.ensure_helper_base("gone", "agent", "model", set()))
+            self.assertIsNone(S.helper_base_for("gone", "agent", "model", ["[ap:X]"], set()))
         self.assertIn(NOTICE, self.err.getvalue())
 
     def test_measure_without_registry_warns_and_still_estimates(self):

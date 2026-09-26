@@ -4,7 +4,7 @@ tiers, so RECON can trim a package to the conductor's target (Dan, Manager-Sessi
 plan [ap:Y6S16M]). Read-only: no seat base is created, nothing is warmed, no model is called, the registry is never
 written. It costs MCP reads only.
 
-WHAT IT DOES. Renders the manifest exactly as `oc_seat ensure` would (the three standing items for the role, the
+WHAT IT DOES. Renders the manifest exactly as `oc_seat create` would (the standing pages given with --standing, the
 preface, every line in reading order, with notes, through the same render path), then reports per resource: bytes,
 ≈ tokens, share, and a running total; the fixed overhead (OpenCode's system prompt + tools, ~26K); the total against
 a target; what every seat turn and one warm-up would cost at the agent's rates; and the largest items as cut
@@ -25,7 +25,8 @@ USAGE (Windows: python -X utf8 scripts\oc_measure.py …  ·  WSL / RECON: bash 
   Measure a manifest (a RECON socket: the fenced block under its `## Manifest` heading is taken; any AP: its first
   fenced block; a file: the whole file):
       --manifest-ap "[ap:X]" | --manifest FILE | --resource "KIND ARG" [--resource …]
-      [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
+      --standing H1 H2 … [--agent opus55] [--target 100000] [--role lead|helper] [--cut 10] [--tiers] [--map-root UUID]
+  (--standing: the same standing pages, in the same order, that `oc_seat create --standing` will get.)
   Size candidate symbols BEFORE including them (three tiers each; needs a map root: --map-root, or the root_handles of
   the manifest's `render lightning_rod render_symbols` line):
       --symbols NAME [NAME …] --map-root UUID [--agent opus55]
@@ -46,7 +47,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy  # noqa: E402
 from oc_pack import PKG_DIR, PROXY_TTL, compose, host_path, parse_manifest, render_items  # noqa: E402
-from oc_seat import STANDING_ITEMS, agent_model, seat_base_standing  # noqa: E402
+from oc_seat import agent_model, canon_standing, seat_base_standing  # noqa: E402
 import oc_seatbases as SB  # noqa: E402
 from oc_registry import missing_notice, read_registry
 
@@ -250,11 +251,12 @@ def cost_line(total_tokens: float, agent: str) -> str:
 
 async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -> tuple[list[str], float]:
     role = a.role
+    std_pages = canon_standing(a.standing)
     rows: list[dict] = []
-    std = [("ap", h, "", True) for h in STANDING_ITEMS[role]]
+    std = [("ap", h, "", True) for h in std_pages]
     extra = [("ap", mf["preface_ap"], "", True)] if mf.get("preface_ap") else []
     todo = std + extra + [(kd, arg, note, False) for kd, arg, note in mf["items"]]
-    print(f"   rendering {len(todo)} section(s) as `ensure` would …", file=sys.stderr, flush=True)
+    print(f"   rendering {len(todo)} section(s) as `create` would …", file=sys.stderr, flush=True)
     sections, errors = [], []
     results = await _gather([(kd, arg, note) for kd, arg, note, _ in todo], wf)
     for (kd, arg, note, standing), (nbytes, err) in zip(todo, results):
@@ -265,7 +267,7 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
         rows.append({"kind": kd, "arg": arg, "bytes": nbytes, "standing": standing})
     preface = mf.get("preface") or ""
     # the framing (standing text, preface, contents line, section headers, notes) = compose() with empty bodies
-    framing = len(compose("measure", mf.get("purpose") or "", sections, standing=seat_base_standing(role),
+    framing = len(compose("measure", mf.get("purpose") or "", sections, standing=seat_base_standing(role, std_pages),
                           preface=preface).encode("utf-8"))
     total_bytes = framing + sum(r["bytes"] for r in rows)
     content_tokens = total_bytes / bpt
@@ -392,7 +394,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--target-kb", type=int, help="target rendered size in KB (the snapshot text, fixed overhead excluded)")
     p.add_argument("--no-cache", action="store_true", help=f"re-render everything (default: reuse renders of identical "
                                                            f"lines from the last {CACHE_TTL_S // 60} min)")
-    p.add_argument("--role", choices=("lead", "helper"), default="lead", help="which standing items to include")
+    p.add_argument("--role", choices=("lead", "helper"), default="lead", help="lead or helper base (its opening wording)")
+    p.add_argument("--standing", nargs="+", help="the standing pages, in order, exactly as `oc_seat create --standing` "
+                   "will get them (required when measuring a manifest)")
     p.add_argument("--cut", type=int, default=10, help="how many largest items to list as cut candidates (default 10)")
     p.add_argument("--tiers", action="store_true", help="size every symbol line at tiers 1 and 2 (one render each)")
     a = p.parse_args(argv)

@@ -109,8 +109,6 @@ def rows(program: str | None = None, reg: dict | None = None) -> list[dict[str, 
             "notices": notices,
             "created": b.get("created_at") or "",
             "lead_base": b.get("helper_of_base"),
-            "lease": bool((b.get("lease") or {}).get("active")),
-            "rebuilds": len(b.get("rebuilds") or []),
         })
     return sorted(out, key=lambda r: r["created"])
 
@@ -148,10 +146,6 @@ def table(rs: list[dict], show_program: bool = False) -> list[str]:
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in rs:
         kind = "helper" + (f" of {r['lead_base']}" if r["lead_base"] else "") if r["role"] == "helper" else "lead"
-        if r["lease"]:
-            kind += " · leased"
-        if r["rebuilds"]:
-            kind += f" · rebuilt ×{r['rebuilds']}"
         cells = [f"`{r['id']}`", kind, r["label"] or "—"] + ([r["program"] or "—"] if show_program else []) + [
             r["agent"], f"{_kb(r['bytes'])} · {_n(r['sections'])} sections", _k(r["est_tokens"]),
             _n(r["prefix_tokens"]), _usd(r["warm_cost"]), f"{_n(r['hits'])} / {_n(r['misses'])}", r["created"][5:16] or "—"]
