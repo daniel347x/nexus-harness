@@ -204,7 +204,7 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                 _json_or_error(txt, f"{kind} {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "symbol":
-                txt = await wf.call("beacon", "snippet", {"source_handle": rest})
+                txt = await wf.call("beacon", "snippet", {"source_handle": rest, "numbering": "none", "max_lines": 0, "context": 20})
                 _json_or_error(txt, f"symbol {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "render":

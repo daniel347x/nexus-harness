@@ -393,7 +393,7 @@ def _human_lens(handle: str) -> dict:
 
 async def _lens(wf: Workflowy, lens: dict, *, push: bool, tab: str) -> dict:
     """slice_group.render one lens, chronologically. push=False = a headings-only probe (nothing pushed)."""
-    params: dict[str, Any] = {"lens": lens, **CHRONO}
+    params: dict[str, Any] = {"lens": lens, "as_markdown": False, **CHRONO}
     if push:
         params.update({"push_to_modal": True, "target_tab": tab})
     else:
