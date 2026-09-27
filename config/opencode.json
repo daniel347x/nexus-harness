@@ -74,6 +74,13 @@
               "allow_fallbacks": false
             }
           }
+        },
+        "z-ai/glm-5.3-flashx": {
+          "options": {
+            "reasoning": {
+              "effort": "max"
+            }
+          }
         }
       },
       "options": {}
