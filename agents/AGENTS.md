@@ -49,11 +49,11 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 | Resolve `[ap:X]` to a UUID | `anchor(verb='point.resolve', params={'ap_id': '[ap:X]'})` |
 | Add / remove tags | `tag(verb='add' \| 'remove', params={'node_handle': …, 'tags': […]})` — never by typing them into a title |
 | Mark done | `node(verb='complete', params={'node_handle': …})` — complete, don't delete |
-| **A function or class, live, by name** | `beacon(verb='snippet', params={'source_handle': '‹bare symbol name›'})` — the whole body plus context lines. Give the name only; on ambiguity it lists candidates and you pick. Works for **any** symbol in a mapped file, beaconed or not; follow call chains by name. |
+| **A function or class, live, by name** | `beacon(verb='snippet', params={'source_handle': '‹bare symbol name›'})` — the symbol live from disk, numbered like `node.read`; past 64 lines, head and tail. Give the name only; on ambiguity it lists candidates and you pick. Works for **any** symbol in a mapped file, beaconed or not; follow call chains by name. |
 | A symbol's mapped node | `beacon(verb='resolve', params={'source_handle': '‹symbol›'})` |
 | An ad-hoc slice of symbols | `lightning_rod(verb='render_symbols', params={'symbols': […], 'root_handles': […]})` (`'output_file'` writes it to disk) |
 
-**Reading mapped source: snippet first.** For a Cartographer-mapped file, `beacon.snippet` by symbol replaces `read_text_file`: live bytes, one call, ready as `edit_file` `oldText`. Use a line-window file read when you only want the first N lines (snippet returns a whole function or nothing). Symbols are for code only: never pass a Markdown heading, a node title or an AP name to a `beacon` verb.
+**Reading mapped source: snippet first.** For a Cartographer-mapped file, `beacon.snippet` by symbol replaces `read_text_file`: one live read, numbered like `node.read` (copy `oldText` without the "N | " prefixes). Past 64 lines it shows the head and the tail and names the lines left out; `start_line`/`end_line`/`limit` read any window, `size_only` gives the size first, `numbering: "none"` gives raw bytes. Symbols are for code only: never pass a Markdown heading, a node title or an AP name to a `beacon` verb.
 
 ### Guardrails (each has cost a real run)
 
