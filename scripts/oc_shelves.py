@@ -39,7 +39,7 @@ has its own independent default, so no flag combinations ever need thinking abou
     subtrees themselves (every child, whole notes, document order) via the same push_to_modal path as
     the boom. Nothing is clipped, because nothing needs to be — it is deterministic and it is Dan's eyes.
     `--modal-preview` (never expected to be used) shrinks the modal push to NAMES only (headings-only).
-  `--tab NAME` chooses the target tab (default SCRATCH, the boom's convention).
+  `--tab NAME` chooses the target tab (default SHELVES, Dan's dedicated shelves tab).
 
 Read-only, observation-only — like the boom. Never sends anything anywhere.
 
@@ -246,7 +246,7 @@ def main() -> None:
                         "render of the shelf subtrees); the console output stays preview-frugal for agents")
     p.add_argument("--modal-preview", action="store_true",
                    help="with --modal: push NAMES only (headings-only) instead of full content (the never-used shrink)")
-    p.add_argument("--tab", default="SCRATCH", help="target tab for the modal push (default SCRATCH)")
+    p.add_argument("--tab", default="SHELVES", help="target tab for the modal push (default SHELVES)")
     args = p.parse_args()
     asyncio.run(main_async(args))
 
