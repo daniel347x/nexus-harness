@@ -24,6 +24,11 @@ Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash script
   fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540]
                                                            → forks one seat and tells it to read its socket
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
+  resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force]
+                                                           → a FOLLOW-UP to an idle seat, same session: checks its context
+                                                             first (exit 3 = at/past land_by: fork a fresh seat instead),
+                                                             sends one message naming [ap:BQP053] and the socket, waits,
+                                                             reports only the follow-up's own turns (Manager-Session-078)
   list    [--program "[ap:PROG]"]                          → every known handle: alive or gone, and when parked
 
 THE HANDLE is a hash of the exact snapshot bytes plus agent|model. A `create` with byte-identical results gets the same
@@ -485,7 +490,9 @@ def cmd_fork(a) -> int:
 #   kind=ast,
 #   comment=`oc_seat wait`: poll to idle · new turns and cost from the OpenCode API (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
 # ]
-def do_wait(sid: str, max_s: int) -> int:
+def do_wait(sid: str, max_s: int, after: int = 0) -> int:
+    """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
+    `after` own turns, so only the follow-up's turns and cost are reported, and the fork cache check is not repeated."""
     t0 = time.time()
     time.sleep(3)
     while True:
@@ -504,14 +511,17 @@ def do_wait(sid: str, max_s: int) -> int:
         asst, inherited = split_session_turns(session, msgs)
     except ValueError as e:
         raise SystemExit(f"❌ {sid} idle, but {e}; no cost claimed") from e
+    if after:
+        asst, inherited = asst[after:], []
     total = sum(tok(m["info"])["cost"] for m in asst)
-    print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f}")
+    print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f}"
+          + (" · follow-up only (earlier turns excluded)" if after else ""))
     if inherited:
         copied_cost = sum(tok(m["info"])["cost"] for m in inherited)
         print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))
-    if meta.get("kind") in ("seat", "helper") and asst:
+    if meta.get("kind") in ("seat", "helper") and asst and not after:
         prefix = prefix_of(meta.get("warm_sid"))
         if prefix is None:
             print("   cache check unavailable: the fork carries no live parked session to compare with")
@@ -528,6 +538,79 @@ def do_wait(sid: str, max_s: int) -> int:
 
 def cmd_wait(a) -> int:
     return do_wait(a.sid, a.max)
+
+
+# ------------------------------------------------------------------------------------ resume (a follow-up)
+
+FOLLOW_UP_CLAUSE = "[ap:BQP053]"   # ↩️ FOLLOW-UP ON AN EXISTING SEAT (the seat's side); conductor guidance [ap:4OHHH0]
+
+
+def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
+                 land_by: float | None = None) -> tuple[int, int, float]:
+    """(tokens in use, window, land_by) from the server's own accounting: the prompt the seat's LAST completed turn was
+    served (input + cache read + cache write) plus what it wrote (output), i.e. what its next turn starts from. Window and
+    land_by default to the CAST's profiles (grok-4.x: 500K · 0.90; every other model: 1M · 0.65, the context_status
+    plugin's defaults); pass --window / --land-by from the dispatch for precision."""
+    grok = "grok" in (model_id or "").lower()
+    win = int(window or (500_000 if grok else 1_000_000))
+    lb = float(land_by or (0.90 if grok else 0.65))
+    done = [m for m in msgs if (m.get("info") or {}).get("role") == "assistant"
+            and ((m.get("info") or {}).get("time") or {}).get("completed")]
+    if not done:
+        return 0, win, lb
+    t = tok(done[-1]["info"])
+    return t["input"] + t["cache_read"] + t["cache_write"] + t["output"], win, lb
+
+
+def follow_up_prompt(sid: str, socket: str) -> str:
+    return (f"FOLLOW-UP from your conductor (session {sid}). Your earlier work is above; this is a new job in the same "
+            f"session. First read {FOLLOW_UP_CLAUSE} and check your context with context_status before anything else. "
+            f"Then read the continuation at the bottom of your socket {socket} and follow it.")
+
+
+# @beacon[
+#   id=oc-seat@cmd_resume,
+#   role=cmd_resume,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat resume`: a follow-up to an idle seat in its OWN session · context check first (exit 3 = at/past land_by) · sends with the seat's own agent+model · reports only the follow-up's turns (Manager-Session-078).,
+# ]
+def cmd_resume(a) -> int:
+    code, session = oc_request("GET", f"/session/{a.sid}")
+    if code != 200 or not isinstance(session, dict):
+        raise SystemExit(f"❌ no session {a.sid} on the server (GET → {code})")
+    _, status = oc_request("GET", "/session/status")
+    if isinstance(status, dict) and a.sid in status:
+        raise SystemExit(f"❌ {a.sid} is busy: a follow-up goes only to an idle seat (wait for it first)")
+    msgs = oc_messages(a.sid)
+    users = [m for m in msgs if (m.get("info") or {}).get("role") == "user"]
+    if not users:
+        raise SystemExit(f"❌ {a.sid} has no user message to take its agent and model from")
+    ui = users[-1]["info"]
+    mdl = ui.get("model") or {}
+    agent, provider, model_id = ui.get("agent"), mdl.get("providerID"), mdl.get("modelID")
+    if not (provider and model_id):
+        raise SystemExit(f"❌ {a.sid}: its last message carries no model; refusing to guess one")
+    used, win, lb = seat_context(msgs, model_id, a.window, a.land_by)
+    pct = used / win
+    kind = (session.get("metadata") or {}).get("kind") or "session"
+    print(f"🧮 {a.sid} · {kind} · {agent or '?'}|{provider}/{model_id} · context {used:,} / {win:,} tokens = {pct:.0%} "
+          f"(land_by {lb:.0%})")
+    if pct >= lb and not a.force:
+        print(f"⛔ at or past land_by: do NOT resume this seat. Fork a fresh seat with the continuation as its task.")
+        return 3
+    if a.check_only:
+        return 0
+    try:
+        before = len(split_session_turns(session, msgs)[0])
+    except ValueError as e:
+        raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
+    send_parts(a.sid, [follow_up_prompt(a.sid, a.socket)], agent, f"{provider}/{model_id}")
+    print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
+    if a.no_wait:
+        print(f"   --no-wait: `oc_seat wait {a.sid} --max 540` until it exits 0 (it reports every own turn)")
+        return 0
+    return do_wait(a.sid, a.timeout, after=before)
 
 
 # ------------------------------------------------------------------------------------ list
@@ -570,6 +653,14 @@ def main() -> int:
     f.add_argument("--title"); f.add_argument("--no-wait", action="store_true"); f.add_argument("--timeout", type=int, default=540)
     f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
+    r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
+    r.add_argument("sid"); r.add_argument("--socket", required=True, help="the seat's existing socket, holding the continuation")
+    r.add_argument("--check-only", action="store_true", help="print the seat's context and exit (0 ok · 3 too full)")
+    r.add_argument("--no-wait", action="store_true"); r.add_argument("--timeout", type=int, default=540)
+    r.add_argument("--window", type=int, help="the seat model's true window in tokens (default: 1M; 500K for grok-4.x)")
+    r.add_argument("--land-by", type=float, help="threshold as a fraction (default 0.65; 0.90 for grok-4.x)")
+    r.add_argument("--force", action="store_true", help="send even at or past land_by")
+    r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     a = ap.parse_args()
     return a.fn(a)

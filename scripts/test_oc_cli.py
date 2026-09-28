@@ -637,6 +637,20 @@ class SessionsView(unittest.TestCase):
 
     # --- Manager-Session-056: recent sealed programs in full, older ones collapsed; --prune
 
+    def test_resume_measures_the_seats_context_from_its_last_completed_turn(self):
+        # Manager-Session-078: `oc_seat resume` checks the seat's context before a follow-up
+        import oc_seat as S
+        turn = lambda i, r, w, o, done=True: {"info": {"role": "assistant", "time": {"created": 1, **({"completed": 2} if done else {})},  # noqa: E731
+                                                        "tokens": {"input": i, "output": o, "cache": {"read": r, "write": w}}}}
+        msgs = [{"info": {"role": "user"}}, turn(10, 100_000, 5_000, 2_000), turn(20, 300_000, 1_000, 3_000),
+                turn(99, 999_999, 0, 0, done=False)]                      # an unfinished turn is ignored
+        self.assertEqual(S.seat_context(msgs, "claude-opus-5-5"), (304_020, 1_000_000, 0.65))
+        self.assertEqual(S.seat_context(msgs, "grok-4.7")[1:], (500_000, 0.90))    # grok's profile
+        self.assertEqual(S.seat_context(msgs, "x", window=400_000, land_by=0.5)[1:], (400_000, 0.5))
+        self.assertEqual(S.seat_context([], "x")[0], 0)
+        p = S.follow_up_prompt("ses_abc", "[ap:SOCKET]")
+        self.assertIn("[ap:BQP053]", p); self.assertIn("[ap:SOCKET]", p); self.assertIn("context_status", p)
+
     def test_recent_shows_n_live_programs_plus_busy_and_collapses_the_rest(self):
         # Manager-Session-078: `--recent N` in program mode
         import oc_sessions as S

@@ -9,6 +9,7 @@
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:S]" --no-wait            # a lead seat
 #   bash …/oc_seat.sh fork --base sb-… --socket "[ap:T]" --parent-seat ses_… --no-wait   # a lead forking a helper
 #   bash …/oc_seat.sh wait ses_… --max 540          # exit 0 done · 2 still running
+#   bash …/oc_seat.sh resume ses_… --socket "[ap:S]"   # a FOLLOW-UP to an idle seat (context checked first; exit 3 = too full)
 #   bash …/oc_seat.sh list --program "[ap:PROG]"
 #
 # An unknown handle is refused: run the same `create` again and use the new handle. Nothing is kept warm.
