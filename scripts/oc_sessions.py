@@ -3,6 +3,7 @@
 
     python -X utf8 scripts\\oc_sessions.py                      # text view in the console; writes nothing
     python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📡 OpenCode MANAGED SESSIONS
+    python -X utf8 scripts\\oc_sessions.py --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
     python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
     python -X utf8 scripts\\oc_sessions.py --to-dock --dry-run  # show what would be written/deleted; write nothing
     python -X utf8 scripts\\oc_sessions.py --prune --dry-run    # which sealed programs' sessions --prune would delete
@@ -46,9 +47,20 @@ How a session finds its place, in order:
      `[ap:PROG]-NNN ▸ seat|warm · …`. Program known but conductor not → under the program, "conductor unknown".
   4. UNATTRIBUTED — everything else: counted by name prefix; busy or recently active ones listed.
 
---to-dock writes the new snapshot FIRST, then deletes every previous snapshot (direct children of the Dock whose
-title starts `📸 Snapshot ·`). Snapshots are transitory — deleted, never completed (Dan, Manager-Session-055).
-Nothing else in the Dock is touched. Never hand-edit a snapshot; regenerate it.
+--to-dock writes the new snapshot FIRST, then deletes every previous snapshot OF THE SAME MODE (direct children of
+the Dock whose title matches the mode's prefix). Snapshots are transitory — deleted, never completed (Dan,
+Manager-Session-055). Nothing else in the Dock is touched. Never hand-edit a snapshot; regenerate it.
+
+Snapshot MODES (Dan, Manager-Session-075) — the root NAME identifies the mode, and a run only ever replaces
+its own mode's previous snapshot(s), never another mode's:
+    --mode program (default)  root `📸 Snapshot · program monitoring · …` — the managed-sessions view.
+      (Legacy roots named `📸 Snapshot · ‹date› …` without a mode marker count as program snapshots and are
+       replaced by a program-mode run; a shelves-mode run never touches them.)
+    --mode shelves            root `📸 Shelf Snapshot · …` — the SHELF snapshot: the most recent items on the
+      Brief Templates and Worker Clauses shelves (both), full notes, newest-first, --recent N each (default 5).
+      Role manuals are deliberately NOT included (permanent, not recurring). Select shelves with
+      --shelf briefs,clauses,clauses-tk (fuzzy keys from oc_shelves.py). Independent of OpenCode: works even
+      when the server is down.
 """
 from __future__ import annotations
 
@@ -80,7 +92,8 @@ from oc_common import (  # noqa: E402
 )
 
 MANAGED_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"   # 📡 OpenCode MANAGED SESSIONS
-SNAPSHOT_PREFIX = "📸 Snapshot ·"
+SNAPSHOT_PREFIX = "📸 Snapshot ·"                       # program-monitoring snapshots (legacy names match too)
+SHELF_SNAPSHOT_PREFIX = "📸 Shelf Snapshot ·"            # shelf snapshots (mode 'shelves'; Dan, Manager-Session-075)
 SEAT_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})\s*▸\s*(seat|warm|helper)\b", re.I)
 CONDUCTOR_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})(?!\s*▸)\b")
 SUBAGENT_SUFFIX_RE = re.compile(r"\s*\(@[\w.\-]+ subagent\)\s*$")
@@ -838,16 +851,26 @@ def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str,
 # ----------------------------------------------------------------------------- the Dock write
 
 
+def _is_snapshot_of_mode(name: str | None, mode: str) -> bool:
+    """Which old Dock children this run may delete: ONLY its own mode's previous snapshots.
+    program: `📸 Snapshot · …` (legacy unmarked names included) but never a shelf snapshot;
+    shelves: `📸 Shelf Snapshot · …` only."""
+    n = name or ""
+    if mode == "shelves":
+        return n.startswith(SHELF_SNAPSHOT_PREFIX)
+    return n.startswith(SNAPSHOT_PREFIX) and not n.startswith(SHELF_SNAPSHOT_PREFIX)
+
+
 # @beacon[
 #   id=oc_sessions@write_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Write-then-delete: etch the new 📸 Snapshot under the MANAGED SESSIONS Dock, then node.delete every older 📸 Snapshot child. Never completes; never touches other children.,
+#   comment=Write-then-delete: etch the new snapshot root under the MANAGED SESSIONS Dock, then node.delete every older snapshot OF THE SAME MODE (program monitoring vs shelves — Dan, Manager-Session-075). Never completes; never touches other children or the other mode's snapshots.,
 # ]
-async def write_snapshot(root: dict, dock: str, dry_run: bool) -> int:
+async def write_snapshot(root: dict, dock: str, dry_run: bool, mode: str = "program") -> int:
     async with Workflowy() as wf:
         before = await wf.children(dock)
-        old = [k for k in before if (k.get("name") or "").startswith(SNAPSHOT_PREFIX)]
+        old = [k for k in before if _is_snapshot_of_mode(k.get("name"), mode)]
         n_nodes = _count_nodes(root)
         if dry_run:
             print(f"DRY RUN — would etch 1 snapshot ({n_nodes} nodes) under {dock[:8]} and delete {len(old)} old one(s):")
@@ -1168,6 +1191,79 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
     return deleted, failed
 
 
+# ----------------------------------------------------------------------------- shelf snapshots (mode 'shelves')
+
+
+SHELF_NOTE_CLIP = 20000   # per-item note cap in a shelf snapshot (read the node for the rest)
+
+
+def _shelf_selection(spec: str | None) -> list[tuple[str, str, str]]:
+    """--shelf briefs,clauses → fuzzy-resolved, deduped shelf list (default: briefs + both clause shelves)."""
+    from oc_shelves import pick_shelves  # local import: oc_sessions stays usable if oc_shelves moves
+
+    keys = [k.strip() for k in (spec or "briefs,clauses,clauses-tk").split(",") if k.strip()]
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for k in keys:
+        for s in pick_shelves(k):
+            if s[0] not in seen:
+                seen.add(s[0])
+                out.append(s)
+    if not out:
+        raise SystemExit("--shelf matched no shelf; run `oc_shelves.py --list` for the table")
+    return out
+
+
+async def build_shelf_snapshot(args: argparse.Namespace) -> dict:
+    """The SHELF snapshot root: newest N items per selected shelf, full notes, newest-first.
+    Workflowy-only — never touches OpenCode. Role manuals are deliberately not offered (permanent)."""
+    from oc_shelves import clean_name  # noqa: E402  — same directory
+
+    shelves = _shelf_selection(args.shelf)
+    children: list[dict] = []
+    total = 0
+    async with Workflowy() as wf:
+        for key, label, handle in shelves:
+            txt = await wf.call("anchor", "dock.peek", {
+                "dock_handle": handle, "detail": "full",
+                "sort_by": "created", "sort_direction": "desc",
+            })
+            j = note_json(txt) or {}
+            rows = j.get("rows") if (j.get("success") and isinstance(j.get("rows"), list)) else []
+            rows = [r for r in rows if isinstance(r, dict)]
+            taken = rows[: max(0, args.recent)]
+            items: list[dict] = []
+            for r in taken:
+                nm = clean_name(r.get("name", ""))
+                try:
+                    _, note = await wf.read_note(str(r.get("uuid") or nm))
+                except Exception as e:  # noqa: BLE001
+                    note = f"(note unreadable: {str(e)[:150]})"
+                note = (note or "").strip()
+                if len(note) > SHELF_NOTE_CLIP:
+                    note = note[:SHELF_NOTE_CLIP] + "\n\n…(clipped at 20,000 chars; read the node for the rest)"
+                items.append({"name": nm, "note": note})
+            total += len(items)
+            children.append({
+                "name": f"{label} — newest {len(items)} (of {len(rows)})",
+                "note": (f"Newest-first by creation. Source shelf: {handle}. Section of a shelf snapshot "
+                         f"written by `scripts/oc_sessions.py --to-dock --mode shelves`."),
+                "children": items,
+            })
+    return {
+        "name": f"{SHELF_SNAPSHOT_PREFIX} {datetime.now():%Y-%m-%d %H:%M} · {len(shelves)} shelves · "
+                f"{total} recent items (newest {args.recent} each)",
+        "note": ("Generated by `scripts/oc_sessions.py --to-dock --mode shelves` (opencode-companion). **Transitory:** "
+                 "the next --mode shelves run deletes THIS snapshot and writes a fresh one; a program-monitoring "
+                 "snapshot never touches it (and vice versa). Never edit it by hand; regenerate it.\n\n"
+                 "Contents: the most recent Brief Templates and Worker Clauses, full notes, newest first — staging "
+                 "material for picking the right clauses and briefs (e.g. for the tag census / tooling programs). "
+                 "Role manuals are deliberately not included (permanent, not recurring). Built Manager-Session-075 "
+                 "at Dan's request."),
+        "children": children,
+    }
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -1179,7 +1275,17 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="managed-sessions snapshot: OpenCode sessions grouped by program")
-    ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the MANAGED SESSIONS Dock (replacing the old one)")
+    ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the MANAGED SESSIONS Dock (replacing the old one of the SAME mode)")
+    ap.add_argument("--mode", choices=["program", "shelves"], default="program",
+                    help="snapshot mode (Dan, Manager-Session-075): 'program' = the managed-sessions view, root named "
+                         "'📸 Snapshot · program monitoring · …' (default); 'shelves' = the newest Brief Templates + "
+                         "Worker Clauses with full notes, root named '📸 Shelf Snapshot · …'. Each mode replaces only "
+                         "its own mode's previous snapshot(s)")
+    ap.add_argument("--recent", type=int, default=5, metavar="N",
+                    help="with --mode shelves: newest N items per shelf (default 5)")
+    ap.add_argument("--shelf", metavar="KEYS",
+                    help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default 'briefs,clauses,clauses-tk'; "
+                         "run `oc_shelves.py --list` for the table)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
     ap.add_argument("--program", help="only this program, e.g. [ap:B6900D] (no Unattributed group)")
     ap.add_argument("--dry-run", action="store_true", help="with --to-dock / --prune: print what would be written/deleted; change nothing")
@@ -1210,6 +1316,21 @@ def main() -> int:
     ap.add_argument("--report-chars", type=int, default=REPORT_CHARS, help=f"cap per human report in a Workers & seats note (default {REPORT_CHARS})")
     ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
     a = ap.parse_args()
+
+    if a.mode == "shelves":                       # Workflowy-only: never needs the OpenCode server
+        for flag in ("program", "prune", "delete", "persist", "unpersist", "show"):
+            if getattr(a, flag, None):
+                raise SystemExit(f"--mode shelves is a Workflowy-only shelf snapshot; --{flag} makes no sense with it")
+        root = asyncio.run(build_shelf_snapshot(a))
+        if not a.to_dock:
+            for c in root["children"]:
+                print(f"\n=== {c['name']}")
+                for it in c.get("children", []):
+                    print(f"  {it['name']}")
+            print(f"\n(shelves snapshot: {len(root['children'])} shelf section(s) · pass --to-dock to write it, "
+                  "--dry-run to preview the write)")
+            return 0
+        return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="shelves"))
 
     try:
         sessions = oc_sessions()
@@ -1271,7 +1392,7 @@ def main() -> int:
     live = sum(1 for p in progs if not p.sealed)
     scope = f" · {a.program}" if a.program else ""
     root = {
-        "name": f"{SNAPSHOT_PREFIX} {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
+        "name": f"{SNAPSHOT_PREFIX} program monitoring · {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
                 f"{len(progs) - live} sealed · {len(sessions)} sessions · {busy} busy · "
                 f"${total_tracked(progs, rest):,.2f} total tracked{scope}",
         "note": ("Generated by `scripts/oc_sessions.py --to-dock` (opencode-companion). **Transitory:** the next run "
@@ -1284,7 +1405,7 @@ def main() -> int:
                  "section each, with that worker's `🗣️ For the human` report. Design: [ap:HXRRRB]."),
         "children": [etchable(t) for t in trees],
     }
-    return asyncio.run(write_snapshot(root, a.dock, a.dry_run))
+    return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="program"))
 
 
 if __name__ == "__main__":
