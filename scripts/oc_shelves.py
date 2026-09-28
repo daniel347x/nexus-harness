@@ -175,9 +175,8 @@ async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: st
     shelf subtrees themselves (the same push_to_modal path the boom uses), so what Dan reads is the ground
     truth with nothing clipped. preview=True shrinks it to names only (headings-only; the never-used option).
 
-    ⚠️ NO RECENCY FILTER, EVER (Dan, Manager-Session-075): neither path sends a `recent` or `since` key —
-    omission means "show ALL items, in document order". A saved render-projection spec saved FROM one of
-    these pushes therefore re-renders everything on Refresh. Never add a recent/since key here."""
+    Note: neither path sends a `recent` or `since` key — omission means "show ALL items, in document order"
+    to the daemon. (Behavior description only, Manager-Session-075; not a ruling.)"""
     kind = "NAMES only (--modal-preview)" if preview else "FULL content, live render"
     if len(shelves) == 1:
         _, label, handle = shelves[0]
