@@ -57,10 +57,12 @@ its own mode's previous snapshot(s), never another mode's:
       (Legacy roots named `📸 Snapshot · ‹date› …` without a mode marker count as program snapshots and are
        replaced by a program-mode run; a shelves-mode run never touches them.)
     --mode shelves            root `📸 Shelf Snapshot · …` — the SHELF snapshot: the most recent items on the
-      Brief Templates and Worker Clauses shelves (both), full notes, newest-first, --recent N each (default 5).
-      Role manuals are deliberately NOT included (permanent, not recurring). Select shelves with
-      --shelf briefs,clauses,clauses-tk (fuzzy keys from oc_shelves.py). Independent of OpenCode: works even
-      when the server is down.
+      Brief Templates and Worker Clauses shelves (both) as EXACT derivative copies (anchor.point.promote
+      mode='derivative': fresh AP-IDs + a '↩ derived from …' line naming the source), newest-first,
+      --recent N each (default 5); each section opens with a copy of the shelf's own root note (the
+      at-a-glance table). Role manuals are deliberately NOT included (permanent, not recurring). Select
+      shelves with --shelf briefs,clauses,clauses-tk (fuzzy keys from oc_shelves.py). Independent of
+      OpenCode: works even when the server is down.
 """
 from __future__ import annotations
 
@@ -1194,9 +1196,6 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
 # ----------------------------------------------------------------------------- shelf snapshots (mode 'shelves')
 
 
-SHELF_NOTE_CLIP = 20000   # per-item note cap in a shelf snapshot (read the node for the rest)
-
-
 def _shelf_selection(spec: str | None) -> list[tuple[str, str, str]]:
     """--shelf briefs,clauses → fuzzy-resolved, deduped shelf list (default: briefs + both clause shelves)."""
     from oc_shelves import pick_shelves  # local import: oc_sessions stays usable if oc_shelves moves
@@ -1214,54 +1213,110 @@ def _shelf_selection(spec: str | None) -> list[tuple[str, str, str]]:
     return out
 
 
-async def build_shelf_snapshot(args: argparse.Namespace) -> dict:
-    """The SHELF snapshot root: newest N items per selected shelf, full notes, newest-first.
-    Workflowy-only — never touches OpenCode. Role manuals are deliberately not offered (permanent)."""
+async def _shelf_rows(wf: Workflowy, handle: str) -> list[dict]:
+    """The shelf's direct children, newest-created first."""
+    txt = await wf.call("anchor", "dock.peek", {
+        "dock_handle": handle, "detail": "full",
+        "sort_by": "created", "sort_direction": "desc",
+    })
+    j = note_json(txt) or {}
+    rows = j.get("rows") if (j.get("success") and isinstance(j.get("rows"), list)) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+async def shelves_preview(args: argparse.Namespace) -> int:
+    """--mode shelves without --to-dock: name-only preview of what a run would snapshot."""
     from oc_shelves import clean_name  # noqa: E402  — same directory
 
     shelves = _shelf_selection(args.shelf)
-    children: list[dict] = []
-    total = 0
     async with Workflowy() as wf:
         for key, label, handle in shelves:
-            txt = await wf.call("anchor", "dock.peek", {
-                "dock_handle": handle, "detail": "full",
-                "sort_by": "created", "sort_direction": "desc",
-            })
-            j = note_json(txt) or {}
-            rows = j.get("rows") if (j.get("success") and isinstance(j.get("rows"), list)) else []
-            rows = [r for r in rows if isinstance(r, dict)]
+            rows = await _shelf_rows(wf, handle)
             taken = rows[: max(0, args.recent)]
-            items: list[dict] = []
+            print(f"\n=== {label} — newest {len(taken)} (of {len(rows)})")
             for r in taken:
-                nm = clean_name(r.get("name", ""))
-                try:
-                    _, note = await wf.read_note(str(r.get("uuid") or nm))
-                except Exception as e:  # noqa: BLE001
-                    note = f"(note unreadable: {str(e)[:150]})"
-                note = (note or "").strip()
-                if len(note) > SHELF_NOTE_CLIP:
-                    note = note[:SHELF_NOTE_CLIP] + "\n\n…(clipped at 20,000 chars; read the node for the rest)"
-                items.append({"name": nm, "note": note})
-            total += len(items)
-            children.append({
-                "name": f"{label} — newest {len(items)} (of {len(rows)})",
-                "note": (f"Newest-first by creation. Source shelf: {handle}. Section of a shelf snapshot "
-                         f"written by `scripts/oc_sessions.py --to-dock --mode shelves`."),
-                "children": items,
-            })
-    return {
+                print("  " + clean_name(r.get("name", "")))
+    print(f"\n(shelves snapshot: newest {args.recent} per shelf · pass --to-dock to write it, --dry-run to preview the write)")
+    return 0
+
+
+async def write_shelves_snapshot(args: argparse.Namespace) -> int:
+    """The SHELF snapshot, Dan's design (Manager-Session-075): the snapshot root is etched, then the content
+    lands as EXACT derivative copies — `anchor.point.promote` mode='derivative' per item — so every copy is
+    byte-faithful (the daemon copies the node; no LLM, no reformatting anywhere in this script), carries a
+    fresh AP-ID, and opens with a '↩ derived from …' line naming its source. Each shelf section opens with a
+    copy of the SHELF'S OWN ROOT NOTE (children: false — the at-a-glance table travels, the shelf's children
+    do not). Workflowy-only; deterministic."""
+    from oc_shelves import clean_name  # noqa: E402  — same directory
+
+    shelves = _shelf_selection(args.shelf)
+    root = {
         "name": f"{SHELF_SNAPSHOT_PREFIX} {datetime.now():%Y-%m-%d %H:%M} · {len(shelves)} shelves · "
-                f"{total} recent items (newest {args.recent} each)",
+                f"newest {args.recent} each · derivative copies",
         "note": ("Generated by `scripts/oc_sessions.py --to-dock --mode shelves` (opencode-companion). **Transitory:** "
                  "the next --mode shelves run deletes THIS snapshot and writes a fresh one; a program-monitoring "
                  "snapshot never touches it (and vice versa). Never edit it by hand; regenerate it.\n\n"
-                 "Contents: the most recent Brief Templates and Worker Clauses, full notes, newest first — staging "
-                 "material for picking the right clauses and briefs (e.g. for the tag census / tooling programs). "
-                 "Role manuals are deliberately not included (permanent, not recurring). Built Manager-Session-075 "
-                 "at Dan's request."),
-        "children": children,
+                 "Contents: EXACT derivative copies (`anchor.point.promote` mode='derivative') of the most recent "
+                 "Brief Templates and Worker Clauses — every copy carries a fresh AP-ID and a '↩ derived from …' line "
+                 "naming its source node, so the original is always one handle away. Each shelf section opens with a "
+                 "copy of the shelf's own root note (the at-a-glance table). Role manuals are deliberately not "
+                 "included (permanent, not recurring). Built Manager-Session-075 at Dan's request."),
     }
+    async with Workflowy() as wf:
+        before = await wf.children(args.dock)
+        old = [k for k in before if _is_snapshot_of_mode(k.get("name"), "shelves")]
+        if args.dry_run:
+            print(f"DRY RUN — would etch the snapshot root under {args.dock[:8]}, then promote-derivative each "
+                  f"shelf's root note + newest {args.recent} item(s), and delete {len(old)} old shelf snapshot(s):")
+            for key, label, handle in shelves:
+                rows = await _shelf_rows(wf, handle)
+                print(f"   {label}  ·  {handle}")
+                print("      ⧉ ‹shelf root note copy — the at-a-glance table›")
+                for r in rows[: max(0, args.recent)]:
+                    print(f"      ⧉ {clean_name(r.get('name', ''))[:110]}")
+            for k in old:
+                print(f"   ✗ delete old: {k.get('name', '')[:90]}")
+            return 0
+        t0 = time.time()
+        reply = await wf.call("node", "etch", {"parent_handle": args.dock, "nodes": [root]})
+        j = note_json(reply) or {}
+        if j.get("success") is False:
+            print(f"❌ etch failed — nothing written: {json.dumps(j.get('error'))[:300]}")
+            return 1
+        ids = find_yaml_key(j, "root_node_ids") or []
+        root_id = ids[0] if isinstance(ids, list) and ids else None
+        if not root_id:
+            print(f"⚠️ could not read the new snapshot root's id — NOT promoting content. Reply: {reply[:300]}")
+            return 1
+        print(f"📸 wrote snapshot root · {time.time() - t0:.0f}s · {root_id}")
+        landed = failed = 0
+        for key, label, handle in shelves:
+            rows = await _shelf_rows(wf, handle)
+            print(f"   {label}")
+            seq: list[tuple[str, str, bool | None]] = [("‹shelf root note — the at-a-glance table›", handle, False)] + [
+                (clean_name(r.get("name", ""))[:100], str(r["uuid"]), None)
+                for r in rows[: max(0, args.recent)] if r.get("uuid")
+            ]
+            for what, h, children in seq:
+                item: dict[str, Any] = {"handle": h, "destination": root_id, "mode": "derivative"}
+                if children is False:
+                    item["children"] = False      # the shelf root: copy the NOTE (the table), not the whole shelf
+                pr = note_json(await wf.call("anchor", "point.promote", {"items": [item]})) or {}
+                if pr.get("success") is False:
+                    failed += 1
+                    print(f"      ⚠️ promote failed · {what}: {json.dumps(pr.get('error'))[:200]}")
+                    continue
+                landed += 1
+                print(f"      ⧉ derived · {what}")
+        for k in old:
+            r = note_json(await wf.call("node", "delete", {"node_handle": k["uuid"]})) or {}
+            if r.get("success") is False:
+                failed += 1
+                print(f"   ⚠️ could not delete old shelf snapshot {k['uuid'][:8]}: {json.dumps(r.get('error'))[:200]}")
+            else:
+                print(f"   🗑️ deleted old shelf snapshot {k['uuid'][:8]}  {k.get('name', '')[:80]}")
+        print(f"📸 shelf snapshot complete · {landed} derivative cop{'y' if landed == 1 else 'ies'} · {time.time() - t0:.0f}s")
+        return 1 if failed else 0
 
 
 # ----------------------------------------------------------------------------- main
@@ -1321,16 +1376,9 @@ def main() -> int:
         for flag in ("program", "prune", "delete", "persist", "unpersist", "show"):
             if getattr(a, flag, None):
                 raise SystemExit(f"--mode shelves is a Workflowy-only shelf snapshot; --{flag} makes no sense with it")
-        root = asyncio.run(build_shelf_snapshot(a))
         if not a.to_dock:
-            for c in root["children"]:
-                print(f"\n=== {c['name']}")
-                for it in c.get("children", []):
-                    print(f"  {it['name']}")
-            print(f"\n(shelves snapshot: {len(root['children'])} shelf section(s) · pass --to-dock to write it, "
-                  "--dry-run to preview the write)")
-            return 0
-        return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="shelves"))
+            return asyncio.run(shelves_preview(a))
+        return asyncio.run(write_shelves_snapshot(a))
 
     try:
         sessions = oc_sessions()
