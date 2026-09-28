@@ -24,6 +24,17 @@ Usage (Windows, from the repo root):
     python -X utf8 scripts\\oc_shelves.py --all               # previews for EVERY child
     python -X utf8 scripts\\oc_shelves.py --full              # full notes instead of 2-line previews
     python -X utf8 scripts\\oc_shelves.py --limit 20          # more previews per shelf (default 8)
+    python -X utf8 scripts\\oc_shelves.py --modal             # + push the shelves into the Markdown modal
+
+TWO SURFACES, TWO DEFAULTS (Dan, Manager-Session-075) — a run can serve both at once, and each surface
+has its own independent default, so no flag combinations ever need thinking about:
+  · TOOL OUTPUT (the console text an agent reads) — PREVIEWS by default (first 2 note lines per child,
+    first --limit children per shelf): context-frugal. `--all` / `--full` / `--limit N` expand it.
+  · THE MODAL (what Dan reads) — FULL CONTENT by default: `--modal` pushes a LIVE render of the shelf
+    subtrees themselves (every child, whole notes, document order) via the same push_to_modal path as
+    the boom. Nothing is clipped, because nothing needs to be — it is deterministic and it is Dan's eyes.
+    `--modal-preview` (never expected to be used) shrinks the modal push to NAMES only (headings-only).
+  `--tab NAME` chooses the target tab (default SCRATCH, the boom's convention).
 
 Read-only, observation-only — like the boom. Never sends anything anywhere.
 
@@ -159,6 +170,29 @@ async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: 
               + (", --full shows whole notes" if not full else "") + ")")
 
 
+async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: str, preview: bool) -> str:
+    """Push the selected shelves into the Markdown modal — FULL content by default: a LIVE render of the
+    shelf subtrees themselves (the same push_to_modal path the boom uses), so what Dan reads is the ground
+    truth with nothing clipped. preview=True shrinks it to names only (headings-only; the never-used option)."""
+    kind = "NAMES only (--modal-preview)" if preview else "FULL content, live render"
+    if len(shelves) == 1:
+        _, label, handle = shelves[0]
+        await wf.call("glimpse", "run", {
+            "root_handle": handle, "allow_anchor_dock": True, "descend_policy": "all",
+            "sort_by": "none", "headings_only": bool(preview),
+            "push_to_modal": True, "target_tab": tab,
+        })
+        return f"modal ← {label} ({kind}) → tab '{tab}'"
+    lens = {"kind": "merge", "operation": "union",
+            "inputs": [{"kind": "subtree", "root_handle": h} for _, _, h in shelves]}
+    params: dict[str, Any] = {"lens": lens, "sort_by": "none", "push_to_modal": True, "target_tab": tab}
+    if preview:
+        params["headings_only"] = True
+    await wf.call("slice_group", "render", params)
+    labels = ", ".join(label for _, label, _ in shelves)
+    return f"modal ← {len(shelves)} shelves, union ({kind}) → tab '{tab}' [{labels}]"
+
+
 async def main_async(args: argparse.Namespace) -> None:
     if args.list:
         print(RULE)
@@ -173,6 +207,9 @@ async def main_async(args: argparse.Namespace) -> None:
             if i:
                 print()
             await run_shelf(wf, key, label, handle, limit=args.limit, show_all=args.all, full=args.full)
+        if args.modal:
+            print()
+            print(await push_modal(wf, shelves, args.tab, args.modal_preview))
     print(RULE)
 
 
@@ -183,6 +220,12 @@ def main() -> None:
     p.add_argument("--full", action="store_true", help="print each displayed child's FULL note (overrides previews)")
     p.add_argument("--limit", type=int, default=DEFAULT_CHILD_LIMIT, help=f"children previewed per shelf (default {DEFAULT_CHILD_LIMIT})")
     p.add_argument("--list", action="store_true", help="print the shelf table and exit")
+    p.add_argument("--modal", action="store_true",
+                   help="ALSO push the selected shelves into the Markdown modal — FULL content by default (a live "
+                        "render of the shelf subtrees); the console output stays preview-frugal for agents")
+    p.add_argument("--modal-preview", action="store_true",
+                   help="with --modal: push NAMES only (headings-only) instead of full content (the never-used shrink)")
+    p.add_argument("--tab", default="SCRATCH", help="target tab for the modal push (default SCRATCH)")
     args = p.parse_args()
     asyncio.run(main_async(args))
 
