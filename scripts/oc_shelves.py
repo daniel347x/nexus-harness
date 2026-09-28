@@ -16,6 +16,7 @@ Shelves (default roots; --shelf overrides to one, fuzzy-matched):
     manuals-a    📁 Role manuals — authoring side                 685c9469
     guidance     🎼 Conductor Guidance shelf (Toolkit)            b51a72c2
     bars         ⚖️ The Bars (Toolkit Doctrine)                   [ap:POY55E]
+    guidance-wc  🎼 Conductor Guidance for worker clauses (MS)    56bbc360
 
 Subshelves (Manager-Session-076): a shelf may hold child Docks that are shelves in their own right
 (today: FAN FACETS under Dan's Worker Clauses). SUBSHELVES below keys each one to its parent shelf;
@@ -82,6 +83,7 @@ SHELVES: list[tuple[str, str, str]] = [
     ("manuals-a", "📁 Role manuals — authoring side (Toolkit)", "685c9469"),
     ("guidance", "🎼 Conductor Guidance shelf (Toolkit)", "b51a72c2"),
     ("bars", "⚖️ The Bars (Toolkit, Doctrine folder)", "[ap:POY55E]"),
+    ("guidance-wc", "🎼 Conductor Guidance for worker clauses (Manager Sessions)", "56bbc360"),
 ]
 
 SUBSHELVES: dict[str, list[tuple[str, str, str]]] = {
