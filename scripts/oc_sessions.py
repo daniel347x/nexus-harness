@@ -469,6 +469,10 @@ def index_human_reports(render_md: str) -> dict[str, list[dict]]:
                 for key in (a_uuid, a_core):
                     if key:
                         index.setdefault(key, []).append(rep)
+            if stack:                                    # a SOCKET tagged #prog-human is its own report (a human-bound
+                for key in (uuid, core):                 # RECON, [ap:ZLKE2H] §Where it lives; Manager-Session-078);
+                    if key:                              # never the program root (empty stack)
+                        index.setdefault(key, []).append(rep)
         stack.append((level, uuid, core))
     return index
 
@@ -528,6 +532,8 @@ async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str]
                 wanted.update(r["uuid"] for r in p.socket_index.get(w.socket or "", []))
                 if w.direct:
                     wanted.add(w.direct)                   # a seat's captured answer, read by its handle
+                elif w.socket and not p.socket_index.get(w.socket):
+                    wanted.add(_socket_handle(w.socket))   # no For the human child: the socket's own note is the fallback
         sem = asyncio.Semaphore(READ_CONCURRENCY)
 
         async def one(handle: str) -> tuple[str, str, str]:
@@ -601,6 +607,21 @@ def _handle(key: str | None) -> str:
     return f"[ap:{key}]" if re.fullmatch(r"[A-Z0-9]{6}", key) else f"`{key}`"
 
 
+def _socket_handle(key: str) -> str:
+    """A socket key (AP core or UUID) as a readable handle: 'OP4EIY' → '[ap:OP4EIY]'; a UUID stays as it is."""
+    return f"[ap:{key}]" if re.fullmatch(r"[A-Z0-9]{6}", key or "") else key
+
+
+def socket_fallback_text(p: "Program", socket: str | None) -> str:
+    """The socket's own note when it has no For the human child and was read successfully, else ''.
+    (Manager-Session-078: a spec keeps its readable opening in its own body, and a human-bound RECON socket is
+    itself the account; showing the socket beats a false ✗.)"""
+    if not socket:
+        return ""
+    text = (p.texts.get(_socket_handle(socket)) or "").strip()
+    return "" if text.startswith("*(could not read") else text
+
+
 def _demote(text: str) -> str:
     """Push a report's own headings two levels down so they nest under the worker's `##` section."""
     return re.sub(r"^(#{1,6})(?=\s)", r"\1##", text, flags=re.M)
@@ -642,7 +663,8 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
     sections: list[str] = []
     toc = ["## Contents", "",
            "Search this note for `## 17 ·` to jump to row 17. Report: 🗣️ shown · 📝 a helper's `## Result` · "
-           "↓ same socket as a later row · ✗ none under its socket · ? no socket found · — a warm-up, or a seat created "
+           "↓ same socket as a later row · 📄 the socket itself (no separate For the human child) · ✗ nothing readable "
+           "in its socket · ? no socket found · — a warm-up, or a seat created "
            "before seats were stamped. A ↳ 🔩 helper row belongs to the 🪑 lead seat above it; a seat's cost excludes "
            "the warm-up it inherited as a fork.", "",
            "| # | session | kind | agent | status | last | cost | report |", "|---:|---|---|---|---|---|---:|:---:|"]
@@ -654,8 +676,14 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
                           "there.*"), "↓"
         elif w.socket and reps:
             body, mark = report_block(p, reps, cap), "🗣️"
+        elif w.socket and socket_fallback_text(p, w.socket):
+            key = _socket_handle(w.socket)
+            rep = {"uuid": key, "ap": ap_core(key), "name": p.names.get(key) or "Socket"}
+            body = ("*No separate `🗣️ For the human` child: the socket itself is shown (a spec's readable opening, "
+                    "or a report that is its own account).*\n\n" + report_block(p, [rep], cap))
+            mark = "📄"
         elif w.socket:
-            body, mark = "*No `🗣️ For the human` report under its socket.*", "✗"
+            body, mark = "*Nothing readable in its socket: no `🗣️ For the human` child and no note.*", "✗"
         elif w.direct and w.kind == "helper":
             res = helper_result(p.texts.get(w.direct) or "") or "*(the helper socket could not be read)*"
             if len(res) > cap:
@@ -844,7 +872,7 @@ def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str,
     busy = sum(1 for v in status.values() if v != "idle")
     print(f"{total} sessions on the server · {n_programs} program(s) · {busy} busy"
           + (f" · ${cost:,.2f} total tracked" if cost is not None else ""))
-    print("(in Workers & seats: 🗣️ report shown · 📝 helper's ## Result · ↓ same socket as a later retry · ✗ no report · "
+    print("(in Workers & seats: 🗣️ report shown · 📝 helper's ## Result · 📄 the socket itself · ↓ same socket as a later retry · ✗ nothing readable · "
           "? no socket · — warm-up/unstamped seat · ↳ 🔩 helper of the 🪑 lead seat above)")
     print("=" * 100)
     for t in trees:

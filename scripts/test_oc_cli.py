@@ -600,6 +600,41 @@ class SessionsView(unittest.TestCase):
         self.assertNotIn("PROGRM", idx)                                     # the program root is never a socket
         self.assertEqual(idx["DOCKAA"][0]["name"], "🗣️ For the human · audit")
 
+    def test_a_socket_tagged_prog_human_is_its_own_report(self):
+        # Manager-Session-078: a human-bound RECON socket carries #prog-human itself and has no 🗣️ child
+        import oc_sessions as S
+        u = lambda n: f"{n:08x}-0000-0000-0000-000000000000"  # noqa: E731
+        md = "\n".join([
+            f"# [{u(1)}] [ap:PROGRM] 📦 Program #prog-root #prog-human ▸1",
+            f"## [{u(2)}] 📁 Working notes #wfy-ns--local ▸1",
+            f"### [{u(3)}] [ap:RECONS] 🔎 RECON · Tag census #prog-recon #prog-human ▸2",
+            f"#### [{u(4)}] 🔧 Helper · H01 ▸0",
+        ])
+        idx = S.index_human_reports(md)
+        self.assertEqual([r["ap"] for r in idx["RECONS"]], ["RECONS"])      # the socket is its own report
+        self.assertEqual([r["ap"] for r in idx[u(3)]], ["RECONS"])
+        self.assertNotIn("PROGRM", idx)                                     # never the program root, even if tagged
+
+    def test_a_socket_without_a_human_child_shows_its_own_note(self):
+        # Manager-Session-078: a spec's readable opening lives in its own body; show the socket, not a false ✗
+        import oc_sessions as S
+        p = S.Program("PROGRM")
+        p.socket_index, p.names = {}, {"[ap:SPECAA]": "UnitSpec · U01 · rev 1"}
+        p.texts = {"[ap:SPECAA]": "# UnitSpec\n\nPlain opening for the human.",
+                   "[ap:BROKEN]": "*(could not read this report: gone)*"}
+        self.assertEqual(S.socket_fallback_text(p, "SPECAA"), "# UnitSpec\n\nPlain opening for the human.")
+        self.assertEqual(S.socket_fallback_text(p, "BROKEN"), "")           # a failed read is still ✗
+        self.assertEqual(S.socket_fallback_text(p, "NOPEAA"), "")
+        self.assertEqual(S.socket_fallback_text(p, None), "")
+        seat = lambda sid, sock: S.Node({"id": sid, "title": "seat", "cost": 1.0, "agent": "opus55",  # noqa: E731
+                                         "time": {"created": 1, "updated": 1}}, "seat")
+        a, b = seat("ses_a", "SPECAA"), seat("ses_b", "BROKEN")
+        a.socket, b.socket = "SPECAA", "BROKEN"
+        note, console = S.workers_note(p, "🧾 Workers & seats", [a, b], {}, 6000)
+        self.assertEqual([c.split()[1] for c in console], ["📄", "✗"])
+        self.assertIn("Plain opening for the human.", note)
+        self.assertIn("the socket itself is shown", note)
+
     # --- Manager-Session-056: recent sealed programs in full, older ones collapsed; --prune
 
     @staticmethod
