@@ -26,7 +26,8 @@
   "plugin": [
     "opencode-token-tracker",
     "./plugins/context-status.ts",
-    "./plugins/tool-output-stub.ts"
+    "./plugins/tool-output-stub.ts",
+    "./plugins/mcp-fetch-timeout.ts"
   ],
   "tool_output": {
     "max_lines": 1000000,
