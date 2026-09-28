@@ -166,6 +166,30 @@ def parse_manifest(text: str, full: bool = False):
     return "", items
 
 
+SYMBOL_DEFAULTS = {"numbering": "none", "max_lines": 0, "context": 20}   # whole body, raw, 20 lines around
+SYMBOL_FLAGS = {"file_path": str, "symbol_kind": str, "numbering": str, "coordinates": str, "context": int,
+                "start_line": int, "end_line": int, "limit": int, "max_lines": int}
+
+
+def symbol_params(rest: str) -> dict:
+    """`symbol ‹name› [key=value …]` → beacon.snippet params (Manager-Session-076). Flags are beacon.snippet's own
+    parameters, passed through verbatim over SYMBOL_DEFAULTS (whole body, no guard, raw, context 20), so a bare
+    `symbol foo` renders exactly as before. Unknown keys and bad integers are loud errors."""
+    parts = rest.split()
+    if not parts:
+        raise SystemExit("❌ manifest: `symbol` needs a name")
+    params: dict = {"source_handle": parts[0], **SYMBOL_DEFAULTS}
+    for p in parts[1:]:
+        k, eq, v = p.partition("=")
+        if not eq or k not in SYMBOL_FLAGS:
+            raise SystemExit(f"❌ manifest: symbol flag {p!r} — allowed: {', '.join(SYMBOL_FLAGS)} (as key=value)")
+        try:
+            params[k] = SYMBOL_FLAGS[k](v)
+        except ValueError:
+            raise SystemExit(f"❌ manifest: symbol flag {k} needs an integer, got {v!r}")
+    return params
+
+
 def _same_handle(a: str, b: str) -> bool:
     norm = lambda h: re.sub(r"^\[ap:([A-Za-z0-9]{6})\]$", lambda m: m.group(1).upper(), h.strip().strip('"').strip("'"))
     return norm(a) == norm(b)
@@ -204,7 +228,7 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                 _json_or_error(txt, f"{kind} {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "symbol":
-                txt = await wf.call("beacon", "snippet", {"source_handle": rest, "numbering": "none", "max_lines": 0, "context": 20})
+                txt = await wf.call("beacon", "snippet", symbol_params(rest))
                 _json_or_error(txt, f"symbol {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "render":
