@@ -173,7 +173,11 @@ async def run_shelf(wf: Workflowy, key: str, label: str, handle: str, *, limit: 
 async def push_modal(wf: Workflowy, shelves: list[tuple[str, str, str]], tab: str, preview: bool) -> str:
     """Push the selected shelves into the Markdown modal — FULL content by default: a LIVE render of the
     shelf subtrees themselves (the same push_to_modal path the boom uses), so what Dan reads is the ground
-    truth with nothing clipped. preview=True shrinks it to names only (headings-only; the never-used option)."""
+    truth with nothing clipped. preview=True shrinks it to names only (headings-only; the never-used option).
+
+    ⚠️ NO RECENCY FILTER, EVER (Dan, Manager-Session-075): neither path sends a `recent` or `since` key —
+    omission means "show ALL items, in document order". A saved render-projection spec saved FROM one of
+    these pushes therefore re-renders everything on Refresh. Never add a recent/since key here."""
     kind = "NAMES only (--modal-preview)" if preview else "FULL content, live render"
     if len(shelves) == 1:
         _, label, handle = shelves[0]
