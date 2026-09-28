@@ -81,7 +81,7 @@ from oc_common import (
 REQUIRED_TAB = "Load GLIMPSE"   # no longer required (Load GLIMPSE retired, Manager-Session-060); reported as a note when present
 # Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
 # `required_conductor_worker_clauses` (Dan, Manager-Session-057; the Manager Sessions description carries the rule).
-PERMANENT_CONDUCTOR_CLAUSES = ("[ap:H7FOFB]",)   # 📦 seats through the package manager, warm cache first
+PERMANENT_CONDUCTOR_CLAUSES = ("[ap:H7FOFB]",)   # 📦 seats through the package manager, warm cache first (Toolkit SEATS subshelf since Manager-Session-077)
 
 
 class Report:
@@ -775,7 +775,7 @@ async def run(args: argparse.Namespace) -> int:
                 sc_h = seats_cfg.get("seat_clause") or ""
                 if not sc_h:
                     r.bad("seats.seat_clause given", "missing: the worker clause every lead seat lists (options: the "
-                          "Seat clauses table on the human's Worker Clauses shelf [ap:X4QGQO])")
+                          "Seat clauses table on the Toolkit's SEATS subshelf 2570856e, inside [ap:47K1C8])")
                 else:
                     ok, detail = await resolve_handle(wf, sc_h)
                     (r.ok if ok else r.bad)(f"seats.seat_clause {sc_h} resolves", detail)
@@ -786,7 +786,8 @@ async def run(args: argparse.Namespace) -> int:
                     (r.ok if hp["agent"] else r.bad)("seats.helpers.agent given", hp["agent"] or "missing")
                     if not hp["worker_clauses"]:
                         r.bad("seats.helpers.worker_clauses given",
-                              "empty: name the helper clause (options: the Seat clauses table on [ap:X4QGQO])")
+                              "empty: name the helper clause (options: the Seat clauses table on the Toolkit's "
+                              "SEATS subshelf 2570856e)")
                     for h in hp["worker_clauses"]:
                         if not h:
                             r.bad("seats.helpers worker clause entry", "has no handle")
