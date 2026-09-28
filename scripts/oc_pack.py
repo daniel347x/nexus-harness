@@ -224,7 +224,19 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                     raise SystemExit(f"❌ file not found: {rest}")
                 out.append((kind, rest, p.read_text(encoding="utf-8", errors="replace"), note))
             elif kind == "ap":
-                txt = await wf.call("node", "read", {"node_handle": rest})
+                # `ap ‹handle›` = that one node's note · `ap ‹handle› subtree [headings]` = the node AND everything
+                # beneath it (a plain subtree, child Docks included), optionally headings only (Manager-Session-076)
+                parts = rest.split()
+                flags = {p.lower() for p in parts[1:]}
+                if not parts or flags - {"subtree", "headings"}:
+                    raise SystemExit(f"❌ manifest: `ap ‹handle› [subtree] [headings]` — got {rest!r}")
+                if "headings" in flags and "subtree" not in flags:
+                    raise SystemExit(f"❌ manifest: `headings` needs `subtree` (a single node has no headings to keep): {rest!r}")
+                if "subtree" in flags:
+                    txt = await wf.call("glimpse", "run", {"root_handle": parts[0], "allow_anchor_dock": True,
+                                                           "descend_policy": "all", "headings_only": "headings" in flags})
+                else:
+                    txt = await wf.call("node", "read", {"node_handle": parts[0]})
                 _json_or_error(txt, f"{kind} {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "symbol":
@@ -240,19 +252,33 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                 _json_or_error(txt, f"render {fam}.{verb}")
                 out.append((kind, f"{fam}.{verb} {json.dumps(params, sort_keys=True)}", txt, note))
             elif kind == "estate":
-                # `estate <view as written>` — a StageConfiguration estates entry copied verbatim: a simple form
-                # (JSON object), a slice-group name, or a handle. Rendered by the same call a worker makes.
-                view = json.loads(rest) if rest.startswith("{") else rest
-                txt = await wf.call("glimpse", "estate", {"handle": view})
+                # `estate <view as written> [headings]` — a StageConfiguration/dispatch estates entry copied verbatim (the
+                # view only: a simple form (JSON object), a slice-group name, or a handle — never its roles/load/read keys).
+                # Rendered by the same call a worker makes. A trailing `headings` renders it headings-only (076).
+                view_txt, headings = rest, False
+                if re.search(r"\s+headings$", view_txt):
+                    view_txt, headings = re.sub(r"\s+headings$", "", view_txt), True
+                view = json.loads(view_txt) if view_txt.startswith("{") else view_txt
+                params = {"handle": view}
+                if headings:
+                    params["headings_only"] = True
+                txt = await wf.call("glimpse", "estate", params)
                 _json_or_error(txt, f"estate {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "dock":
-                # `dock <handle> [descend]` — an Anchor Dock view, stopping at child Docks unless `descend`.
+                # `dock <handle> [descend] [headings]` — an Anchor Dock view, stopping at child Docks unless `descend`;
+                # `headings` = titles only (Manager-Session-076).
                 parts = rest.split()
+                flags = {p.lower() for p in parts[1:]}
+                if not parts or flags - {"descend", "headings"}:
+                    raise SystemExit(f"❌ manifest: `dock ‹handle› [descend] [headings]` — got {rest!r}")
                 view: dict = {"dock": parts[0]}
-                if any(p.lower() == "descend" for p in parts[1:]):
+                if "descend" in flags:
                     view["descend"] = True
-                txt = await wf.call("glimpse", "estate", {"handle": view})
+                params = {"handle": view}
+                if "headings" in flags:
+                    params["headings_only"] = True
+                txt = await wf.call("glimpse", "estate", params)
                 _json_or_error(txt, f"dock {rest}")
                 out.append((kind, rest, txt, note))
     finally:
