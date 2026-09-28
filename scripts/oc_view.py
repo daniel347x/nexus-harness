@@ -30,13 +30,13 @@ Usage:
     python oc_view.py --recent 5                  # the 5 most recently updated top-level sessions
     python oc_view.py "[ap:PROG]" --modal all         # everything under the program root, raw
     python oc_view.py "[ap:PROG]" --tags prog-navigator prog-report   # a tag subset (implies --modal tags)
-    python oc_view.py "[ap:PROG]" --bytes 3000 --tab SCRATCH
+    python oc_view.py "[ap:PROG]" --bytes 3000 --tab BOOM
     python oc_view.py "[ap:PROG]" --workers current   # + one lean line for the Conductor's current worker (sid8 for oc_peek)
     python oc_view.py "[ap:PROG]" --workers all       # … for every worker · --workers 3 = the 3 most recent
 
 Options:
     --bytes N        tail budget per session, text parts only (default 5000)
-    --tab NAME       target tab for the modal push (default SCRATCH)
+    --tab NAME       target tab for the modal push (default BOOM, the dedicated boom tab)
     --modal MODE     navigator (default) | human | all | tags — what the modal shows (see above)
     --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
     --workers W      current | all | N — beneath each session block, one line per selected worker (child session):
@@ -708,7 +708,7 @@ def main() -> None:
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     ap.add_argument("--recent", type=int, default=0, help="also select the N most recently updated top-level sessions")
     ap.add_argument("--bytes", type=int, default=5000, help="tail budget per session (default 5000)")
-    ap.add_argument("--tab", default="SCRATCH", help="target tab for the modal push (default SCRATCH)")
+    ap.add_argument("--tab", default="BOOM", help="target tab for the modal push (default BOOM, the dedicated boom tab)")
     ap.add_argument("--modal", choices=["navigator", "human", "all", "tags"], default="navigator",
                     help="what the modal shows: navigator (default; only the Navigator's human accounts — falls back to every human account, with a notice, when there is none yet) | human (every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice). All but `all` are chronological (created, ascending)")
     ap.add_argument("--tags", nargs="+", default=None, help="tag families for --modal tags (default: prog); giving --tags implies --modal tags")
