@@ -56,13 +56,15 @@ its own mode's previous snapshot(s), never another mode's:
     --mode program (default)  root `📸 Snapshot · program monitoring · …` — the managed-sessions view.
       (Legacy roots named `📸 Snapshot · ‹date› …` without a mode marker count as program snapshots and are
        replaced by a program-mode run; a shelves-mode run never touches them.)
-    --mode shelves            root `📸 Shelf Snapshot · …` — the SHELF snapshot: an EXACT derivative copy of each
-      shelf's own ROOT NOTE (the at-a-glance table) — three writes, instant, that is all by default (--recent N
+    --mode shelves            root `📸 Shelf Snapshot · …` — the SHELF snapshot: an EXACT derivative copy of EVERY
+      shelf's own ROOT NOTE (the at-a-glance table) — one write per shelf, that is all by default (--recent N
       additionally lands the newest N item copies per shelf, nested beneath their root copy, each with a fresh
-      AP-ID + a '↩ derived from …' line). The live details are `oc_shelves.py --modal` (instant, from the
-      cache); this snapshot is the reminder, beside the program snapshot. Role manuals are deliberately NOT
-      included (permanent, not recurring). Select shelves with --shelf briefs,clauses,clauses-tk (fuzzy keys
-      from oc_shelves.py). Independent of OpenCode: works even when the server is down.
+      AP-ID + a '↩ derived from …' line). Subshelves (oc_shelves.SUBSHELVES) travel too: each one's root-note
+      copy nests beneath its shelf's copy, so the hierarchy follows (Manager-Session-076; every shelf, not
+      just briefs + the two clause shelves). The live details are `oc_shelves.py --modal` (instant, from the
+      cache); this snapshot is the reminder, beside the program snapshot. Select shelves with --shelf KEYS
+      (fuzzy keys from oc_shelves.py; default: every shelf). Independent of OpenCode: works even when the
+      server is down.
 """
 from __future__ import annotations
 
@@ -1197,10 +1199,12 @@ def run_delete(handles: list[str], sessions: list[dict], progs: list[Program], s
 
 
 def _shelf_selection(spec: str | None) -> list[tuple[str, str, str]]:
-    """--shelf briefs,clauses → fuzzy-resolved, deduped shelf list (default: briefs + both clause shelves)."""
+    """--shelf briefs,clauses → fuzzy-resolved, deduped shelf list (default: EVERY shelf — Dan, Manager-Session-076)."""
     from oc_shelves import pick_shelves  # local import: oc_sessions stays usable if oc_shelves moves
 
-    keys = [k.strip() for k in (spec or "briefs,clauses,clauses-tk").split(",") if k.strip()]
+    if not (spec and spec.strip()):
+        return pick_shelves(None)  # every shelf, in oc_shelves.SHELVES order
+    keys = [k.strip() for k in spec.split(",") if k.strip()]
     out: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for k in keys:
@@ -1247,7 +1251,7 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
     fresh AP-ID, and opens with a '↩ derived from …' line naming its source. Each shelf section opens with a
     copy of the SHELF'S OWN ROOT NOTE (children: false — the at-a-glance table travels, the shelf's children
     do not). Workflowy-only; deterministic."""
-    from oc_shelves import clean_name  # noqa: E402  — same directory
+    from oc_shelves import clean_name, SUBSHELVES  # noqa: E402  — same directory
 
     shelves = _shelf_selection(args.shelf)
     if args.recent:
@@ -1260,12 +1264,13 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
                  "the next --mode shelves run deletes THIS snapshot and writes a fresh one; a program-monitoring "
                  "snapshot never touches it (and vice versa). Never edit it by hand; regenerate it.\n\n"
                  "Contents: EXACT derivative copies (`anchor.point.promote` mode='derivative') of each shelf's own "
-                 "ROOT NOTE — the at-a-glance table — one per shelf; that is the whole snapshot by default (three "
-                 "writes, instant). Pass --recent N to ALSO land the newest N item copies per shelf, nested beneath "
-                 "their shelf's root copy, each with a fresh AP-ID and a '↩ derived from …' line naming its source. "
-                 "The live details live in `oc_shelves.py --modal` (instant, from the cache); this snapshot is the "
-                 "reminder. Role manuals are deliberately not included (permanent, not recurring). Built "
-                 "Manager-Session-075 at Dan's request."),
+                 "ROOT NOTE — the at-a-glance table — one per shelf; that is the whole snapshot by default (one "
+                 "write per shelf, plus one per subshelf). Subshelves (oc_shelves.SUBSHELVES) nest beneath their "
+                 "shelf's copy, themselves root-note-only, so the hierarchy follows. Pass --recent N to ALSO land "
+                 "the newest N item copies per shelf, nested beneath their shelf's root copy, each with a fresh "
+                 "AP-ID and a '↩ derived from …' line naming its source. The live details live in `oc_shelves.py "
+                 "--modal` (instant, from the cache); this snapshot is the reminder. Built Manager-Session-075 at "
+                 "Dan's request; every shelf + subshelves since Manager-Session-076."),
     }
     async with Workflowy() as wf:
         before = await wf.children(args.dock)
@@ -1278,6 +1283,8 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
                 rows = await _shelf_rows(wf, handle)
                 print(f"   {label}  ·  {handle}")
                 print("      ⧉ ‹shelf root note copy — the at-a-glance table›")
+                for skey, slabel, shandle in SUBSHELVES.get(key, []):
+                    print(f"         ⧉ subshelf · ‹{slabel} root note› (nested beneath its shelf)")
                 if args.recent:
                     for r in rows[: args.recent]:
                         print(f"      ⧉ {clean_name(r.get('name', ''))[:110]}")
@@ -1317,6 +1324,18 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
                     section_id = copy.get("uuid") or root_id
                 except Exception:  # noqa: BLE001
                     section_id = root_id
+                # 1b) subshelves (Dan, Manager-Session-076): nested beneath this shelf's section copy,
+                #     root note only — each carries its own at-a-glance table, like the shelf roots.
+                for skey, slabel, shandle in SUBSHELVES.get(key, []):
+                    prs = note_json(await wf.call("anchor", "point.promote", {"items": [
+                        {"handle": shandle, "destination": section_id, "mode": "derivative", "children": False},
+                    ]})) or {}
+                    if prs.get("success") is False:
+                        failed += 1
+                        print(f"      ⚠️ subshelf copy failed · {slabel}: {json.dumps(prs.get('error'))[:200]}")
+                    else:
+                        landed += 1
+                        print(f"      ⧉ derived · subshelf ‹{slabel} — root note, nested beneath its shelf›")
             # 2) the newest N items, nested BENEATH that section copy — ONLY when --recent N was given.
             #    Default: none. The snapshot is the SUMMARY (the root notes' tables); `oc_shelves.py --modal`
             #    is the instant live DETAILS. Skipping the items also skips the ~1 write/item pacing cost.
@@ -1360,16 +1379,16 @@ def main() -> int:
     ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the MANAGED SESSIONS Dock (replacing the old one of the SAME mode)")
     ap.add_argument("--mode", choices=["program", "shelves"], default="program",
                     help="snapshot mode (Dan, Manager-Session-075): 'program' = the managed-sessions view, root named "
-                         "'📸 Snapshot · program monitoring · …' (default); 'shelves' = the newest Brief Templates + "
-                         "Worker Clauses with full notes, root named '📸 Shelf Snapshot · …'. Each mode replaces only "
-                         "its own mode's previous snapshot(s)")
+                         "'📸 Snapshot · program monitoring · …' (default); 'shelves' = every shelf's root note (the "
+                         "at-a-glance tables; subshelves nested beneath their shelf), root named '📸 Shelf Snapshot · "
+                         "…'. Each mode replaces only its own mode's previous snapshot(s)")
     ap.add_argument("--recent", type=int, default=0, metavar="N",
                     help="with --mode shelves: ALSO land the newest N item copies per shelf, nested beneath their "
                          "shelf's root copy (default 0 = root notes only — the snapshot is the summary; "
                          "`oc_shelves.py --modal` is the instant live details)")
     ap.add_argument("--shelf", metavar="KEYS",
-                    help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default 'briefs,clauses,clauses-tk'; "
-                         "run `oc_shelves.py --list` for the table)")
+                    help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default: EVERY shelf — Dan, "
+                         "Manager-Session-076; run `oc_shelves.py --list` for the table)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
     ap.add_argument("--program", help="only this program, e.g. [ap:B6900D] (no Unattributed group)")
     ap.add_argument("--dry-run", action="store_true", help="with --to-dock / --prune: print what would be written/deleted; change nothing")
