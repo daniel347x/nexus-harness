@@ -93,6 +93,9 @@ SUBSHELVES: dict[str, list[tuple[str, str, str]]] = {
     "clauses": [
         ("fan-facets", "🔭 FAN FACETS (subshelf of Dan's Worker Clauses)", "8e0847bf"),
     ],
+    "clauses-tk": [
+        ("helper-clauses", "🔧 HELPER CLAUSES (subshelf of the Toolkit's Worker Clauses)", "00db5a85"),
+    ],
 }
 
 DEFAULT_PREVIEW_LINES = 2     # first N note lines shown per previewed child (Dan: "first two lines")
