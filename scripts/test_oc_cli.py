@@ -637,6 +637,30 @@ class SessionsView(unittest.TestCase):
 
     # --- Manager-Session-056: recent sealed programs in full, older ones collapsed; --prune
 
+    def test_recent_shows_n_live_programs_plus_busy_and_collapses_the_rest(self):
+        # Manager-Session-078: `--recent N` in program mode
+        import oc_sessions as S
+        day = 86400_000
+        progs = []
+        for i, core in enumerate(["LIVEAA", "LIVEBB", "LIVECC", "LIVEDD", "LIVEEE"]):
+            p = self._sealed_prog(S, core, 0, (10 - i) * day)
+            p.sealed = False
+            progs.append(p)
+        busy = {progs[4].conductors[1].sid: "busy"}                 # the OLDEST one is busy: never hidden
+        trees = S.forest(progs, [], busy, False, recent_live=2, show={"LIVEDD"})
+        names = [t["name"] for t in trees]
+        full = [n for n in names if "[ap:LIVE" in n]
+        self.assertEqual(len(full), 4)                                 # 2 most recent + busy + --show'n
+        self.assertTrue(any("[ap:LIVEAA]" in n for n in full) and any("[ap:LIVEBB]" in n for n in full))
+        self.assertTrue(any("[ap:LIVEEE]" in n for n in full) and any("[ap:LIVEDD]" in n for n in full))
+        hidden = [t for t in trees if t["name"].startswith("⏸️ Older idle programs")]
+        self.assertEqual(len(hidden), 1)
+        self.assertIn("[ap:LIVECC]", hidden[0]["note"])
+        self.assertNotIn("[ap:LIVEAA]", hidden[0]["note"])
+        everything = S.forest(progs, [], busy, False)                  # default 0: every live program in full
+        self.assertFalse(any(t["name"].startswith("⏸️") for t in everything))
+        self.assertEqual(sum(1 for t in everything if "[ap:LIVE" in t["name"]), 5)
+
     @staticmethod
     def _sealed_prog(S, core, sealed_at_ms, last_ms, n_workers=1):
         p = S.Program(core)

@@ -3,6 +3,7 @@
 
     python -X utf8 scripts\\oc_sessions.py                      # text view in the console; writes nothing
     python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📡 OpenCode MANAGED SESSIONS
+    python -X utf8 scripts\\oc_sessions.py --to-dock --recent 3 # only the 3 most recently active live programs in full (faster)
     python -X utf8 scripts\\oc_sessions.py --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
     python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
     python -X utf8 scripts\\oc_sessions.py --to-dock --dry-run  # show what would be written/deleted; write nothing
@@ -828,16 +829,58 @@ def unattributed_tree(rest: list[dict], status: dict[str, str], show_sids: set[s
             "_console": [f"   {c:>3} × {k}" for k, c in counts.most_common()]}
 
 
+def pick_live(live: list[Program], keep: int, show: set[str] | frozenset = frozenset()) -> tuple[list[Program], list[Program]]:
+    """(shown in full, collapsed) for UNSEALED programs, for `--recent N` in program mode (Dan, Manager-Session-078).
+    keep <= 0 shows every live program (the old behaviour). Otherwise the `keep` most recently active are shown, plus
+    every program with a busy session (never hidden), plus any named by --show. `live` arrives sorted busy first, then
+    most recent activity first, and both returned lists keep that order."""
+    if keep <= 0:
+        return list(live), []
+    shown = [p for i, p in enumerate(live) if i < keep or p.core in show or getattr(p, "_busy", 0)]
+    return shown, [p for p in live if p not in shown]
+
+
+def live_tree(live: list[Program], shown: int = 0) -> dict | None:
+    """Older live (unsealed) programs hidden by `--recent N`: ONE node; its note is a table, most recent first."""
+    if not live:
+        return None
+    table = ["| program | current | conductor sessions | sessions | cost | last activity |",
+             "|---|---|---|---:|---:|---|"]
+    for p in live:
+        convs = " · ".join(f"-{n:03d} `{p.conductors[n].sid[:12]}`" for n in sorted(p.conductors)) or "—"
+        cur = f"-{p.max_n:03d}" if p.max_n else "—"
+        table.append(f"| {'📌 ' if p.persisted else ''}{p.name} [ap:{p.core}] | {cur} | {convs} | {p.count()} | "
+                     f"${p.cost():.2f} | {ago(p.last())} |")
+    total = sum(p.count() for p in live)
+    cost = sum(p.cost() for p in live)
+    table.append(f"| **Total · {len(live)} programs** | | | **{total}** | **${cost:.2f}** | |")
+    note = (f"Unsealed programs, all idle, not among the {shown} most recently active shown in full above "
+            "(`--recent N` sets how many; a program with a busy session is always shown). Their reports were not read "
+            "on this run. Show any in full on one run: `--show \"[ap:X]\"` or `--show ses_…`; all of them: drop "
+            "`--recent`. Unsealed programs are never pruned; seal one to make it prunable.\n\n" + "\n".join(table))
+    return {"name": f"⏸️ Older idle programs (unsealed) · {len(live)} · {total} sessions · ${cost:.2f}",
+            "note": note,
+            "_console": [f"   {p.name} [ap:{p.core}] · last {ago(p.last())} · {p.count()} sessions · ${p.cost():.2f}"
+                         for p in live]}
+
+
 def forest(progs: list[Program], rest: list[dict], status: dict[str, str], sealed_detail: bool,
            cap: int = REPORT_CHARS, recent_sealed: int = 3, show: set[str] | frozenset = frozenset(),
-           show_persisted: bool = False, show_sids: set[str] | frozenset = frozenset()) -> list[dict]:
-    """The snapshot's children, used by BOTH the console view and the Dock write: live programs → the
+           show_persisted: bool = False, show_sids: set[str] | frozenset = frozenset(),
+           recent_live: int = 0) -> list[dict]:
+    """The snapshot's children, used by BOTH the console view and the Dock write: live programs (all of them, or with
+    `recent_live` > 0 the most recently active + busy + --show'n, the rest in one table node) → the
     `recent_sealed` most recently sealed (+ --show'n, + persisted with --show-persisted), in full → older sealed
     programs (one table node; all in full with --sealed-detail) → Unattributed (one node)."""
     live = [p for p in progs if not p.sealed]
+    for p in live:
+        p._busy = p.busy(status)
+    live_shown, live_collapsed = pick_live(live, recent_live, show)
     sealed = [p for p in progs if p.sealed]
     shown, collapsed = pick_sealed(sealed, len(sealed) if sealed_detail else recent_sealed, show, show_persisted)
-    out = [to_tree(p, status, cap) for p in live]
+    out = [to_tree(p, status, cap) for p in live_shown]
+    if (lt := live_tree(live_collapsed, len(live_shown))):
+        out.append(lt)
     out += [to_tree(p, status, cap) for p in shown]
     if (s := sealed_tree(collapsed, status, len(shown))):
         out.append(s)
@@ -1411,7 +1454,11 @@ def main() -> int:
                          "at-a-glance tables; subshelves nested beneath their shelf), root named '📸 Shelf Snapshot · "
                          "…'. Each mode replaces only its own mode's previous snapshot(s)")
     ap.add_argument("--recent", type=int, default=0, metavar="N",
-                    help="with --mode shelves: ALSO land the newest N item copies per shelf, nested beneath their "
+                    help="program mode: show only the N most recently active UNSEALED programs in full (plus any with a "
+                         "busy session, and any named by --show); the other unsealed programs collapse into one table "
+                         "node and their reports are not read, which is most of the time a snapshot takes (default 0 = "
+                         "all; Dan, Manager-Session-078). Sealed programs keep --recent-sealed. "
+                         "With --mode shelves: ALSO land the newest N item copies per shelf, nested beneath their "
                          "shelf's root copy (default 0 = root notes only — the snapshot is the summary; "
                          "`oc_shelves.py --modal` is the instant live details)")
     ap.add_argument("--shelf", metavar="KEYS",
@@ -1501,10 +1548,15 @@ def main() -> int:
     for h in bad:
         print(f"⚠️ --show {h}: matches no program or session on the server")
     full, _ = pick_sealed([p for p in progs if p.sealed], a.recent_sealed, show_cores, a.show_persisted)
-    if not a.no_reports:
-        asyncio.run(attach_reports(progs, expand_sealed, {p.core for p in full}))
+    recent_live = 0 if a.program else a.recent
+    live = [p for p in progs if not p.sealed]
+    for p in live:
+        p._busy = p.busy(status)
+    _, live_hidden = pick_live(live, recent_live, show_cores)
+    if not a.no_reports:                          # hidden live programs are never read: that is the time --recent saves
+        asyncio.run(attach_reports([p for p in progs if p not in live_hidden], expand_sealed, {p.core for p in full}))
     trees = forest(progs, rest, status, expand_sealed, a.report_chars, a.recent_sealed, show_cores,
-                   a.show_persisted, show_sids)
+                   a.show_persisted, show_sids, recent_live)
     print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (a.to_dock and a.quiet):
