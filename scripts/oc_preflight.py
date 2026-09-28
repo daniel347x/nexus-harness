@@ -660,6 +660,8 @@ async def run(args: argparse.Namespace) -> int:
                                     r.note("StageConfiguration declares no standing_worker_clauses", "no worker clauses to check")
                             if sw:
                                 clauses = [_handle_str(c.get("handle")) for c in sw]
+                                # a paired conductor guidance page (Manager-Session-076) must resolve too
+                                clauses += [_handle_str(c.get("guidance")) for c in sw if c.get("guidance")]
                                 clauses_source = "StageConfiguration.standing_worker_clauses"
                         if ok and conductor_clauses is None and not args.no_conductor_clauses:
                             try:
