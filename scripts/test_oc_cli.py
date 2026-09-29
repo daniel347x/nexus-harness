@@ -254,7 +254,7 @@ class ManagerSessionStamp(unittest.TestCase):
         "Manager-Session-054 #wfy-ns--local",
     ]
 
-    def _run(self, nnn, source, newest, config=None):
+    def _run(self, nnn, source, newest, config=None, live_subs=()):
         """→ (verdict, nnn to act as, printed output, the config file afterwards). The config file is a TEMP file:
         the real scripts/.oc_config.json is never touched."""
         import asyncio
@@ -268,7 +268,11 @@ class ManagerSessionStamp(unittest.TestCase):
                 raise newest
             return newest
 
-        orig, orig_path = oc_common.newest_manager_session, oc_common.CONFIG_PATH
+        async def fake_subs(_wf=None):
+            return list(live_subs)
+
+        orig, orig_path, orig_subs = oc_common.newest_manager_session, oc_common.CONFIG_PATH, oc_common.live_sub_sessions
+        oc_common.live_sub_sessions = fake_subs
         tmp = tempfile.TemporaryDirectory()
         oc_common.CONFIG_PATH = Path(tmp.name) / ".oc_config.json"
         if config is not None:
@@ -282,8 +286,33 @@ class ManagerSessionStamp(unittest.TestCase):
         finally:
             oc_common.newest_manager_session = orig
             oc_common.CONFIG_PATH = orig_path
+            oc_common.live_sub_sessions = orig_subs
             tmp.cleanup()
         return verdict, eff, buf.getvalue(), saved
+
+    # the sub-session guard (Manager-Session-086-a)
+    def test_guard_refuses_config_stamp_while_a_sub_session_is_live(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run("086", oc_common.CONFIG_SOURCE, 86, live_subs=["086-a"])
+        msg = str(cm.exception.code)
+        self.assertIn("--session 086\n", msg + "\n")
+        self.assertIn("re-run with --session 086-a", msg)
+
+    def test_guard_lets_explicit_session_through(self):
+        for sid in ("086", "086-a"):
+            verdict, eff, _, _ = self._run(sid, "--session", 86, live_subs=["086-a"])
+            self.assertEqual((verdict, eff), ("ok", sid))
+
+    def test_guard_silent_when_no_sub_session_is_live(self):
+        verdict, eff, out, _ = self._run("086", oc_common.CONFIG_SOURCE, 86)
+        self.assertEqual((verdict, eff, out), ("ok", "086", ""))
+
+    def test_live_page_ids(self):
+        rows = [{"name": "[ap:Y4S0SM] 🟢 Sub-session 086-a · Residue + Board"},
+                {"name": "🔚 Sub-session 085-b · Residue + Board"},
+                {"name": "🟢 Sub-session 084-c · x", "completed": True},
+                {"name": "something else"}]
+        self.assertEqual(oc_common.live_page_ids(rows), ["086-a"])
 
     def test_newest_index_ignores_non_session_rows(self):
         self.assertEqual(oc_common.newest_session_index(self.ROOT_NAMES), 55)

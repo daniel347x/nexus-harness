@@ -398,6 +398,7 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
         print(f"(note: Manager-session stamp not checked — Manager Sessions Dock unreadable: {str(e)[:160]})")
         return "unchecked", nnn
     verdict, msg = judge_manager_session(nnn, source, newest)
+    eff = nnn
     if verdict == "stale":
         w = f"{newest:03d}"
         try:
@@ -406,11 +407,78 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
             save_config(cfg)
         except OSError as e:
             msg += f" ⚠️ could NOT write {CONFIG_SOURCE} ({str(e)[:100]}) — acting as {w} anyway; fix the file by hand."
-        print(msg)
-        return verdict, w
+        eff = w
     if msg:
         print(msg)
-    return verdict, nnn
+    if source == CONFIG_SOURCE:   # no --session given: refuse while a sub-session is live (Manager-Session-086-a)
+        await guard_sub_sessions(eff, wf=wf)
+    return verdict, eff
+
+
+# ----------------------------------------------------------------------------- the sub-session guard
+#
+# Dan, Manager-Session-086-a (the first live sub-session): a sub-session that forgets `--session NNN-x` would be
+# stamped as the PRIMARY, silently, because the script cannot tell which chat sent the command. It CAN see the
+# 🧩 SUB-SESSIONS container, so while any 🟢 live page exists a call with no --session is refused, and the message
+# tells the caller exactly what to type (the primary passes --session NNN, the sub-session --session NNN-x).
+# No sub-session live → nothing changes. The primary needs no standing rule: the error teaches it when it matters.
+# Used by oc_steer and oc_seal (Manager-only). NOT by oc_seat, which conductors and lead seats run too.
+
+SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"   # 🧩 SUB-SESSIONS (local Dock at the root)
+_LIVE_PAGE_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?🟢\s*Sub-session\s+(\d{3,4})-([a-z])\b")
+
+
+def live_page_ids(rows: Any) -> list[str]:
+    """Pure. Container rows → ['086-a', …] for every 🟢 page not completed (folded)."""
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or r.get("completed"):
+            continue
+        m = _LIVE_PAGE_RE.match(r.get("name") or "")
+        if m:
+            out.append(f"{int(m.group(1)):03d}-{m.group(2)}")
+    return sorted(out)
+
+
+async def live_sub_sessions(wf: Workflowy | None = None) -> list[str]:
+    """One `anchor.dock.peek` of the 🧩 SUB-SESSIONS container → the live sub-session ids. Raises on an unreadable Dock."""
+    async def _peek(client: Workflowy) -> list[str]:
+        txt = await client.call("anchor", "dock.peek", {"dock_handle": SUB_SESSIONS_CONTAINER, "detail": "full"})
+        j = note_json(txt)
+        if not j or not j.get("success") or not isinstance(j.get("rows"), list):
+            raise RuntimeError(f"dock.peek of the SUB-SESSIONS container failed: {txt[:200]}")
+        return live_page_ids(j["rows"])
+
+    if wf is not None:
+        return await _peek(wf)
+    async with Workflowy() as own:
+        return await _peek(own)
+
+
+def sub_session_refusal(nnn: str, live: list[str]) -> str:
+    """Pure. The refusal text: who is live, and the exact flag each caller should pass."""
+    base = parse_session_id(nnn)[0]
+    which = ", ".join(live)
+    lines = [f"⛔ No --session given, and a sub-session is live ({which}), so I can't tell which chat is calling. "
+             f"Nothing was sent.",
+             f"   • If you are the PRIMARY session, re-run with --session {base}"]
+    for sid in live:
+        lines.append(f"   • If you are sub-session {sid}, re-run with --session {sid}")
+    lines.append("   (A sub-session always passes --session. While one is live, the primary passes it too; "
+                 "otherwise nothing changes.)")
+    return "\n".join(lines)
+
+
+async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
+    """Raise SystemExit (the refusal) when any sub-session is live. An unreadable container prints a one-line note and
+    lets the call through: the guard never becomes the reason a script cannot run."""
+    try:
+        live = await asyncio.wait_for(live_sub_sessions(wf), STAMP_CHECK_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001
+        print(f"(note: sub-session guard not checked — SUB-SESSIONS container unreadable: {str(e)[:160]})")
+        return
+    if live:
+        raise SystemExit(sub_session_refusal(nnn, live))
 
 
 # ----------------------------------------------------------------------------- Workflowy helpers
