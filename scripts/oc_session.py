@@ -12,6 +12,8 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
     python -X utf8 scripts\\oc_session.py checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
     python -X utf8 scripts\\oc_session.py close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
     python -X utf8 scripts\\oc_session.py fold 084-b --merged       # the PRIMARY, after merging: complete the page
+    python -X utf8 scripts\\oc_session.py ledgers                   # every open program Ledger (the primary's default)
+    python -X utf8 scripts\\oc_session.py ledgers --program [ap:X]  # one program's Ledger (a sub-session's way)
 
 How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
   * Each sub-session gets a local sub-Dock `Manager-Session-NNN-x` INSIDE its parent session Dock, tagged
@@ -381,6 +383,74 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------------- ledgers (a convenience)
+
+_HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{36})\]\s+(.*?)(?:\s+▸(\d+|\?))?\s*$")
+_LEDGER_TAG = re.compile(r"(?:^|\s)#prog-ledger(?=\s|$)")
+
+
+async def _all_ledgers(wf: Workflowy, ctx: Ctx) -> list[dict]:
+    """Every Ledger the #prog-ledger slice finds (deprecated ones drop out): [{uuid, name, program, kids}]."""
+    txt = await wf.call("lightning_rod", "render_tags", {
+        "root_handle": ctx.root, "tags": ["prog-ledger"], "postfix_policy": "slice", "match_scope": "name",
+        "descend_policy": "all", "headings_only": True})
+    out, stack = [], {}
+    for ln in txt.splitlines():
+        m = _HEAD.match(ln)
+        if not m:
+            continue
+        depth, uuid, name, kids = len(m.group(1)), m.group(2), m.group(3), m.group(4)
+        stack[depth] = name
+        if _LEDGER_TAG.search(name):
+            out.append({"uuid": uuid, "name": name, "program": stack.get(depth - 1, "?"),
+                        "kids": None if kids in (None, "?") else int(kids)})
+    return out
+
+
+async def _program_ledger(wf: Workflowy, handle: str) -> list[dict]:
+    """The program root's direct child(ren) whose title contains 'Ledger'."""
+    prog, _ = await wf.read_note(handle)
+    prog = re.sub(r"^\[name:[^\]]*\]\s*", "", prog)
+    rows = [r for r in await rows_of(wf, handle) if "ledger" in bare(r.get("name", "")).lower()]
+    return [{"uuid": r["uuid"], "name": r.get("name", ""), "program": prog, "kids": None} for r in rows] or [
+        {"uuid": None, "name": None, "program": prog, "root": handle}]
+
+
+async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
+    async with Workflowy() as wf:
+        if a.program:
+            found = []
+            for h in a.program:
+                found += await _program_ledger(wf, h)
+        else:
+            found = await _all_ledgers(wf, ctx)
+        scope = "program(s) " + ", ".join(a.program) if a.program else "every open Ledger (#prog-ledger slice)"
+        print(f"# Ledgers: {scope} · {len([f for f in found if f['uuid']])} found\n")
+        print("Curate an open item by appending ONE line to the Ledger's `## Curation` list with node.edit "
+              "(read the note first): `- CF-nn · curated · Manager-Session-NNN · <date> · <fate>`, fate = "
+              "forgotten · ‹why› | promoted → [ap:X] | hold · until ‹condition›. Never edit a row, a status "
+              "or the conductor's text. A Ledger another session is working on may be left; either is fine.\n")
+        for f in found:
+            if not f["uuid"]:
+                print(f"## ⚠️ no Ledger child under {f['program']} ({f['root']})\n\n"
+                      "(A program with `fixtures: root-note` keeps its Ledger items, if any, in the root's own "
+                      "note: node.read it.)\n")
+                continue
+            name, note = await wf.read_note(f["uuid"])
+            name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
+            print(f"## {name}\n\n- node: `{f['uuid']}`\n- program: {f['program']}\n")
+            print(note.strip() or "(empty note)")
+            kids = f["kids"]
+            if kids is None or kids > 0:
+                sub = await wf.children(f["uuid"])
+                if sub:
+                    print("\n**Children of this Ledger** (unusual; node.read each if relevant):")
+                    for r in sub:
+                        print(f"- `{r['uuid']}` {r['name']}")
+            print("\n---\n")
+    return 0
+
+
 # ----------------------------------------------------------------------------- CLI
 
 # @beacon[
@@ -388,7 +458,7 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc_session.py CLI — SUB-SESSIONS of the Manager Sessions stream (Manager-Session-084; spec [ap:5GCCXZ]): setup · sub · list · tail · checkpoint · close · fold. Mechanics only; the judgment stays with the agents.,
+#   comment=oc_session.py CLI — SUB-SESSIONS of the Manager Sessions stream (Manager-Session-084; spec [ap:5GCCXZ]): setup · sub · list · tail · checkpoint · close · fold · ledgers (085: print program Ledgers for curation; all by default, --program for one). Mechanics only; the judgment stays with the agents.,
 # ]
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
@@ -428,6 +498,11 @@ def main() -> int:
     f.add_argument("--merged", action="store_true", help="confirms Residue and the Board already carry what it held")
     f.add_argument("--force", action="store_true", help="fold a page that is not 🔚 (an orphan you have curated)")
     f.set_defaults(fn=cmd_fold)
+    lg = sp.add_parser("ledgers", help="print program Ledgers for curation: all by default (the primary's "
+                                         "way), or --program for the ones a sub-session works on")
+    lg.add_argument("--program", action="append", metavar="HANDLE",
+                    help="a program root ([ap:X] or UUID); repeatable. Omit for every Ledger")
+    lg.set_defaults(fn=cmd_ledgers)
     a = ap.parse_args()
     try:
         return asyncio.run(a.fn(Ctx(a), a))
