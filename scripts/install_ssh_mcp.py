@@ -20,7 +20,7 @@ cfg.setdefault("mcp", {}).setdefault("servers", {})["ssh-gpu1"] = {
     # WSL-native node install (Windows-npx interop blew the ~30s MCP spawn timeout:
     # 'server unavailable key=ssh-gpu1 status=failed'). Absolute path = zero PATH dependency.
     "command": ["/home/daniel347x/.local/bin/ssh-mcp",
-                "--host=198.51.100.121",
+                "--host=198.51.100.245",  # new 1-GPU A100 (2026-09-29); the old 8-GPU box 198.51.100.121 is shut down
                 "--port=22",
                 "--user=ubuntu",
                 "--key=/mnt/e/__daniel347x/__Scratch/ssh/keys/example-ssh-key/example-0000-003-id",
