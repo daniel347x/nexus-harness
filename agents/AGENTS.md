@@ -5,7 +5,7 @@
 The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy — the permanent, cross-session record of the work. Chat transcripts die with their sessions; Workflowy persists. Operating principles:
 
 - Durable findings, decisions, and deliverables belong in Workflowy as **Anchor Points**, captured under the relevant **Anchor Dock** and cited everywhere by handle: `[ap:XXXXXX]`.
-- **Read by handle:** a prompt or dispatch that names Anchor Points means `node.read` them (`point.resolve` for the UUID). Never rely on a prompt's restatement of a document when the handle is available — the handle is the source of truth.
+- **Read by handle:** a prompt or dispatch that names Anchor Points means read them by that handle (`node.read`, or `anchor.point.read` for an Anchor Point with its metadata). **Pass the handle straight in: you never need to resolve it to a UUID first.** Never rely on a prompt's restatement of a document when the handle is available — the handle is the source of truth.
 - The tools' own descriptions tell you *how*; this paragraph is *why*: Workflowy is how one agent hands off to the next — including a future you, in a fresh session.
 
 ## Loading an Anchor Point — how every job here begins
@@ -24,7 +24,7 @@ What every agent here needs in order to operate: the outline, the vocabulary, th
 
 ### The one idea
 
-Your workplace is a **Workflowy outline** you reach through MCP tools. Every bullet is a **node**: a title plus a **note**, and the note can be a long Markdown document. Some nodes carry a permanent **Anchor Point ID** at the front of their title, `[ap:K7M2QF]`; that handle survives renames and moves and is accepted wherever a tool asks for a `node_handle` / `parent_handle` (a UUID or a unique UUID prefix works too). Anything in your instructions written as `[ap:…]` is one of these: **read it with `node.read`**, never search for its title.
+Your workplace is a **Workflowy outline** you reach through MCP tools. Every bullet is a **node**: a title plus a **note**, and the note can be a long Markdown document. Some nodes carry a permanent **Anchor Point ID** at the front of their title, `[ap:K7M2QF]`; that handle survives renames and moves and is accepted wherever a tool asks for a `node_handle` / `parent_handle` / `root_handle` / `dock_handle`, in every family. **Pass what you have: an AP-ID (`[ap:K7M2QF]`), a full UUID, or its first 8-hex segment (`3f3754e2`). You never need `point.resolve` (or any resolve) to turn an AP-ID into a UUID before a call: pass the AP-ID.** Anything in your instructions written as `[ap:…]` is one of these: **read it by handle**, never search for its title.
 
 **Every call is `family(verb=…, params={…})`, and `params` is a required object** on `node`, `anchor`, `tag`, `beacon`, `system` and `slice_group`; a verb that needs nothing takes `params={}`. If a parameter is unclear: `family(verb='describe', params={'detail': 'full', 'of': '‹verb›'})`.
 
@@ -42,18 +42,25 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 | You want | Call |
 |---|---|
 | Read a node or AP (exact note) | `node(verb='read', params={'node_handle': '[ap:X]'})`; a window: add `'offset': 119, 'limit': 61, 'with_line_numbers': True` |
+| Read an Anchor Point, with its metadata | `anchor(verb='point.read', params={'node_handle': '[ap:X]'})`: the note line-numbered under a header (AP-ID, title, tags, ⚓ / ⭐ / Ⓛ / ✓ marks, `▸N` children, sizes, dates, path). A long body comes back as head and tail with one row naming the lines left out and the window that reads them; `'offset'` / `'limit'` read any window; `'size_only': True` returns the header alone. A full read is always safe to ask for. `node.read` and `beacon.snippet` share the same guard. |
 | Grep inside a note | `node(verb='search', params={'node_handle': '[ap:X]', 'query': 'phrase'})` (`'is_regex': True` for regex) |
 | Edit a note (one you may write) | `node(verb='edit', params={'node_handle': …, 'note_edits': [{'search': …, 'replace': …}]})` or `'note': ‹whole new note›`. **`node.read` first; renders are not byte-exact.** Never put `#tags` or a new `[ap:]` in `name`. |
 | Create a durable node under a parent | `anchor(verb='point.capture', params={'parent_handle': …, 'name': …, 'content': ‹Markdown›, 'ap_id': 'auto'})` — this is the `write_file` of the graph; one rich note beats a pile of bullets |
 | Several flat children (a list) | `node(verb='etch', params={'parent_handle': …, 'nodes': [{'name': …, 'note': …}, …]})` (bottom of the list only) |
-| Resolve `[ap:X]` to a UUID | `anchor(verb='point.resolve', params={'ap_id': '[ap:X]'})` |
+| All identifiers of a node (rarely needed) | `node(verb='resolve', params={'node_handle': …})` (any handle form) returns the 8-hex handle, the full UUID and the AP-ID (or "no anchor point available"). **Never needed before an ordinary call**; use it only when you want a node's other identifiers, e.g. to cite it. (`anchor.point.resolve` and `beacon.resolve` are the same idea for AP-IDs and code symbols.) |
 | Add / remove tags | `tag(verb='add' \| 'remove', params={'node_handle': …, 'tags': […]})` — never by typing them into a title |
 | Mark done | `node(verb='complete', params={'node_handle': …})` — complete, don't delete |
 | **A function or class, live, by name** | `beacon(verb='snippet', params={'source_handle': '‹bare symbol name›'})` — the symbol live from disk, numbered like `node.read`; past 64 lines, head and tail. Give the name only; on ambiguity it lists candidates and you pick. Works for **any** symbol in a mapped file, beaconed or not; follow call chains by name. |
 | A symbol's mapped node | `beacon(verb='resolve', params={'source_handle': '‹symbol›'})` |
 | An ad-hoc slice of symbols | `lightning_rod(verb='render_symbols', params={'symbols': […], 'root_handles': […]})` (`'output_file'` writes it to disk) |
 
+**Every default read is a scout.** Render headings-only first (an estate, a slice, a Dock: a Dock read stops at child Docks), then read in full only what matters: `anchor.point.read` / `node.read` for a note, `beacon.snippet` for code. A title is not evidence.
+
 **Reading mapped source: snippet first.** For a Cartographer-mapped file, `beacon.snippet` by symbol replaces `read_text_file`: one live read, numbered like `node.read` (copy `oldText` without the "N | " prefixes). Past 64 lines it shows the head and the tail and names the lines left out; `start_line`/`end_line`/`limit` read any window, `size_only` gives the size first, `numbering: "none"` gives raw bytes. Symbols are for code only: never pass a Markdown heading, a node title or an AP name to a `beacon` verb.
+
+**Keeping beacons in sync when you change mapped code.** A beacon is a comment block beside a function that puts it in a beacon slice; slices stay current only because agents keep them current. **Curate, don't carpet-bomb:** give a new function its own beacon only if it is an entry point a future agent would look for (a public handler, a multi-step function), not a thin helper its parent already shows. Write or update the block **in the same `edit_file`** as the code. For a label-only change use `beacon(verb='tags.ensure' | 'tags.remove')`; those write the file on disk only, and Workflowy shows the change after the next map refresh. The conductor runs that refresh at unit boundaries; you don't.
+
+**Not yet built (Manager-Session-086):** this file describes the verb family the tooling is being brought up to. `anchor.point.read`, `node.resolve`, the shared read guard on `node.read` (head and tail, `size_only`) and the estate forms `{"node"}`, `{"subtree"}` and the long `{"ref", "kind"}` arrive with the tooling program. Until then use `node.read` (unguarded, so window a very long note with `offset` / `limit`) and `anchor.point.resolve` only where a call truly needs a UUID. If a verb or form is refused, report it and carry on with these.
 
 ### Guardrails (each has cost a real run)
 
@@ -64,6 +71,7 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 5. **One heavy refresh at most.** A node you just created resolves immediately. If a handle truly won't resolve, `system(verb='cache.refresh', params={})` **once**; if it still fails, stop and report. Repeated heavy calls have locked the human out of his account.
 6. **Never a mutation and its confirming read in the same parallel batch.** Write, wait for the acknowledgement, then read. Same for a file edit and the command that tests it.
 7. **Large outputs and long commands:** write big notes and files in parts (first write, then appends), and pass an explicit `timeout` on every command that may run long.
+8. **Never loop `map.refresh`.** A Cartographer refresh is one governed, account-wide job; firing it repeatedly has locked the human out of his Workflowy account. Never re-fire because the map still looks stale; poll `system(verb='job.status', params={})` instead. It is the conductor's job, once per unit, not a worker's.
 
 ### How a worker finishes
 
