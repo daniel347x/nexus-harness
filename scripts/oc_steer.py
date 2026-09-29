@@ -55,6 +55,7 @@ from oc_common import (
     sessions_by_id,
     today,
     verify_manager_session,
+    normalize_session_id,
 )
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
@@ -93,11 +94,13 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
         if not raw:
             raise SystemExit("no Manager session number given")
     try:
-        n = int(str(raw).strip().lstrip("-"))
+        nnn = normalize_session_id(raw)   # '084' · a sub-session '084-b' (never rewritten; see oc_common)
     except ValueError:
-        raise SystemExit(f"Manager session number '{raw}' ({source}) is not an integer")
-    nnn = f"{n:03d}"
+        raise SystemExit(f"Manager session number '{raw}' ({source}) is not NNN or NNN-x (e.g. 084, 084-b)")
     if args.remember:
+        if "-" in nnn:
+            raise SystemExit("--remember refuses a sub-session number: .oc_config.json belongs to the primary session; "
+                             "a sub-session passes --session NNN-x on every call")
         cfg = load_config()
         cfg["manager_session"] = nnn
         save_config(cfg)
@@ -371,7 +374,7 @@ def main() -> None:
     kind.add_argument("--rules", action="store_true", help="prefix 'Dan rules:' — a ruling (authority)")
     kind.add_argument("--asks", action="store_true", help="prefix 'Dan asks:' — a question (not authority)")
     ap.add_argument("--sid", help="explicit OpenCode session id (or unique prefix); overrides the registry lookup")
-    ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)'; else scripts/.oc_config.json → manager_session; else a prompt")
+    ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
     ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root (a worker steer: beside the worker's socket)")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")

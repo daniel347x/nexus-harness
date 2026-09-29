@@ -219,7 +219,12 @@ def agent_model(agent: str) -> str:
     return m.group(1)
 
 
+_SESSION_OVERRIDE: str | None = None   # `oc_seat.py --session 084-b …` (a sub-session; never written to the config)
+
+
 def manager_session() -> str:
+    if _SESSION_OVERRIDE:
+        return _SESSION_OVERRIDE
     return str(load_config().get("manager_session") or "?")
 
 
@@ -640,6 +645,8 @@ def cmd_list(a) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--session", help="Manager session stamped on the seat (before the subcommand); default "
+                                      "scripts/.oc_config.json. A sub-session passes NNN-x, e.g. 084-b")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create")
     c.add_argument("--program", required=True); c.add_argument("--agent", required=True); c.add_argument("--model")
@@ -663,6 +670,13 @@ def main() -> int:
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     a = ap.parse_args()
+    if a.session:
+        global _SESSION_OVERRIDE
+        from oc_common import normalize_session_id
+        try:
+            _SESSION_OVERRIDE = normalize_session_id(a.session)
+        except ValueError as e:
+            raise SystemExit(str(e))
     return a.fn(a)
 
 

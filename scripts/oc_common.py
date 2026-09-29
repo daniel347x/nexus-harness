@@ -49,6 +49,7 @@ __all__ = [
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
     "newest_manager_session", "verify_manager_session", "current_conductor",
+    "parse_session_id", "format_session_id", "normalize_session_id",
 ]
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
@@ -297,6 +298,29 @@ CONFIG_SOURCE = "scripts/.oc_config.json"
 STAMP_CHECK_TIMEOUT_S = 20
 _SESSION_DOCK_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?Manager-Session-(\d{1,4})(?!\d)")
 
+# A SUB-SESSION (Dan, Manager-Session-083/084; spec [ap:5GCCXZ]; script oc_session.py) is a second chat working inside a
+# primary session: its stamp is the parent's number, a hyphen and a letter, e.g. `084-b`. A sub-session never writes
+# .oc_config.json (the primary owns it); it passes `--session 084-b` explicitly, so the check below treats it as a
+# deliberate number and never rewrites it. Accepted spellings: 84b · 084-b · 084.b · Manager-Session-084-b.
+_SESSION_ID_RE = re.compile(r"^\s*(?:Manager-Session-)?(\d{1,4})(?:\s*[-.]?\s*([A-Za-z]))?\s*$")
+
+
+def parse_session_id(raw: Any) -> tuple[str, str | None]:
+    """'84' → ('084', None) · '084-b' / '84b' / '084.B' → ('084', 'b'). Raises ValueError on anything else."""
+    m = _SESSION_ID_RE.match(str(raw).strip().lstrip("-")) if raw is not None else None
+    if not m:
+        raise ValueError(f"not a Manager session number: {raw!r} (expected NNN or NNN-x, e.g. 084 or 084-b)")
+    return f"{int(m.group(1)):03d}", (m.group(2).lower() if m.group(2) else None)
+
+
+def format_session_id(nnn: str, letter: str | None) -> str:
+    return f"{nnn}-{letter}" if letter else nnn
+
+
+def normalize_session_id(raw: Any) -> str:
+    """The canonical stamp: '084' for a primary session, '084-b' for a sub-session."""
+    return format_session_id(*parse_session_id(raw))
+
 
 def newest_session_index(names: Any) -> int | None:
     """Highest NNN among names that START with `Manager-Session-NNN` (an AP-ID prefix is tolerated;
@@ -319,12 +343,13 @@ def judge_manager_session(nnn: str, source: str, newest: int | None) -> tuple[st
     if newest is None:
         return "unchecked", ("(note: Manager-session stamp not checked — no Manager-Session-NNN Dock at the "
                              "Manager Sessions root; everything archived?)")
-    have = int(str(nnn).strip().lstrip("-"))
+    base, letter = parse_session_id(nnn)   # a sub-session (084-b) is judged by its parent's number
+    have = int(base)
     if have == newest:
         return "ok", ""
     h, w = f"{have:03d}", f"{newest:03d}"
     if source != CONFIG_SOURCE:
-        return "override", (f"⚠️ acting as Manager-Session-{h} by explicit {source}; "
+        return "override", (f"⚠️ acting as Manager-Session-{format_session_id(h, letter)} by explicit {source}; "
                             f"the newest Manager session Dock is {w}")
     return "stale", (f"↻ {CONFIG_SOURCE} said Manager-Session-{h}, but the newest Manager session Dock is {w} — "
                       f"updating {CONFIG_SOURCE} to {w} and acting as Manager-Session-{w} "

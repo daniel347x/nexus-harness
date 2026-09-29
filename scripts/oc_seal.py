@@ -49,6 +49,7 @@ from oc_common import (
     sessions_by_id,
     today,
     verify_manager_session,
+    normalize_session_id,
     CONFIG_SOURCE,
 )
 
@@ -62,7 +63,10 @@ def session_number(args: argparse.Namespace) -> str:
         raw = load_config().get("manager_session")
     if raw is None:
         return "(Manager-Session ?)"
-    return f"(Manager-Session {int(str(raw).strip().lstrip('-')):03d})"
+    try:
+        return f"(Manager-Session {normalize_session_id(raw)})"   # a sub-session stamps as e.g. 084-b
+    except ValueError:
+        return f"(Manager-Session {str(raw).strip()})"
 
 
 # ----------------------------------------------------------------------------- the four steps
@@ -338,7 +342,7 @@ def main() -> None:
                     help="completed (the owner accepted it) or stopped (work incomplete — never laundered)")
     ap.add_argument("--evidence", action="append", help="record handle(s) the seal cites (repeatable)")
     ap.add_argument("--account", help="UTF-8 file holding the sealing account (what the program did and owed); '-' = stdin")
-    ap.add_argument("--session", help="Manager session number NNN (else scripts/.oc_config.json → manager_session)")
+    ap.add_argument("--session", help="Manager session number NNN (a sub-session passes NNN-x, e.g. 084-b; else scripts/.oc_config.json → manager_session)")
     ap.add_argument("--board", help="Board note handle, e.g. [ap:QHUADA] — remove the program's row (opt-in)")
     ap.add_argument("--dry-run", action="store_true", help="print the whole seal; write nothing")
     args = ap.parse_args()
