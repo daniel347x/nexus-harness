@@ -8,10 +8,12 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -22,11 +24,18 @@ PORT = 4096
 OUTPUT_TOKEN_MAX = 128_000  # per-turn output cap for every model (clamped to each model's own limit); see spawn_server
 BASE = f'http://127.0.0.1:{PORT}'
 LOG = Path('/tmp/opencode-serve.log')
+PROBE_PORT = 4098  # the throwaway config-check server (probe_candidate_config); never the live port
 
 
-def get(path, timeout=5):
-    with urllib.request.urlopen(BASE + path, timeout=timeout) as response:
-        return json.load(response)
+def get(path, timeout=5, base=BASE):
+    """GET a JSON endpoint. An HTTP error carries OpenCode's own error body (Manager-Session-089: a bare
+    'HTTP Error 400: Bad Request' hid a ConfigInvalidError that named the broken file and field)."""
+    try:
+        with urllib.request.urlopen(base + path, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8', errors='replace').strip()[:2000]
+        raise RuntimeError(f'{path} -> HTTP {e.code}: {body or e.reason}') from e
 
 
 def listen():
@@ -124,6 +133,80 @@ def spawn_server(binary, log=LOG):
 
 
 # @beacon[
+#   id=oc-server@probe_candidate_config,
+#   role=probe_candidate_config,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Before the live server is touched: stage the config the restart WILL install (installed files overlaid with the repo's) in a temp XDG_CONFIG_HOME and ask a throwaway OpenCode on PROBE_PORT whether it accepts it; a ConfigInvalidError refuses the restart and leaves the working server running.,
+# ]
+def probe_candidate_config(binary):
+    """Return None if OpenCode accepts the config this restart is about to install, else OpenCode's own error.
+
+    Manager-Session-089: a description beginning with `[` made YAML read it as a list, OpenCode refused its whole
+    config, and every API call returned 400 after the old server had already been stopped. This check uses
+    OpenCode's OWN parser (PyYAML is stricter: it rejects files OpenCode accepts), on a throwaway server with its
+    own config, data and state homes, so the live server and its database are never touched. ~3 s.
+    The staged tree mirrors the sync below (copy-only overlay): installed files, then the repo's
+    config/opencode.json, agents/AGENTS.md, plugins/*.ts and agents/agent/*.md on top; node_modules is linked.
+    """
+    src = HOME / '.config/opencode'
+    root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
+    cfg = root / 'config' / 'opencode'
+    cfg.mkdir(parents=True)
+    try:
+        for name in ('opencode.json', 'AGENTS.md', 'package.json', 'package-lock.json', 'tui.json'):
+            if (src / name).is_file():
+                shutil.copy2(src / name, cfg / name)
+        if (src / 'node_modules').is_dir():
+            (cfg / 'node_modules').symlink_to(src / 'node_modules')
+        for sub in ('agent', 'plugins'):
+            if (src / sub).is_dir():
+                shutil.copytree(src / sub, cfg / sub)
+        overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json'), (REPO / 'agents/AGENTS.md', cfg / 'AGENTS.md')]
+        overlay += [(p, cfg / 'plugins' / p.name) for p in sorted((REPO / 'plugins').glob('*.ts'))]
+        overlay += [(p, cfg / 'agent' / p.name) for p in sorted((REPO / 'agents/agent').glob('*.md'))]
+        for s, d in overlay:
+            if s.is_file():
+                d.parent.mkdir(parents=True, exist_ok=True)
+                d.write_bytes(s.read_bytes())
+        if subprocess.run(['ss', '-H', '-ltn', f'sport = :{PROBE_PORT}'], capture_output=True, text=True, timeout=5).stdout.strip():
+            raise RuntimeError(f'config probe port {PROBE_PORT} is busy; free it and rerun. OpenCode was not stopped.')
+        env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
+                   XDG_STATE_HOME=str(root / 'state'))
+        with (root / 'probe.log').open('wb') as out:
+            proc = subprocess.Popen([str(binary), 'serve', '--port', str(PROBE_PORT)], cwd=str(root), env=env,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        probe_base = f'http://127.0.0.1:{PROBE_PORT}'
+        try:
+            deadline = time.monotonic() + 40
+            while True:
+                if proc.poll() is not None:
+                    log = (root / 'probe.log').read_text(errors='replace')[-1500:]
+                    return f'the config-check server exited {proc.returncode}: {log}'
+                try:
+                    if get('/global/health', timeout=2, base=probe_base).get('healthy'):
+                        break
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                if time.monotonic() >= deadline:
+                    return 'the config-check server never became healthy (40 s)'
+                time.sleep(.25)
+            try:
+                get('/session/status', timeout=20, base=probe_base)
+            except RuntimeError as e:
+                return str(e).replace(str(cfg), '~/.config/opencode')
+            return None
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                os.killpg(proc.pid, signal.SIGKILL)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# @beacon[
 #   id=auto-beacon@main-o7pk,
 #   role=main,
 #   slice_labels=opc-basic,
@@ -166,8 +249,23 @@ def main():
             pass
     except OSError as e:
         raise RuntimeError(unreachable_msg) from e
+    # Check the config this restart will install BEFORE anything is stopped (Manager-Session-089).
+    problem = probe_candidate_config(binary)
+    if problem:
+        raise RuntimeError('OpenCode would REJECT the config this restart is about to install, so nothing was '
+                           f'stopped and the running server is untouched. Fix it in the repo and rerun.\n  {problem}')
+    print('Config check: the candidate config loads cleanly (throwaway server, own XDG homes).', flush=True)
     if listen():
-        state = get('/session/status')
+        try:
+            state = get('/session/status')
+        except RuntimeError as e:
+            # A server that rejects its own config answers every call with ConfigInvalidError: it cannot be running
+            # anyone's work, so its idle check must not block replacing it (Manager-Session-089, three refused runs).
+            if 'ConfigInvalidError' not in str(e):
+                raise
+            print('WARNING: the running server rejects its own config (ConfigInvalidError), so no session can be '
+                  f'running on it; replacing it.\n  {e}', flush=True)
+            state = {}
         if not isinstance(state, dict):
             raise RuntimeError('Cannot establish session-idle state; refusing restart')
         busy = [sid for sid, value in state.items() if value.get('type') not in ('idle',)]
@@ -252,7 +350,7 @@ def main():
             health = get('/global/health', timeout=3)
             if health.get('healthy'):
                 break
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             pass
         time.sleep(.3)
     else:

@@ -1,5 +1,5 @@
 ---
-description: Claude Opus 5 via Anthropic DIRECT — 1M window, 128K output. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Verified 12x caching on this route.
+description: 'Claude Opus 5 via Anthropic DIRECT — 1M window, 128K output. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Verified 12x caching on this route.'
 mode: subagent
 variant: high
 model: anthropic/claude-opus-5

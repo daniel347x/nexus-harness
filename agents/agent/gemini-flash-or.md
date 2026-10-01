@@ -1,5 +1,5 @@
 ---
-description: Gemini 3.8 Flash via OpenRouter — 1,048,576-token window. Fast and cheap; works today (no Google credential needed). Note: as a pinned subagent this model never mid-session-switches, so the cross-model 400 class does not apply here.
+description: 'Gemini 3.8 Flash via OpenRouter — 1,048,576-token window. Fast and cheap; works today (no Google credential needed). Note: as a pinned subagent this model never mid-session-switches, so the cross-model 400 class does not apply here.'
 mode: subagent
 variant: high
 model: openrouter/google/gemini-3.8-flash
