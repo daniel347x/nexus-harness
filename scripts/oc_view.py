@@ -213,6 +213,20 @@ def _result_text(res: Any) -> str:
     return str(data) if data is not None else ""
 
 
+def _is_forbidden_parameter(txt: str) -> bool:
+    """True when a tool-result text is the registry's forbidden_parameter envelope.
+
+    The read-guard opt-out (``max_lines: 0``) trips this on a daemon that
+    predates the parameter; callers retry the read without it.
+    """
+    try:
+        j = json.loads(txt)
+    except (TypeError, ValueError):
+        return False
+    err = j.get("error") if isinstance(j, dict) else None
+    return isinstance(err, dict) and err.get("code") == "forbidden_parameter"
+
+
 # @beacon[
 #   id=auto-beacon@Workflowy-f9wv,
 #   role=Workflowy,
@@ -239,9 +253,24 @@ class Workflowy:
         res = await self._client.call_tool(family, {"verb": verb, "params": params or {}})
         return _result_text(res)
 
+    async def read_note_text(self, handle: str) -> str:
+        """One exact whole-note node.read.
+
+        Passes the server's read-guard opt-out (``max_lines: 0``, the guarded
+        read's whole-note escape) so the note comes back byte-exact even when
+        the daemon clamps long notes; on a daemon that predates the flag the
+        opt-out is rejected with ``forbidden_parameter`` and the read is
+        retried without it, so this is safe on both sides of the rollout.
+        """
+        plain: dict = {"node_handle": handle}
+        txt = await self.call("node", "read", {**plain, "max_lines": 0})
+        if _is_forbidden_parameter(txt):
+            txt = await self.call("node", "read", plain)
+        return txt
+
     async def read_note(self, handle: str) -> tuple[str, str]:
         """(name_line, note_body) of one node."""
-        txt = await self.call("node", "read", {"node_handle": handle})
+        txt = await self.read_note_text(handle)
         try:
             j = json.loads(txt)
             if isinstance(j, dict) and j.get("error"):
