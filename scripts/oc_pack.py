@@ -236,7 +236,7 @@ async def render_items(items: list[tuple], wf=None) -> list[tuple[str, str, str,
                     txt = await wf.call("glimpse", "run", {"root_handle": parts[0], "allow_anchor_dock": True,
                                                            "descend_policy": "all", "headings_only": "headings" in flags})
                 else:
-                    txt = await wf.call("node", "read", {"node_handle": parts[0]})
+                    txt = await wf.read_note_text(parts[0])
                 _json_or_error(txt, f"{kind} {rest}")
                 out.append((kind, rest, txt, note))
             elif kind == "symbol":

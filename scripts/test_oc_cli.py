@@ -953,5 +953,45 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(refused, [])
 
 
+class ReadNoteGuardOptOut(unittest.TestCase):
+    """read_note_text passes the read-guard opt-out and falls back plain on a pre-guard daemon (G1-2a)."""
+
+    def _wf(self, script):
+        import oc_view
+
+        wf = oc_view.Workflowy.__new__(oc_view.Workflowy)
+        calls = []
+
+        async def fake_call(family, verb, params=None):
+            calls.append(dict(params or {}))
+            return script.pop(0)
+
+        wf.call = fake_call
+        return wf, calls
+
+    def test_optout_read_succeeds_on_a_guarded_daemon(self):
+        wf, calls = self._wf(["[name: not editable] N\n\nbody"])
+        self.assertEqual(asyncio.run(wf.read_note_text("h")), "[name: not editable] N\n\nbody")
+        self.assertEqual(calls, [{"node_handle": "h", "max_lines": 0}])
+
+    def test_falls_back_to_the_plain_read_when_the_daemon_rejects_the_optout(self):
+        err = '{"error": {"code": "forbidden_parameter", "message": "unknown parameter max_lines"}}'
+        wf, calls = self._wf([err, "[name: not editable] N\n\nbody"])
+        self.assertEqual(asyncio.run(wf.read_note_text("h")), "[name: not editable] N\n\nbody")
+        self.assertEqual(calls[0], {"node_handle": "h", "max_lines": 0})
+        self.assertEqual(calls[1], {"node_handle": "h"})
+
+    def test_other_errors_are_not_masked_by_the_fallback(self):
+        err = '{"error": {"code": "not_found", "message": "no such node"}}'
+        wf, calls = self._wf([err])
+        self.assertEqual(asyncio.run(wf.read_note_text("h")), err)
+        self.assertEqual(calls, [{"node_handle": "h", "max_lines": 0}])
+
+    def test_read_note_splits_banner_and_body(self):
+        wf, _ = self._wf(["[name: not editable] N\n\nbody"])
+        first, rest = asyncio.run(wf.read_note("h"))
+        self.assertEqual((first, rest), ("[name: not editable] N", "\nbody"))
+
+
 if __name__ == "__main__":
     unittest.main()

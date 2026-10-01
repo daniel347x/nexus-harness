@@ -168,7 +168,7 @@ async def main(a: argparse.Namespace) -> int:
         async with Workflowy() as wf:
             # -- 0 · read the target: proves the handle, and yields the repo root for a FOLDER
             try:
-                note_txt = await wf.call("node", "read", {"node_handle": a.node})
+                note_txt = await wf.read_note_text(a.node)
             except Exception as e:  # noqa: BLE001
                 print(f"cannot reach the daemon or read {a.node!r}: {str(e)[:200]}", file=sys.stderr)
                 return EXIT_REFUSED
