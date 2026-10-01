@@ -1,5 +1,5 @@
 ---
-description: GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program.
+description: [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.1 Sol via OpenAI DIRECT (released 2026-09-29). Close to GPT-6 Astra on agentic coding and real work at about one fifth of its price; cache reuse about $0.10 per M (one tenth of Astra's). Mandatory reasoning. Added Manager-Session-088; first use as the RECON of the LINE COUNT program.
 mode: subagent
 variant: high
 model: openai/gpt-6.1-sol

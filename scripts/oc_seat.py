@@ -20,21 +20,29 @@ STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page 
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
   create  --program "[ap:PROG]" --agent AGENT --role lead|helper --manifest-ap "[ap:M]" [--model P/M] [--label L]
-                                                           → renders, parks once, prints `SEAT BASE READY · sb-…`
-  fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540]
+          [--variant low|medium|high|xhigh|max]           → renders, parks once, prints `SEAT BASE READY · sb-…`
+  fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540] [--variant V]
                                                            → forks one seat and tells it to read its socket
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
-  resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force]
+  resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
                                                              first (exit 3 = at/past land_by: fork a fresh seat instead),
                                                              sends one message naming [ap:BQP053] and the socket, waits,
                                                              reports only the follow-up's own turns (Manager-Session-078)
   list    [--program "[ap:PROG]"]                          → every known handle: alive or gone, and when parked
 
-THE HANDLE is a hash of the exact snapshot bytes plus agent|model. A `create` with byte-identical results gets the same
+THE HANDLE is a hash of the exact snapshot bytes plus agent|model (plus the thinking level when --variant is given). A
+`create` with byte-identical results gets the same
 handle, and if its parked session is still alive it is reused (no second warm-up). An unknown handle, or one whose
 session is gone, is a loud stop: run `create` again and use the handle it prints. Nothing is kept warm: forks run close
 together share the cache (~5 min); a later fork pays the cache write again on its first turn.
+
+THINKING LEVEL (Manager-Session-089-a). OpenCode picks it per message: an explicit `variant` in the prompt request wins,
+else the agent file's `variant:` line, else nothing (a config pin, or the provider default). `create --variant V` sends
+V on the warm-up and stamps it on the base, so every `fork` and `resume` of that base sends V too. Give it whenever the
+program's cast, `seats` or Brief names a level. `fork --variant` overrides one seat (warns: a level changed after the
+warm-up may miss the cache); `resume` keeps the seat's own level unless `--variant` says otherwise. A plain task-tool
+worker cannot be given a level this way: name a level-suffixed agent for it (sol61-max, opus55-xhigh, …).
 
 A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
 warns and `list` marks it stale.
@@ -189,10 +197,12 @@ def canon_manifest(mf: dict, where: str) -> tuple[list[str], str | None, str, li
     return maps, sky, mf.get("skyview_note") or "", canon_lines(mf["items"])
 
 
-def base_id(text: str, agent: str, model: str) -> str:
-    """A seat base's handle: a hash of EXACTLY what the model receives (the rendered snapshot) plus agent|model.
+def base_id(text: str, agent: str, model: str, variant: str | None = None) -> str:
+    """A seat base's handle: a hash of EXACTLY what the model receives (the rendered snapshot) plus agent|model, plus
+    the thinking level when one is given explicitly (no --variant = the old hash, so existing handles keep working).
     It is never computed from a list of inputs, so nothing that reaches the model can be missing from it."""
-    return "sb-" + hashlib.sha256(f"{text}\n#agent|model {agent}|{model}".encode("utf-8")).hexdigest()[:12]
+    tail = f"\n#agent|model {agent}|{model}" + (f"\n#variant {variant}" if variant else "")
+    return "sb-" + hashlib.sha256(f"{text}{tail}".encode("utf-8")).hexdigest()[:12]
 
 
 def split_item(line: str) -> tuple[str, str]:
@@ -219,6 +229,25 @@ def agent_model(agent: str) -> str:
     return m.group(1)
 
 
+def agent_variant(agent: str) -> str | None:
+    """The thinking level (`variant:`) in the agent's definition file, or None (then a config pin or the provider
+    default applies). Display only: OpenCode itself applies it when no explicit variant is sent."""
+    f = REPO / "agents" / "agent" / f"{agent}.md"
+    if not f.exists():
+        return None
+    m = re.search(r"^variant:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None
+
+
+def level_label(explicit: str | None, agent: str | None) -> str:
+    """How a line should name the thinking level: the explicit one, else the agent file's, else 'unset'."""
+    if explicit:
+        return f"thinking {explicit} (explicit)"
+    fv = agent_variant(agent) if agent else None
+    return f"thinking {fv} (agent file)" if fv else "thinking: none in the agent file (a config pin, e.g. GLM's max, or the provider default)"
+
+
+VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels; not every model offers all
 _SESSION_OVERRIDE: str | None = None   # `oc_seat.py --session 084-b …` (a sub-session; never written to the config)
 
 
@@ -395,20 +424,21 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
-                parent: str | None) -> tuple[str, str, bool]:
+                parent: str | None, variant: str | None = None) -> tuple[str, str, bool]:
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
-    map line. → (handle, parked session id, newly parked?)."""
+    map line. → (handle, parked session id, newly parked?). An explicit `variant` (thinking level) is sent on the
+    warm-up, stamped on the base and part of its handle, so every fork and resume of it runs at that same level."""
     text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
-    bid = base_id(text, agent, model)
+    bid = base_id(text, agent, model, variant)
     with map_lock():
         sid = read_map().get(bid)
     if session_of(sid):
         print(f"   byte-identical to seat base {bid}, whose parked session is alive: reusing it, no second warm-up")
         return bid, sid, False
-    meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "program": program,
+    meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "variant": variant or "", "program": program,
             "maps": " ".join(maps), "skyview": skyview or "", "seat_base": bid, "manager_session": manager_session()}
     title = f"{title_prefix(program, None)} ▸ warm · {label or bid}".strip()
-    sid, _ = warm(text, agent, model, title=title, parent=parent, metadata=meta)
+    sid, _ = warm(text, agent, model, title=title, parent=parent, metadata=meta, variant=variant)
     with map_lock():
         m = read_map()
         m[bid] = sid
@@ -438,11 +468,16 @@ def cmd_create(a) -> int:
     maps, sky, sky_note, lines = canon_manifest(mf, f"manifest {a.manifest_ap}")
     model = a.model or agent_model(a.agent)
     cond = conductor_of(a.program)
-    print(f"🪑 creating a {a.role} seat base · {a.agent}|{model} · map {' '.join(maps)} · SkyView {sky or '—'} · "
+    lvl = level_label(getattr(a, "variant", None), a.agent)
+    print(f"🪑 creating a {a.role} seat base · {a.agent}|{model} · {lvl} · map {' '.join(maps)} · SkyView {sky or '—'} · "
           f"{len(lines)} resource(s) from {a.manifest_ap}")
+    if not getattr(a, "variant", None):
+        print("   ⚠️  no --variant: the thinking level is the agent file's default. Pass --variant (low|medium|high|xhigh|max) "
+              "whenever the program's cast or Brief names one.")
     bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, maps=maps, skyview=sky,
-                                skyview_note=sky_note, lines=lines, label=a.label, parent=cond[0] if cond else None)
-    print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · parked session {sid}" + ("" if new else " (reused)"))
+                                skyview_note=sky_note, lines=lines, label=a.label, parent=cond[0] if cond else None,
+                                variant=getattr(a, "variant", None))
+    print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · {lvl} · parked session {sid}" + ("" if new else " (reused)"))
     print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Forks run close together share the "
           "cache; after ~5 min idle the next fork's first turn pays the cache write again. Nothing is kept warm.")
     return 0
@@ -475,10 +510,20 @@ def cmd_fork(a) -> int:
         meta["parent_seat"] = a.parent_seat
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
+    base_variant = md.get("variant") or None
+    want = getattr(a, "variant", None)
+    variant = want or base_variant
+    if want and want != base_variant:
+        print(f"⚠️  --variant {want} differs from the base's level ({base_variant or 'agent-file default'}): a thinking-"
+              "level change after the warm-up may MISS the prompt cache on this fork's first turn. For a hit, create a "
+              f"base with --variant {want}.")
+    if variant:
+        meta["variant"] = variant
     sid = fork_session(s["id"], title, metadata=meta)
     prompt = seat_prompt(sid=sid, base=a.base, role=role, program=program, socket=a.socket)
-    send_parts(sid, [prompt], md["agent"], md["model"])
-    print(f"🚀 {kind.upper()} {sid} · forked from {a.base} ({md['agent']}|{md['model']}) · socket {a.socket}"
+    send_parts(sid, [prompt], md["agent"], md["model"], variant)
+    print(f"🚀 {kind.upper()} {sid} · forked from {a.base} ({md['agent']}|{md['model']} · "
+          f"{level_label(variant, md['agent'])}) · socket {a.socket}"
           + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
@@ -594,6 +639,8 @@ def cmd_resume(a) -> int:
     ui = users[-1]["info"]
     mdl = ui.get("model") or {}
     agent, provider, model_id = ui.get("agent"), mdl.get("providerID"), mdl.get("modelID")
+    prior = mdl.get("variant") if mdl.get("variant") not in (None, "", "default") else None
+    variant = getattr(a, "variant", None) or prior   # a follow-up keeps the seat's own thinking level unless told otherwise
     if not (provider and model_id):
         raise SystemExit(f"❌ {a.sid}: its last message carries no model; refusing to guess one")
     used, win, lb = seat_context(msgs, model_id, a.window, a.land_by)
@@ -610,8 +657,8 @@ def cmd_resume(a) -> int:
         before = len(split_session_turns(session, msgs)[0])
     except ValueError as e:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
-    send_parts(a.sid, [follow_up_prompt(a.sid, a.socket)], agent, f"{provider}/{model_id}")
-    print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
+    send_parts(a.sid, [follow_up_prompt(a.sid, a.socket)], agent, f"{provider}/{model_id}", variant)
+    print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level_label(variant, agent)} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {a.sid} --max 540` until it exits 0 (it reports every own turn)")
         return 0
@@ -653,11 +700,16 @@ def main() -> int:
     c.add_argument("--role", required=True, choices=("lead", "helper"), help="whose base this is (its opening wording)")
     c.add_argument("--manifest-ap", required=True, help="the conductor's seat-base node (its ## Manifest block: map · "
                                                         "skyview · material)")
+    c.add_argument("--variant", choices=VARIANTS, help="thinking level for every turn of every seat forked from this "
+                   "base (stamped on the base, part of its handle). Omit = the agent file's level. Name it explicitly "
+                   "whenever the cast or Brief gives one")
     c.add_argument("--label"); c.set_defaults(fn=cmd_create)
     f = sub.add_parser("fork")
     f.add_argument("--base", required=True); f.add_argument("--socket", required=True)
     f.add_argument("--parent-seat", help="a lead forking a helper: its own session id (places the helper under it)")
     f.add_argument("--title"); f.add_argument("--no-wait", action="store_true"); f.add_argument("--timeout", type=int, default=540)
+    f.add_argument("--variant", choices=VARIANTS, help="override the base's thinking level for this seat (warns: may miss "
+                   "the cache). Omit = the base's level")
     f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
@@ -667,6 +719,7 @@ def main() -> int:
     r.add_argument("--window", type=int, help="the seat model's true window in tokens (default: 1M; 500K for grok-4.x)")
     r.add_argument("--land-by", type=float, help="threshold as a fraction (default 0.65; 0.90 for grok-4.x)")
     r.add_argument("--force", action="store_true", help="send even at or past land_by")
+    r.add_argument("--variant", choices=VARIANTS, help="thinking level for the follow-up. Omit = the seat's own level")
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     a = ap.parse_args()

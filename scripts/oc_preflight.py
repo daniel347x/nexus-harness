@@ -34,6 +34,10 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              it into each lead seat's dispatch and has no other source. ABSENT = a note (the program forks no seats);
              present: `seat_clause` must be given and resolve, `helpers` must be `none` or name an agent and at least
              one clause, and every helper clause must resolve. --no-seats skips the check.
+  cast     every `cast` row (and `seats.helpers`) names a registered agent FILE and its THINKING LEVEL (`variant`,
+             Manager-Session-089-a): a level not named is a note (the agent file's applies); a level that differs from
+             the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain task-tool worker runs
+             at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052 — the schema documents all five kinds, this check
              knew only three):
@@ -64,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+from pathlib import Path
 
 from oc_common import (
     Workflowy,
@@ -276,6 +281,7 @@ def seats_from_note(note: str) -> dict | None:
             wc = h.get("worker_clauses") or []
             wc = wc if isinstance(wc, list) else [wc]
             out["helpers"] = {"agent": str(h.get("agent") or "").strip(),
+                              "variant": str(h.get("variant") or "").strip(),
                               "worker_clauses": [_handle_str(c.get("handle")) if isinstance(c, dict) else _handle_str(c)
                                                  for c in wc]}
         else:
@@ -287,6 +293,66 @@ def seats_from_note(note: str) -> dict | None:
 
 
 _ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
+
+
+VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels (Manager-Session-089-a)
+AGENT_DIR = Path(__file__).resolve().parents[1] / "agents" / "agent"
+
+
+def agent_file_variant(agent: str) -> tuple[bool, str | None]:
+    """(agent file exists?, its `variant:` or None). The file is the registered identity (CAST [ap:DDXU5A])."""
+    f = AGENT_DIR / f"{agent}.md"
+    if not f.exists():
+        return False, None
+    m = re.search(r"^variant:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+    return True, (m.group(1) if m else None)
+
+
+def cast_from_note(note: str) -> list[dict] | None:
+    """StageConfiguration → `cast` rows [{role, agent, model, variant}] (variant added Manager-Session-089-a).
+    None = no readable `cast` key. Raises ValueError when the only block holding it fails to parse."""
+    import yaml
+
+    parse_error = ""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if not re.search(r"^\s*cast\s*:", fence, flags=re.M):
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception as e:  # noqa: BLE001
+            parse_error = str(e).replace("\n", " ")[:220]
+            continue
+        val = find_yaml_key(doc, "cast")
+        if not isinstance(val, list):
+            return []
+        return [{k: str(row.get(k) or "").strip() for k in ("role", "agent", "model", "variant")}
+                for row in val if isinstance(row, dict)]
+    if parse_error:
+        raise ValueError(f"the YAML block holding `cast` does not parse ({parse_error})")
+    return None
+
+
+def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool) -> None:
+    """One cast/seat row's thinking level against its agent file. Never fatal unless the agent file is missing or the
+    level is not a level: a defaulted level is a NOTE (Dan: defaults only when it obviously does not matter)."""
+    exists, fv = agent_file_variant(agent)
+    if not exists:
+        r.bad(f"{label} agent file", f"no agents/agent/{agent}.md: not a registered agent (CAST [ap:DDXU5A])")
+        return
+    if variant and variant not in VARIANTS:
+        r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
+        return
+    if not variant:
+        r.note(f"{label} thinking level NOT NAMED",
+               f"the agent file's level applies ({fv or 'none in the file: a config pin, e.g. GLM max, or the provider default'}); "
+               "name `variant` unless that is obviously fine")
+    elif fv and variant != fv:
+        r.note(f"{label} thinking level {variant} ≠ agent file's {fv}",
+               "fine for a SEAT (oc_seat create --variant); a plain task-tool worker runs at the agent file's level, "
+               "so name the suffixed agent (e.g. sol61-max) for it" if seat else
+               "a plain task-tool worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol61-max) instead")
+    else:
+        r.ok(f"{label} thinking level {variant}", "matches the agent file" if fv else "explicit (agent file names none)")
 
 
 def estate_entry(e) -> dict | None:
@@ -612,6 +678,7 @@ async def run(args: argparse.Namespace) -> int:
             )
             conductor_source = "--conductor-clauses" if args.conductor_clauses else ""
             seats_cfg: dict | None = None
+            cast_rows: list[dict] | None = None
             seats_read = False
             attachments: list[dict] | None = (
                 None if args.no_attachments
@@ -679,6 +746,11 @@ async def run(args: argparse.Namespace) -> int:
                                 seats_read = True
                             except ValueError as e:
                                 r.bad("StageConfiguration seats readable", str(e))
+                        if ok:
+                            try:
+                                cast_rows = cast_from_note(sc_note)
+                            except ValueError as e:
+                                r.bad("StageConfiguration cast readable", str(e))
                         if ok and attachments is None and not args.no_attachments:
                             try:
                                 sa = standing_list_from_note(sc_note, "standing_attachments")
@@ -784,6 +856,8 @@ async def run(args: argparse.Namespace) -> int:
                     r.ok("seats.helpers", "none: lead seats start no helpers")
                 else:
                     (r.ok if hp["agent"] else r.bad)("seats.helpers.agent given", hp["agent"] or "missing")
+                    if hp["agent"]:
+                        thinking_level_check(r, "seats.helpers", hp["agent"], hp.get("variant") or "", seat=True)
                     if not hp["worker_clauses"]:
                         r.bad("seats.helpers.worker_clauses given",
                               "empty: name the helper clause (options: the Seat clauses table on the Toolkit's "
@@ -794,6 +868,17 @@ async def run(args: argparse.Namespace) -> int:
                             continue
                         ok, detail = await resolve_handle(wf, h)
                         (r.ok if ok else r.bad)(f"seats.helpers worker clause {h} resolves", detail)
+
+            # cast — every row's agent is a registered file, and its THINKING LEVEL is named (Manager-Session-089-a)
+            if cast_rows is None:
+                r.note("StageConfiguration cast", "no readable `cast` field: thinking levels not checked")
+            else:
+                for row in cast_rows:
+                    if not row["agent"]:
+                        r.bad(f"cast {row['role'] or '?'} agent", "missing")
+                        continue
+                    thinking_level_check(r, f"cast {row['role'] or '?'} · {row['agent']}", row["agent"], row["variant"],
+                                         seat=bool(seats_cfg))
 
             # attachments — node resolves · file exists where the worker reads it · uri never fetched
             if args.no_attachments:

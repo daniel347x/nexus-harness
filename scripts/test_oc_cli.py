@@ -164,7 +164,7 @@ class Preflight(unittest.TestCase):
                 "    helpers: {agent: ds41-flash, worker_clauses: [\"[ap:FQBBE9]\", {handle: \"[ap:GLAT7W]\", load: before}]}\n```")
         self.assertEqual(oc_preflight.seats_from_note(note),
                          {"seat_clause": "[ap:1ZGEO8]",
-                          "helpers": {"agent": "ds41-flash", "worker_clauses": ["[ap:FQBBE9]", "[ap:GLAT7W]"]}})
+                          "helpers": {"agent": "ds41-flash", "variant": "", "worker_clauses": ["[ap:FQBBE9]", "[ap:GLAT7W]"]}})
         none_helpers = "```yaml\nstage_configuration:\n  seats:\n    seat_clause: [ap:1ZGEO8]\n    helpers: none\n```"
         self.assertEqual(oc_preflight.seats_from_note(none_helpers), {"seat_clause": "[ap:1ZGEO8]", "helpers": None})
         absent = "```yaml\nstage_configuration:\n  standing_worker_clauses: []  # lead seats: none\n```"
@@ -540,9 +540,32 @@ class SeatBaseIdentity(unittest.TestCase):
         self.assertEqual((meta["kind"], meta["seat_base"], meta["warm_sid"], meta["socket"], meta["parent_seat"]),
                          ("helper", "sb-h", "ses_w", "[ap:TASK01]", "ses_lead"))
         self.assertEqual(fork.call_args.args[0], "ses_w")
-        sid, parts, agent, model = send.call_args.args
-        self.assertEqual((sid, len(parts), agent, model), ("ses_f", 1, "ds41-flash", "p/m"))
+        sid, parts, agent, model, variant = send.call_args.args
+        self.assertEqual((sid, len(parts), agent, model, variant), ("ses_f", 1, "ds41-flash", "p/m", None))
         self.assertTrue(parts[0].endswith("Read [ap:6EKDRI], then read [ap:TASK01] and follow it exactly."))
+
+    def test_thinking_level_rides_the_base_into_every_fork(self):
+        """Manager-Session-089-a: a base created with --variant stamps it; a fork sends it; --variant overrides it."""
+        import time as _t
+        S = self.S
+        parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
+                  "metadata": {"kind": "warm", "role": "lead", "agent": "sol61", "model": "openai/gpt-6.1-sol",
+                               "variant": "max", "program": "[ap:P]", "maps": "[ap:MAP001]"}}
+        for override, expect in ((None, "max"), ("xhigh", "xhigh")):
+            ns = argparse.Namespace(base="sb-v", socket="[ap:TASK01]", parent_seat=None, title=None, no_wait=True,
+                                    timeout=1, variant=override)
+            with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
+                 patch.object(S, "manager_session", return_value="089-a"), \
+                 patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send_parts") as send:
+                self.assertEqual(S.cmd_fork(ns), 0)
+            self.assertEqual(send.call_args.args[4], expect)
+            self.assertEqual(fork.call_args.kwargs["metadata"]["variant"], expect)
+
+    def test_base_handle_unchanged_without_variant_and_distinct_with_one(self):
+        S = self.S
+        plain = S.base_id("snap", "sol61", "openai/gpt-6.1-sol")
+        self.assertEqual(plain, S.base_id("snap", "sol61", "openai/gpt-6.1-sol", None))
+        self.assertNotEqual(plain, S.base_id("snap", "sol61", "openai/gpt-6.1-sol", "max"))
 
 
 class SessionsView(unittest.TestCase):

@@ -401,12 +401,13 @@ def fmt_turn(k: int, m: dict) -> str:
 #   comment=Park a snapshot: a fresh session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
 # ]
 def warm(text: str, agent: str | None, model: str, *, title: str, parent: str | None = None,
-         metadata: dict | None = None, timeout_s: int = 600) -> tuple[str, dict]:
+         metadata: dict | None = None, timeout_s: int = 600, variant: str | None = None) -> tuple[str, dict]:
     """PARK a snapshot: a fresh session whose only message is `text`; the model replies ACK and the session stays as it
     is. Every seat forks from it, so a fork's prefix is byte-identical by construction and served as a cache READ.
+    `variant` (thinking level) is sent explicitly when given, so the warm-up matches the forks that will follow.
     → (session id, token counts of the ACK turn). Keeps no state: the caller records the id."""
     sid = create_session(title, parent=parent, metadata=metadata)
-    send_parts(sid, [text], agent, model)
+    send_parts(sid, [text], agent, model, variant)
     asst = wait_idle(sid, timeout_s)
     t = tok(asst[0]["info"])
     how = "WROTE (was cold)" if t["cache_write"] > t["cache_read"] else "READ (already warm)"

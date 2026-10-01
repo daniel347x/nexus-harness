@@ -201,6 +201,9 @@ async def run(args: argparse.Namespace) -> int:
                 if not args.variant and m2.group(2):
                     args.variant = m2.group(2)
         provider, model_id = parse_model(args.model)
+        if not args.variant:
+            print("⚠️  no --variant: this conductor gets NO thinking level, so the provider's default applies (a silent "
+                  "choice, like a default model). Name one (low|medium|high|xhigh|max) unless that is obviously fine.")
         # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with opencode_session_id null AND
         # state `registered` is a RESERVATION, not a session. (A legacy row whose session ID is simply unknown is
         # `stopped` — registered from evidence, never a reservation.) If the Manager (or a human) hand-reserved the
@@ -424,7 +427,10 @@ def main() -> None:
                     help="the caller IS this program's running conductor seating its own successor at the context threshold: "
                          "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
                          "the caller's row is marked stopped · handed off after the bind ([ap:QE4RXD] §7)")
-    ap.add_argument("--variant", help="model variant, e.g. high")
+    ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
+                    help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
+                         "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "
+                         "applies (the conductor runs with no agent file) and a warning is printed")
     ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
     ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")
