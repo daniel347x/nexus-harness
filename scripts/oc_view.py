@@ -296,7 +296,10 @@ class Workflowy:
         )
         rows = []
         for line in txt.splitlines():
-            m = re.match(r"^##\s+\[([0-9a-f-]{36})\]\s+(.*)$", line)
+            # Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened
+            # just enough to be unique; full_uuids renders print the full 36.
+            # Accept 8-36 hex (never 8-only literals), pass back as a handle.
+            m = re.match(r"^##\s+\[([0-9a-f-]{8,36})\]\s+(.*)$", line)
             if m:
                 rows.append({"uuid": m.group(1), "name": m.group(2)})
         return rows

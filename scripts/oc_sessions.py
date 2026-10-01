@@ -430,7 +430,10 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
 
 # ----------------------------------------------------------------------------- human reports
 
-_HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{36})\]\s+(.*?)(?:\s+▸[\d?]+)?\s*$")
+# Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened just
+# enough to be unique; full_uuids renders print the full 36. Accept 8-36 hex
+# (the #prog-human index must keep finding reports under short headings).
+_HEADING_RE = re.compile(r"^(#+)\s+\[([0-9a-f\-]{8,36})\]\s+(.*?)(?:\s+▸[\d?]+)?\s*$")
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 _AP_ANY_RE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
 # The socket is the handle the prompt says to "read … and follow exactly" (an optional "· entry …" may sit between).
