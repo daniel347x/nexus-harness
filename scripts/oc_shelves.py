@@ -92,6 +92,12 @@ SUBSHELVES: dict[str, list[tuple[str, str, str]]] = {
     # at-a-glance table, like every shelf root). Dan, Manager-Session-076.
     # Manager-Session-088: FAN FACETS moved to the Toolkit shelf in 077, beside the SEATS, RECON and
     # SEED ROUNDS subshelves built then; Dan's own shelf has no subshelves today.
+    # Manager-Session-098: the Brief Templates shelf gained two subshelves whose root notes ARE the
+    # menus (MENU ITEMS: the program shapes; ADD-ONS: the building blocks); every template lives in one.
+    "briefs": [
+        ("menu-items", "🍽️ MENU ITEMS (subshelf of the Brief Templates: the program shapes menu)", "58925705"),
+        ("add-ons", "➕ ADD-ONS (subshelf of the Brief Templates: the add-ons menu)", "5dbdc029"),
+    ],
     "clauses-tk": [
         ("helper-clauses", "🔧 HELPER CLAUSES (subshelf of the Toolkit's Worker Clauses)", "00db5a85"),
         ("seats", "🪑 SEATS (subshelf of the Toolkit's Worker Clauses)", "2570856e"),
