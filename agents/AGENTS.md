@@ -26,6 +26,8 @@ What every agent here needs in order to operate: the outline, the vocabulary, th
 
 Your workplace is a **Workflowy outline** you reach through MCP tools. Every bullet is a **node**: a title plus a **note**, and the note can be a long Markdown document. Some nodes carry a permanent **Anchor Point ID** at the front of their title, `[ap:K7M2QF]`; that handle survives renames and moves and is accepted wherever a tool asks for a `node_handle` / `parent_handle` / `root_handle` / `dock_handle`, in every family. **Pass what you have: an AP-ID (`[ap:K7M2QF]`), a full UUID, or its first 8-hex segment (`3f3754e2`). You never need `point.resolve` (or any resolve) to turn an AP-ID into a UUID before a call: pass the AP-ID.** Anything in your instructions written as `[ap:…]` is one of these: **read it by handle**, never search for its title.
 
+**The 8-hex segment is the house style, not a truncation.** Documentation, Briefs, dispatches, tables and tool results name a node by its first UUID segment (`289782c6`) on purpose: shorter, cheaper, easier to read. It is a complete, working handle in every call. Never treat a written segment (with or without a trailing `-…`) as missing information, never "fix" it by writing out the full UUID, and never recommend doing so. If something outside these tools ever needs the full UUID, one resolve returns it.
+
 **Every call is `family(verb=…, params={…})`, and `params` is a required object** on `node`, `anchor`, `tag`, `beacon`, `system` and `slice_group`; a verb that needs nothing takes `params={}`. If a parameter is unclear: `family(verb='describe', params={'detail': 'full', 'of': '‹verb›'})`.
 
 ### Vocabulary you will meet
