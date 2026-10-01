@@ -82,6 +82,13 @@
               "effort": "max"
             }
           }
+        },
+        "z-ai/glm-5.3-flash": {
+          "options": {
+            "reasoning": {
+              "effort": "max"
+            }
+          }
         }
       },
       "options": {}
