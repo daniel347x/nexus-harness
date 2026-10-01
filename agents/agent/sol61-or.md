@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088.
+description: '[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088.'
 mode: subagent
 variant: high
 model: openrouter/openai/gpt-6.1-sol

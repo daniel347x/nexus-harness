@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review.
+description: '[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review.'
 mode: subagent
 variant: high
 model: openai/gpt-6-astra

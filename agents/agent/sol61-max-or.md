@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL MAX] Same identity as sol61-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088.
+description: '[THINKING LEVEL MAX] Same identity as sol61-or (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088.'
 mode: subagent
 variant: max
 model: openrouter/openai/gpt-6.1-sol

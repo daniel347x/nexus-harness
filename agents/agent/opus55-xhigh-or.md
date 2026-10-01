@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL XHIGH] Same identity as opus55-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. 
+description: '[THINKING LEVEL XHIGH] Same identity as opus55-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via OpenRouter — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M. Same model as opus55, routed; use when the direct route is degraded or for provider diversity. '
 mode: subagent
 variant: xhigh
 model: openrouter/anthropic/claude-opus-5.5

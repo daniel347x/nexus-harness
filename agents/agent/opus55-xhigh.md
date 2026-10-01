@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL XHIGH] Same identity as opus55 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via Anthropic DIRECT — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M (cache read $0.20, write $5) — cheaper than opus5. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. 
+description: '[THINKING LEVEL XHIGH] Same identity as opus55 (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). Claude Opus 5.5 via Anthropic DIRECT — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M (cache read $0.20, write $5) — cheaper than opus5. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. '
 mode: subagent
 variant: xhigh
 model: anthropic/claude-opus-5-5

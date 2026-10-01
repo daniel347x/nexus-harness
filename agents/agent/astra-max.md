@@ -1,5 +1,5 @@
 ---
-description: [THINKING LEVEL MAX] Same identity as astra (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review.
+description: '[THINKING LEVEL MAX] Same identity as astra (thinking level high) but every turn runs at variant max; pick it for the cast when the job warrants max (added Manager-Session-089-a). GPT-6 Astra via OpenAI DIRECT — 1,050,000-token window. Mandatory-reasoning; strong all-rounder for implementation and review.'
 mode: subagent
 variant: max
 model: openai/gpt-6-astra
