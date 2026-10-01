@@ -1,5 +1,9 @@
 # Global Agent Instructions — Dan's OpenCode Environment
 
+> # 🚨🚨🚨 WARNING: SOME OF THE API DESCRIPTIONS BELOW ARE NOT IMPLEMENTED YET 🚨🚨🚨
+>
+> **THIS IS DELIBERATE. THE WORKFLOWY TOOLS ARE BEING BROUGHT UP TO THESE INSTRUCTIONS RIGHT NOW, AND THE PROGRAM YOU ARE WORKING ON MAY BE THE VERY PROGRAM THAT IS IMPLEMENTING THEM.** These instructions describe the verb families as they will be once the tool-family unification program lands (its checklist is `[ap:SH1F1F]`), so that nobody waits on it. **So do not be confused if you see a call described here that the tool refuses** (for example `dock.create` with `name`, `dock.render` with `recursive`, `anchor.point.read`, `node.resolve`, `lightning_rod.render_nodes`, or the estate forms `{"node"}` / `{"subtree"}`). It is a known gap, not a fault in your work and not a reason to stop. Use the fallback in the **Not yet built** paragraph below, read the tool's own `describe` for what it accepts today, and carry on. **If your program is the one implementing these forms, the description here is your target.**
+
 ## Workflowy is the durable blackboard
 
 The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy — the permanent, cross-session record of the work. Chat transcripts die with their sessions; Workflowy persists. Operating principles:
@@ -66,7 +70,7 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 
 **Keeping beacons in sync when you change mapped code.** A beacon is a comment block beside a function that puts it in a beacon slice; slices stay current only because agents keep them current. **Curate, don't carpet-bomb:** give a new function its own beacon only if it is an entry point a future agent would look for (a public handler, a multi-step function), not a thin helper its parent already shows. Write or update the block **in the same `edit_file`** as the code. For a label-only change use `beacon(verb='tags.ensure' | 'tags.remove')`; those write the file on disk only, and Workflowy shows the change after the next map refresh. The conductor runs that refresh at unit boundaries; you don't.
 
-**Not yet built (Manager-Session-086):** this file describes the verb family the tooling is being brought up to. `anchor.point.read`, `node.resolve`, the shared read guard on `node.read` (head and tail, `size_only`) and the estate forms `{"node"}`, `{"subtree"}` and the long `{"ref", "kind"}` arrive with the tooling program, as do `recursive` / `descend_policy` on `dock.render` (tooling pending, [ap:EPR86W]: if refused, drop them). Until then use `node.read` (unguarded, so window a very long note with `offset` / `limit`) and `anchor.point.resolve` only where a call truly needs a UUID. If a verb or form is refused, report it and carry on with these.
+**Not yet built (Manager-Session-086):** this file describes the verb family the tooling is being brought up to. `anchor.point.read`, `node.resolve`, the shared read guard on `node.read` (head and tail, `size_only`) and the estate forms `{"node"}`, `{"subtree"}` and the long `{"ref", "kind"}` arrive with the tooling program, as do `recursive` / `descend_policy` on `dock.render` (tooling pending, [ap:EPR86W]: if refused, drop them) and `dock.create` accepting `name` / `note` with `description` optional (tooling pending, [ap:VBIKIZ]: until then pass `topic` and `description`, an empty string is fine). Until then use `node.read` (unguarded, so window a very long note with `offset` / `limit`) and `anchor.point.resolve` only where a call truly needs a UUID. If a verb or form is refused, report it and carry on with these.
 
 ### Guardrails (each has cost a real run)
 
@@ -111,3 +115,9 @@ Your context window is **your model's true window, and `context_status` reports 
 When a tool result exceeds the host limit, you receive a compact **stub**: total size, the `outputPath` of the full output on disk, a small sample, and the exact line to continue from. When you need the full data, **read that path** (with the given offset) — do not re-run the command that produced it.
 
 **Per-line clamp in `read`:** the `read` tool truncates every individual line to 2,000 characters (hardcoded; marked `... (line truncated to 2000 chars)`). For long-lined content — Workflowy modal renders, JSON, prose documents, minified files — use `bash cat` or `sed -n 'A,Bp' <file>` instead: those pass whole lines, subject only to the global size guard (OpenCode's default ~50KB byte cap) and the stub above.
+
+---
+
+> # 🚨🚨🚨 REMINDER: SOME OF THE API DESCRIPTIONS ABOVE ARE NOT IMPLEMENTED YET 🚨🚨🚨
+>
+> **THE WORKFLOWY TOOLS ARE BEING BROUGHT UP TO THESE INSTRUCTIONS RIGHT NOW, POSSIBLY BY THE VERY PROGRAM YOU ARE WORKING ON.** A described call the tool refuses is the known gap (`[ap:SH1F1F]`), not a fault: use the fallback in the **Not yet built** paragraph, check the tool's `describe`, and carry on.
