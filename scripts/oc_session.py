@@ -385,7 +385,9 @@ async def cmd_fold(ctx: Ctx, a: argparse.Namespace) -> int:
 
 # ----------------------------------------------------------------------------- ledgers (a convenience)
 
-_HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{36})\]\s+(.*?)(?:\s+▸(\d+|\?))?\s*$")
+# Heading ids are SHORT by default ([ap:0M6VP8]): 8-hex, lengthened just
+# enough to be unique; full_uuids renders print the full 36. Accept 8-36.
+_HEAD = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*?)(?:\s+▸(\d+|\?))?\s*$")
 _LEDGER_TAG = re.compile(r"(?:^|\s)#prog-ledger(?=\s|$)")
 
 
