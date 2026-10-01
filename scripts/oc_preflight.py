@@ -29,12 +29,17 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              rule (Manager-Session-057) is that every program carries it; --no-conductor-clauses skips the check
              (e.g. a legacy program that forks no seats). Entries: {handle: …, note: …} or a bare handle.
            expected: --conductor-clauses, else the StageConfiguration's `required_conductor_worker_clauses`
-  seats    the StageConfiguration's `seats` field (Dan, Manager-Session-070): which worker clause every LEAD SEAT gets
-             (`seat_clause`) and what its helpers get (`helpers: none | {agent, worker_clauses}`). The conductor copies
-             it into each lead seat's dispatch and has no other source. ABSENT = a note (the program forks no seats);
-             present: `seat_clause` must be given and resolve, `helpers` must be `none` or name an agent and at least
-             one clause, and every helper clause must resolve. --no-seats skips the check.
-  cast     every `cast` row (and `seats.helpers`) names a registered agent FILE and its THINKING LEVEL (`variant`,
+  seats    the StageConfiguration's `seats` field ([ap:QZHOPS]; Manager-Session-070, a LIST since 095, [ap:A1KZVR]):
+             one entry per kind of lead seat, `seat_clauses: [{handle, note, helpers}]`, plus an optional GLOBAL
+             `helpers` for any entry that names none of its own (`helpers: none | {agent, variant, worker_clauses}`;
+             an entry's own block, `none` included, wins). The conductor copies each seat's entry into its dispatch
+             and has no other source. ABSENT = a note (the program forks no seats); present: every seat clause
+             resolves, and every helpers block in use is `none` or names a registered agent (thinking level checked)
+             and at least one clause, each resolving. Two things only the Brief can settle are NOTES, never ❌: which
+             seat gets which entry (several entries), and helpers that `seats` leaves open. An unknown key is a ❌.
+             The earlier one-clause form (`seat_clause` + `helpers`) still reads as a one-entry list with a global
+             helpers block. --no-seats skips the check.
+  cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE and its THINKING LEVEL (`variant`,
              Manager-Session-089-a): a level not named is a note (the agent file's applies); a level that differs from
              the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain task-tool worker runs
              at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
@@ -251,11 +256,45 @@ def missing_permanent_clauses(handles: list[str]) -> list[str]:
     return [p for p in PERMANENT_CONDUCTOR_CLAUSES if (ap_core(p) or p) not in have]
 
 
+HELPERS_UNSET = "(unset)"   # a `helpers` key that is simply ABSENT, as distinct from `helpers: none` (Manager-Session-095)
+_SEATS_KEYS = {"seat_clauses", "helpers", "seat_clause"}   # seat_clause: the earlier one-clause form (before 095)
+_SEAT_ENTRY_KEYS = {"handle", "note", "helpers"}
+_HELPERS_KEYS = {"agent", "variant", "worker_clauses"}
+
+
+def _unknown_keys(m: dict, allowed: set[str]) -> list[str]:
+    return sorted(str(k) for k in m if str(k) not in allowed)
+
+
+def _seat_helpers(h: object, where: str) -> dict | None:
+    """One `helpers` value → None (`none` / null) or {'agent', 'variant', 'worker_clauses': [handle, …]}. Raises
+    ValueError on any other shape, and on a key the schema does not have: loud, never silently dropped."""
+    if h is None or (isinstance(h, str) and h.strip().lower() == "none"):
+        return None
+    if not isinstance(h, dict):
+        raise ValueError(f"`{where}` must be `none` or {{agent: ‹registered agent›, variant: ‹level›, "
+                         "worker_clauses: […]}")
+    unknown = _unknown_keys(h, _HELPERS_KEYS)
+    if unknown:
+        raise ValueError(f"`{where}` has unknown key(s) {', '.join(unknown)} (allowed: agent · variant · worker_clauses)")
+    wc = h.get("worker_clauses") or []
+    wc = wc if isinstance(wc, list) else [wc]
+    return {"agent": str(h.get("agent") or "").strip(),
+            "variant": str(h.get("variant") or "").strip(),
+            "worker_clauses": [_handle_str(c.get("handle")) if isinstance(c, dict) else _handle_str(c) for c in wc]}
+
+
 def seats_from_note(note: str) -> dict | None:
-    """StageConfiguration → `seats` (Manager-Session-070). None = the key is nowhere readable (ABSENT: the program
-    forks no lead seats) · {} = declared but empty/null · else {'seat_clause': str, 'helpers': None | {'agent': str,
-    'worker_clauses': [str, …]}}, handles normalised as in the other readers (a clause entry may be {handle, load} or
-    a bare handle). Raises ValueError when the only block holding it fails to parse, or when it has the wrong shape."""
+    """StageConfiguration → `seats` (Manager-Session-070; a LIST since Manager-Session-095, [ap:J1KNLZ] · [ap:A1KZVR]).
+    None = the key is nowhere readable (ABSENT: the program forks no lead seats) · {} = declared but empty/null · else
+        {'form': 'list' | 'single',
+         'seat_clauses': [{'handle': str, 'note': str, 'helpers': HELPERS}, …],   # one entry per kind of lead seat
+         'helpers': HELPERS}                                                     # the optional GLOBAL block
+    where HELPERS = None (`none`) · {'agent', 'variant', 'worker_clauses': [handle, …]} · HELPERS_UNSET (key absent).
+    The earlier one-clause form (`seat_clause` + `helpers`, before 095) reads as a one-entry list with a global helpers
+    block ('form': 'single'). Handles are normalised as in the other readers: a clause entry may be {handle, load} or a
+    bare handle, and an entry with no handle is kept as '' so the check can report it. Raises ValueError when the only
+    block holding it fails to parse, when it has the wrong shape, or when any mapping in it has a key the schema lacks."""
     import yaml
 
     key = "seats"
@@ -272,24 +311,49 @@ def seats_from_note(note: str) -> dict | None:
         if val is None:
             return {}
         if not isinstance(val, dict):
-            raise ValueError("`seats` must be a mapping: {seat_clause: \"[ap:…]\", helpers: none | {agent, worker_clauses}}")
-        out: dict = {"seat_clause": _handle_str(val.get("seat_clause"))}
-        h = val.get("helpers")
-        if h is None or (isinstance(h, str) and h.strip().lower() == "none"):
-            out["helpers"] = None
-        elif isinstance(h, dict):
-            wc = h.get("worker_clauses") or []
-            wc = wc if isinstance(wc, list) else [wc]
-            out["helpers"] = {"agent": str(h.get("agent") or "").strip(),
-                              "variant": str(h.get("variant") or "").strip(),
-                              "worker_clauses": [_handle_str(c.get("handle")) if isinstance(c, dict) else _handle_str(c)
-                                                 for c in wc]}
-        else:
-            raise ValueError("`seats.helpers` must be `none` or {agent: ‹registered agent›, worker_clauses: […]}")
-        return out
+            raise ValueError("`seats` must be a mapping: {seat_clauses: [{handle, note, helpers}, …], helpers: …}")
+        unknown = _unknown_keys(val, _SEATS_KEYS)
+        if unknown:
+            raise ValueError(f"`seats` has unknown key(s) {', '.join(unknown)} (allowed: seat_clauses · helpers; "
+                             "seat_clause is the earlier one-clause form)")
+        if "seat_clauses" in val and "seat_clause" in val:
+            raise ValueError("`seats` gives both `seat_clauses` (the list) and `seat_clause` (the earlier one-clause "
+                             "form): keep one")
+        glob = _seat_helpers(val["helpers"], "seats.helpers") if "helpers" in val else HELPERS_UNSET
+        if "seat_clause" in val:
+            return {"form": "single", "helpers": glob,
+                    "seat_clauses": [{"handle": _handle_str(val.get("seat_clause")), "note": "",
+                                      "helpers": HELPERS_UNSET}]}
+        raw = val.get("seat_clauses")
+        raw = [] if raw is None else raw
+        if not isinstance(raw, list):
+            raise ValueError("`seats.seat_clauses` must be a list: one {handle, note, helpers} entry per kind of lead seat")
+        entries: list[dict] = []
+        for i, e in enumerate(raw, 1):
+            where = f"seats.seat_clauses[{i}]"
+            if isinstance(e, dict):
+                unknown = _unknown_keys(e, _SEAT_ENTRY_KEYS)
+                if unknown:
+                    raise ValueError(f"`{where}` has unknown key(s) {', '.join(unknown)} (allowed: handle · note · helpers)")
+                entries.append({"handle": _handle_str(e.get("handle")),
+                                "note": str(e.get("note") or "").strip(),
+                                "helpers": (_seat_helpers(e["helpers"], f"{where}.helpers") if "helpers" in e
+                                            else HELPERS_UNSET)})
+            elif isinstance(e, (str, list)):   # a bare handle (an unquoted [ap:X] parses as a one-item list)
+                entries.append({"handle": _handle_str(e), "note": "", "helpers": HELPERS_UNSET})
+            else:
+                raise ValueError(f"`{where}` must be {{handle, note, helpers}} or a bare handle")
+        return {"form": "list", "seat_clauses": entries, "helpers": glob}
     if parse_error:
         raise ValueError(f"the YAML block holding `{key}` does not parse ({parse_error})")
     return None
+
+
+def seat_helpers(entry: dict, glob: object) -> object:
+    """The helpers a seat of this entry gets by default: its own block if it names one (`none` included), else the
+    global block, else HELPERS_UNSET ([ap:QZHOPS] `seats`). Guidance for the conductor; the Brief may override it."""
+    own = entry.get("helpers", HELPERS_UNSET)
+    return glob if own == HELPERS_UNSET else own
 
 
 _ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
@@ -602,6 +666,75 @@ async def check_attachment(wf: "Workflowy", ref: str, kind: str, descend: bool =
 
 
 # @beacon[
+#   id=auto-beacon@check_seats-v5qd,
+#   role=check_seats,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
+async def check_seats(wf: "Workflowy", r: Report, cfg: dict) -> None:
+    """The StageConfiguration's declared `seats` ([ap:QZHOPS]; a list since Manager-Session-095): every seat clause
+    resolves, and every helpers block a seat would get (its own, else the global one) is `none` or names a registered
+    agent with a thinking level and resolving worker clauses. Nothing here can see the Brief, so the two things only the
+    Brief can settle are NOTES, never ❌: which seat gets which entry, and an entry whose helpers `seats` leaves open."""
+    single = cfg.get("form") == "single"
+    entries = cfg.get("seat_clauses") or []
+    glob = cfg.get("helpers", HELPERS_UNSET)
+    cache: dict[str, tuple[bool, str]] = {}
+
+    async def resolves(h: str) -> tuple[bool, str]:
+        if h not in cache:
+            cache[h] = await resolve_handle(wf, h)
+        return cache[h]
+
+    async def check_block(label: str, hp: dict | None) -> None:
+        if hp is None:
+            r.ok(label, "none: these lead seats start no helpers")
+            return
+        (r.ok if hp["agent"] else r.bad)(f"{label} agent given", hp["agent"] or "missing")
+        if hp["agent"]:
+            thinking_level_check(r, label, hp["agent"], hp.get("variant") or "", seat=True)
+        if not hp["worker_clauses"]:
+            r.bad(f"{label} worker_clauses given",
+                  "empty: name the helper clause, e.g. DELEGATED LEGWORK [ap:FQBBE9] (options: the Seat clauses table "
+                  "on the Toolkit's SEATS subshelf 2570856e)")
+        for h in hp["worker_clauses"]:
+            if not h:
+                r.bad(f"{label} worker clause entry", "has no handle")
+                continue
+            ok, detail = await resolves(h)
+            (r.ok if ok else r.bad)(f"{label} worker clause {h} resolves", detail)
+
+    if not entries:
+        r.bad("seats.seat_clauses given", "declared but lists no seat clause (options: the Seat clauses table on the "
+              "Toolkit's SEATS subshelf 2570856e, inside [ap:47K1C8]), or remove the field")
+    elif single:
+        r.note("seats written in the earlier one-clause form (seat_clause + helpers)",
+               "read as a one-entry list with a global helpers block; fine as it is")
+    elif len(entries) > 1:
+        r.note(f"seats lists {len(entries)} seat clauses", "the Brief must say which seat gets which (not checkable here)")
+    glabel = "seats.helpers" if single else "seats.helpers (global)"
+    if glob != HELPERS_UNSET:
+        if entries and all(e["helpers"] != HELPERS_UNSET for e in entries):
+            r.note(f"{glabel} not used by default", "every entry names its own helpers, which generally win; "
+                   "the Brief may still point a seat at it")
+        await check_block(glabel, glob)
+    for i, e in enumerate(entries, 1):
+        label = "seats.seat_clause" if single else f"seats.seat_clauses[{i}]"
+        tail = f" ({e['note']})" if e["note"] else ""
+        if not e["handle"]:
+            r.bad(f"{label}{tail} handle", "missing: the seat clause this kind of lead seat lists")
+        else:
+            ok, detail = await resolves(e["handle"])
+            (r.ok if ok else r.bad)(f"{label} {e['handle']}{tail} resolves", detail)
+        if e["helpers"] != HELPERS_UNSET:
+            await check_block(f"{label}.helpers", e["helpers"])
+        elif glob == HELPERS_UNSET:
+            r.note("seats.helpers not given" if single else f"{label} helpers not settled",
+                   "no helpers block of its own and no global `seats.helpers`: write `helpers: none` or a block, "
+                   "or make sure the Brief says")
+
+
+# @beacon[
 #   id=auto-beacon@run-gg6s,
 #   role=run,
 #   slice_labels=opc-basic,
@@ -835,39 +968,17 @@ async def run(args: argparse.Namespace) -> int:
                           "(Dan, Manager-Session-057). Add it to the StageConfiguration (by DECISION once accepted), "
                           "or pass --no-conductor-clauses for a legacy program that forks no seats")
 
-            # seats — the lead seats' seat clause and the helpers' agent and clauses (Manager-Session-070)
+            # seats — each lead seat's seat clause and helpers (Manager-Session-070; a list since 095: check_seats)
             if args.no_seats:
                 r.note("seats checks skipped (--no-seats)")
             elif seats_read and seats_cfg is None:
                 r.note("StageConfiguration has no seats field",
-                       "fine if the program forks no lead seats; if it does, fill `seats` (seat_clause + helpers)")
+                       "fine if the program forks no lead seats; if it does, fill `seats` (seat_clauses, each with "
+                       "its helpers, or one global helpers block)")
             elif seats_read and not seats_cfg:
-                r.bad("StageConfiguration seats", "declared but empty: give seat_clause and helpers (or remove the field)")
+                r.bad("StageConfiguration seats", "declared but empty: list seat_clauses (or remove the field)")
             elif seats_read:
-                sc_h = seats_cfg.get("seat_clause") or ""
-                if not sc_h:
-                    r.bad("seats.seat_clause given", "missing: the worker clause every lead seat lists (options: the "
-                          "Seat clauses table on the Toolkit's SEATS subshelf 2570856e, inside [ap:47K1C8])")
-                else:
-                    ok, detail = await resolve_handle(wf, sc_h)
-                    (r.ok if ok else r.bad)(f"seats.seat_clause {sc_h} resolves", detail)
-                hp = seats_cfg.get("helpers")
-                if hp is None:
-                    r.ok("seats.helpers", "none: lead seats start no helpers")
-                else:
-                    (r.ok if hp["agent"] else r.bad)("seats.helpers.agent given", hp["agent"] or "missing")
-                    if hp["agent"]:
-                        thinking_level_check(r, "seats.helpers", hp["agent"], hp.get("variant") or "", seat=True)
-                    if not hp["worker_clauses"]:
-                        r.bad("seats.helpers.worker_clauses given",
-                              "empty: name the helper clause (options: the Seat clauses table on the Toolkit's "
-                              "SEATS subshelf 2570856e)")
-                    for h in hp["worker_clauses"]:
-                        if not h:
-                            r.bad("seats.helpers worker clause entry", "has no handle")
-                            continue
-                        ok, detail = await resolve_handle(wf, h)
-                        (r.ok if ok else r.bad)(f"seats.helpers worker clause {h} resolves", detail)
+                await check_seats(wf, r, seats_cfg)
 
             # cast — every row's agent is a registered file, and its THINKING LEVEL is named (Manager-Session-089-a)
             if cast_rows is None:
@@ -961,7 +1072,7 @@ def main() -> None:
     ap.add_argument("--no-conductor-clauses", action="store_true",
                     help="skip the required-conductor-clause checks (e.g. a legacy program that forks no seats)")
     ap.add_argument("--no-seats", action="store_true",
-                    help="skip the StageConfiguration `seats` check (the lead seats' seat clause and helpers)")
+                    help="skip the StageConfiguration `seats` check (the lead seats' seat clauses and their helpers)")
     ap.add_argument("--attachments", nargs="+",
                     help="attachment(s) to check: a node handle, an Anchor Dock handle, a slice-group NAME, an "
                          "absolute file path (E:\\... or /mnt/e/...), a URI; prefix node:/dock:/slice_group:/file:/uri: "

@@ -11,7 +11,9 @@ The live paths (--dry-run against the server, real runs) are exercised by hand a
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
+import io
 import re
 import sys
 import unittest
@@ -160,13 +162,20 @@ class Preflight(unittest.TestCase):
             oc_preflight.conductor_clauses_from_note("```yaml\nrequired_conductor_worker_clauses: [\n```")
 
     def test_seats_from_note(self):
+        U = oc_preflight.HELPERS_UNSET
+        # the earlier one-clause form (before Manager-Session-095): a one-entry list with a GLOBAL helpers block
         note = ("```yaml\nstage_configuration:\n  seats:\n    seat_clause: \"[ap:1ZGEO8]\"\n"
                 "    helpers: {agent: ds41-flash, worker_clauses: [\"[ap:FQBBE9]\", {handle: \"[ap:GLAT7W]\", load: before}]}\n```")
         self.assertEqual(oc_preflight.seats_from_note(note),
-                         {"seat_clause": "[ap:1ZGEO8]",
-                          "helpers": {"agent": "ds41-flash", "variant": "", "worker_clauses": ["[ap:FQBBE9]", "[ap:GLAT7W]"]}})
+                         {"form": "single",
+                          "helpers": {"agent": "ds41-flash", "variant": "", "worker_clauses": ["[ap:FQBBE9]", "[ap:GLAT7W]"]},
+                          "seat_clauses": [{"handle": "[ap:1ZGEO8]", "note": "", "helpers": U}]})
         none_helpers = "```yaml\nstage_configuration:\n  seats:\n    seat_clause: [ap:1ZGEO8]\n    helpers: none\n```"
-        self.assertEqual(oc_preflight.seats_from_note(none_helpers), {"seat_clause": "[ap:1ZGEO8]", "helpers": None})
+        self.assertEqual(oc_preflight.seats_from_note(none_helpers),
+                         {"form": "single", "helpers": None,
+                          "seat_clauses": [{"handle": "[ap:1ZGEO8]", "note": "", "helpers": U}]})
+        no_helpers = "```yaml\nseats:\n  seat_clause: \"[ap:1ZGEO8]\"\n```"
+        self.assertEqual(oc_preflight.seats_from_note(no_helpers)["helpers"], U)   # ABSENT, not `none`
         absent = "```yaml\nstage_configuration:\n  standing_worker_clauses: []  # lead seats: none\n```"
         self.assertIsNone(oc_preflight.seats_from_note(absent))
         empty = "```yaml\nstage_configuration:\n  seats: null\n```"
@@ -175,6 +184,82 @@ class Preflight(unittest.TestCase):
             oc_preflight.seats_from_note("```yaml\nstage_configuration:\n  seats:\n    seat_clause: x\n    helpers: 3\n```")
         with self.assertRaises(ValueError):
             oc_preflight.seats_from_note("```yaml\nseats: [\n```")
+
+    def test_seats_list_form(self):
+        # Manager-Session-095 ([ap:A1KZVR]): one entry per kind of lead seat, each with its own helpers, plus a global block
+        U = oc_preflight.HELPERS_UNSET
+        note = ("```yaml\nstage_configuration:\n  seats:\n    seat_clauses:\n"
+                "      - {handle: \"[ap:TQPZKC]\", note: \"the PRISM\", helpers: {agent: ds41-flash, variant: high, worker_clauses: [\"[ap:FQBBE9]\"]}}\n"
+                "      - {handle: [ap:1ZGEO8], note: \"the planners\", helpers: none}\n"
+                "      - \"[ap:ABC123]\"\n"
+                "    helpers: {agent: glm53-flashx, worker_clauses: [{handle: \"[ap:FQBBE9]\", load: before}]}\n```")
+        cfg = oc_preflight.seats_from_note(note)
+        self.assertEqual(cfg["form"], "list")
+        self.assertEqual([e["handle"] for e in cfg["seat_clauses"]], ["[ap:TQPZKC]", "[ap:1ZGEO8]", "[ap:ABC123]"])
+        self.assertEqual([e["note"] for e in cfg["seat_clauses"]], ["the PRISM", "the planners", ""])
+        own, none, unset = (e["helpers"] for e in cfg["seat_clauses"])
+        self.assertEqual(own, {"agent": "ds41-flash", "variant": "high", "worker_clauses": ["[ap:FQBBE9]"]})
+        self.assertIsNone(none)
+        self.assertEqual(unset, U)
+        glob = cfg["helpers"]
+        self.assertEqual(glob, {"agent": "glm53-flashx", "variant": "", "worker_clauses": ["[ap:FQBBE9]"]})
+        # each seat's default helpers: its own block (`none` included) wins, else the global block, else unset
+        self.assertEqual(oc_preflight.seat_helpers(cfg["seat_clauses"][0], glob)["agent"], "ds41-flash")
+        self.assertIsNone(oc_preflight.seat_helpers(cfg["seat_clauses"][1], glob))
+        self.assertEqual(oc_preflight.seat_helpers(cfg["seat_clauses"][2], glob), glob)
+        self.assertEqual(oc_preflight.seat_helpers(cfg["seat_clauses"][2], U), U)
+        only_global = oc_preflight.seats_from_note("```yaml\nseats:\n  helpers: none\n```")
+        self.assertEqual(only_global, {"form": "list", "seat_clauses": [], "helpers": None})
+
+    def test_seats_loud_on_bad_shapes(self):
+        bad = [
+            "seats:\n  seat_clauses:\n    - {handle: \"[ap:X]\", load: before}",                                # unknown entry key
+            "seats:\n  seat_clauses:\n    - {handle: \"[ap:X]\", helpers: {agent: a, worker_clauses: [], note: x}}",  # unknown helpers key
+            "seats:\n  seat_clause: \"[ap:X]\"\n  seat_clauses: [\"[ap:Y]\"]",                                   # both forms
+            "seats:\n  seat_clauses: {handle: \"[ap:X]\"}",                                                     # not a list
+            "seats:\n  seat_clauses: [\"[ap:X]\"]\n  roles: [all]",                                              # unknown seats key
+            "seats:\n  seat_clauses:\n    - 3",                                                                # not an entry
+            "seats:\n  seat_clauses:\n    - {handle: \"[ap:X]\", helpers: lots}",                              # helpers not none/block
+        ]
+        for body in bad:
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                oc_preflight.seats_from_note(f"```yaml\n{body}\n```")
+
+    def _run_check_seats(self, cfg: dict) -> tuple[int, str]:
+        async def fake_resolve(wf, h):
+            return h != "[ap:BADBAD]", "title"
+        out, r = io.StringIO(), oc_preflight.Report()
+        with patch.object(oc_preflight, "resolve_handle", fake_resolve), \
+                patch.object(oc_preflight, "agent_file_variant", lambda agent: (True, "high")), \
+                contextlib.redirect_stdout(out):
+            asyncio.run(oc_preflight.check_seats(None, r, cfg))
+        return r.fail, out.getvalue()
+
+    def test_check_seats_list(self):
+        note = ("```yaml\nseats:\n  seat_clauses:\n"
+                "    - {handle: \"[ap:TQPZKC]\", note: \"the PRISM\", helpers: {agent: ds41-flash, variant: high, worker_clauses: [\"[ap:FQBBE9]\"]}}\n"
+                "    - {handle: \"[ap:1ZGEO8]\", note: \"the planners\", helpers: none}\n"
+                "    - {handle: \"[ap:BADBAD]\"}\n```")
+        fail, text = self._run_check_seats(oc_preflight.seats_from_note(note))
+        self.assertEqual(fail, 1, text)                                  # only the clause that does not resolve
+        self.assertIn("seats lists 3 seat clauses", text)                # the Brief must route them: a note
+        self.assertIn("seats.seat_clauses[2].helpers — none", text)
+        self.assertIn("seats.seat_clauses[3] helpers not settled", text)  # a note, never a ❌
+        self.assertIn("❌ seats.seat_clauses[3] [ap:BADBAD] resolves", text)
+        fail, text = self._run_check_seats(oc_preflight.seats_from_note("```yaml\nseats:\n  helpers: none\n```"))
+        self.assertEqual(fail, 1)                                        # declared, but no seat clause listed
+        self.assertIn("❌ seats.seat_clauses given", text)
+
+    def test_check_seats_earlier_form(self):
+        fail, text = self._run_check_seats(oc_preflight.seats_from_note("```yaml\nseats:\n  seat_clause: [ap:1ZGEO8]\n```"))
+        self.assertEqual(fail, 0, text)
+        self.assertIn("earlier one-clause form", text)
+        self.assertIn("seats.helpers not given", text)
+        note = ("```yaml\nseats:\n  seat_clause: \"[ap:1ZGEO8]\"\n"
+                "  helpers: {agent: ds41-flash, variant: high, worker_clauses: [\"[ap:FQBBE9]\"]}\n```")
+        fail, text = self._run_check_seats(oc_preflight.seats_from_note(note))
+        self.assertEqual(fail, 0, text)
+        self.assertIn("seats.helpers worker clause [ap:FQBBE9] resolves", text)
 
     def test_missing_permanent_clauses(self):
         self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", "[ap:H7FOFB]"]), [])
