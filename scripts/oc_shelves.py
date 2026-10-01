@@ -19,7 +19,7 @@ Shelves (default roots; --shelf overrides to one, fuzzy-matched):
     guidance-wc  🎼 Conductor Guidance for worker clauses (MS)    56bbc360
 
 Subshelves (Manager-Session-076): a shelf may hold child Docks that are shelves in their own right
-(today: FAN FACETS under Dan's Worker Clauses). SUBSHELVES below keys each one to its parent shelf;
+(today: HELPER CLAUSES, SEATS, RECON, SEED ROUNDS and FAN FACETS under the Toolkit's Worker Clauses). SUBSHELVES below keys each one to its parent shelf;
 the shelf snapshot nests each subshelf's derivative copy beneath its shelf's copy.
 
 Usage (Windows, from the repo root):
@@ -90,11 +90,14 @@ SUBSHELVES: dict[str, list[tuple[str, str, str]]] = {
     # (key, label, handle) keyed by the parent shelf's key. Not selectable via --shelf; a subshelf
     # travels with its shelf in the snapshot, nested beneath it, root note only (it carries its own
     # at-a-glance table, like every shelf root). Dan, Manager-Session-076.
-    "clauses": [
-        ("fan-facets", "🔭 FAN FACETS (subshelf of Dan's Worker Clauses)", "8e0847bf"),
-    ],
+    # Manager-Session-088: FAN FACETS moved to the Toolkit shelf in 077, beside the SEATS, RECON and
+    # SEED ROUNDS subshelves built then; Dan's own shelf has no subshelves today.
     "clauses-tk": [
         ("helper-clauses", "🔧 HELPER CLAUSES (subshelf of the Toolkit's Worker Clauses)", "00db5a85"),
+        ("seats", "🪑 SEATS (subshelf of the Toolkit's Worker Clauses)", "2570856e"),
+        ("recon", "🔎 RECON (subshelf of the Toolkit's Worker Clauses)", "6e82be1b"),
+        ("seed-rounds", "🌱 SEED ROUNDS (subshelf of the Toolkit's Worker Clauses)", "e8750e24"),
+        ("fan-facets", "🔭 FAN FACETS (subshelf of the Toolkit's Worker Clauses)", "8e0847bf"),
     ],
 }
 
