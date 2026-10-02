@@ -5,7 +5,8 @@
 
 Covers the parts of oc_launch / oc_steer / oc_preflight / oc_common / oc_peek that decide bytes without I/O:
 registry-block location and row composition, the fixed ignition sentence, the relay prefix/suffix,
-tab-mode inference from a Workflowy URL, model-spec parsing, the program short name, and grep marking.
+tab-mode inference from a Workflowy URL, model-spec parsing, the program short name, the shared
+estates/attachments entry grammar ([ap:NQEQ1Y]), and grep marking.
 The live paths (--dry-run against the server, real runs) are exercised by hand and shown in the RESULT.
 """
 from __future__ import annotations
@@ -265,6 +266,154 @@ class Preflight(unittest.TestCase):
         self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", "[ap:H7FOFB]"]), [])
         self.assertEqual(oc_preflight.missing_permanent_clauses([]), ["[ap:H7FOFB]"])
         self.assertEqual(oc_preflight.missing_permanent_clauses(["[ap:ABC123]", ""]), ["[ap:H7FOFB]"])
+
+    # ---- the shared entry grammar ([ap:NQEQ1Y]): estates and attachments, one parser, one rule set
+
+    def test_estate_entry_forms(self):
+        # one test per form of the grammar, estates field: the parcel keeps its keys, the settings never leak into it
+        def f(e):
+            return oc_preflight.split_view_entry(e, "standing_estates")
+
+        v = f("CARTOGRAPHER DOCS")
+        self.assertEqual((v["kind"], v["parcel"], v["display"]), ("estate", "CARTOGRAPHER DOCS", "CARTOGRAPHER DOCS"))
+        self.assertEqual(f("[ap:AB12CD34]")["parcel"], "[ap:AB12CD34]")
+        v = f({"handle": "[ap:X]", "note": "n", "read": "required", "view": "headings_only", "load": "before"})
+        self.assertEqual((v["kind"], v["parcel"]), ("estate", "[ap:X]"))
+        self.assertEqual(v["settings"], {"note": "n", "read": "required", "view": "headings_only", "load": "before"})
+        self.assertEqual(f({"group": "Onboarding", "note": "the crew"})["parcel"], {"group": "Onboarding"})
+        v = f({"dock": "[ap:D]", "descend": True, "view": "headings_only"})
+        self.assertEqual(v["parcel"], {"dock": "[ap:D]", "descend": True})   # descend is parcel-side ({dock} form)
+        self.assertEqual(v["settings"], {"view": "headings_only"})
+        self.assertEqual(f({"node": "[ap:N]"})["parcel"], {"node": "[ap:N]"})
+        self.assertEqual(f({"subtree": "3f3754e2"})["parcel"], {"subtree": "3f3754e2"})
+        v = f({"tags": ["x"], "root": "7834ca3d", "entries": ["A"]})
+        self.assertEqual((v["parcel"], v["entries"]), ({"tags": ["x"], "root": "7834ca3d"}, ["A"]))
+        self.assertEqual(f({"symbols": ["fn_a"], "root": "[ap:R]"})["parcel"], {"symbols": ["fn_a"], "root": "[ap:R]"})
+        v = f({"ref": "[ap:D]", "kind": "dock"})
+        self.assertEqual((v["kind"], v["parcel"], v["display"]), ("dock", {"ref": "[ap:D]", "kind": "dock"}, "[ap:D]"))
+        v = f({"ref": "[ap:N]", "kind": "node", "how": "subtree"})
+        self.assertEqual(v["parcel"], {"ref": "[ap:N]", "kind": "node"})   # `how` is a setting, never part of the parcel
+        self.assertEqual(v["settings"], {"how": "subtree"})
+        self.assertEqual(f(["[ap:X]"])["parcel"], "[ap:X]")   # an unquoted [ap:X] parses as a one-item list
+
+    def test_estate_entry_loud(self):
+        # unknown keys and attachment-only kinds are loud in the estates field, never stripped or forwarded
+        with self.assertRaisesRegex(ValueError, "banana"):
+            oc_preflight.estate_entry({"group": "X", "banana": 1})
+        with self.assertRaisesRegex(ValueError, "attachments only"):
+            oc_preflight.estate_entry({"ref": "E:\\dir\\f.md", "kind": "file"})
+        with self.assertRaisesRegex(ValueError, "attachments only"):
+            oc_preflight.estate_entry({"ref": "https://example.com/x", "kind": "uri"})
+        with self.assertRaisesRegex(ValueError, "needs `kind`"):
+            oc_preflight.estate_entry({"ref": "[ap:X]"})
+        with self.assertRaisesRegex(ValueError, "no parcel"):
+            oc_preflight.estate_entry({"read": "required", "note": "n"})
+        with self.assertRaisesRegex(ValueError, "empty"):
+            oc_preflight.estate_entry("   ")
+        self.assertIsNone(oc_preflight.estate_entry(3))
+        # standing_estates_from_note reports a bad entry instead of skipping it
+        ests = oc_preflight.standing_estates_from_note(
+            "```yaml\nstanding_estates:\n  - \"CARTOGRAPHER DOCS\"\n  - {group: X, banana: 1}\n```")
+        self.assertEqual([e["handle"] for e in ests], ["CARTOGRAPHER DOCS", None])
+        self.assertIn("banana", ests[1]["error"])
+
+    def test_attachment_entry_forms(self):
+        def f(e):
+            return oc_preflight.attachment_entry(e)
+
+        v = f("CARTOGRAPHER DOCS")   # a bare slice-group name: tried as an estate, then as a file
+        self.assertEqual((v["kind"], v["parcel"], v["ref"]),
+                         ("estate_or_file", "CARTOGRAPHER DOCS", "CARTOGRAPHER DOCS"))
+        self.assertEqual(f("[ap:AB12CD34]")["kind"], "node")
+        self.assertEqual(f("0cc8c557")["kind"], "node")
+        self.assertEqual(f("https://example.com/x.md")["kind"], "uri")
+        self.assertEqual(f("E:\\dir\\f.md")["kind"], "estate_or_file")
+        self.assertEqual(f("/mnt/e/dir/f.md")["kind"], "estate_or_file")
+        v = f({"node": "[ap:N]", "note": "the RECON"})
+        self.assertEqual((v["kind"], v["parcel"]), ("estate", {"node": "[ap:N]"}))
+        self.assertEqual(v["settings"], {"note": "the RECON"})
+        self.assertEqual(f({"subtree": "3f3754e2"})["kind"], "estate")
+        self.assertEqual(f({"tags": ["x"], "root": "7834ca3d"})["kind"], "estate")
+        self.assertEqual(f({"symbols": ["fn"], "root": "[ap:R]"})["kind"], "estate")
+        v = f({"dock": "[ap:D]", "descend": True})
+        self.assertEqual((v["kind"], v["parcel"]), ("estate", {"dock": "[ap:D]", "descend": True}))
+        self.assertEqual(f({"handle": "[ap:X]"})["parcel"], "[ap:X]")
+        self.assertEqual(f({"ref": "E:\\dir\\f.md", "kind": "file"})["kind"], "file")
+        self.assertEqual(f({"ref": "https://x", "kind": "uri"})["kind"], "uri")
+        v = f({"ref": "[ap:D]", "kind": "dock", "descend": True})
+        self.assertEqual((v["kind"], v["ref"], v["descend"]), ("dock", "[ap:D]", True))
+        self.assertEqual(f({"ref": "slices", "kind": "slice_group"})["kind"], "slice_group")
+        self.assertEqual(f({"ref": "CARTOGRAPHER DOCS"})["kind"], "estate_or_file")   # {ref} without kind: inferred
+        self.assertEqual(f(["[ap:X]"])["kind"], "node")
+        with self.assertRaisesRegex(ValueError, "banana"):
+            f({"node": "[ap:N]", "banana": 1})
+
+    def test_attachments_from_note_keeps_strings(self):
+        note = ("```yaml\nstanding_attachments:\n"
+                "  - \"CARTOGRAPHER DOCS\"\n"
+                "  - {node: \"[ap:N]\", note: the RECON, read: required}\n"
+                "  - {ref: \"[ap:D]\", kind: dock}\n"
+                "  - {banana: 1}\n"
+                "  - \"https://example.com/x.md\"\n```")
+        ats = oc_preflight.attachments_from_note(note)
+        self.assertEqual([a["kind"] for a in ats], ["estate_or_file", "estate", "dock", None, "uri"])
+        self.assertEqual(ats[1]["parcel"], {"node": "[ap:N]"})
+        self.assertEqual(ats[1]["settings"], {"note": "the RECON", "read": "required"})
+        self.assertIn("banana", ats[3]["error"])
+        self.assertIsNone(oc_preflight.attachments_from_note("```yaml\nstanding_tabs: []\n```"))
+        self.assertEqual(oc_preflight.attachments_from_note("```yaml\nstanding_attachments: null\n```"), [])
+        with self.assertRaises(ValueError):
+            oc_preflight.attachments_from_note("```yaml\nstanding_attachments: [\n```")
+
+    def test_infer_and_parse_attachment_arg(self):
+        self.assertEqual(oc_preflight.infer_kind("[ap:AB12CD34]"), "node")
+        self.assertEqual(oc_preflight.infer_kind("0cc8c557"), "node")
+        self.assertEqual(oc_preflight.infer_kind("https://example.com/x.md"), "uri")
+        self.assertEqual(oc_preflight.infer_kind("E:\\dir\\f.md"), "estate_or_file")
+        self.assertEqual(oc_preflight.infer_kind("docs/x.md"), "estate_or_file")
+        self.assertEqual(oc_preflight.parse_attachment_arg("node:[ap:X]"), {"ref": "[ap:X]", "kind": "node"})
+        self.assertEqual(oc_preflight.parse_attachment_arg("file:E:\\dir\\f.md"),
+                         {"ref": "E:\\dir\\f.md", "kind": "file"})
+        self.assertEqual(oc_preflight.parse_attachment_arg("https://example.com/x.md"), "https://example.com/x.md")
+        self.assertEqual(oc_preflight.parse_attachment_arg('{"node": "[ap:N]"}'), {"node": "[ap:N]"})
+
+    def test_check_attachment_estate_and_fallback(self):
+        captured = {}
+
+        def run(a: dict, estate_ok: bool) -> tuple[str, str]:
+            async def fake_estate(wf, handle, entries, display=None, error=None):
+                captured["args"] = (handle, entries, display)
+                return estate_ok, "RENDERS" if estate_ok else "refused: No slice group matched"
+
+            with patch.object(oc_preflight, "check_estate", fake_estate):
+                return asyncio.run(oc_preflight.check_attachment(None, a))
+
+        # a parcel attachment is validated exactly as an estate: the same call, entries included
+        verdict, detail = run(oc_preflight.attachment_entry({"node": "[ap:N]", "entries": ["A"]}), True)
+        self.assertEqual((verdict, detail), ("ok", "RENDERS"))
+        self.assertEqual(captured["args"], ({"node": "[ap:N]"}, ["A"], '{"node":"[ap:N]"}'))
+        # a bare group name that renders as an estate → ok
+        self.assertEqual(run(oc_preflight.attachment_entry("CARTOGRAPHER DOCS"), True)[0], "ok")
+        # the estate call cannot match it → the bare-string fallback: a relative path fails the file check offline
+        verdict, detail = run(oc_preflight.attachment_entry("docs/relative/x.md"), False)
+        self.assertEqual((verdict, "not an absolute path" in detail), ("bad", True))
+        # …and an existing absolute file passes it
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".md", delete=False) as t:
+            tmp_path = t.name
+        try:
+            verdict, detail = run(oc_preflight.attachment_entry(tmp_path), False)
+            self.assertEqual((verdict, detail.startswith("exists")), ("ok", True))
+        finally:
+            Path(tmp_path).unlink()
+        # a grammar error marker is loud, never skipped
+        verdict, detail = run({"kind": None, "ref": None, "parcel": None, "descend": False, "entries": None,
+                               "settings": {}, "display": "junk", "error": "unknown key(s) banana"}, False)
+        self.assertEqual((verdict, detail), ("bad", "unknown key(s) banana"))
+        # a uri attachment is never fetched — a · line, not a ✅
+        verdict, detail = asyncio.run(
+            oc_preflight.check_attachment(None, oc_preflight.attachment_entry({"ref": "https://x", "kind": "uri"})))
+        self.assertEqual((verdict, detail.startswith("not fetched")), ("note", True))
 
 
 class Common(unittest.TestCase):
