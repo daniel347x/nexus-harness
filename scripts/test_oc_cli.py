@@ -642,6 +642,24 @@ class SeatBaseIdentity(unittest.TestCase):
                          "ap 3e2cea40-de8c-4ae8-bb91-6faf9fed61b9")
         self.assertNotEqual(self.S.canon_item("dock", "[ap:X1]"), self.S.canon_item("dock", "[ap:X1] descend"))
 
+    def test_076_flags_survive_canonicalization(self):
+        # Manager-Session-107: the canonical line is what gets rendered, so `headings` / `subtree` must survive it
+        # (an estate JSON form + headings used to crash json.loads; ap/dock flags used to be dropped silently).
+        c = self.S.canon_item
+        self.assertEqual(c("estate", '{"tags": ["b", "a"], "root": "[ap:r00t01]"} headings'),
+                         'estate {"root":"[ap:R00T01]","tags":["a","b"]} headings')
+        self.assertEqual(c("estate", "[ap:e00001] headings"), "estate [ap:E00001] headings")
+        self.assertNotEqual(c("estate", "[ap:E00001]"), c("estate", "[ap:E00001] headings"))
+        self.assertEqual(c("ap", "[ap:p00001] headings subtree"), "ap [ap:P00001] subtree headings")
+        self.assertEqual(c("ap", "[ap:p00001] SUBTREE"), "ap [ap:P00001] subtree")
+        self.assertEqual(c("dock", "[ap:d00001] headings descend"), "dock [ap:D00001] descend headings")
+        with self.assertRaises(ValueError):
+            c("dock", "[ap:D00001] sideways")
+        for line in ('estate {"dock":"[ap:D00001]"} headings', "ap [ap:P00001] subtree headings",
+                     "dock [ap:D00001] descend headings"):
+            k, a = self.S.split_item(line)
+            self.assertEqual(c(k, a), line)                     # idempotent: canonical in, canonical out
+
     def test_unknown_kind_is_loud(self):
         with self.assertRaises(ValueError):
             self.S.canon_item("tab", "Load GLIMPSE")

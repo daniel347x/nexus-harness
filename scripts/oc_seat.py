@@ -150,22 +150,42 @@ def _canon_view(v):
     return v
 
 
+def _canon_flags(kind: str, parts: list[str], allowed: tuple[str, ...]) -> str:
+    """Trailing flags of an `ap` / `dock` line → ' flag …' in the fixed order of `allowed` (so spelling order and
+    case never change the canonical line, and therefore never change the base handle). Unknown flags raise."""
+    flags = {p.lower() for p in parts}
+    bad = flags - set(allowed)
+    if bad:
+        raise ValueError(f"{kind}: unknown flag(s) {', '.join(sorted(bad))} (allowed: {', '.join(allowed)})")
+    return "".join(f" {f}" for f in allowed if f in flags)
+
+
 def canon_item(kind: str, arg: str) -> str:
-    """One resource reference → its one canonical spelling, `kind arg`. Raises ValueError on an unknown kind."""
+    """One resource reference → its one canonical spelling, `kind arg`. Raises ValueError on an unknown kind.
+    The canonical line is what gets RENDERED (render_snapshot → oc_pack.render_items), so every flag the manifest
+    grammar accepts must survive here: `ap ‹h› [subtree] [headings]`, `dock ‹h› [descend] [headings]`,
+    `estate ‹view› [headings]` (Manager-Session-076 forms; preserved since Manager-Session-107)."""
     kind, arg = kind.strip().lower(), (arg or "").strip()
     if kind == "ap":
-        return f"ap {canon_handle(arg)}"
+        parts = arg.split()
+        if not parts:
+            raise ValueError("ap needs a handle")
+        return f"ap {canon_handle(parts[0])}" + _canon_flags("ap", parts[1:], ("subtree", "headings"))
     if kind == "file":
         return f"file {canon_path(arg)}"
     if kind == "dock":
         parts = arg.split()
         if not parts:
             raise ValueError("dock needs a handle")
-        return f"dock {canon_handle(parts[0])}" + (" descend" if any(p.lower() == "descend" for p in parts[1:]) else "")
+        return f"dock {canon_handle(parts[0])}" + _canon_flags("dock", parts[1:], ("descend", "headings"))
     if kind == "estate":
-        if arg.startswith("{"):
-            return "estate " + json.dumps(_canon_view(json.loads(arg)), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        return f"estate {canon_handle(arg)}"
+        view, headings = arg, ""
+        if re.search(r"\s+headings$", view, re.IGNORECASE):
+            view, headings = re.sub(r"\s+headings$", "", view, flags=re.IGNORECASE).strip(), " headings"
+        if view.startswith("{"):
+            return ("estate " + json.dumps(_canon_view(json.loads(view)), sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=False) + headings)
+        return f"estate {canon_handle(view)}{headings}"
     if kind == "render":
         m = re.match(r"^(\S+)\s+(\S+)\s+(\{.*\})\s*$", arg)
         if not m:
