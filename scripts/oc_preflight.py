@@ -22,6 +22,9 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              are deleted afterwards. One ✅/❌ per estate; a ❌ names each failed entry and its error.
            expected estates: --estates, else the StageConfiguration's `standing_estates` (each entry's `entries` subset
              honoured), else none. --no-estates skips the check. ([ap:Y4DHSH] §Estate reads · Manager-Session-038)
+           one grammar with standing_attachments ([ap:NQEQ1Y]): an entry is a parcel (simple or qualified form) with
+             settings beside it, split from the parcel by key name (roles · read · view · entries · note · load · how);
+             an unknown key is a loud ❌. `file` / `uri` are attachments only — refused here.
   clauses  every standing worker clause resolves (point.resolve; no content printed)
            expected: --worker-clauses, else the StageConfiguration's `standing_worker_clauses`, else none
   conductor every REQUIRED CONDUCTOR worker clause resolves, and the permanent one(s) — PERMANENT_CONDUCTOR_CLAUSES,
@@ -44,8 +47,12 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain task-tool worker runs
              at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
-             `dock` and `slice_group` added Manager-Session-052 — the schema documents all five kinds, this check
-             knew only three):
+             `dock` and `slice_group` added Manager-Session-052; the full shared grammar [ap:NQEQ1Y] — attachments
+             and estates are essentially aliases, so EVERY estate form is legal here too, and a PARCEL attachment
+             is validated exactly as an estate: {group} · {dock[, descend]} · {node} · {subtree} · {tags, root} ·
+             {symbols, root} · {handle} · a bare slice-group name / estate handle → the headings-only estate render;
+             the long {ref, kind} keeps its five kinds below). Settings split from the parcel by key name
+             (roles · read · view · entries · note · load · how); an unknown key is a loud ❌.
              node → resolves (point.resolve / node.read; no content printed)
              dock → resolves AND the node really IS an Anchor Dock — `anchor.dock.peek`, which refuses anything else
                     by name; direct children only, no note bodies loaded
@@ -54,6 +61,8 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              file → exists as a FILE. `X:\…` and `/mnt/x/…` are the same file and are checked in whichever form this
                     host uses; a Linux-only path (`/tmp/…`) is checked inside WSL with `wsl.exe test -f` from Windows
              uri  → NEVER fetched (the worker's fetch tool and credentials decide); only its shape is checked (· line)
+             a bare string that is neither a handle nor a URI → tried as an ESTATE first; if the estate call cannot
+                    match it, a URI if it looks like one (`scheme://…`), otherwise a file path
            expected: --attachments (bare, kind inferred, or 'node:…' / 'dock:…' / 'slice_group:…' / 'file:…' / 'uri:…'),
              else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
@@ -356,7 +365,13 @@ def seat_helpers(entry: dict, glob: object) -> object:
     return glob if own == HELPERS_UNSET else own
 
 
-_ESTATE_SETTINGS = {"roles", "read", "view", "entries", "load"}   # dispatch settings beside a form; not part of the view
+# The ONE entry grammar for `standing_estates` AND `standing_attachments` ([ap:NQEQ1Y]: the two fields are
+# essentially aliases). SETTINGS are the dispatch settings beside a view — split from the parcel by key name,
+# never sent to the estate verb, echoed in the report so nothing in the instance is silently dropped. PARCEL
+# keys name the view itself (`descend` belongs to the {dock} form). Anything else in an entry is UNKNOWN and a
+# loud ❌ (the seats_from_note rule), never silently stripped or forwarded.
+_VIEW_SETTINGS = {"roles", "read", "view", "entries", "note", "load", "how"}
+_PARCEL_KEYS = {"handle", "group", "dock", "node", "subtree", "tags", "symbols", "root", "ref", "kind", "descend"}
 
 
 VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels (Manager-Session-089-a)
@@ -419,28 +434,124 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool)
         r.ok(f"{label} thinking level {variant}", "matches the agent file" if fv else "explicit (agent file names none)")
 
 
-def estate_entry(e) -> dict | None:
-    """One `standing_estates` list entry (or one `--estates` argument) → {'handle': the VIEW as written, 'display': str,
-    'entries': list|None}. Every legal shape is kept ([ap:JZ19FV] simple forms; Session-051 fix for CF-07):
-      • a bare string — an AP-ID / UUID (Dock or estate AP) or a slice-group name → passed as-is;
-      • {handle: …, roles, read, view, entries, load} → the handle string;
-      • a simple-form object ({group}, {dock[, descend]}, {tags, root}, {symbols, root}) with the settings beside it
-        → the object minus the settings, passed to the estate verb AS AN OBJECT (its `handle` accepts string or object).
-    Only `entries` changes what renders; roles/read/view/load never do."""
+# @beacon[
+#   id=auto-beacon@split_view_entry-nq4g,
+#   role=split_view_entry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+# ]
+def split_view_entry(e, field: str) -> dict:
+    """THE one grammar for a `standing_estates` / `standing_attachments` entry — the two fields are essentially
+    aliases ([ap:NQEQ1Y]), so one parser splits every entry into PARCEL and SETTINGS by the reserved key names
+    and classifies the parcel. Returns one normalized dict:
+      {'kind': 'estate' | 'node' | 'dock' | 'slice_group' | 'file' | 'uri' | 'estate_or_file',
+       'parcel': ‹str|dict› | None,   # what glimpse(verb='estate') receives (estate / estate_or_file)
+       'ref': ‹str› | None,           # node / dock / slice_group / uri / estate_or_file / file
+       'descend': bool, 'entries': list | None, 'settings': {…}, 'display': str}
+    `field` is the YAML key the entry came from, for the error messages. Raises ValueError (loud, never silently
+    dropped — the seats_from_note rule) on an unknown key, on `file`/`uri` outside standing_attachments (the
+    fields' one difference), on a {ref: …} entry without `kind` outside standing_attachments, and on a shape
+    that is neither a string nor a mapping."""
+    if isinstance(e, list) and len(e) == 1 and isinstance(e[0], str):
+        # an unquoted [ap:X] parses as a one-item list (the _handle_str rule); an already-bracketed item passes as-is
+        e = e[0] if e[0].startswith("[") else f"[{e[0]}]"
     if isinstance(e, str):
         s = e.strip()
-        return {"handle": s, "display": s, "entries": None} if s else None
+        if not s:
+            raise ValueError(f"{field} entry is empty")
+        settings: dict = {}
+        if field == "standing_attachments":
+            k = infer_kind(s)
+            if k == "node":
+                return {"kind": "node", "parcel": None, "ref": s, "descend": False,
+                        "entries": None, "settings": settings, "display": s}
+            if k == "uri":
+                return {"kind": "uri", "parcel": None, "ref": s, "descend": False,
+                        "entries": None, "settings": settings, "display": s}
+            return {"kind": "estate_or_file", "parcel": s, "ref": s, "descend": False,
+                    "entries": None, "settings": settings, "display": s}
+        return {"kind": "estate", "parcel": s, "ref": s, "descend": False,
+                "entries": None, "settings": settings, "display": s}
     if isinstance(e, dict):
-        entries = e.get("entries")
+        unknown = _unknown_keys(e, _VIEW_SETTINGS | _PARCEL_KEYS)
+        if unknown:
+            raise ValueError(f"{field} entry has unknown key(s) {', '.join(unknown)} "
+                             f"(settings: {', '.join(sorted(_VIEW_SETTINGS))}; "
+                             f"parcel: {', '.join(sorted(_PARCEL_KEYS))})")
+        settings = {k: e[k] for k in _VIEW_SETTINGS if k in e}
+        entries = settings.get("entries")
         entries = list(entries) if isinstance(entries, list) and entries else None
-        if e.get("handle"):
-            h = _handle_str(e["handle"])
-            return {"handle": h, "display": h, "entries": entries}
-        form = {k: v for k, v in e.items() if k not in _ESTATE_SETTINGS}
-        if form:
-            return {"handle": form, "display": json.dumps(form, ensure_ascii=False, separators=(",", ":")),
-                    "entries": entries}
-    return None
+        descend = bool(e.get("descend"))
+        if "ref" in e:   # the long qualified form {ref, kind}: the five kinds, in either field
+            ref = _handle_str(e["ref"])
+            kind = str(e.get("kind") or "").strip().lower()
+            if not ref:
+                raise ValueError(f"{field} entry has an empty `ref`")
+            if not kind:
+                if field != "standing_attachments":
+                    raise ValueError(f"{field}: a {{ref: …}} entry needs `kind` (node | dock | slice_group)")
+                kind = infer_kind(ref)
+                if kind == "estate_or_file":
+                    return {"kind": "estate_or_file", "parcel": ref, "ref": ref, "descend": False,
+                            "entries": None, "settings": settings, "display": ref}
+            if kind in ("file", "uri"):
+                if field != "standing_attachments":
+                    raise ValueError(f"{field} takes parcels; `kind: {kind}` is attachments only — "
+                                     "write it in standing_attachments")
+                return {"kind": kind, "parcel": None, "ref": ref, "descend": False,
+                        "entries": None, "settings": settings, "display": ref}
+            if kind in ("node", "dock", "slice_group"):
+                parcel = {"ref": ref, "kind": kind}
+                if descend:
+                    parcel["descend"] = True
+                return {"kind": kind, "parcel": parcel, "ref": ref, "descend": descend,
+                        "entries": entries, "settings": settings, "display": ref}
+            raise ValueError(f"{field}: unknown `kind` '{e.get('kind')}' (node | dock | slice_group | file | uri)")
+        # the estate forms: legacy {handle} and the simple forms
+        parcel = {k: v for k, v in e.items() if k in _PARCEL_KEYS}
+        if not parcel:
+            raise ValueError(f"{field} entry has settings but no parcel (add handle | group | dock | node | "
+                             "subtree | tags+root | symbols+root | ref+kind)")
+        if set(parcel) == {"handle"}:
+            parcel = _handle_str(parcel["handle"])
+        display = (parcel if isinstance(parcel, str)
+                   else json.dumps(parcel, ensure_ascii=False, separators=(",", ":"), default=str))
+        return {"kind": "estate", "parcel": parcel, "ref": None, "descend": descend,
+                "entries": entries, "settings": settings, "display": display}
+    raise ValueError(f"{field} entry must be a string or a mapping, got {type(e).__name__}")
+
+
+def estate_entry(e) -> dict | None:
+    """One `standing_estates` list entry (or one `--estates` argument) → {'handle': the VIEW as written,
+    'display': str, 'entries': list|None, 'error': None}. The grammar is split_view_entry's — one grammar with
+    standing_attachments ([ap:NQEQ1Y]; the simple forms [ap:JZ19FV], Session-051 fix for CF-07), so every
+    qualified/simple spelling is accepted and the settings (now including `note` and `how`) are split from the
+    parcel. Returns None only for an entry that is neither a string nor a mapping (reported by the caller);
+    a grammar violation raises ValueError, which the callers turn into a per-entry ❌."""
+    if not isinstance(e, (str, dict)):
+        return None
+    v = split_view_entry(e, "standing_estates")
+    return {"handle": v["parcel"], "display": v["display"], "entries": v["entries"], "error": None}
+
+
+def attachment_entry(e) -> dict:
+    """One `standing_attachments` list entry (or one `--attachments` argument after parse_attachment_arg) → the
+    normalized dict check_attachment consumes. The same grammar as estate_entry (split_view_entry); the estates
+    field's refusals do not apply here — `file`/`uri` in the long form are exactly the two spellings only this
+    field takes. A grammar violation raises ValueError (the callers report it per entry)."""
+    v = split_view_entry(e, "standing_attachments")
+    return {"kind": v["kind"], "ref": v["ref"], "parcel": v["parcel"], "descend": v["descend"],
+            "entries": v["entries"], "settings": v["settings"], "display": v["display"], "error": None}
+
+
+def _attachment_label(a: dict) -> str:
+    """One attachment for the report lines: '‹kind› ‹display›', plus its settings when it carries any, so nothing
+    in the instance is silently dropped from the report."""
+    s = f"{a.get('kind') or '?'} {a.get('display') or '(no ref)'}"
+    st = a.get("settings") or {}
+    if st:
+        s += " · settings: " + json.dumps(st, ensure_ascii=False, sort_keys=True, default=str)
+    return s
 
 
 def _cli_estate(arg: str):
@@ -459,7 +570,8 @@ def _cli_estate(arg: str):
 
 def standing_estates_from_note(note: str) -> list[dict] | None:
     """StageConfiguration → standing_estates anywhere inside its YAML fences → [estate_entry(...)] for EVERY entry:
-    bare strings, {handle: …} and simple-form objects alike (an entry that is none of those is reported, not skipped)."""
+    bare strings, {handle: …} and simple-form objects alike. An entry that violates the grammar is returned as an
+    error marker (with its `error`) and reported below — never skipped."""
     import yaml
 
     for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
@@ -473,13 +585,51 @@ def standing_estates_from_note(note: str) -> list[dict] | None:
         if isinstance(ests, list):
             out = []
             for e in ests:
-                ent = estate_entry(e)
+                try:
+                    ent = estate_entry(e)
+                except ValueError as ex:
+                    ent = {"handle": None, "display": repr(e)[:80], "entries": None, "error": str(ex)}
                 if ent is None:
-                    ent = {"handle": None, "display": repr(e)[:80], "entries": None}   # unreadable entry → a ❌ below
+                    ent = {"handle": None, "display": repr(e)[:80], "entries": None, "error": None}   # unreadable entry → a ❌ below
                 out.append(ent)
             return out
         if ests is None:
             return []
+    return None
+
+
+def attachments_from_note(note: str) -> list[dict] | None:
+    """StageConfiguration → standing_attachments anywhere inside its YAML fences → [attachment_entry(...)] for
+    EVERY entry. Unlike standing_list_from_note, BARE-STRING entries are kept — they are the schema's own
+    attachment spelling (a bare slice-group name or estate handle). An entry that violates the grammar comes back
+    as an error marker (with its `error`) and is reported below, never skipped. Raises ValueError when the key
+    appears ONLY inside fences that fail to parse (the standing_list_from_note rule)."""
+    import yaml
+
+    parse_error = ""
+    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note, flags=re.S):
+        if "standing_attachments" not in fence:
+            continue
+        try:
+            doc = yaml.safe_load(fence)
+        except Exception as e:  # noqa: BLE001
+            parse_error = str(e).replace("\n", " ")[:220]
+            continue
+        val = find_yaml_key(doc, "standing_attachments")
+        if isinstance(val, list):
+            out = []
+            for e in val:
+                try:
+                    out.append(attachment_entry(e))
+                except ValueError as ex:
+                    out.append({"kind": None, "ref": None, "parcel": None, "descend": False, "entries": None,
+                                "settings": {}, "display": repr(e)[:80], "error": str(ex)})
+            return out
+        if val is None:
+            return []
+    if parse_error:
+        raise ValueError(f"the YAML block holding `standing_attachments` does not parse ({parse_error}); "
+                         "write Windows paths in SINGLE quotes")
     return None
 
 
@@ -499,10 +649,14 @@ def _estate_temp_pattern(display: str) -> tuple[str, bool]:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-async def check_estate(wf: "Workflowy", handle, entries: list | None, display: str | None = None) -> tuple[bool, str]:
+async def check_estate(wf: "Workflowy", handle, entries: list | None, display: str | None = None,
+                       error: str | None = None) -> tuple[bool, str]:
     """Render one estate entry — a handle string, a group name or a simple-form object — headings-only TO DISK and
-    judge it from the compact ack alone. (ok, detail)."""
+    judge it from the compact ack alone. (ok, detail). An `error` from the grammar (split_view_entry's ValueError,
+    carried by the entry) is reported instead of attempting a render."""
     display = display or (handle if isinstance(handle, str) else json.dumps(handle, ensure_ascii=False))
+    if error:
+        return False, error
     if handle is None:
         return False, "entry is not a string, a {handle: …} or a simple-form object — nothing to render"
     pattern, can_clean = _estate_temp_pattern(display)
@@ -555,28 +709,40 @@ async def resolve_handle(wf: Workflowy, handle: str) -> tuple[bool, str]:
 
 
 def infer_kind(ref: str) -> str:
-    """[ap:X] or a UUID / 8-hex prefix → node · scheme://… → uri · anything else → file."""
+    """[ap:X] or a UUID / 8-hex prefix → node · scheme://… → uri · anything else → estate_or_file: tried as a
+    slice-group name / estate handle first; if the estate call cannot match it, it is a file path (the bare-string
+    fallback for attachments, [ap:NQEQ1Y] — a URI half already worked this way for a {ref} without kind)."""
     ref = ref or ""
     if ap_core(ref) or re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{8}", ref):
         return "node"
     if "://" in ref:
         return "uri"
-    return "file"
+    return "estate_or_file"
 
 
-def parse_attachment_arg(spec: str) -> dict:
+def parse_attachment_arg(spec: str):
     """'node:[ap:X]' · 'dock:[ap:X]' · 'slice_group:‹name›' · 'file:E:\\dir\\f.md' · 'uri:https://…' — or bare, with
-    the kind inferred. ('file://…' is a URI, not the file: prefix.) Inference cannot tell a slice-group NAME from a
-    relative path, so a group attachment always writes its kind explicitly — as the schema's own example does."""
+    the kind inferred by the grammar (attachment_entry). A JSON object ('{"node": "[ap:X]"}') is parsed and passed
+    through the one grammar, like --estates. ('file://…' is a URI, not the file: prefix.) Inference cannot tell a
+    slice-group NAME from a relative path, so a group attachment always writes its kind explicitly — as the schema's
+    own example does."""
     spec = spec.strip()
     m = re.match(r"^(node|dock|slice_group|file|uri):(?!//)(.+)$", spec)
     if m:
         return {"ref": m.group(2).strip(), "kind": m.group(1)}
-    return {"ref": spec, "kind": infer_kind(spec)}
+    if spec.startswith("{") and spec.endswith("}"):
+        try:
+            v = json.loads(spec)
+            if isinstance(v, dict):
+                return v
+        except ValueError:
+            pass
+    return spec
 
 
 _WIN_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$")
 _WSL_MNT = re.compile(r"^/mnt/([A-Za-z])/(.*)$")
+_URI_SHAPE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+$")
 
 
 def check_file(path: str) -> tuple[str, str]:
@@ -640,26 +806,44 @@ async def check_dock(wf: "Workflowy", ref: str, descend: bool = False) -> tuple[
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-async def check_attachment(wf: "Workflowy", ref: str, kind: str, descend: bool = False) -> tuple[str, str]:
-    """('ok'|'bad'|'note', detail) for one attachment — the five kinds the schema documents, each checked where the
-    worker will look. node → resolves (title only) · dock → check_dock (resolves AND is a Dock) · slice_group → the
-    name resolves and renders, via the worker's own bare-ref estate call · file → check_file · uri → never fetched,
-    shape only (a · line, not a ✅: nothing about reachability was proven)."""
-    ref = (ref or "").strip()
+async def check_attachment(wf: "Workflowy", a: dict) -> tuple[str, str]:
+    """('ok'|'bad'|'note', detail) for one normalized attachment (attachment_entry). One grammar with
+    standing_estates ([ap:NQEQ1Y]): a PARCEL (a simple form, a bare slice-group name or estate handle) is checked
+    exactly as an estate — check_estate, headings-only, judged from the compact ack; the long {ref, kind} keeps its
+    kinds, each checked where the worker will look. node → resolves (title only) · dock → check_dock (resolves AND
+    is a Dock) · slice_group → the name resolves and renders, via the worker's own bare-ref estate call ·
+    file → check_file · uri → never fetched, shape only (a · line, not a ✅: nothing about reachability was
+    proven). estate_or_file (a bare string that is neither a handle nor a URI): the estate attempt first; if the
+    estate call cannot match it, a URI if it looks like one, otherwise a file path (the schema's fallback)."""
+    if a.get("error"):
+        return "bad", a["error"]
+    kind = a.get("kind")
+    if kind == "estate":
+        ok, detail = await check_estate(wf, a.get("parcel"), a.get("entries"), a.get("display"))
+        return ("ok" if ok else "bad"), detail
+    if kind == "estate_or_file":
+        ref = (a.get("ref") or "").strip()
+        ok, detail = await check_estate(wf, a.get("parcel"), None, a.get("display"))
+        if ok:
+            return "ok", detail
+        if _URI_SHAPE.match(ref):   # belt and braces: a URI is settled at parse time; keep the order honest anyway
+            return "note", "not fetched here (the worker's fetch tool and credentials decide); the URI is well-formed"
+        return check_file(ref)
+    ref = (a.get("ref") or "").strip()
     if not ref:
         return "bad", "entry has no ref"
     if kind == "node":
         ok, detail = await resolve_handle(wf, ref)
         return ("ok" if ok else "bad"), detail
     if kind == "dock":
-        return await check_dock(wf, ref, descend)
+        return await check_dock(wf, ref, bool(a.get("descend")))
     if kind == "slice_group":
         ok, detail = await check_estate(wf, ref, None)
         return ("ok" if ok else "bad"), detail
     if kind == "file":
         return check_file(ref)
     if kind == "uri":
-        if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://\S+$", ref):
+        if _URI_SHAPE.match(ref):
             return "note", "not fetched here (the worker's fetch tool and credentials decide); the URI is well-formed"
         return "bad", "not a URI (expected scheme://…)"
     return "bad", f"unknown kind '{kind}' (node | dock | slice_group | file | uri)"
@@ -797,8 +981,20 @@ async def run(args: argparse.Namespace) -> int:
             # program root + StageConfiguration
             root_note = ""
             rows: list[dict] = []
+            def cli_estate(arg: str) -> dict:
+                try:
+                    return estate_entry(_cli_estate(arg))
+                except ValueError as e:
+                    raise SystemExit(f"--estates '{arg}': {e}") from None
+
+            def cli_attachment(arg: str) -> dict:
+                try:
+                    return attachment_entry(parse_attachment_arg(arg))
+                except ValueError as e:
+                    raise SystemExit(f"--attachments '{arg}': {e}") from None
+
             estates: list[dict] | None = (
-                None if args.no_estates else ([estate_entry(_cli_estate(h)) for h in args.estates] if args.estates else None)
+                None if args.no_estates else ([cli_estate(h) for h in args.estates] if args.estates else None)
             )
             estates_source = "--estates" if args.estates else ""
             clauses: list[str] | None = (
@@ -815,7 +1011,7 @@ async def run(args: argparse.Namespace) -> int:
             seats_read = False
             attachments: list[dict] | None = (
                 None if args.no_attachments
-                else ([parse_attachment_arg(a) for a in args.attachments] if args.attachments else None)
+                else ([cli_attachment(a) for a in args.attachments] if args.attachments else None)
             )
             attachments_source = "--attachments" if args.attachments else ""
             try:
@@ -886,7 +1082,7 @@ async def run(args: argparse.Namespace) -> int:
                                 r.bad("StageConfiguration cast readable", str(e))
                         if ok and attachments is None and not args.no_attachments:
                             try:
-                                sa = standing_list_from_note(sc_note, "standing_attachments")
+                                sa = attachments_from_note(sc_note)
                             except ValueError as e:
                                 sa = None
                                 r.bad("StageConfiguration standing_attachments readable", str(e))
@@ -894,14 +1090,7 @@ async def run(args: argparse.Namespace) -> int:
                                 if not sa:
                                     r.note("StageConfiguration declares no standing_attachments", "no attachments to check")
                             if sa:
-                                attachments = []
-                                for a in sa:
-                                    ref = _handle_str(a.get("ref"))
-                                    kind = str(a.get("kind") or "").strip().lower() or infer_kind(ref)
-                                    # `descend` is a Dock-view setting; carried so the report echoes what the
-                                    # dispatch will say, and so nothing in the instance is silently dropped.
-                                    attachments.append({"ref": ref, "kind": kind,
-                                                        "descend": bool(a.get("descend"))})
+                                attachments = sa
                                 attachments_source = "StageConfiguration.standing_attachments"
                     else:
                         r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
@@ -934,7 +1123,7 @@ async def run(args: argparse.Namespace) -> int:
                 r.note(f"expected estates from {estates_source}",
                        ", ".join(e["display"] + (f" entries={e['entries']}" if e["entries"] else "") for e in estates))
                 for e in estates:
-                    ok, detail = await check_estate(wf, e["handle"], e["entries"], e["display"])
+                    ok, detail = await check_estate(wf, e["handle"], e["entries"], e["display"], e.get("error"))
                     (r.ok if ok else r.bad)(f"estate {e['display']} renders", detail)
 
             # worker clauses — each resolves (no content printed)
@@ -996,11 +1185,10 @@ async def run(args: argparse.Namespace) -> int:
                 r.note("attachment checks skipped (--no-attachments)")
             elif attachments:
                 r.note(f"expected attachments from {attachments_source}",
-                       ", ".join(f"{a['kind']}:{a['ref'] or '(no ref)'}" for a in attachments))
+                       ", ".join(_attachment_label(a) for a in attachments))
                 for a in attachments:
-                    verdict, detail = await check_attachment(wf, a["ref"], a["kind"], bool(a.get("descend")))
-                    label = f"attachment {a['kind']} {a['ref'] or '(no ref)'}"
-                    {"ok": r.ok, "bad": r.bad, "note": r.note}[verdict](label, detail)
+                    verdict, detail = await check_attachment(wf, a)
+                    {"ok": r.ok, "bad": r.bad, "note": r.note}[verdict](f"attachment {_attachment_label(a)}", detail)
 
             if REQUIRED_TAB in live_tabs:
                 if not any(a == REQUIRED_TAB for a, _ in expected):
@@ -1061,7 +1249,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="preflight a program launch: server, tabs+modes, handles, prior session idle")
     ap.add_argument("program", help="program root handle, e.g. [ap:Y3DWY2]")
     ap.add_argument("--tabs", nargs="+", help="expected tabs as 'ALIAS:modal' / 'ALIAS:live' (default: the StageConfiguration's standing_tabs)")
-    ap.add_argument("--estates", nargs="+", help="estate entries that must render, each as written in standing_estates: an AP-ID/UUID, a group name, or a simple-form JSON object like '{\"dock\": \"[ap:X]\"}' (default: the StageConfiguration's standing_estates)")
+    ap.add_argument("--estates", nargs="+", help="estate entries that must render, each as written in standing_estates: an AP-ID/UUID, a group name, or a JSON object in the shared grammar ('{\"dock\": \"[ap:X]\"}' — any estate simple or qualified form; file/uri are refused, they are attachments only) (default: the StageConfiguration's standing_estates)")
     ap.add_argument("--no-estates", action="store_true", help="skip the estate render checks")
     ap.add_argument("--worker-clauses", nargs="+",
                     help="worker-clause handle(s) that must resolve (default: the StageConfiguration's standing_worker_clauses)")
@@ -1074,9 +1262,11 @@ def main() -> None:
     ap.add_argument("--no-seats", action="store_true",
                     help="skip the StageConfiguration `seats` check (the lead seats' seat clauses and their helpers)")
     ap.add_argument("--attachments", nargs="+",
-                    help="attachment(s) to check: a node handle, an Anchor Dock handle, a slice-group NAME, an "
-                         "absolute file path (E:\\... or /mnt/e/...), a URI; prefix node:/dock:/slice_group:/file:/uri: "
-                         "to force the kind (default: the StageConfiguration's standing_attachments)")
+                    help="attachment(s) to check: any estate form (a node/estate handle, a slice-group NAME, or a "
+                         "JSON object like '{\"node\": \"[ap:X]\"}' / '{\"tags\": [\"x\"], \"root\": \"…\"}' — parcels "
+                         "are validated exactly as an estate), an absolute file path (E:\\... or /mnt/e/...), a URI; "
+                         "prefix node:/dock:/slice_group:/file:/uri: to force the kind (default: the "
+                         "StageConfiguration's standing_attachments)")
     ap.add_argument("--no-attachments", action="store_true", help="skip the attachment checks")
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
