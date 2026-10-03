@@ -124,7 +124,7 @@ ensure_clone() {
   mkdir -p "$SRC_ROOT"
   say "  cloning v$ver (sparse, blob-filtered) → $dir" >&2
   git clone -q --filter=blob:none --no-checkout --depth 1 --branch "v$ver" "$UPSTREAM" "$dir" >&2 \
-    && git -C "$dir" sparse-checkout set packages/opencode/src packages/opencode/test >&2 \
+    && git -C "$dir" sparse-checkout set packages/opencode/src packages/opencode/test packages/tui/src >&2 \
     && git -C "$dir" checkout -q >&2 \
     || { say "  ❌ clone of v$ver failed" >&2; return 1; }
   echo "$dir"
@@ -171,9 +171,29 @@ else
   say "  ·  could not confirm session routes by grep (context_status) — the smoke test will tell"
 fi
 
+# tool-args-display.ts (Manager-Session-115-a): patches a display string into finished tool parts' stored input,
+# strips it again before every model request.
+grep -q 'input: match.part.state.input' "$S/session/processor.ts" 2>/dev/null \
+  && ok "tool-args-display: completion copies input from the STORED part (the patch survives)" \
+  || bad "tool-args-display: processor.ts completeToolCall no longer copies the stored input — re-check the plugin"
+grep -q '"experimental.chat.messages.transform"' "$S/session/prompt.ts" 2>/dev/null \
+  && ok "tool-args-display: experimental.chat.messages.transform still runs before model requests (the strip)" \
+  || bad "tool-args-display: messages.transform hook gone from prompt.ts — models would SEE the args key; disable the plugin"
+grep -rq 'updatePart' "$S/server/routes/instance/httpapi/groups/session.ts" 2>/dev/null \
+  && ok "tool-args-display: PATCH part route (part.update) present" \
+  || bad "tool-args-display: part.update route not found — the display patch will fail (harmless, but dead)"
+TUI="$NEW/packages/tui/src/routes/session/index.tsx"
+if [ -f "$TUI" ]; then
+  grep -q 'typeof value === "string" || typeof value === "number" || typeof value === "boolean"' "$TUI" \
+    && ok "tool-args-display: the TUI generic row still shows only primitive args (plugin still needed)" \
+    || say "  ·  tool-args-display: the TUI's generic-row input() changed — it may show objects natively now; check whether the plugin is still needed"
+else
+  say "  ·  tool-args-display: TUI source not in the clone (older clone); skipped"
+fi
+
 if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
   say ""; say "── changed since v$current (lines of diff in the files we depend on) ──"
-  for f in session/tools.ts tool/truncate.ts tool/tool.ts mcp/catalog.ts tool/read.ts tool/shell.ts config/config.ts plugin/index.ts; do
+  for f in session/tools.ts session/processor.ts session/prompt.ts tool/truncate.ts tool/tool.ts mcp/catalog.ts tool/read.ts tool/shell.ts config/config.ts plugin/index.ts; do
     if [ -f "$OLD/packages/opencode/src/$f" ] || [ -f "$S/$f" ]; then
       n="$(diff -u "$OLD/packages/opencode/src/$f" "$S/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
       printf '  %-22s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
