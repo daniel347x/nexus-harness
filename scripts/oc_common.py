@@ -364,7 +364,7 @@ def parse_model(spec: str) -> tuple[str, str]:
 def load_config() -> dict:
     if CONFIG_PATH.exists():
         try:
-            d = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            d = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))   # -sig: tolerate a BOM (PowerShell 5's Set-Content -Encoding utf8 writes one)
             return d if isinstance(d, dict) else {}
         except Exception as e:  # noqa: BLE001
             print(f"(note: {CONFIG_PATH} unreadable: {e})", file=sys.stderr)
