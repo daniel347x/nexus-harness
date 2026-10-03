@@ -639,14 +639,13 @@ async def run(args: argparse.Namespace) -> int:
             if sub.lower() in (s.get("title") or "").lower():
                 claim_extra(s, f"title contains '{sub}'")
     for sid in args.sid or []:
-        # an explicit --sid selects ANY session, a worker (child) included; a unique prefix (sid8) is accepted
-        hits = [by_id[sid]] if sid in by_id else [s for s in sessions if (s.get("id") or "").startswith(sid)]
-        if len(hits) == 1:
-            claim_extra(hits[0], "explicit --sid", allow_child=True)
-        elif not hits:
-            print(f"  (note: --sid {sid} not found on server)")
-        else:
-            print(f"  (note: --sid {sid} is ambiguous: {', '.join(h['id'] for h in hits[:6])})")
+        # an explicit --sid selects ANY session, a worker (child) included; resolved by the shared, typo-tolerant
+        # resolver (exact · unique prefix · a near miss corrected; Manager-Session-110)
+        from oc_common import resolve_session_id
+        try:
+            claim_extra(resolve_session_id(sid, sessions), "explicit --sid", allow_child=True)
+        except SystemExit as e:
+            print(f"  (note: --sid {sid}: {str(e).strip()})")
     if args.recent:
         tops = sorted((s for s in sessions if not s.get("parentID")),
                       key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)

@@ -44,6 +44,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference plumbing
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
     "oc_request", "oc_messages", "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
+    "resolve_session_id", "resolve_sid", "match_session_id",
     "ap_core", "registry_rows", "registry_from_note", "newest_live_row", "pick_workers",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
@@ -136,17 +137,109 @@ def children_of(parent_sid: str, sessions: list[dict]) -> list[dict]:
 
 
 def resolve_sid_prefix(prefix: str, sessions: list[dict]) -> dict:
-    """Accept a full session id or a unique prefix (the boom prints `sid8`). Raises on 0 or >1 matches."""
-    exact = [s for s in sessions if s.get("id") == prefix]
-    if exact:
-        return exact[0]
-    hits = [s for s in sessions if (s.get("id") or "").startswith(prefix)]
-    if len(hits) == 1:
-        return hits[0]
-    if not hits:
-        raise SystemExit(f"no session on the server matches sid '{prefix}'")
-    listing = "\n".join(f"  {s['id']}  {(s.get('title') or '')[:70]}" for s in hits[:12])
-    raise SystemExit(f"sid prefix '{prefix}' is ambiguous ({len(hits)} matches):\n{listing}")
+    """Back-compat name: every caller now goes through resolve_session_id (typo-tolerant, Manager-Session-110)."""
+    return resolve_session_id(prefix, sessions)
+
+
+# ----------------------------------------------------------------------------- session-id resolution (ONE function)
+# Manager-Session-110 ([ap:V0616D]): a conductor retyped a seat's id with one character dropped (…pm5Pwok7XJND for
+# …pm5PwWok7XJND), got a 404, decided the seat had died, and forked a second seat onto the same socket and worktree.
+# Models mangle long ids now and then (Dan's Workflowy experience: ~1 in 10–20 UUIDs, nearly always late in the
+# string), so EVERY place a session id comes in resolves it here, the way the Workflowy tools accept a shaved UUID:
+#   1. exact id                                   → accepted
+#   2. a unique clean prefix (`ses_f0179ef0`, or `f0179ef0` without `ses_`) → accepted
+#   3. a near miss: the longest shared prefix is ≥ SID_MIN_SHARED chars, only ONE session shares that much, AND the
+#      whole id is within SID_MAX_EDITS edits of it → accepted with a `↻` line saying so. The edit-distance guard
+#      matters because ids start with a timestamp: siblings made in the same minute share long prefixes, so a prefix
+#      rule alone could hand a deleted session's id to its sibling. A real typo is 1–2 edits; another session is ~14.
+#   4. anything else → a loud stop listing the closest sessions (never a guess).
+# Destructive callers (oc_sessions --delete) pass fuzzy=False: a near miss is suggested, never applied.
+
+SID_MIN_SHARED = 12    # "ses_" + 8 characters
+SID_MAX_EDITS = 3
+
+
+def _shared_prefix(a: str, b: str) -> int:
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def _edits(a: str, b: str, cap: int = 8) -> int:
+    """Levenshtein distance, stopping early once it exceeds `cap`."""
+    if abs(len(a) - len(b)) > cap:
+        return cap + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+        if min(cur) > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def match_session_id(handle: str, ids: list[str], fuzzy: bool = True) -> tuple[str | None, str, list[str]]:
+    """Pure matcher over id strings → (id or None, how: exact|prefix|corrected|suggest|ambiguous|none, closest ids).
+    `suggest` = a near miss found but fuzzy=False (the id is in the list, not applied)."""
+    h = (handle or "").strip().strip("`'\"")
+    if h and not h.startswith("ses_") and re.fullmatch(r"[0-9a-f]{6,}[0-9A-Za-z]*", h):
+        h = "ses_" + h
+    if h in ids:
+        return h, "exact", []
+    pref = [i for i in ids if i.startswith(h)] if len(h) > 4 else []
+    if len(pref) == 1:
+        return pref[0], "prefix", []
+    if len(pref) > 1:
+        return None, "ambiguous", pref[:8]
+    scored = sorted(((_shared_prefix(h, i), i) for i in ids), reverse=True)
+    closest = [i for _, i in scored[:5]]
+    if not scored:
+        return None, "none", []
+    best = scored[0][0]
+    tied = [i for n, i in scored if n == best]
+    if best >= SID_MIN_SHARED and len(tied) == 1:
+        cand = tied[0]
+        target = cand if len(h) >= len(cand) - SID_MAX_EDITS else cand[:len(h)]
+        if _edits(h, target, SID_MAX_EDITS) <= SID_MAX_EDITS:
+            return (cand, "corrected", []) if fuzzy else (None, "suggest", [cand])
+    return None, "none", closest
+
+
+def resolve_session_id(handle: str, sessions: list[dict] | None = None, fuzzy: bool = True) -> dict:
+    """The ONE resolver for an OpenCode session id typed by a person or an agent → the session dict. See the rules
+    above. Prints `↻ session id corrected: X → Y` when it fixes a near miss; raises SystemExit (with the closest
+    sessions) when it cannot resolve."""
+    sessions = sessions if sessions is not None else oc_sessions()
+    by_id = {s.get("id"): s for s in sessions if s.get("id")}
+    sid, how, near = match_session_id(handle, list(by_id), fuzzy=fuzzy)
+    if sid:
+        if how == "corrected":
+            print(f"↻ session id corrected: {handle} → {sid} (a near miss; use the corrected id from now on)",
+                  file=sys.stderr, flush=True)
+        return by_id[sid]
+
+    def row(i: str) -> str:
+        s = by_id[i]
+        return f"  {i}  {(s.get('title') or '')[:70]}"
+
+    if how == "ambiguous":
+        raise SystemExit(f"❌ session id '{handle}' is ambiguous ({len(near)}+ sessions start with it); give more "
+                         f"characters:\n" + "\n".join(row(i) for i in near))
+    if how == "suggest":
+        raise SystemExit(f"❌ no session '{handle}'. Did you mean {near[0]}? (a one-off typo is likely; this command "
+                         f"does not auto-correct, so pass it exactly)\n{row(near[0])}")
+    raise SystemExit(f"❌ no session on the server matches '{handle}'. Copy the id from the tool output or "
+                     f"ConductorState rather than retyping it. Closest:\n" + "\n".join(row(i) for i in near))
+
+
+def resolve_sid(handle: str, sessions: list[dict] | None = None, fuzzy: bool = True) -> str:
+    """resolve_session_id, returning just the full id."""
+    return resolve_session_id(handle, sessions, fuzzy)["id"]
 
 
 # ----------------------------------------------------------------------------- program registry

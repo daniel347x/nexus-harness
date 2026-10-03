@@ -86,6 +86,7 @@ from oc_common import (  # noqa: E402
     ago,
     ap_core,
     find_yaml_key,
+    match_session_id,
     note_json,
     oc_messages,
     oc_request,
@@ -1028,6 +1029,14 @@ def resolve_handles(handles: list[str], progs: list[Program],
         if core:
             (cores.add(core) if any(p.core == core for p in progs) else bad.append(h))
             continue
+        if len(h) >= 8 and not any(n.sid.startswith(h) for p in progs for n in _all_nodes(p)) \
+                and not any(s["id"].startswith(h) for s in rest):
+            # a near miss (one mistyped character) is corrected by the shared resolver (Manager-Session-110)
+            ids = [n.sid for p in progs for n in _all_nodes(p) if n.sid] + [s["id"] for s in rest]
+            fixed, how, _ = match_session_id(h, ids)
+            if fixed and how == "corrected":
+                print(f"↻ session id corrected: {h} → {fixed}", file=sys.stderr)
+                h = fixed
         hits = {p.core for p in progs for n in _all_nodes(p) if n.sid.startswith(h)} if len(h) >= 8 else set()
         rhits = {s["id"] for s in rest if s["id"].startswith(h)} if len(h) >= 8 else set()
         if not (hits or rhits):
@@ -1204,10 +1213,18 @@ def delete_plan(handles: list[str], sessions: list[dict], progs: list[Program], 
         if len(h) < 8:
             refused.append((h, "too short: give at least 8 characters, e.g. ses_f4c14768"))
             continue
-        hits = [sid for sid in by_id if sid.startswith(h)]
-        if not hits:
-            refused.append((h, "no session on the server starts with this"))
+        # the shared resolver, WITHOUT auto-correction: deleting is destructive, so a near miss is only suggested
+        got, how, near = match_session_id(h, list(by_id), fuzzy=False)
+        if how == "suggest":
+            refused.append((h, f"no such session; did you mean {near[0]}? (a typo is likely; pass it exactly)"))
             continue
+        if how == "ambiguous":
+            refused.append((h, f"ambiguous: {len(near)}+ sessions start with this; give more characters"))
+            continue
+        if not got:
+            refused.append((h, "no session on the server matches this"))
+            continue
+        hits = [got]
         if len(hits) > 1:
             refused.append((h, f"ambiguous: {len(hits)} sessions start with this; give more characters"))
             continue

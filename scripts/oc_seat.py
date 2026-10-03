@@ -60,7 +60,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, current_conductor, load_config,  # noqa: E402
-                       oc_messages, oc_request, split_session_turns)
+                       oc_messages, oc_request, oc_sessions, oc_status, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, send_parts, tok, warm)
 
@@ -505,14 +505,38 @@ def cmd_create(a) -> int:
 
 # ------------------------------------------------------------------------------------ fork
 
+def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
+    """(status known?, seats/helpers forked onto this socket that are still BUSY). The fork guard (Manager-Session-110,
+    [ap:V0616D]): a second seat on a socket whose first seat is still working races it in the same worktree."""
+    core = ap_core(socket) or socket
+    ok, status = oc_status()
+    hits = []
+    for s in oc_sessions():
+        md = s.get("metadata") or {}
+        on = md.get("socket") or ""
+        if md.get("kind") in ("seat", "helper") and (ap_core(on) or on) == core and s.get("id") in status:
+            hits.append(s)
+    return ok, hits
+
+
 # @beacon[
 #   id=oc-seat@cmd_fork,
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: fork the parked session behind a handle · stamp kind/socket/warm_sid/parent_seat · send one message: read your socket · warns on a base parked on an earlier day.,
+#   comment=`oc_seat fork`: refuses while another seat on the same socket is still busy (--force overrides) · fork the parked session behind a handle · stamp kind/socket/warm_sid/parent_seat · send one message: read your socket · warns on a base parked on an earlier day.,
 # ]
 def cmd_fork(a) -> int:
+    if a.parent_seat:
+        a.parent_seat = resolve_sid(a.parent_seat)
+    known, busy = busy_seats_on_socket(a.socket)
+    if busy and not getattr(a, "force", False):
+        rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
+        raise SystemExit(f"❌ refusing to fork: socket {a.socket} already has a seat that is still running:\n{rows}\n"
+                         "   Two seats on one socket race each other in the same worktree. Wait for it "
+                         f"(`oc_seat wait {busy[0]['id']}`), or abort it first; `--force` only if you are certain.")
+    if not known:
+        print("⚠️  could not read /session/status, so the one-seat-per-socket check was skipped")
     s = base_session(a.base)
     md = s["metadata"]
     role = md.get("role") or "lead"
@@ -665,7 +689,7 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
 
 
 def cmd_wait(a) -> int:
-    return do_wait(a.sid, a.max)
+    return do_wait(resolve_sid(a.sid), a.max)
 
 
 # ------------------------------------------------------------------------------------ resume (a follow-up)
@@ -704,6 +728,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   comment=`oc_seat resume`: a follow-up to an idle seat in its OWN session · context check first (exit 3 = at/past land_by) · sends with the seat's own agent+model · reports only the follow-up's turns (Manager-Session-078).,
 # ]
 def cmd_resume(a) -> int:
+    a.sid = resolve_sid(a.sid)
     code, session = oc_request("GET", f"/session/{a.sid}")
     if code != 200 or not isinstance(session, dict):
         raise SystemExit(f"❌ no session {a.sid} on the server (GET → {code})")
@@ -786,6 +811,8 @@ def main() -> int:
     f.add_argument("--base", required=True); f.add_argument("--socket", required=True)
     f.add_argument("--parent-seat", help="a lead forking a helper: its own session id (places the helper under it)")
     f.add_argument("--title"); f.add_argument("--no-wait", action="store_true"); f.add_argument("--timeout", type=int, default=540)
+    f.add_argument("--force", action="store_true", help="fork even though another seat on this socket is still busy "
+                   "(normally refused: two seats on one socket race each other in the same worktree)")
     f.add_argument("--variant", choices=VARIANTS, help="override the base's thinking level for this seat (warns: may miss "
                    "the cache). Omit = the base's level")
     f.set_defaults(fn=cmd_fork)

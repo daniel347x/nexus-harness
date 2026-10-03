@@ -600,6 +600,24 @@ class SeatBaseIdentity(unittest.TestCase):
     def setUp(self):
         import oc_seat
         self.S = oc_seat
+        # never touch the live server from these tests: no seat busy on any socket; ids resolve to themselves
+        for name, fake in (("busy_seats_on_socket", lambda socket: (True, [])), ("resolve_sid", lambda h, *a, **k: h)):
+            p = patch.object(oc_seat, name, side_effect=fake)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_fork_refuses_while_another_seat_on_the_socket_is_busy(self):
+        """Manager-Session-110 ([ap:V0616D]): a second seat on a busy socket races the first in one worktree."""
+        S = self.S
+        ns = argparse.Namespace(base="sb-h", socket="[ap:TASK01]", parent_seat=None, title=None, no_wait=True,
+                                timeout=1, force=False)
+        busy = [{"id": "ses_first", "title": "[ap:P]-002 ▸ seat · [ap:TASK01]"}]
+        with patch.object(S, "busy_seats_on_socket", return_value=(True, busy)), \
+             patch.object(S, "fork_session") as fork:
+            with self.assertRaises(SystemExit) as e:
+                S.cmd_fork(ns)
+        fork.assert_not_called()
+        self.assertIn("ses_first", str(e.exception))
 
     def test_handle_is_the_hash_of_the_snapshot_and_agent(self):
         h = self.S.base_id("snapshot text", "opus55", "m")
