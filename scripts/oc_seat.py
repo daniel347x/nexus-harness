@@ -692,6 +692,40 @@ def cmd_wait(a) -> int:
     return do_wait(resolve_sid(a.sid), a.max)
 
 
+# @beacon[
+#   id=oc-seat@cmd_info,
+#   role=cmd_info,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat info SID`: look at any session through the typo-tolerant resolver (status, socket, last error, proxy backoff, last words) — the replacement for raw curl on /session/… (Manager-Session-110).,
+# ]
+def cmd_info(a) -> int:
+    """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
+    [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead)."""
+    sid = resolve_sid(a.sid)
+    code, s = oc_request("GET", f"/session/{sid}")
+    if code != 200 or not isinstance(s, dict):
+        raise SystemExit(f"❌ {sid}: GET → {code}")
+    _, status = oc_status()
+    md = s.get("metadata") or {}
+    msgs = oc_messages(sid)
+    print(f"ℹ️  {sid} · {'BUSY' if sid in status else 'idle'} · {s.get('title') or ''}")
+    print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
+          f"messages={len(msgs)}")
+    rs = proxy_retry_state(sid)
+    if rs:
+        print("   " + fmt_retry_state(rs))
+    err = last_api_error(msgs)
+    if err:
+        print(f"   ❌ last turn ended on {err}")
+    last = next((m for m in reversed(msgs) if (m.get("info") or {}).get("role") == "assistant"), None)
+    text = "\n".join(p.get("text", "") for p in (last or {}).get("parts", []) if p.get("type") == "text").strip()
+    if text:
+        print("-" * 96)
+        print(text[-a.tail:])
+    return 0
+
+
 # ------------------------------------------------------------------------------------ resume (a follow-up)
 
 FOLLOW_UP_CLAUSE = "[ap:BQP053]"   # ↩️ FOLLOW-UP ON AN EXISTING SEAT (the seat's side); conductor guidance [ap:4OHHH0]
@@ -817,6 +851,9 @@ def main() -> int:
                    "the cache). Omit = the base's level")
     f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
+    i = sub.add_parser("info", help="look at any session (status, socket, last error, proxy backoff, last words); "
+                       "use instead of raw curl on /session/…")
+    i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500); i.set_defaults(fn=cmd_info)
     r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
     r.add_argument("sid"); r.add_argument("--socket", required=True, help="the seat's existing socket, holding the continuation")
     r.add_argument("--check-only", action="store_true", help="print the seat's context and exit (0 ok · 3 too full)")
