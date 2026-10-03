@@ -46,7 +46,37 @@
   "provider": {
     "anthropic": {
       "options": {
-        "baseURL": "http://127.0.0.1:4097/v1"
+        "baseURL": "http://127.0.0.1:4097/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "openai": {
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/openai/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "google": {
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/google/v1beta",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "xai": {
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/xai/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
+    },
+    "moonshotai": {
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/moonshotai/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
       }
     },
     "openrouter": {
@@ -91,7 +121,11 @@
           }
         }
       },
-      "options": {}
+      "options": {
+        "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      }
     }
   }
 }

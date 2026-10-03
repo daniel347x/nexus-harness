@@ -553,26 +553,84 @@ def cmd_fork(a) -> int:
 
 # ------------------------------------------------------------------------------------ wait
 
+def proxy_retry_state(sid: str) -> dict | None:
+    """The payload proxy's retry state for one OpenCode session (GET /_proxy/status?session=…), or None when the proxy
+    is unreachable or has nothing on it. The proxy retries 429 / 5xx before OpenCode sees them ([ap:F29OSR]), so a seat
+    held there is busy with no new turns: this is how `wait` tells a backoff from a hang."""
+    import urllib.request
+    url = os.environ.get("OC_PROXY_URL", "http://127.0.0.1:4097").rstrip("/") + f"/_proxy/status?session={sid}"
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            return (json.loads(r.read().decode("utf-8")).get("sessions") or {}).get(sid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fmt_retry_state(s: dict) -> str:
+    what = f"upstream {s.get('last_status') or 'connection error'} on {s.get('route')} {s.get('model') or ''}".rstrip()
+    if s.get("phase") == "backoff":
+        return (f"⏸️  busy, proxy backoff: {what}, retry {s.get('attempt')}/{s.get('max_retries')}, next in "
+                f"{s.get('next_in_s', '?')}s (not hung; keep waiting)")
+    if s.get("phase") == "recovered":
+        return f"↪️  proxy backoff over: recovered after {s.get('attempt')} attempts ({what})"
+    if s.get("phase") == "gave_up":
+        return f"❌ proxy gave up after {s.get('attempt')} attempts: {what}; the error went to OpenCode"
+    return f"proxy: {s.get('phase')} ({what})"
+
+
+def last_api_error(msgs: list[dict]) -> str | None:
+    """The error on the session's newest assistant message, if it ended on one (e.g. an APIError 429 the proxy
+    finally passed on), as one line; None when the last turn ended cleanly."""
+    for m in reversed(msgs or []):
+        info = m.get("info") or {}
+        if info.get("role") != "assistant":
+            continue
+        err = info.get("error")
+        if not err:
+            return None
+        data = err.get("data") or {}
+        bits = [err.get("name") or "error"]
+        if data.get("statusCode"):
+            bits.append(str(data["statusCode"]))
+        if data.get("isRetryable") is not None:
+            bits.append("(retryable)" if data.get("isRetryable") else "(not retryable)")
+        msg = str(data.get("message") or "").strip().replace("\n", " ")
+        return " ".join(bits) + (f": {msg[:300]}" if msg else "")
+    return None
+
+
 # @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat wait`: poll to idle · new turns and cost from the OpenCode API (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
+#   comment=`oc_seat wait`: poll to idle · reports the payload proxy's 429 backoff while busy and the APIError a seat ended on · new turns and cost from the OpenCode API (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
-    `after` own turns, so only the follow-up's turns and cost are reported, and the fork cache check is not repeated."""
+    `after` own turns, so only the follow-up's turns and cost are reported, and the fork cache check is not repeated.
+    While busy, prints the proxy's retry state whenever it changes (a seat in 429 backoff is not hung)."""
     t0 = time.time()
     time.sleep(3)
+    seen = None
     while True:
         done, msgs = poll_done(sid)
+        rs = proxy_retry_state(sid)
+        key = (rs or {}).get("phase"), (rs or {}).get("attempt")
+        if rs and key != seen and (rs.get("phase") == "backoff" or (rs.get("updated") or 0) >= t0 - 60):
+            print(fmt_retry_state(rs), flush=True)
+            seen = key
         if done:
             break
         if time.time() - t0 > max_s:
+            if rs and rs.get("phase") == "backoff":
+                print(fmt_retry_state(rs))
             print(f"⏳ {sid} still running after {max_s}s — call `oc_seat wait {sid} --max {max_s}` again")
             return 2
         time.sleep(5)
+    api_err = last_api_error(msgs)
+    if api_err:
+        print(f"❌ {sid} idle on {api_err}")
     code, session = oc_request("GET", f"/session/{sid}")
     if code != 200 or not isinstance(session, dict):
         raise SystemExit(f"❌ {sid} idle, but session accounting is unavailable (GET → {code}); no cost claimed")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """oc_payload_proxy.py — the PAYLOAD EXTENSION FOR OPENCODE: a local, transparent, rewriting proxy
-between OpenCode and api.anthropic.com. Stdlib only (runs on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
+between OpenCode and EVERY model provider (Anthropic, OpenRouter, OpenAI, Google, xAI, Moonshot). Stdlib only (runs
+on WSL's python3). Docs: [ap:NN279Q] (this proxy) ·
 [ap:MCC7MG] (the package manager it serves). ⚠️ When something misbehaves, check Dan's TypingMind Payload Extension
 (docs + source) first — it has solved the same class of problems (key order, cache hygiene, headers, keep-alive).
 
@@ -11,9 +12,21 @@ verified 2026-09-25 05:17: a base expired between 5 and 12 minutes with the plug
 the one place that sees the FINAL bytes. It is also the instrument: every request's shape (blocks,
 breakpoints, sizes, key order) is logged, so no more guessing at what OpenCode sends.
 
-Wire-up: OpenCode's `provider.anthropic.options.baseURL` = http://127.0.0.1:4097 (config/opencode.json,
-installed by the restart script). The SDK appends /v1/messages etc.; headers (x-api-key, anthropic-version,
-anthropic-beta) pass through untouched; responses — including SSE streams — are relayed byte-for-byte.
+Wire-up: each provider's `options.baseURL` in config/opencode.json (installed by the restart script) points here.
+Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
+prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
+…/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1). Headers (API keys etc.)
+pass through untouched; responses, including SSE streams, are relayed byte-for-byte.
+
+REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): OpenCode's own retry gives a 429 about one
+minute (5 tries, 30 s cap, hard-coded in session/retry.ts). This proxy retries BEFORE OpenCode sees anything: a
+retryable status (429, 408, 502, 503, 504, 529) or a connection failure, arriving before any response byte has been
+relayed, is retried with exponential backoff (5 s, doubling, each wait capped at 5 min, 10 retries ≈ 25 minutes;
+retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
+has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
+(config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
+Retry state per OpenCode session (the X-Session-Id header) is served at GET /_proxy/status[?session=ses_…], which
+`oc_seat wait` prints so a conductor never mistakes a backoff for a hang.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
   cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
@@ -27,20 +40,23 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
+  retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses}: the
+                      429 backoff above. features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
 
 Never modifies a body it cannot parse; on any transform error the ORIGINAL bytes are forwarded. If the proxy
 is down, Anthropic calls fail loudly in OpenCode (connection refused) — nothing silent.
 
-Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.anthropic.com]
+Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.anthropic.com]   (--upstream = the
+       unprefixed route; tests also override ROUTES)
        (normally via proxy/oc_payload_proxy.sh start|stop|status|log — detached, pid file, log file)
 """
 from __future__ import annotations
 
-import argparse, json, os, ssl, sys, threading, time
+import argparse, email.utils, json, os, select, socket, ssl, sys, threading, time
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "opencode-payload-proxy"
@@ -48,12 +64,17 @@ LOG_PATH = STATE_DIR / "requests.jsonl"
 DUMP_DIR = STATE_DIR / "dumps"
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
-FEATURES = {"cache_ttl": "5m", "log_summary": True, "dump_bodies": False}
+RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
+                  "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529]}
+FEATURES = {"cache_ttl": "5m", "log_summary": True, "dump_bodies": False, "retry": dict(RETRY_DEFAULTS)}
 try:
     _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
     if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
         _loaded["cache_ttl"] = "1h" if _loaded.pop("cache_ttl_1h") else "5m"
+    _retry = _loaded.pop("retry", None)
     FEATURES.update(_loaded)
+    if isinstance(_retry, dict):
+        FEATURES["retry"].update(_retry)
 except FileNotFoundError:
     pass
 except Exception as e:  # noqa: BLE001
@@ -64,6 +85,81 @@ if FEATURES.get("cache_ttl") not in ("5m", "1h", "off"):
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
+
+# Path prefix → upstream origin. A request to /<prefix>/rest is forwarded to <origin>/rest; any other path goes to
+# DEFAULT_UPSTREAM (Anthropic, the original unprefixed wiring). Keep in step with the baseURLs in config/opencode.json.
+ROUTES = {
+    "anthropic": "https://api.anthropic.com",
+    "openrouter": "https://openrouter.ai",
+    "openai": "https://api.openai.com",
+    "google": "https://generativelanguage.googleapis.com",
+    "xai": "https://api.x.ai",
+    "moonshotai": "https://api.moonshot.ai",
+}
+DEFAULT_UPSTREAM = "https://api.anthropic.com"
+UPSTREAM_TIMEOUT_S = 3600      # socket read timeout; hidden-thinking models can be silent for many minutes
+
+
+def route(path: str) -> tuple[str, str, str]:
+    """(route name, upstream origin, upstream path) for an incoming request path."""
+    seg = path.lstrip("/").split("/", 1)
+    if seg and seg[0] in ROUTES:
+        rest = "/" + (seg[1] if len(seg) > 1 else "")
+        return seg[0], ROUTES[seg[0]], rest
+    return "anthropic", DEFAULT_UPSTREAM, path
+
+
+def backoff_s(retry_no: int, cfg: dict, retry_after) -> float:
+    """Wait before retry number `retry_no` (1-based): initial × factor^(n-1), capped; a server retry-after wins when
+    longer (itself capped at max_retry_after_s)."""
+    w = min(float(cfg["initial_s"]) * float(cfg["factor"]) ** (retry_no - 1), float(cfg["max_wait_s"]))
+    if retry_after is not None:
+        w = max(w, min(retry_after, float(cfg["max_retry_after_s"])))
+    return w
+
+
+def parse_retry_after(headers) -> float | None:
+    """Seconds from retry-after-ms / retry-after (seconds or HTTP date); None when absent or unreadable."""
+    h = {k.lower(): v for k, v in headers}
+    try:
+        if h.get("retry-after-ms"):
+            return max(0.0, float(h["retry-after-ms"]) / 1000)
+        ra = h.get("retry-after")
+        if ra:
+            try:
+                return max(0.0, float(ra))
+            except ValueError:
+                dt = email.utils.parsedate_to_datetime(ra)
+                return max(0.0, dt.timestamp() - time.time())
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+# ------------------------------------------------------------------------------------ retry state (for oc_seat wait)
+
+_state_lock = threading.Lock()
+RETRY_STATE: dict[str, dict] = {}     # key: OpenCode session id (X-Session-Id) or "-"
+STATE_KEEP_S = 3600                   # resolved entries linger an hour so a late `wait` still sees what happened
+
+
+def set_state(key: str, **fields) -> None:
+    with _state_lock:
+        cur = RETRY_STATE.setdefault(key, {})
+        cur.update(fields, updated=time.time())
+        cutoff = time.time() - STATE_KEEP_S
+        for k in [k for k, v in RETRY_STATE.items() if v.get("phase") != "backoff" and v.get("updated", 0) < cutoff]:
+            RETRY_STATE.pop(k, None)
+
+
+def status_payload(session: str | None) -> dict:
+    now = time.time()
+    with _state_lock:
+        items = {k: dict(v) for k, v in RETRY_STATE.items() if session is None or k == session}
+    for v in items.values():
+        if v.get("next_try_at"):
+            v["next_in_s"] = max(0, round(v["next_try_at"] - now))
+    return {"now": now, "retry": FEATURES["retry"], "sessions": items}
 
 # ------------------------------------------------------------------------------------ transforms
 
@@ -171,32 +267,104 @@ def dump_body(ts: str, body: bytes) -> None:
 # ]
 class Relay(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    upstream = urlsplit("https://api.anthropic.com")
-    server_version = "oc-payload-proxy/1.0"
+    server_version = "oc-payload-proxy/2.0"
 
     def log_message(self, fmt, *args):  # quiet the default stderr access log; we keep our own
         pass
 
+    # -- helpers ------------------------------------------------------------------------------------------------
+
+    def _client_gone(self) -> bool:
+        """True when OpenCode has hung up (aborted the call): a readable socket that yields EOF on a peek."""
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            if not r:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _send_plain(self, code: int, reason: str, payload: bytes, ctype: str = "text/plain") -> None:
+        self.send_response(code, reason); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload))); self.send_header("Connection", "close")
+        self.end_headers(); self.wfile.write(payload)
+
+    def _status_endpoint(self) -> None:
+        q = parse_qs(urlsplit(self.path).query)
+        payload = json.dumps(status_payload((q.get("session") or [None])[0]), ensure_ascii=False).encode("utf-8")
+        self._send_plain(200, "OK", payload, "application/json")
+        self.close_connection = True
+
+    # -- the forward, with backoff --------------------------------------------------------------------------------
+
     def _forward(self):
+        if self.command == "GET" and self.path.split("?")[0] == "/_proxy/status":
+            return self._status_endpoint()
         t0 = time.time(); ts = time.strftime("%Y%m%dT%H%M%S") + f"{int((t0 % 1) * 1000):03d}"
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
-        summary: dict = {}
-        if self.command == "POST" and self.path.startswith("/v1/messages") and body:
+        name, origin, up_path = route(self.path)
+        upstream = urlsplit(origin)
+        summary: dict = {"route": name}
+        if name == "anthropic" and self.command == "POST" and up_path.startswith("/v1/messages") and body:
             dump_body(ts, body)
-            body, summary = transform_messages_body(body)
+            body, more = transform_messages_body(body)
+            summary.update(more)
+        elif body and "model" not in summary:
+            try:
+                summary["model"] = json.loads(body.decode("utf-8")).get("model")
+            except Exception:  # noqa: BLE001
+                pass
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
-        headers["Host"] = self.upstream.netloc
+        headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))
-        conn_cls = HTTPSConnection if self.upstream.scheme == "https" else HTTPConnection
-        conn = conn_cls(self.upstream.hostname, self.upstream.port, timeout=600,
-                        **({"context": ssl.create_default_context()} if self.upstream.scheme == "https" else {}))
-        status = None
+        sess = self.headers.get("X-Session-Id") or self.headers.get("x-session-affinity") or "-"
+        cfg = FEATURES["retry"]
+        retryable = set(int(s) for s in cfg.get("statuses") or [])
+        max_retries = int(cfg.get("max_retries", 0)) if cfg.get("enabled") else 0
+        conn_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
+        status = None; attempt = 0; conn = None; history: list = []
         try:
-            conn.request(self.command, self.path, body=body or None, headers=headers)
-            resp = conn.getresponse()
+            while True:
+                attempt += 1
+                conn = conn_cls(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S,
+                                **({"context": ssl.create_default_context()} if upstream.scheme == "https" else {}))
+                err = None; resp = None
+                try:
+                    conn.request(self.command, up_path, body=body or None, headers=headers)
+                    resp = conn.getresponse()
+                except Exception as e:  # noqa: BLE001  (connection refused / reset / DNS / TLS, before any byte)
+                    err = e
+                code = resp.status if resp is not None else None
+                failed = err is not None or code in retryable
+                if failed and attempt <= max_retries:
+                    retry_after = parse_retry_after(resp.getheaders()) if resp is not None else None
+                    detail = repr(err) if err is not None else (resp.read(2000).decode("utf-8", "replace") if resp else "")
+                    conn.close()
+                    wait = backoff_s(attempt, cfg, retry_after)
+                    history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1)})
+                    set_state(sess, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
+                              max_retries=max_retries, last_status=code, last_error=(detail or "")[:300],
+                              next_try_at=time.time() + wait, started_at=t0)
+                    print(f"[proxy] {name} {summary.get('model')} session={sess} → {code or repr(err)}; retry "
+                          f"{attempt}/{max_retries} in {wait:.0f}s", flush=True)
+                    deadline = time.time() + wait
+                    while time.time() < deadline:
+                        if self._client_gone():
+                            summary["client_gone"] = True
+                            set_state(sess, phase="abandoned", next_try_at=None)
+                            return
+                        time.sleep(min(1.0, max(0.0, deadline - time.time())))
+                    continue
+                if err is not None:
+                    raise err
+                break
             status = resp.status
+            if history:
+                set_state(sess, phase=("recovered" if status not in retryable else "gave_up"), route=name,
+                          model=summary.get("model"), attempt=attempt, max_retries=max_retries,
+                          last_status=status, next_try_at=None)
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
                 if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
@@ -206,7 +374,7 @@ class Relay(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             while True:
-                chunk = resp.read(4096)            # returns as data arrives → SSE streams flow through
+                chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)   # as data arrives → SSE flows
                 if not chunk:
                     break
                 self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
@@ -214,21 +382,23 @@ class Relay(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
         except Exception as e:  # noqa: BLE001
             summary["relay_error"] = repr(e)
+            if history:
+                set_state(sess, phase="gave_up", last_error=repr(e)[:300], next_try_at=None)
             try:
                 if status is None:
-                    self.send_response(502, "proxy relay failed"); self.send_header("Content-Type", "text/plain")
-                    msg = f"oc_payload_proxy: upstream relay failed: {e!r}".encode()
-                    self.send_header("Content-Length", str(len(msg))); self.send_header("Connection", "close"); self.end_headers()
-                    self.wfile.write(msg)
+                    self._send_plain(502, "proxy relay failed", f"oc_payload_proxy: upstream relay failed: {e!r}".encode())
             except Exception:  # noqa: BLE001
                 pass
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
             self.close_connection = True
-        rec = {"ts": ts, "method": self.command, "path": self.path.split("?")[0], "status": status,
-               "ms": int((time.time() - t0) * 1000), "req_bytes": len(body)}
-        rec.update(summary)
-        log_line(rec)
+            rec = {"ts": ts, "method": self.command, "path": self.path.split("?")[0], "status": status,
+                   "ms": int((time.time() - t0) * 1000), "req_bytes": len(body), "session": sess}
+            if history:
+                rec["retries"] = history
+            rec.update(summary)
+            log_line(rec)
 
     do_POST = _forward
     do_GET = _forward
@@ -247,10 +417,12 @@ def main() -> int:
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--upstream", default=os.environ.get("OC_PROXY_UPSTREAM", "https://api.anthropic.com"))
     a = ap.parse_args()
-    Relay.upstream = urlsplit(a.upstream)
+    global DEFAULT_UPSTREAM
+    DEFAULT_UPSTREAM = a.upstream.rstrip("/")
     srv = ThreadingHTTPServer((a.bind, a.port), Relay)
     srv.daemon_threads = True
-    print(f"[proxy] oc_payload_proxy listening on http://{a.bind}:{a.port} → {a.upstream}  features={FEATURES}  log={LOG_PATH}", flush=True)
+    print(f"[proxy] oc_payload_proxy listening on http://{a.bind}:{a.port} → default {DEFAULT_UPSTREAM} + routes "
+          f"{sorted(ROUTES)}  features={FEATURES}  log={LOG_PATH}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

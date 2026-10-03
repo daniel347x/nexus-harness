@@ -326,20 +326,23 @@ def main():
                 dst.write_bytes(data)
                 synced.append(src.name)
         print(f"Synced cast agents: {', '.join(synced) if synced else 'already current'}.", flush=True)
-    # The Payload Extension for OpenCode (Manager-Session-054, [ap:NN279Q]): if opencode.json routes Anthropic through
-    # the local proxy (provider.anthropic.options.baseURL on 127.0.0.1), make sure the proxy is running BEFORE the
-    # server takes its first Anthropic call — otherwise every Claude call fails with connection refused.
+    # The Payload Extension for OpenCode (Manager-Session-054, [ap:NN279Q]; every provider since Manager-Session-110,
+    # [ap:F29OSR]): if opencode.json routes ANY provider through the local proxy (options.baseURL on 127.0.0.1), make
+    # sure the proxy is running BEFORE the server takes its first model call, or every call fails with connection
+    # refused. RESTART it, not just start it: OpenCode is already stopped here, so nothing is mid-request, and a
+    # proxy left running from before would keep serving its old code (e.g. without the routes the new config uses).
     try:
         cfg = json.loads((REPO / 'config/opencode.json').read_text(encoding='utf-8'))
-        base = (((cfg.get('provider') or {}).get('anthropic') or {}).get('options') or {}).get('baseURL', '')
+        bases = [((p or {}).get('options') or {}).get('baseURL', '') for p in (cfg.get('provider') or {}).values()]
     except Exception:  # noqa: BLE001
-        base = ''
-    if '127.0.0.1' in base or 'localhost' in base:
+        bases = []
+    proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
+    if proxied:
         proxy_sh = REPO / 'proxy/oc_payload_proxy.sh'
-        r = subprocess.run(['bash', str(proxy_sh), 'start'], capture_output=True, text=True)
-        print(f"Payload proxy ({base}): {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else 'no output'}", flush=True)
+        r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True)
+        print(f"Payload proxy ({len(proxied)} provider(s) routed): {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else 'no output'}", flush=True)
         if r.returncode != 0:
-            raise RuntimeError(f'payload proxy failed to start; Anthropic calls would fail. See {proxy_sh}')
+            raise RuntimeError(f'payload proxy failed to start; every proxied provider would fail. See {proxy_sh}')
     child = spawn_server(binary)
     print(f'Launched detached OpenCode PID {child.pid}; log: {LOG}', flush=True)
     deadline = time.monotonic() + 40
