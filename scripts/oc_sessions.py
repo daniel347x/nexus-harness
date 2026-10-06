@@ -101,6 +101,7 @@ from oc_common import (  # noqa: E402
 MANAGED_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"   # 📡 OpenCode MANAGED SESSIONS
 SNAPSHOT_PREFIX = "📸 Snapshot ·"                       # program-monitoring snapshots (legacy names match too)
 SHELF_SNAPSHOT_PREFIX = "📸 Shelf Snapshot ·"            # shelf snapshots (mode 'shelves'; Dan, Manager-Session-075)
+PROGRAM_SNAPSHOT_PREFIX = "📸 Program Snapshot ·"        # --program snapshots (mode 'scoped'; Dan, Manager-Session-132): never replace the full one
 SEAT_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})\s*▸\s*(seat|warm|helper)\b", re.I)
 CONDUCTOR_TITLE_RE = re.compile(r"^\s*\[ap:([A-Z0-9]+)\]-(\d{3})(?!\s*▸)\b")
 SUBAGENT_SUFFIX_RE = re.compile(r"\s*\(@[\w.\-]+ subagent\)\s*$")
@@ -936,11 +937,14 @@ def print_text(trees: list[dict], total: int, n_programs: int, status: dict[str,
 
 def _is_snapshot_of_mode(name: str | None, mode: str) -> bool:
     """Which old Dock children this run may delete: ONLY its own mode's previous snapshots.
-    program: `📸 Snapshot · …` (legacy unmarked names included) but never a shelf snapshot;
-    shelves: `📸 Shelf Snapshot · …` only."""
+    program: `📸 Snapshot · …` (legacy unmarked names included) but never a shelf or program-scoped snapshot;
+    shelves: `📸 Shelf Snapshot · …` only; scoped (--program): `📸 Program Snapshot · …` only, so a
+    snapshot of a few programs never deletes the full one."""
     n = name or ""
     if mode == "shelves":
         return n.startswith(SHELF_SNAPSHOT_PREFIX)
+    if mode == "scoped":
+        return n.startswith(PROGRAM_SNAPSHOT_PREFIX)
     return n.startswith(SNAPSHOT_PREFIX) and not n.startswith(SHELF_SNAPSHOT_PREFIX)
 
 
@@ -950,7 +954,10 @@ def _is_snapshot_of_mode(name: str | None, mode: str) -> bool:
 #   kind=ast,
 #   comment=Write-then-delete: etch the new snapshot root under the MANAGED SESSIONS Dock, then node.delete every older snapshot OF THE SAME MODE (program monitoring vs shelves — Dan, Manager-Session-075). Never completes; never touches other children or the other mode's snapshots.,
 # ]
-async def write_snapshot(root: dict, dock: str, dry_run: bool, mode: str = "program") -> int:
+async def write_snapshot(root: dict, dock: str, dry_run: bool, mode: str = "program",
+                         modal_tab: str | None = None) -> int:
+    """Etch the snapshot, delete this mode's old ones, and (modal_tab) push the new snapshot into that tab's
+    Markdown modal: a GLIMPSE of the snapshot subtree, notes included (Dan, Manager-Session-132)."""
     async with Workflowy() as wf:
         before = await wf.children(dock)
         old = [k for k in before if _is_snapshot_of_mode(k.get("name"), mode)]
@@ -983,6 +990,15 @@ async def write_snapshot(root: dict, dock: str, dry_run: bool, mode: str = "prog
                 print(f"   ⚠️ could not delete old snapshot {k['uuid'][:8]}: {json.dumps(r.get('error'))[:200]}")
             else:
                 print(f"   🗑️ deleted old snapshot {k['uuid'][:8]}  {k.get('name', '')[:80]}")
+        if modal_tab:
+            r = note_json(await wf.call("glimpse", "run", {
+                "root_handle": new_id, "sort_by": "none", "push_to_modal": True, "target_tab": modal_tab,
+            })) or {}
+            if r.get("success") is False:
+                failed += 1
+                print(f"   ⚠️ modal push failed (the snapshot itself was written): {json.dumps(r.get('error'))[:200]}")
+            else:
+                print(f"   modal ← snapshot {new_id[:8]} → tab '{modal_tab}'")
         return 1 if failed else 0
 
 
@@ -1489,6 +1505,11 @@ def main() -> int:
                     help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default: EVERY shelf — Dan, "
                          "Manager-Session-076; run `oc_shelves.py --list` for the table)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
+    ap.add_argument("--modal", nargs="?", const="BOOM", metavar="TAB",
+                    help="program mode: write the snapshot to the Dock (implies --to-dock) and push it into the "
+                         "Markdown modal of this Workflowy tab (default BOOM). With --program, the snapshot is a "
+                         "'📸 Program Snapshot' that replaces only earlier program snapshots, never the full one "
+                         "(Dan, Manager-Session-132)")
     ap.add_argument("--program", action="append", metavar="H",
                     help="only these programs, e.g. [ap:B6900D] or \"[ap:B6900D],[ap:515SIP]\": comma-separated or "
                          "repeated; shown in full, sealed or not, with no Unattributed group (with --to-dock the "
@@ -1522,9 +1543,11 @@ def main() -> int:
     ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
     a = ap.parse_args()
     a.program = split_handles(a.program) or None   # --program: a list of program handles, or None for all
+    if a.modal:
+        a.to_dock = True                           # the modal renders Workflowy nodes: the snapshot must be written
 
     if a.mode == "shelves":                       # Workflowy-only: never needs the OpenCode server
-        for flag in ("program", "prune", "delete", "persist", "unpersist", "show"):
+        for flag in ("program", "prune", "delete", "persist", "unpersist", "show", "modal"):
             if getattr(a, flag, None):
                 raise SystemExit(f"--mode shelves is a Workflowy-only shelf snapshot; --{flag} makes no sense with it")
         if not a.to_dock:
@@ -1595,8 +1618,9 @@ def main() -> int:
     busy = sum(1 for v in status.values() if v != "idle")
     live = sum(1 for p in progs if not p.sealed)
     scope = f" · {', '.join(a.program)}" if a.program else ""
+    prefix = PROGRAM_SNAPSHOT_PREFIX if a.program else SNAPSHOT_PREFIX
     root = {
-        "name": f"{SNAPSHOT_PREFIX} program monitoring · {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
+        "name": f"{prefix} program monitoring · {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
                 f"{len(progs) - live} sealed · {len(sessions)} sessions · {busy} busy · "
                 f"${total_tracked(progs, rest):,.2f} total tracked{scope}",
         "note": ("Generated by `scripts/oc_sessions.py --to-dock` (opencode-companion). **Transitory:** the next run "
@@ -1609,7 +1633,8 @@ def main() -> int:
                  "section each, with that worker's `🗣️ For the human` report. Design: [ap:HXRRRB]."),
         "children": [etchable(t) for t in trees],
     }
-    return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="program"))
+    return asyncio.run(write_snapshot(root, a.dock, a.dry_run, mode="scoped" if a.program else "program",
+                                      modal_tab=a.modal))
 
 
 if __name__ == "__main__":
