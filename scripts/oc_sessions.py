@@ -1505,9 +1505,10 @@ def main() -> int:
                     help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default: EVERY shelf — Dan, "
                          "Manager-Session-076; run `oc_shelves.py --list` for the table)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
-    ap.add_argument("--modal", nargs="?", const="BOOM", metavar="TAB",
+    ap.add_argument("--modal", nargs="?", const="OpenCode SNAPSHOT", metavar="TAB",
                     help="program mode: write the snapshot to the Dock (implies --to-dock) and push it into the "
-                         "Markdown modal of this Workflowy tab (default BOOM). With --program, the snapshot is a "
+                         "Markdown modal of this Workflowy tab (default 'OpenCode SNAPSHOT', Dan's tab for the "
+                         "snapshot). With --program, the snapshot is a "
                          "'📸 Program Snapshot' that replaces only earlier program snapshots, never the full one "
                          "(Dan, Manager-Session-132)")
     ap.add_argument("--program", action="append", metavar="H",
