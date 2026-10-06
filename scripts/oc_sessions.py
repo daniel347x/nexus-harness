@@ -6,6 +6,7 @@
     python -X utf8 scripts\\oc_sessions.py --to-dock --recent 3 # only the 3 most recently active live programs in full (faster)
     python -X utf8 scripts\\oc_sessions.py --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
     python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
+    python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D],[ap:515SIP]"   # several programs (or repeat --program)
     python -X utf8 scripts\\oc_sessions.py --to-dock --dry-run  # show what would be written/deleted; write nothing
     python -X utf8 scripts\\oc_sessions.py --prune --dry-run    # which sealed programs' sessions --prune would delete
     python -X utf8 scripts\\oc_sessions.py --prune --to-dock    # delete them, then write a fresh snapshot
@@ -276,8 +277,12 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 #   kind=ast,
 #   comment=Classify every OpenCode session: conductor (registry) → worker (parentID chain) → seat/warm (metadata or [ap:PROG]-NNN ▸ title) → unattributed.,
 # ]
-async def build_view(sessions: list[dict], only_program: str | None = None) -> tuple[list[Program], list[dict]]:
-    """→ (programs with their session trees, unattributed sessions). Reads each program root once."""
+async def build_view(sessions: list[dict], only_programs: list[str] | None = None) -> tuple[list[Program], list[dict]]:
+    """→ (programs with their session trees, unattributed sessions). Reads each program root once.
+
+    only_programs: limit the view to these programs (AP-IDs or bare cores); each one named is shown even with no
+    sessions on the server, and the Unattributed group is dropped (--program, repeatable / comma-separated)."""
+    wants = {ap_core(h) or h for h in (only_programs or [])}
     sessions = [dict(s) for s in sessions]   # cost corrections never mutate a caller's server snapshot
     by_id = {s["id"]: s for s in sessions}
 
@@ -291,9 +296,8 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
         c = _md_core((s.get("metadata") or {}).get("program"))
         if c:
             cores.add(c)
-    if only_program:
-        want = ap_core(only_program) or only_program
-        cores = {c for c in cores if c == want} or {want}
+    if wants:
+        cores = set(wants)
 
     programs: dict[str, Program] = {c: Program(c) for c in sorted(cores)}
     async with Workflowy() as wf:
@@ -425,8 +429,8 @@ async def build_view(sessions: list[dict], only_program: str | None = None) -> t
     for n in nodes.values():
         n.children.sort(key=lambda c: _t(c.s, "created"))
     unattributed = [s for s in sessions if s["id"] not in nodes]
-    progs = [p for p in programs.values() if p.nodes() or (only_program and p.core == (ap_core(only_program) or only_program))]
-    return progs, ([] if only_program else unattributed)
+    progs = [p for p in programs.values() if p.nodes() or p.core in wants]
+    return progs, ([] if wants else unattributed)
 
 
 # ----------------------------------------------------------------------------- human reports
@@ -1485,7 +1489,10 @@ def main() -> int:
                     help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default: EVERY shelf — Dan, "
                          "Manager-Session-076; run `oc_shelves.py --list` for the table)")
     ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
-    ap.add_argument("--program", help="only this program, e.g. [ap:B6900D] (no Unattributed group)")
+    ap.add_argument("--program", action="append", metavar="H",
+                    help="only these programs, e.g. [ap:B6900D] or \"[ap:B6900D],[ap:515SIP]\": comma-separated or "
+                         "repeated; shown in full, sealed or not, with no Unattributed group (with --to-dock the "
+                         "snapshot is scoped to them and says so in its name)")
     ap.add_argument("--dry-run", action="store_true", help="with --to-dock / --prune: print what would be written/deleted; change nothing")
     ap.add_argument("--quiet", action="store_true", help="with --to-dock: skip the console view")
     ap.add_argument("--sealed-detail", action="store_true", help="expand ALL sealed programs into their full session trees")
@@ -1514,6 +1521,7 @@ def main() -> int:
     ap.add_argument("--report-chars", type=int, default=REPORT_CHARS, help=f"cap per human report in a Workers & seats note (default {REPORT_CHARS})")
     ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
     a = ap.parse_args()
+    a.program = split_handles(a.program) or None   # --program: a list of program handles, or None for all
 
     if a.mode == "shelves":                       # Workflowy-only: never needs the OpenCode server
         for flag in ("program", "prune", "delete", "persist", "unpersist", "show"):
@@ -1586,7 +1594,7 @@ def main() -> int:
 
     busy = sum(1 for v in status.values() if v != "idle")
     live = sum(1 for p in progs if not p.sealed)
-    scope = f" · {a.program}" if a.program else ""
+    scope = f" · {', '.join(a.program)}" if a.program else ""
     root = {
         "name": f"{SNAPSHOT_PREFIX} program monitoring · {datetime.now():%Y-%m-%d %H:%M} · {live} live program(s) · "
                 f"{len(progs) - live} sealed · {len(sessions)} sessions · {busy} busy · "
