@@ -21,7 +21,9 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
       - last N bytes of TEXT parts only (no tool payloads) per session
 
 Usage:
-    python oc_view.py "[ap:PROG]"                 # a program: registry + state + tails + modal
+    python oc_view.py "[ap:PROG]"                 # COMPACT (default, ~5-15 KB): state + pointers + recent message lines + modal
+    python oc_view.py "[ap:PROG]" --full          # the old large boom: a 5000-byte tail for EVERY session, seats included
+    python oc_view.py "[ap:PROG]" --lines 20      # compact, with the first line of each conductor's last 20 messages
     python oc_view.py "[ap:A]" "[ap:B]" "[ap:C]"   # several programs: section break each; one chronological modal
     python oc_view.py "[ap:PROG]" --modal human      # every human account, not just the Navigator's
     python oc_view.py "[ap:PROG]" --no-modal
@@ -34,8 +36,18 @@ Usage:
     python oc_view.py "[ap:PROG]" --workers current   # + one lean line for the Conductor's current worker (sid8 for oc_peek)
     python oc_view.py "[ap:PROG]" --workers all       # … for every worker · --workers 3 = the 3 most recent
 
+Compact mode (default since Manager-Session-133; Dan: the boom must be usable, not 100 KB+):
+    ConductorState's key fields in full (stage, pending_halt, next_step, last_decision, cost_so_far), the
+    registry, the Ledger's item count and how many are still open, POINTERS (handle + title, and the parent
+    that says who wrote it) to the newest Conductor Report and the 6 newest-created 'For the human' accounts,
+    the FIRST LINE of each conductor's last --lines messages (user messages too, so a steer shows), and the
+    program's seats/helpers as one line each for the busy ones and the 3 most recent (the rest counted).
+    Read what the pointers name with node.read; read a session with oc_peek.py.
+
 Options:
-    --bytes N        tail budget per session, text parts only (default 5000)
+    --full           the old output: a --bytes tail per session, every seat and helper included
+    --lines N        compact: messages per conductor, first line each (default 10)
+    --bytes N        --full: tail budget per session, text parts only (default 5000)
     --tab NAME       target tab for the modal push (default BOOM, the dedicated boom tab)
     --modal MODE     navigator (default) | human | all | tags — what the modal shows (see above)
     --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
@@ -61,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import os
 import re
@@ -326,15 +339,15 @@ def extract_yaml_block(note: str, key: str) -> dict | None:
     return None
 
 
-def summarize_state(note: str) -> list[str]:
+def summarize_state(note: str, width: int = 160) -> list[str]:
     """Compact ConductorState header lines from whatever YAML/Markdown is in the note."""
     lines: list[str] = []
-    for k in ("version", "stage", "pending_halt", "next_step", "stage_configuration"):
+    for k in ("version", "stage", "pending_halt", "next_step", "last_decision", "cost_so_far", "stage_configuration"):
         m = re.search(rf"^\s*{k}\s*:\s*(.+?)\s*$", note, flags=re.M)
         if m:
             bare = m.group(1).split("#", 1)[0].strip().strip('"')
             if bare not in ("", "null", "~", "[]"):
-                lines.append(f"{k}: {m.group(1)[:160]}")
+                lines.append(f"{k}: {m.group(1)[:width]}")
     inflight = re.search(r"^\s*in_flight\s*:\s*\n((?:[ \t]+.*\n?)+)", note, flags=re.M)
     if inflight:
         items = [l.strip() for l in inflight.group(1).splitlines() if l.strip()]
@@ -348,6 +361,82 @@ def summarize_state(note: str) -> list[str]:
     return lines
 
 
+_HEAD_RE = re.compile(r"^(#+)\s+\[([0-9a-f-]{8,36})\]\s+(.*)$")
+
+
+def _clean_title(t: str, width: int = 110) -> str:
+    """A heading's title without its trailing metrics and #tags, cropped."""
+    t = re.split(r"\s+▸", t, maxsplit=1)[0]
+    t = re.sub(r"(\s+#[^\s#]+)+\s*$", "", t).strip()
+    return t if len(t) <= width else t[: width - 1] + "…"
+
+
+def _handle_of(short: str, title: str) -> str:
+    m = AP_RE.search(title)
+    return f"[ap:{m.group(1)}]" if m and title.startswith("[ap:") else short
+
+
+async def newest_tagged(wf: Workflowy, program: str, tag: str, n: int, want: str, exclude: str = "") -> list[str]:
+    """The n newest-created nodes tagged `tag` under the program root, newest first, as pointer lines:
+    handle · title  ← parent title (which says who wrote it: a DECISION is the conductor's, a RESULT a worker's).
+    `want` filters the heading titles (e.g. 'For the human'); ancestors in the render are context only."""
+    txt = await wf.call("lightning_rod", "render_tags", {
+        "root_handle": program, "tags": [tag], "postfix_policy": "slice", "match_scope": "name",
+        "descend_policy": "all", "headings_only": True, "recent": f"last {n}", "recent_by": "created",
+        "sort_by": "created", "sort_direction": "desc",
+    })
+    out: list[str] = []
+    stack: dict[int, str] = {}
+    for line in txt.splitlines():
+        m = _HEAD_RE.match(line)
+        if not m:
+            continue
+        level, short, title = len(m.group(1)), m.group(2), m.group(3)
+        stack[level] = title
+        if want.lower() in title.lower() and not (exclude and exclude.lower() in title.lower()):
+            parent = _clean_title(stack.get(level - 1, ""), 70) if level > 2 else ""   # level 1 is the program root itself
+            bare = re.sub(r"^\[ap:[A-Z0-9]+\]\s*", "", title)
+            out.append(f"{_handle_of(short, title)} · {_clean_title(bare)}" + (f"  ← {parent}" if parent else ""))
+    return [html.unescape(o) for o in out]
+
+
+def ledger_open_count(note: str) -> tuple[int, int]:
+    """(items, still-open items): table rows `| L-n |` (or CF-n) with no line of their own in `## Curation`,
+    the held ones counted as open (a hold is a written fate, but still waiting)."""
+    ids = re.findall(r"^\|\s*((?:L|CF)-\d+)\s*\|", note, flags=re.M)
+    cur = note.split("## Curation", 1)[1] if "## Curation" in note else ""
+    fated: dict[str, str] = {}
+    for m in re.finditer(r"^-\s*((?:L|CF)-\d+.*)$", cur, flags=re.M):
+        head, _, rest = m.group(1).partition("·")
+        rest = rest.lower()
+        # any written fate counts (older Ledgers say 'closed at curation', 'resolved'); one line may name several items
+        # ('CF-01, CF-03 · curated · …'); the LAST line for an item wins
+        fate = "hold" if re.search(r"·\s*hold\b", "·" + rest) else ("re-opened" if "re-opened" in rest else "fated")
+        for item in re.findall(r"(?:L|CF)-\d+", head):
+            fated[item] = fate
+    still = [i for i in dict.fromkeys(ids) if fated.get(i) in (None, "hold", "re-opened")]
+    return len(dict.fromkeys(ids)), len(still)
+
+
+def recent_lines(sid: str, n: int, width: int) -> tuple[list[str], int]:
+    """The first line of each of the n most recent text messages (assistant AND user, so a steer shows), oldest first."""
+    msgs = oc_get(f"/session/{sid}/message") or []
+    out: list[str] = []
+    for m in reversed(msgs):
+        info = m.get("info", {}) or {}
+        text = "\n".join(p.get("text", "") for p in m.get("parts", []) if p.get("type") == "text" and p.get("text"))
+        first = next((l.strip() for l in text.splitlines() if l.strip()), "")
+        if not first:
+            continue
+        who = "user" if info.get("role") == "user" else "asst"
+        first = first if len(first) <= width else first[: width - 1] + "…"
+        out.append(f"[{who}] {first}")
+        if len(out) >= n:
+            break
+    out.reverse()
+    return out, len(msgs)
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -357,14 +446,15 @@ def summarize_state(note: str) -> list[str]:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-async def load_program(wf: Workflowy, program: str) -> dict[str, Any]:
-    """Registry + ConductorState for one program root. Never pushes the modal."""
+async def load_program(wf: Workflowy, program: str, compact: bool = False) -> dict[str, Any]:
+    """Registry + ConductorState for one program root (+ in compact mode the pointers). Never pushes the modal."""
     info: dict[str, Any] = {
         "handle": program,
         "ap_core": (AP_RE.search(program).group(1) if AP_RE.search(program) else None),
         "root_name": "",
         "registry": [],
         "state_lines": [],
+        "pointers": [],
         "error": "",
     }
     try:
@@ -391,11 +481,27 @@ async def load_program(wf: Workflowy, program: str) -> dict[str, Any]:
             if cs:
                 _, cs_note = await wf.read_note(cs["uuid"])
                 info["state_lines"].append(f"ConductorState: {cs['name'][:100]}")
-                info["state_lines"].extend("  " + l for l in summarize_state(cs_note))
+                info["state_lines"].extend("  " + l for l in summarize_state(cs_note, 400 if compact else 160))
             else:
                 info["state_lines"].append("ConductorState: not found among direct children")
+            if compact:
+                led = next((k for k in kids if "ledger" in (k.get("name") or "").lower()), None)
+                if led:
+                    _, led_note = await wf.read_note(led["uuid"])
+                    total, still = ledger_open_count(led_note)
+                    info["pointers"].append(f"Ledger {_handle_of(led['uuid'][:8], led.get('name') or '')}: "
+                                            f"{total} items, {still} still open (no fate yet, or on hold)")
         except Exception as e:  # noqa: BLE001
             info["state_lines"].append(f"ConductorState: lookup failed ({str(e)[:120]})")
+        if compact:
+            for tag, want, excl, n, label in (("prog-report", "Conductor Report", "For the human", 1, "newest Conductor Report"),
+                                              ("prog-human", "For the human", "", 6, "newest 'For the human' accounts (newest first)")):
+                try:
+                    rows = await newest_tagged(wf, program, tag, n, want, excl)
+                    info["pointers"].append(f"{label}:" + ("" if rows else " none"))
+                    info["pointers"].extend("  " + r for r in rows)
+                except Exception as e:  # noqa: BLE001
+                    info["pointers"].append(f"{label}: lookup failed ({str(e)[:120]})")
     except Exception as e:  # noqa: BLE001
         info["error"] = str(e)[:200]
     return info
@@ -538,7 +644,7 @@ async def run(args: argparse.Namespace) -> int:
         try:
             async with Workflowy() as wf:
                 for handle in programs:
-                    program_infos.append(await load_program(wf, handle))
+                    program_infos.append(await load_program(wf, handle, compact=not args.full))
                 if not args.no_modal:
                     ok_handles = [p["handle"] for p in program_infos if not p.get("error")]
                     if ok_handles:
@@ -570,7 +676,31 @@ async def run(args: argparse.Namespace) -> int:
         if p:
             kids_of.setdefault(p, []).append(s)
 
-    def emit_session(sid: str, s: dict, why: str) -> None:
+    def emit_seats_compact(rows: list[tuple[str, dict]]) -> None:
+        """Compact mode: the program's lead seats and helpers (top-level sessions titled with its AP-ID). Busy ones and
+        the 3 most recent get one line plus the first line of their last message; the rest are only counted."""
+        if not rows:
+            return
+        rows = sorted(rows, key=lambda r: (r[1].get("time") or {}).get("updated", 0), reverse=True)
+        busy = [r for r in rows if st_of(r[0], r[1].get("time") or {}) not in ("idle", "idle?")]
+        shown = busy + [r for r in rows if r not in busy][: max(0, 3 - len(busy)) if busy else 3]
+        print()
+        print(f"▶ seats and helpers: {len(rows)} sessions, {len(busy)} busy (showing busy + the most recent)")
+        for sid, s in shown:
+            t = s.get("time") or {}
+            title = (s.get("title") or "").split("▸", 1)[-1].strip()[:60]
+            print(f"  · {sid[:16]} · {st_of(sid, t):6} · {ago(t.get('updated')):>8} · {title}")
+            try:
+                last, _ = recent_lines(sid, 1, 300)
+                if last:
+                    print(f"      {last[-1]}")
+            except Exception:  # noqa: BLE001
+                pass
+        rest = len(rows) - len(shown)
+        if rest > 0:
+            print(f"  … {rest} older, all idle (--full for every tail; oc_peek.py --sid ‹sid› to read one)")
+
+    def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None) -> None:
         t = s.get("time") or {}
         st = st_of(sid, t)
         workers = kids_of.get(sid, [])
@@ -608,6 +738,15 @@ async def run(args: argparse.Namespace) -> int:
         elif st == "idle":
             print("  ⇒ idle; read the tail — a question means it's waiting on you, a resume sentence means open the next session.")
         print(THIN)
+        if not args.full:
+            try:
+                lines, total = recent_lines(sid, n_lines or args.lines, 220)
+                print(f"  first line of the last {len(lines)} messages (of {total}; --full for the {args.bytes}-byte tail):")
+                for l in lines:
+                    print(f"    {l}")
+            except Exception as e:  # noqa: BLE001
+                print(f"  messages unavailable: {e}")
+            return
         try:
             chunks, total = tail_text(sid, args.bytes, args.show_tools)
             print(f"  tail: last ≤{args.bytes} bytes of text parts (of {total} messages)")
@@ -691,23 +830,36 @@ async def run(args: argparse.Namespace) -> int:
         for l in info.get("state_lines") or []:
             print(l)
         emit_registry(info.get("registry") or [])
+        if info.get("pointers"):
+            print(THIN)
+            for l in info["pointers"]:
+                print(l)
         print(THIN)
 
         seen: set[str] = set()
+        reg_live = [r for r in (info.get("registry") or []) if r.get("opencode_session_id") in by_id]
+        newest_reg = reg_live[-1].get("opencode_session_id") if reg_live else None
         for row in info.get("registry") or []:
             sid = row.get("opencode_session_id")
             if sid and sid in by_id and sid not in seen:
                 seen.add(sid)
                 any_session = True
-                emit_session(sid, by_id[sid], f"registry #{row.get('number')}")
+                # compact: the newest conductor session gets --lines; earlier (handed-off) ones only their last 2
+                emit_session(sid, by_id[sid], f"registry #{row.get('number')}",
+                             None if (args.full or sid == newest_reg) else 2)
         core = info.get("ap_core")
+        seats: list[tuple[str, dict]] = []
         if core:
             for s in sessions:
                 sid = s.get("id")
                 if sid and sid not in seen and not s.get("parentID") and (s.get("title") or "").startswith(f"[ap:{core}]"):
                     seen.add(sid)
                     any_session = True
-                    emit_session(sid, s, "title matches program AP-ID")
+                    if args.full:
+                        emit_session(sid, s, "title matches program AP-ID")
+                    else:
+                        seats.append((sid, s))
+        emit_seats_compact(seats)
         if not seen and not info.get("error"):
             print("No OpenCode sessions matched this program's registry or title.")
         print(RULE)
@@ -738,7 +890,12 @@ def main() -> None:
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     ap.add_argument("--recent", type=int, default=0, help="also select the N most recently updated top-level sessions")
-    ap.add_argument("--bytes", type=int, default=5000, help="tail budget per session (default 5000)")
+    ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
+    ap.add_argument("--full", action="store_true",
+                    help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "
+                         "Default is compact (~5-15 KB): ConductorState, Ledger count, pointers to the newest Conductor Report and "
+                         "'For the human' accounts, the first line of each conductor's last --lines messages, busy + recent seats")
+    ap.add_argument("--lines", type=int, default=10, help="compact mode: how many recent messages per conductor (first line each; default 10)")
     ap.add_argument("--tab", default="BOOM", help="target tab for the modal push (default BOOM, the dedicated boom tab)")
     ap.add_argument("--modal", choices=["navigator", "human", "all", "tags"], default="navigator",
                     help="what the modal shows: navigator (default; only the Navigator's human accounts — falls back to every human account, with a notice, when there is none yet) | human (every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice). All but `all` are chronological (created, ascending)")
