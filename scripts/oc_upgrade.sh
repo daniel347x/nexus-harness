@@ -20,14 +20,19 @@
 #        · the tool names the guard lists: "shell" (tail stub) and "read" (exempt)
 #        · the plugin API our plugins call: tool.hook("execute.after") and tool.transform, session.get and
 #          session.context, model.list, mcp.transform
-#        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it
+#        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it;
+#          plugins/chatgpt-cache-affinity.ts copies the same rule
 #        · mcp-fetch-timeout: mcp/oauth.ts (the MCP transport's fetch) is loaded only by dynamic import, so the
 #          global fetch it captures is the plugin's wrapper (installed at plugin setup, before the first MCP connect);
 #          a static import would capture Bun's own fetch first and bring back the ~6-minute limit on silent MCP calls.
 #          The live proof is scripts/oc_mcp_silence_test.py 600 (survives with the plugin, dies without)
-#        · the ChatGPT plan: the Codex sign-in (provider/openai.ts: chatgpt.com/backend-api/codex, device code) and
-#          its `session-id` header, which is how ChatGPT routes the prompt cache. The plan caches only on this route;
-#          the "Sign in with ChatGPT" route refuses every caching parameter and never caches
+#        · the ChatGPT plan's prompt cache (plugins/chatgpt-cache-affinity.ts): the "Sign in with ChatGPT" route still
+#          sends model calls to api.openai.com (provider/chatgpt.ts), and the session hook "model.request" still hands
+#          plugins the request's headers and base URL (plugin/src/promise/session.ts). OpenAI routes this route's
+#          prompt cache by the `session-id` header, which OpenCode sends itself only for the Codex logins; our plugin
+#          sets it to the session's affinity. The live proof is scripts/oc_cache_check.py (turns after the first, and
+#          every fork's first turn, read from the cache)
+#        · openai-usage-tap: the session hook "http.response" (the tap's view of every plan call)
 #   3. shows how much the key files changed since the version we run (when that clone exists);
 # then (not --check) refuses if any session is running, upgrades (`opencode upgrade VERSION --method curl`), restarts
 # through restart_oc_server.sh (whose config check runs on the NEW binary, so a plugin that no longer loads refuses
@@ -51,7 +56,7 @@ for a in "$@"; do
     --check) CHECK_ONLY=1 ;;
     --rollback) ROLLBACK=1 ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     v*|[0-9]*) TARGET="${a#v}" ;;
     *) echo "unknown argument: $a"; exit 2 ;;
   esac
@@ -162,8 +167,8 @@ grep -q 'readonly transform' "$P/plugin/src/promise/mcp.ts" 2>/dev/null \
   && ok "plugin API: mcp.transform (mcp-fetch-timeout's server list)" || bad "plugin API: mcp.transform changed (plugin/src/promise/mcp.ts)"
 
 grep -q 'session.parentID ?? session.fork?.sessionID ?? session.id' "$P/core/src/session/affinity.ts" 2>/dev/null \
-  && ok "seats: a fork's prompt-cache key is its source's (top-level seat bases share it with their forks)" \
-  || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key"
+  && ok "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's, a subagent's its parent's" \
+  || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key, and update the copy of the rule in plugins/chatgpt-cache-affinity.ts"
 
 if grep -q 'import("./oauth.js")' "$P/core/src/mcp/client.ts" 2>/dev/null \
    && ! grep -rqE '^import .*from "(\./|\.\./mcp/)oauth(\.js)?"' "$P/core/src" 2>/dev/null; then
@@ -173,24 +178,39 @@ else
   note "  silent > ~6 min may lose their reply again. Run scripts/oc_mcp_silence_test.py 600 against the new binary"
 fi
 
-OAI="$P/core/src/plugin/provider/openai.ts"
-if grep -qF 'https://chatgpt.com/backend-api/codex' "$OAI" 2>/dev/null && grep -qF 'headlessMethodID' "$OAI" 2>/dev/null \
-   && grep -qF 'evt.headers["session-id"]' "$OAI" 2>/dev/null; then
-  ok "ChatGPT plan: the Codex sign-in (chatgpt.com/backend-api/codex) and its session-id cache routing are still there"
+CHATGPT="$P/core/src/plugin/provider/chatgpt.ts"
+SESSION_API="$P/plugin/src/promise/session.ts"
+if grep -qF '"chatgpt-token-sharing"' "$CHATGPT" 2>/dev/null \
+   && grep -qF 'const resource = "https://api.openai.com/v1"' "$CHATGPT" 2>/dev/null \
+   && grep -qF 'baseURL: resource' "$CHATGPT" 2>/dev/null; then
+  ok 'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com (where chatgpt-cache-affinity acts)'
 else
-  bad "ChatGPT plan: the Codex sign-in or its session-id cache routing changed (core/src/plugin/provider/openai.ts)."
-  note "  The plan's prompt caching depends on that route; the 'Sign in with ChatGPT' route never caches."
+  bad 'ChatGPT plan: the "Sign in with ChatGPT" route changed (core/src/plugin/provider/chatgpt.ts): check its base URL'
+  note "  against plugins/chatgpt-cache-affinity.ts, which sets the session-id header only on requests bound for api.openai.com."
 fi
+if grep -qF '"model.request": SessionModelRequest' "$SESSION_API" 2>/dev/null \
+   && grep -qF 'headers: Record<string, string>' "$SESSION_API" 2>/dev/null \
+   && grep -qF 'baseURL?: string' "$SESSION_API" 2>/dev/null; then
+  ok 'plugin API: session.hook("model.request") with the request headers and base URL (chatgpt-cache-affinity)'
+else
+  bad 'plugin API: the "model.request" session hook changed (plugin/src/promise/session.ts): chatgpt-cache-affinity'
+  note "  may no longer set the session-id header, and the plan's prompt cache would then hit only by luck."
+fi
+grep -qF 'session-id' "$CHATGPT" 2>/dev/null \
+  && note 'provider/chatgpt.ts mentions session-id now: OpenCode may send it on this route itself. chatgpt-cache-affinity leaves an existing header alone; confirm with scripts/oc_cache_check.py before retiring it'
+grep -qF '"http.response": SessionHttpResponse' "$SESSION_API" 2>/dev/null \
+  && ok 'plugin API: session.hook("http.response") (openai-usage-tap)' \
+  || bad 'plugin API: the "http.response" session hook changed (plugin/src/promise/session.ts): openai-usage-tap'
 
 if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
   say ""; say "── changed since v$current (lines of diff in the files we depend on) ──"
   for f in core/src/tool.ts core/src/tool-output.ts core/src/tool/plugin/shell.ts core/src/tool/plugin/read.ts \
            core/src/tool/plugin/subagent.ts core/src/session/affinity.ts core/src/model.ts core/src/mcp/client.ts \
-           core/src/mcp/oauth.ts core/src/plugin/provider/openai.ts plugin/src/promise/tool.ts plugin/src/promise/session.ts \
-           plugin/src/promise/mcp.ts; do
+           core/src/mcp/oauth.ts core/src/plugin/provider/openai.ts core/src/plugin/provider/chatgpt.ts \
+           plugin/src/promise/tool.ts plugin/src/promise/session.ts plugin/src/promise/mcp.ts; do
     if [ -f "$OLD/packages/$f" ] || [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
-      printf '  %-34s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
+      printf '  %-36s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
     fi
   done
 fi
