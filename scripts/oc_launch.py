@@ -5,7 +5,7 @@
                                 [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
                                 [--force] [--dry-run]
 
-The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed from launch_seeded.py:
+The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
   1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with opencode_session_id null AND
      state registered is a RESERVATION (a legacy row with an unknown id is `stopped`, never a reservation) — if the
      newest row is one (hand-reserved at seeding) it is ADOPTED (same number, no new row; its
