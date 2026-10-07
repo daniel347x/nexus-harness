@@ -16,9 +16,9 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
           tags            = the #prog-* family slice (or whatever --tags names) — the pre-2026-09-21 view
         navigator / human / tags render CHRONOLOGICALLY (created, ascending — the order the program ran;
         Dan's ruling, Manager-Session-035); `all` stays in document order (a raw outline dump).
-  * OpenCode (HTTP server, default http://127.0.0.1:4096):
-      - session tree (parentID => workers), /session/status (idle|busy)
-      - last N bytes of TEXT parts only (no tool payloads) per session
+  * OpenCode (the background service, default http://127.0.0.1:4096; client: oc_client.py):
+      - session tree (parentID => workers), /api/session/active (idle|busy)
+      - last N bytes of message TEXT only (no tool payloads) per session
 
 Usage:
     python oc_view.py "[ap:PROG]"                 # COMPACT (default, ~5-15 KB): state + pointers + recent message lines + modal
@@ -47,7 +47,7 @@ Compact mode (default since Manager-Session-133; Dan: the boom must be usable, n
 Options:
     --full           the old output: a --bytes tail per session, every seat and helper included
     --lines N        compact: messages per conductor, first line each (default 10)
-    --bytes N        --full: tail budget per session, text parts only (default 5000)
+    --bytes N        --full: tail budget per session, message text only (default 5000)
     --tab NAME       target tab for the modal push (default BOOM, the dedicated boom tab)
     --modal MODE     navigator (default) | human | all | tags — what the modal shows (see above)
     --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
@@ -59,6 +59,7 @@ Options:
 
 Env:
     OPENCODE_BASE                  default http://127.0.0.1:4096
+    OPENCODE_PASSWORD              the service password; else read from WSL ~/.config/opencode/service.json
     WORKFLOWY_MCP_URL              default http://<dial-host>:8766/mcp
     WORKFLOWY_MCP_HTTP_DIAL_HOST   default 127.0.0.1 (WSL: the Windows gateway, e.g. 172.18.176.1)
     WORKFLOWY_BROKER_TOKEN         bearer token; else WORKFLOWY_BROKER_TOKEN_FILE; else
@@ -91,44 +92,24 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-OPENCODE_BASE = os.environ.get("OPENCODE_BASE", "http://127.0.0.1:4096").rstrip("/")
+from oc_client import (  # noqa: E402  — the one OpenCode client
+    OPENCODE_BASE,
+    msg_text,
+    msg_tools,
+    msg_type,
+    oc_get,
+    oc_messages,
+    oc_sessions,
+    oc_status,
+    who,
+)
+
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
 THIN = "-" * 96
 
 
 # ----------------------------------------------------------------------------- OpenCode
-
-
-def oc_get(path: str, timeout: int = 60) -> Any:
-    req = urllib.request.Request(OPENCODE_BASE + path, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    return json.loads(raw) if raw else None
-
-
-SESSION_LIST_LIMIT = 5000   # GET /session returns only 100 without it (found Manager-Session-055: 100 vs 227 live)
-
-
-def oc_sessions() -> list[dict]:
-    """EVERY session on the server. Without ?limit the server silently returns the newest 100, so an older,
-    idle conductor could drop off the list and look dead."""
-    d = oc_get(f"/session?limit={SESSION_LIST_LIMIT}")
-    return d if isinstance(d, list) else (d or {}).get("sessions", [])
-
-
-def oc_status() -> tuple[bool, dict[str, str]]:
-    """(ok, {session_id: type}). The endpoint lists only NON-idle sessions: absent == idle."""
-    try:
-        d = oc_get("/session/status", timeout=20) or {}
-    except Exception as e:  # noqa: BLE001
-        print(f"  (note: /session/status unavailable: {str(e)[:160]})")
-        return False, {}
-    out: dict[str, str] = {}
-    if isinstance(d, dict):
-        for sid, v in d.items():
-            out[sid] = (v.get("type") if isinstance(v, dict) else str(v)) or "busy"
-    return True, out
 
 
 def ago(ms: int | None) -> str:
@@ -151,25 +132,22 @@ def ago(ms: int | None) -> str:
 #   kind=ast,
 # ]
 def tail_text(sid: str, budget: int, show_tools: bool) -> tuple[list[str], int]:
-    """Return (lines, total_messages): the most recent TEXT parts up to `budget` bytes, oldest first."""
-    msgs = oc_get(f"/session/{sid}/message") or []
+    """Return (lines, total_messages): the most recent message TEXT up to `budget` bytes, oldest first."""
+    msgs = oc_messages(sid)
     chunks: list[str] = []
     used = 0
     for m in reversed(msgs):
-        info = m.get("info", {}) or {}
-        role = info.get("role", "?")
-        agent = info.get("agent")
-        who = role if role == "user" else f"{role}" + (f" ({agent})" if agent and agent != "?" else "")
-        texts = [p.get("text", "") for p in m.get("parts", []) if p.get("type") == "text" and p.get("text")]
-        tools = [p for p in m.get("parts", []) if p.get("type") == "tool"] if show_tools else []
-        if not texts and not tools:
+        if msg_type(m) not in ("user", "assistant", "synthetic", "shell", "compaction"):
             continue
-        block_lines = [f"[{who}]"]
-        for p in tools:
-            st = (p.get("state") or {}).get("status", "?")
-            block_lines.append(f"  · tool {p.get('tool', '?')} [{st}]")
-        for t in texts:
-            block_lines.append(t.strip())
+        text = msg_text(m).strip()
+        tools = msg_tools(m) if show_tools else []
+        if not text and not tools:
+            continue
+        block_lines = [f"[{who(m)}]"]
+        for t in tools:
+            block_lines.append(f"  · tool {t['name']} [{t['status']}]")
+        if text:
+            block_lines.append(text)
         block = "\n".join(block_lines)
         if used + len(block) > budget and chunks:
             break
@@ -420,17 +398,18 @@ def ledger_open_count(note: str) -> tuple[int, int]:
 
 def recent_lines(sid: str, n: int, width: int) -> tuple[list[str], int]:
     """The first line of each of the n most recent text messages (assistant AND user, so a steer shows), oldest first."""
-    msgs = oc_get(f"/session/{sid}/message") or []
+    msgs = oc_messages(sid)
     out: list[str] = []
     for m in reversed(msgs):
-        info = m.get("info", {}) or {}
-        text = "\n".join(p.get("text", "") for p in m.get("parts", []) if p.get("type") == "text" and p.get("text"))
+        if msg_type(m) not in ("user", "assistant"):
+            continue
+        text = msg_text(m)
         first = next((l.strip() for l in text.splitlines() if l.strip()), "")
         if not first:
             continue
-        who = "user" if info.get("role") == "user" else "asst"
+        tag = "user" if msg_type(m) == "user" else "asst"
         first = first if len(first) <= width else first[: width - 1] + "…"
-        out.append(f"[{who}] {first}")
+        out.append(f"[{tag}] {first}")
         if len(out) >= n:
             break
     out.reverse()

@@ -30,20 +30,48 @@ for _stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252 (
         pass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_view import (  # noqa: E402  — the boom is the reference plumbing
-    AP_RE,
+from oc_client import (  # noqa: E402  — the one OpenCode client
     OPENCODE_BASE,
+    OpenCodeError,
+    model_ref_str,
+    msg_cost,
+    msg_created,
+    msg_text,
+    msg_tokens,
+    msg_tools,
+    msg_type,
+    oc_call,
+    oc_children,
+    oc_create_session,
+    oc_delete,
+    oc_fork,
+    oc_get,
+    oc_interrupt,
+    oc_messages,
+    oc_prompt,
+    oc_request,
+    oc_session,
+    oc_sessions,
+    oc_status,
+    oc_update_session,
+    oc_wait,
+    parse_model_ref,
+    who,
+)
+from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plumbing
+    AP_RE,
     Workflowy,
     ago,
     extract_yaml_block,
-    oc_get,
-    oc_sessions,
-    oc_status,
 )
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
-    "oc_request", "oc_messages", "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
+    "oc_request", "oc_call", "oc_messages", "oc_session", "oc_children", "oc_create_session", "oc_update_session",
+    "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError",
+    "msg_type", "msg_text", "msg_tools", "msg_cost", "msg_tokens", "msg_created", "who",
+    "parse_model_ref", "model_ref_str",
+    "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
     "ap_core", "registry_rows", "registry_from_note", "newest_live_row", "pick_workers",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
@@ -60,40 +88,7 @@ IGNITION_ROOT = "[ap:QE4RXD]"
 PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
 
 
-# ----------------------------------------------------------------------------- OpenCode (send side)
-
-
-# @beacon[
-#   id=auto-beacon@oc_request-la8d,
-#   role=oc_request,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def oc_request(method: str, path: str, body: dict | None = None, timeout: int = 60) -> tuple[int, Any]:
-    """(status, parsed_json_or_text). Never raises on HTTP errors: the daemon's/server's own text is returned."""
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(OPENCODE_BASE + path, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            if not raw:
-                return resp.status, None
-            try:
-                return resp.status, json.loads(raw)
-            except json.JSONDecodeError:
-                return resp.status, raw.decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")[:800]
-
-
-def oc_messages(sid: str) -> list[dict]:
-    """The WHOLE message history of one session, oldest first. The list index is the stable pin
-    (append-only) that oc_peek prints as `#idx`."""
-    msgs = oc_get(f"/session/{sid}/message", timeout=120) or []
-    return msgs if isinstance(msgs, list) else []
+# ----------------------------------------------------------------------------- OpenCode (session history)
 
 
 # @beacon[
@@ -105,10 +100,9 @@ def oc_messages(sid: str) -> list[dict]:
 def split_session_turns(session: dict, messages: list[dict]) -> tuple[list[dict], list[dict]]:
     """Return (own assistant turns, inherited assistant turns), without mutating either input.
 
-    OpenCode Session.fork copies message time/cost unchanged into a NEW session (verified against
-    v1.18.32 source and live records). A turn created BEFORE that session is copied history, not
-    a new charge. This covers multi-turn bases and fork-of-fork history, needs no surviving source
-    session, and never discounts a fresh helper merely because its first answer says ACK.
+    A fork copies the source's messages, with their time and cost, into a NEW session whose own `cost` starts at 0.
+    A turn created BEFORE that session is copied history, not a new charge, so summing message costs must skip it.
+    This covers multi-turn bases and fork-of-fork history and needs no surviving source session.
     Unknown timestamps are NOT permission to guess: callers must withhold corrected accounting.
     """
     created = (session.get("time") or {}).get("created")
@@ -116,11 +110,10 @@ def split_session_turns(session: dict, messages: list[dict]) -> tuple[list[dict]
         raise ValueError("session creation timestamp unavailable; cannot separate inherited cost")
     own, inherited = [], []
     for message in messages:
-        info = message.get("info") or {}
-        if info.get("role") != "assistant":
+        if msg_type(message) != "assistant":
             continue
-        at = (info.get("time") or {}).get("created")
-        if type(at) is not int or at <= 0:
+        at = msg_created(message)
+        if at <= 0:
             raise ValueError("assistant creation timestamp unavailable; cannot separate inherited cost")
         (inherited if at < created else own).append(message)
     return own, inherited
