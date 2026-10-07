@@ -11,8 +11,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
   3. prints its status: busy → 'read at the worker's return' · idle → 'read now'
   4. composes  `Dan rules: ‹text›`  or  `Dan asks: ‹text›`  + ` (relayed by Manager-Session-NNN)`
      NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess)
-  5. POST /session/{sid}/prompt_async (fire-and-forget; injected into a busy turn, read at the next step)
-  6. GET /session/{sid}/message and confirms the newest user part is ours → prints 204 + confirmation
+  5. POST /api/session/{sid}/prompt, delivery `steer`: taken at the session's next step boundary, so a busy conductor
+     reads it when its running tool call (a worker, say) returns; --queue: only after its current turn ends
+  6. confirms by the prompt's own msg_ id: in the history (delivered) or in the session's inbox (accepted, pending)
   --record  also captures the steer as an AP under the program root:
             `📨 Steer · ‹program› · for -NNN · ‹date›`, tagged #prog-steer--expand, so the ruling is not chat-only
   --dry-run prints everything (resolved sid, status, the exact message) and sends/writes nothing
@@ -26,7 +27,8 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       matched to the worker's @agent; else the program root, with a printed warning
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
-prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by GET, not by the 204).
+prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
+POST's status).
 """
 from __future__ import annotations
 
@@ -43,8 +45,9 @@ from oc_common import (
     load_config,
     newest_live_row,
     note_json,
-    oc_messages,
-    oc_request,
+    oc_inbox,
+    oc_prompt,
+    oc_recent_messages,
     oc_sessions,
     oc_status,
     program_short_name,
@@ -211,25 +214,20 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def confirm_delivery(sid: str, message: str, before_count: int, wait_s: float = 3.0) -> tuple[bool, int, str]:
-    """GET the history; the newest USER message's text part must equal ours. → (ok, index, detail)."""
-    deadline = time.time() + wait_s + 6
-    msgs: list[dict] = []
-    while time.time() < deadline:
+def confirm_delivery(sid: str, mid: str, wait_s: float = 4.0) -> tuple[bool, str]:
+    """Confirm by the prompt's msg_ id → (ok, detail). In the history = delivered; still in the inbox at the deadline =
+    accepted and pending (a busy session takes it at its next step boundary). The inbox is read before the history:
+    delivery moves an item from one to the other in one write, so it cannot slip past both reads."""
+    deadline = time.time() + wait_s
+    while True:
+        pending = any(i.get("id") == mid for i in oc_inbox(sid))
+        if not pending and any(m.get("id") == mid for m in oc_recent_messages(sid, 50, type="user")):
+            return True, f"delivered: {mid} is in the session's history"
+        if time.time() >= deadline:
+            if pending:
+                return True, f"accepted: {mid} is pending in the session's inbox (taken at its next step boundary)"
+            return False, f"{mid} is in neither the session's history nor its inbox"
         time.sleep(1.0)
-        msgs = oc_messages(sid)
-        if len(msgs) > before_count:
-            break
-    for idx in range(len(msgs) - 1, -1, -1):
-        m = msgs[idx]
-        if (m.get("info") or {}).get("role") != "user":
-            continue
-        texts = [p.get("text", "") for p in m.get("parts", []) if p.get("type") == "text"]
-        joined = "\n".join(texts).strip()
-        if joined == message.strip():
-            return True, idx, f"newest user message #{idx} is ours ({len(joined)} chars)"
-        return False, idx, f"newest user message #{idx} is NOT ours; it starts: {joined[:120]!r}"
-    return False, -1, f"no user message found in {len(msgs)} messages"
 
 
 # @beacon[
@@ -285,14 +283,17 @@ async def run(args: argparse.Namespace) -> int:
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
+    delivery = "queue" if args.queue else "steer"
+    busy_when = ("taken at its next step boundary (when its running tool call, e.g. a worker, returns)"
+                 if delivery == "steer" else "taken only after its current turn ends (--queue)")
     if is_worker:
-        when = {"busy": "read at the worker's next model step (injected into its running task)",
+        when = {"busy": f"worker running: {busy_when}",
                 "idle": "⚠️ NOBODY is awaiting this worker — a steer into it goes nowhere",
-                "unknown": "status endpoint unavailable"}.get(st, f"{st} — read at its next model step")
+                "unknown": "status endpoint unavailable"}.get(st, f"{st} — {busy_when}")
     else:
-        when = {"busy": "read at the worker's return (injected into the active turn)",
-                "idle": "read now",
-                "unknown": "status endpoint unavailable"}.get(st, f"{st} — read at its next model step")
+        when = {"busy": busy_when,
+                "idle": "read now (the prompt wakes it)",
+                "unknown": "status endpoint unavailable"}.get(st, f"{st} — {busy_when}")
 
     worker_socket: str | None = None
     socket_note = ""
@@ -318,28 +319,23 @@ async def run(args: argparse.Namespace) -> int:
     print("-" * 96)
 
     if is_worker and st == "idle" and not args.force:
-        print("REFUSED: the worker is idle — its task has returned (or never started), so no one would read this. "
-              "Steer the Conductor instead, or pass --force if you know the conductor will resume this worker via task_id.")
+        print("REFUSED: the worker is idle — its subagent call has returned (or never started), so no one would read this. "
+              "Steer the Conductor instead, or pass --force if you know the conductor will resume this worker "
+              "(the subagent tool's sessionID).")
         return 1
 
     if args.dry_run:
         print("DRY RUN — nothing sent, nothing written.")
         return 0
 
-    before = len(oc_messages(sid))
-    body: dict = {"parts": [{"type": "text", "text": message}]}
-    model = session.get("model") or {}
-    if model.get("providerID") and model.get("id"):   # pin the session's own model; never let a default decide
-        body["model"] = {"providerID": model["providerID"], "modelID": model["id"]}
-        if model.get("variant"):
-            body["variant"] = model["variant"]
-    code, resp = oc_request("POST", f"/session/{sid}/prompt_async", body)
-    print(f"POST /session/{sid[:12]}…/prompt_async → {code}" + ("" if code == 204 else f"  {str(resp)[:300]}"))
-    if code != 204:
+    code, item = oc_prompt(sid, message, delivery=delivery)
+    mid = item.get("id") if isinstance(item, dict) else None
+    print(f"POST /api/session/{sid[:12]}…/prompt ({delivery}) → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
+    if code != 200 or not mid:
         print("NOT confirmed — the server did not accept the send. Inspect before retrying; do not send twice blindly.")
         return 1
-    ok, idx, detail = confirm_delivery(sid, message, before)
-    print(("✅ delivered: " if ok else "❌ NOT confirmed: ") + detail)
+    ok, detail = confirm_delivery(sid, mid)
+    print(("✅ " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
 
@@ -380,6 +376,7 @@ def main() -> None:
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
+    ap.add_argument("--queue", action="store_true", help="deliver only after the session's current turn ends (default: steer, taken at its next step boundary)")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))

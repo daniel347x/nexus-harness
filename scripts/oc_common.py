@@ -46,9 +46,11 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
     oc_delete,
     oc_fork,
     oc_get,
+    oc_inbox,
     oc_interrupt,
     oc_messages,
     oc_prompt,
+    oc_recent_messages,
     oc_request,
     oc_session,
     oc_sessions,
@@ -67,7 +69,8 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
-    "oc_request", "oc_call", "oc_messages", "oc_session", "oc_children", "oc_create_session", "oc_update_session",
+    "oc_request", "oc_call", "oc_messages", "oc_recent_messages", "oc_inbox", "oc_session", "oc_children",
+    "oc_create_session", "oc_update_session",
     "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError",
     "msg_type", "msg_text", "msg_tools", "msg_cost", "msg_tokens", "msg_created", "who",
     "parse_model_ref", "model_ref_str",

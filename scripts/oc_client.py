@@ -166,9 +166,23 @@ def oc_messages(sid: str, type: str | None = None) -> list[dict]:
     return oc_list(f"/api/session/{sid}/message", {"order": "asc", "type": type}, timeout=120)
 
 
+def oc_recent_messages(sid: str, n: int = 20, type: str | None = None) -> list[dict]:
+    """The newest `n` messages of one session (optionally one type), newest first, without paging the whole history."""
+    return oc_list(f"/api/session/{sid}/message", {"order": "desc", "type": type, "limit": n},
+                   timeout=60, max_items=n)
+
+
+def oc_inbox(sid: str) -> list[dict]:
+    """Prompts accepted but not yet taken into the history, in delivery order. A prompt keeps its `msg_` id from the
+    inbox into the history, so an id found here is pending and an id found in the history is delivered."""
+    return oc_get(f"/api/session/{sid}/inbox") or []
+
+
 def oc_create_session(*, title: str, agent: str | None = None, model: dict | None = None, parent: str | None = None,
                       metadata: dict | None = None, directory: str | None = None,
                       permissions: list | None = None) -> tuple[int, Any]:
+    """Create a session. Always pass `model`: a session's agent does NOT supply it, and a session without one runs on
+    the server's default (the config's `model`, else the first text model in the catalog)."""
     body: dict[str, Any] = {"title": title}
     if agent:
         body["agent"] = agent
@@ -195,7 +209,9 @@ def oc_update_session(sid: str, *, title: str | None = None, metadata: dict | No
 
 
 def oc_prompt(sid: str, text: str, delivery: str | None = None, resume: bool | None = None) -> tuple[int, Any]:
-    """Queue a prompt (always asynchronous). delivery: "steer" (taken at the next step boundary) | "queue"."""
+    """Queue a prompt (always asynchronous); 200 → the inbox item {id: msg_…, payload, delivery}.
+    delivery: "steer" (the default: taken at the session's next step boundary, e.g. when a running tool call returns)
+    | "queue" (taken only after the current turn ends). An idle session is woken unless resume is False."""
     body: dict[str, Any] = {"text": text}
     if delivery:
         body["delivery"] = delivery
