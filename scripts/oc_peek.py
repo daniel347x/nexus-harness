@@ -4,7 +4,7 @@ oc_peek answers *what exactly happened here?*
 
     python scripts/oc_peek.py ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default
         --index                        one line per message for the WHOLE history:
-                                       '#126 13:48 assistant [thinking, tool:bash, tool:context_status] "first ~90 chars"'
+                                       '#126 13:48 assistant (build) [thinking, tool:shell, tool:context_status] "first ~90 chars"'
         --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —
                                        hits as '#idx [role/part-type] …snippet with the »match« marked…'
         --at IDX [--before 3 --after 5]   the window: full thinking + text + tool input/output for IDX-3..IDX+5
@@ -12,8 +12,10 @@ oc_peek answers *what exactly happened here?*
         --tools none|names|io          how tool parts render inside a window (default io for --at; names otherwise)
         --crop N (default 4000) | --full   per-part crop in windows
 
-The message index is the 0-based position in GET /session/{id}/message — append-only, so it is a stable pin:
-grep to find, window to read (the node.search → node.read(offset, limit) pattern). --sid accepts a unique prefix
+The message index is the 0-based position in GET /api/session/{id}/message, oldest first — append-only, so it is a
+stable pin: grep to find, window to read (the node.search → node.read(offset, limit) pattern). Every message type shows:
+an assistant's thinking, text and tool calls; a user, synthetic or system message's text; a shell command and its
+output; a compaction's summary; the idle marker closing each run, with its outcome. --sid accepts a unique prefix
 (the boom's `--workers` prints sid8 = ses_ + 8 hex). Plain UTF-8 text, never a modal push, never a send. Default mode: --index.
 """
 from __future__ import annotations
@@ -25,9 +27,16 @@ import re
 import sys
 import time
 
+from oc_client import tool_output_text
 from oc_common import (
     Workflowy,
     hms,
+    model_ref_str,
+    msg_cost,
+    msg_created,
+    msg_text,
+    msg_tokens,
+    msg_type,
     newest_live_row,
     oc_messages,
     oc_sessions,
@@ -36,6 +45,7 @@ from oc_common import (
     registry_rows,
     resolve_sid_prefix,
     sessions_by_id,
+    who,
 )
 
 RULE = "=" * 96
@@ -81,34 +91,49 @@ def crop(s: str, n: int | None) -> str:
     return s[:n] + f"\n…[+{len(s) - n} chars; --full to uncrop]"
 
 
-def who(info: dict) -> str:
-    role = info.get("role", "?")
-    agent = info.get("agent")
-    return role if role == "user" or not agent else f"{role}({agent})"
+def items(m: dict) -> list[dict]:
+    """A message's readable pieces: an assistant's `content` items (text · reasoning · tool); any other message is one
+    piece of its own type carrying its text, or its fields when it has none (an idle marker's outcome, a switch)."""
+    if msg_type(m) == "assistant":
+        return list(m.get("content") or [])
+    text = msg_text(m)
+    if not text:
+        rest = {k: v for k, v in m.items() if k not in ("id", "time", "type", "metadata", "sessionID")}
+        text = json.dumps(rest, ensure_ascii=False, default=str) if rest else ""
+    return [{"type": msg_type(m), "text": text}]
 
 
-def part_kinds(parts: list[dict]) -> list[str]:
+def piece_kind(p: dict) -> str:
+    t = p.get("type")
+    if t == "reasoning":
+        return "thinking"
+    if t == "tool":
+        return f"tool:{p.get('name', '?')}"
+    if t in ("text", "user", "synthetic", "system"):
+        return "text"
+    return str(t or "?")
+
+
+def part_kinds(pieces: list[dict]) -> list[str]:
     kinds: list[str] = []
-    for p in parts:
-        t = p.get("type")
-        if t == "reasoning" and "thinking" not in kinds:
-            kinds.append("thinking")
-        elif t == "text" and "text" not in kinds:
-            kinds.append("text")
-        elif t == "tool":
-            kinds.append(f"tool:{p.get('tool', '?')}")
+    for p in pieces:
+        k = piece_kind(p)
+        if k.startswith("tool:") or k not in kinds:
+            kinds.append(k)
     return kinds
 
 
-def first_words(parts: list[dict]) -> str:
-    for want in ("text", "reasoning"):
-        for p in parts:
-            if p.get("type") == want and p.get("text", "").strip():
+def first_words(pieces: list[dict]) -> str:
+    for want in ("text", "thinking"):
+        for p in pieces:
+            if p.get("type") != "tool" and piece_kind(p) == want and (p.get("text") or "").strip():
                 return snippet(p["text"])
-    for p in parts:
+    for p in pieces:
         if p.get("type") == "tool":
             inp = (p.get("state") or {}).get("input")
             return snippet(json.dumps(inp, ensure_ascii=False, default=str) if inp is not None else "")
+        if (p.get("text") or "").strip():
+            return snippet(p["text"])
     return ""
 
 
@@ -116,10 +141,10 @@ def tool_io(p: dict) -> tuple[str, str, str]:
     st = p.get("state") or {}
     inp = st.get("input")
     inp_s = inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False, indent=1, default=str) if inp is not None else ""
-    out = st.get("output")
-    out_s = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=1, default=str) if out is not None else ""
-    if not out_s and st.get("error"):
-        out_s = f"ERROR: {st.get('error')}"
+    out_s = tool_output_text(st)
+    err = st.get("error")
+    if not out_s and err:
+        out_s = f"ERROR: {err.get('message') if isinstance(err, dict) else err}"
     return st.get("status", "?"), inp_s, out_s
 
 
@@ -128,12 +153,9 @@ def tool_io(p: dict) -> tuple[str, str, str]:
 
 def render_index(msgs: list[dict]) -> None:
     for idx, m in enumerate(msgs):
-        info = m.get("info") or {}
-        parts = m.get("parts") or []
-        kinds = part_kinds(parts)
-        t = (info.get("time") or {}).get("created")
-        err = " ⚠️error" if info.get("error") else ""
-        print(f"#{idx:<4} {hms(t)} {who(info):<22} [{', '.join(kinds)}]{err} \"{first_words(parts)}\"")
+        pieces = items(m)
+        err = " ⚠️error" if m.get("error") else ""
+        print(f"#{idx:<4} {hms(msg_created(m))} {who(m):<22} [{', '.join(part_kinds(pieces))}]{err} \"{first_words(pieces)}\"")
 
 
 # @beacon[
@@ -146,16 +168,14 @@ def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 
     pat = re.compile(needle if regex else re.escape(needle), re.I)
     hits = 0
     for idx, m in enumerate(msgs):
-        info = m.get("info") or {}
-        for p in m.get("parts") or []:
-            t = p.get("type")
+        for p in items(m):
             fields: list[tuple[str, str]] = []
-            if t in ("text", "reasoning"):
-                fields.append(("thinking" if t == "reasoning" else "text", p.get("text", "")))
-            elif t == "tool":
+            if p.get("type") == "tool":
                 _st, inp_s, out_s = tool_io(p)
-                fields.append((f"tool:{p.get('tool', '?')}/input", inp_s))
-                fields.append((f"tool:{p.get('tool', '?')}/output", out_s))
+                fields.append((f"tool:{p.get('name', '?')}/input", inp_s))
+                fields.append((f"tool:{p.get('name', '?')}/output", out_s))
+            else:
+                fields.append((piece_kind(p), p.get("text", "")))
             for label, hay in fields:
                 shown = 0
                 for mt in pat.finditer(hay or ""):
@@ -163,7 +183,7 @@ def render_grep(msgs: list[dict], needle: str, regex: bool, max_per_part: int = 
                     pre = WS.sub(" ", hay[max(0, a - 70): a])
                     mid = WS.sub(" ", hay[a:b])
                     post = WS.sub(" ", hay[b: b + 70])
-                    print(f"#{idx:<4} [{who(info)}/{label}] …{pre}»{mid}«{post}…")
+                    print(f"#{idx:<4} [{who(m)}/{label}] …{pre}»{mid}«{post}…")
                     hits += 1
                     shown += 1
                     if shown >= max_per_part:
@@ -187,37 +207,29 @@ def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int 
         if idx < 0 or idx >= len(msgs):
             continue
         m = msgs[idx]
-        info = m.get("info") or {}
-        parts = m.get("parts") or []
-        t = info.get("time") or {}
-        head = f"#{idx} {hms(t.get('created'), seconds=True)} {who(info)}"
-        if info.get("role") == "assistant":
-            tk = info.get("tokens") or {}
-            cache = tk.get("cache") or {}
-            head += (f"  {info.get('providerID')}/{info.get('modelID')}"
-                     f"  tokens in={tk.get('input')} out={tk.get('output')} reas={tk.get('reasoning')}"
-                     f" cache r={cache.get('read')} w={cache.get('write')}  cost={info.get('cost')}")
-            if info.get("finish"):
-                head += f"  finish={info['finish']}"
-        if info.get("error"):
-            head += f"  ⚠️ error={json.dumps(info['error'], default=str)[:200]}"
+        head = f"#{idx} {hms(msg_created(m), seconds=True)} {who(m)}"
+        if msg_type(m) == "assistant":
+            tk = msg_tokens(m)
+            head += (f"  {model_ref_str(m.get('model'))}"
+                     f"  tokens in={tk['input']} out={tk['output']} reas={tk['reasoning']}"
+                     f" cache r={tk['cache']['read']} w={tk['cache']['write']}  cost={msg_cost(m)}")
+            if m.get("finish"):
+                head += f"  finish={m['finish']}"
+        if m.get("error"):
+            head += f"  ⚠️ error={json.dumps(m['error'], default=str)[:200]}"
         print(THIN)
         print(head)
-        for p in parts:
+        for p in items(m):
             kind = p.get("type")
             if kind == "reasoning":
                 print("  ┃ thinking:")
-                for ln in crop(p.get("text", "").rstrip(), crop_n).splitlines():
+                for ln in crop((p.get("text") or "").rstrip(), crop_n).splitlines():
                     print(f"  ┃ {ln}")
-            elif kind == "text":
-                print("  text:")
-                for ln in crop(p.get("text", "").rstrip(), crop_n).splitlines():
-                    print(f"    {ln}")
             elif kind == "tool":
                 if tools == "none":
                     continue
                 st, inp_s, out_s = tool_io(p)
-                print(f"  ▸ tool {p.get('tool', '?')} [{st}]")
+                print(f"  ▸ tool {p.get('name', '?')} [{st}]")
                 if tools == "io":
                     if inp_s:
                         print("    input:")
@@ -227,10 +239,10 @@ def render_window(msgs: list[dict], indices: list[int], tools: str, crop_n: int 
                         print("    output:")
                         for ln in crop(out_s, crop_n).splitlines():
                             print(f"      {ln}")
-            elif kind in ("step-start", "step-finish"):
-                continue
             else:
-                print(f"  ({kind}) {snippet(json.dumps(p, default=str), 160)}")
+                print("  text:" if piece_kind(p) == "text" else f"  ({kind}):")
+                for ln in crop((p.get("text") or "").rstrip(), crop_n).splitlines():
+                    print(f"    {ln}")
 
 
 def parse_since(spec: str) -> float:
@@ -296,7 +308,7 @@ async def run(args: argparse.Namespace) -> int:
             render_window(msgs, idxs, tools, crop_n)
         elif args.since is not None:
             cutoff = (time.time() - parse_since(args.since)) * 1000
-            idxs = [i for i, m in enumerate(msgs) if ((m.get("info") or {}).get("time") or {}).get("created", 0) >= cutoff]
+            idxs = [i for i, m in enumerate(msgs) if msg_created(m) >= cutoff]
             if not idxs:
                 print(f"no messages in the last {args.since}")
                 continue
