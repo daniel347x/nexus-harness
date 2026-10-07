@@ -133,7 +133,7 @@ def _cost(s: dict) -> float:
 def _model(s: dict) -> str:
     m = s.get("model")
     if isinstance(m, dict):
-        pid, mid = m.get("providerID"), m.get("id") or m.get("modelID")
+        pid, mid = m.get("providerID"), m.get("id")
         return f"{pid}/{mid}" if pid and mid else (mid or pid or "?")
     return str(m or "?")
 
