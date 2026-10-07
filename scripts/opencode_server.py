@@ -108,6 +108,19 @@ def repo_agents() -> list[str]:
     return sorted(p.stem for p in (REPO / 'agents/agent').glob('*.md'))
 
 
+def probe_failures(log_text: str, staged: Path) -> list[str]:
+    """The throwaway server's PROBE_FAILURES lines, deduplicated and readable: timestamps, run and span ids dropped,
+    the staged config directory shown as ~/.config/opencode. At most ten."""
+    seen: list[str] = []
+    for line in log_text.splitlines():
+        if any(f in line for f in PROBE_FAILURES):
+            msg = re.sub(r'^timestamp=\S+ level=\S+ run=\S+ ', '', line)
+            msg = re.sub(r' (http\.span|role|ref)=\S+', '', msg).replace(str(staged), '~/.config/opencode')
+            if msg not in seen:
+                seen.append(msg)
+    return seen[:10]
+
+
 # @beacon[
 #   id=oc-server@probe_candidate_config,
 #   role=probe_candidate_config,
@@ -180,14 +193,7 @@ def probe_candidate_config() -> str | None:
             problems = [f'agent file(s) not loaded by OpenCode: {", ".join(m)} (check their frontmatter and model line)'
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]
             time.sleep(1.5)                         # let the boot-time warnings reach the log
-            seen: list[str] = []
-            for line in (root / 'probe.log').read_text(errors='replace').splitlines():
-                if any(f in line for f in PROBE_FAILURES):
-                    msg = re.sub(r'^timestamp=\S+ level=\S+ run=\S+ ', '', line)
-                    msg = re.sub(r' (http\.span|role|ref)=\S+', '', msg).replace(str(cfg), '~/.config/opencode')
-                    if msg not in seen:
-                        seen.append(msg)
-            problems += seen[:10]
+            problems += probe_failures((root / 'probe.log').read_text(errors='replace'), cfg)
             return '\n  '.join(problems) if problems else None
         finally:
             try:

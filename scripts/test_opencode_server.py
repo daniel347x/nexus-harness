@@ -1,35 +1,76 @@
 #!/usr/bin/env python3
-"""Test actual detachment and closed caller pipes using a harmless fake server."""
-import os
-from pathlib import Path
-import signal
-import subprocess
+"""The restart script's own logic, with no server, no service and no network: what it installs (copy-only, the
+previous opencode.json kept), which probe log lines fail the config check, and which providers need the proxy.
+Linux only (the script locks with fcntl). Run: python3 -m pytest scripts/test_opencode_server.py -q
+"""
+import json
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import opencode_server as s  # noqa: E402
 
 
-class LaunchTests(unittest.TestCase):
-    def test_launcher_returns_while_child_survives_and_pipe_is_closed(self):
+class InstallTests(unittest.TestCase):
+    def test_installs_copy_only_keeps_the_previous_config_and_puts_agents_in_agents(self):
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            fake = root/'fake-opencode'
-            fake.write_text('#!/bin/sh\nexec sleep 60\n')
-            fake.chmod(0o700)
-            script_dir = Path(__file__).resolve().parent
-            code = ('import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; '
-                    'import opencode_server as s; p=s.spawn_server(Path(sys.argv[2]),Path(sys.argv[3])); print(p.pid)')
-            result = subprocess.run([sys.executable,'-c',code,str(script_dir),str(fake),str(root/'log')],
-                                    capture_output=True,text=True,timeout=5,check=True)
-            pid = int(result.stdout.strip())
-            try:
-                os.kill(pid,0)
-                self.assertEqual(os.getsid(pid), pid)
-                self.assertEqual(os.readlink(f'/proc/{pid}/fd/0'), '/dev/null')
-                self.assertEqual(os.readlink(f'/proc/{pid}/fd/1'), str(root/'log'))
-                self.assertEqual(os.readlink(f'/proc/{pid}/fd/2'), str(root/'log'))
-            finally:
-                os.kill(pid,signal.SIGTERM)
+            repo, home = Path(temp, 'repo'), Path(temp, 'home')
+            for d in ('config', 'agents/agent', 'plugins'):
+                (repo / d).mkdir(parents=True)
+            (repo / 'config/opencode.json').write_text('{"new": true}')
+            (repo / 'agents/AGENTS.md').write_text('prompt')
+            (repo / 'agents/agent/a1.md').write_text('---\nmodel: p/m#high\n---\n')
+            (repo / 'plugins/p1.ts').write_text('export default {}')
+            (home / 'plugins').mkdir(parents=True)
+            (home / 'opencode.json').write_text('{"old": true}')
+            (home / 'plugins/kept.ts').write_text('installed by hand')
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home):
+                s.install_files()
+                s.install_files()                                   # a second run changes nothing
+            self.assertEqual((home / 'opencode.json').read_text(), '{"new": true}')
+            self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
+            self.assertEqual((home / 'AGENTS.md').read_text(), 'prompt')
+            self.assertTrue((home / 'agents/a1.md').is_file())
+            self.assertFalse((home / 'agent').exists())
+            self.assertEqual((home / 'plugins/kept.ts').read_text(), 'installed by hand')   # never deleted
+            self.assertTrue((home / 'plugins/p1.ts').is_file())
+
+
+class ProbeLogTests(unittest.TestCase):
+    def test_config_diagnostics_and_failed_plugins_fail_the_check_but_mcp_trouble_does_not(self):
+        staged = Path('/tmp/oc-config-probe-x/config/opencode')
+        log = '\n'.join([
+            f'timestamp=1 level=WARN run=r message="configuration normalization diagnostic" source={staged}/opencode.json '
+            'path=$.permissions kind=invalid action="skipped malformed recognized value" http.span=38 role=server',
+            f'timestamp=2 level=WARN run=r message="configuration normalization diagnostic" source={staged}/opencode.json '
+            'path=$.permissions kind=invalid action="skipped malformed recognized value" http.span=403 role=server',
+            f'timestamp=3 level=WARN run=r message="failed to load plugin" target={staged}/plugins/broken.ts ref=err_1 '
+            'cause="Cause([Die(AggregateError)])" http.span=68 role=server',
+            'timestamp=4 level=WARN run=r message="mcp connect failed" server=ssh-gpu1 status.status=failed',
+            'timestamp=5 level=INFO run=r message="server listening"',
+        ])
+        self.assertEqual(s.probe_failures(log, staged), [
+            'message="configuration normalization diagnostic" source=~/.config/opencode/opencode.json '
+            'path=$.permissions kind=invalid action="skipped malformed recognized value"',
+            'message="failed to load plugin" target=~/.config/opencode/plugins/broken.ts cause="Cause([Die(AggregateError)])"',
+        ])
+        self.assertEqual(s.probe_failures('timestamp=1 level=WARN run=r message="mcp transport error"', staged), [])
+
+
+class ProxyTests(unittest.TestCase):
+    def test_the_proxy_restarts_only_when_a_provider_routes_through_it(self):
+        routed = {'providers': {'anthropic': {'settings': {'baseURL': 'http://127.0.0.1:4097/v1'}},
+                                'openai': {'settings': {}}}}
+        direct = {'providers': {'openai': {'settings': {}}}}
+        with patch.object(s.subprocess, 'run') as run:
+            run.return_value.returncode, run.return_value.stdout, run.return_value.stderr = 0, 'started', ''
+            s.restart_proxy(direct)
+            run.assert_not_called()
+            s.restart_proxy(routed)
+            self.assertEqual(run.call_args.args[0][-1], 'restart')
 
 
 if __name__ == '__main__':

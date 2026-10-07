@@ -20,9 +20,9 @@ import oc_sessions as V
 
 
 def turn(at, cost, text="ACK", read=0, write=0):
-    return {"info": {"role": "assistant", "time": {"created": at, "completed": (at or 0) + 1},
-                     "cost": cost, "tokens": {"cache": {"read": read, "write": write}, "output": 1}},
-            "parts": [{"type": "text", "text": text}]}
+    return {"type": "assistant", "time": {"created": at, "completed": (at or 0) + 1}, "cost": cost,
+            "tokens": {"input": 0, "output": 1, "reasoning": 0, "cache": {"read": read, "write": write}},
+            "content": [{"type": "text", "text": text}]}
 
 
 def session(sid="ses_test", kind="helper", created=200, cost=0.41, **metadata):
@@ -63,7 +63,7 @@ class PartitionTests(unittest.TestCase):
 
     def test_user_messages_ignored_and_inputs_unchanged(self):
         s = session()
-        msgs = [{"info": {"role": "user"}}, turn(110, .4), turn(210, .01)]
+        msgs = [{"type": "user", "text": "go"}, turn(110, .4), turn(210, .01)]
         before = copy.deepcopy((s, msgs))
         C.split_session_turns(s, msgs)
         self.assertEqual((s, msgs), before)
@@ -72,7 +72,7 @@ class PartitionTests(unittest.TestCase):
 class WaitTests(unittest.TestCase):
     def run_wait(self, s, msgs, prefix=None):
         out = io.StringIO()
-        with patch.object(S, "poll_done", return_value=(True, msgs)), \
+        with patch.object(S, "run_ended", return_value=(True, msgs)), \
              patch.object(S, "oc_request", return_value=(200, s)), patch.object(S.time, "sleep"), \
              patch.object(S, "prefix_of", return_value=prefix) as pre, contextlib.redirect_stdout(out):
             self.assertEqual(S.do_wait(s["id"], 1), 0)
@@ -110,7 +110,7 @@ class WaitTests(unittest.TestCase):
 
     def test_unavailable_metadata_does_not_claim_cost(self):
         out = io.StringIO()
-        with patch.object(S, "poll_done", return_value=(True, [turn(210, .01)])), \
+        with patch.object(S, "run_ended", return_value=(True, [turn(210, .01)])), \
              patch.object(S.time, "sleep"), patch.object(S, "oc_request", return_value=(500, {})), \
              contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             S.do_wait("ses_test", 1)

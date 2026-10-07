@@ -458,11 +458,17 @@ class Common(unittest.TestCase):
 
 class Peek(unittest.TestCase):
     def test_part_kinds_and_first_words(self):
-        parts = [{"type": "step-start"}, {"type": "reasoning", "text": "  thinking  hard\n"},
-                 {"type": "tool", "tool": "bash", "state": {"input": {"command": "ls"}, "output": "x"}},
-                 {"type": "text", "text": "Hello   world"}]
-        self.assertEqual(oc_peek.part_kinds(parts), ["thinking", "tool:bash", "text"])
-        self.assertEqual(oc_peek.first_words(parts), "Hello world")
+        pieces = [{"type": "reasoning", "text": "  thinking  hard\n"},
+                  {"type": "tool", "name": "shell",
+                   "state": {"input": {"command": "ls"}, "content": [{"type": "text", "text": "x"}]}},
+                  {"type": "text", "text": "Hello   world"}]
+        self.assertEqual(oc_peek.part_kinds(pieces), ["thinking", "tool:shell", "text"])
+        self.assertEqual(oc_peek.first_words(pieces), "Hello world")
+        self.assertEqual(oc_peek.tool_io(pieces[1]), ("?", '{\n "command": "ls"\n}', "x"))
+        # every non-assistant message is one piece: a user message's text, an idle marker's outcome
+        self.assertEqual(oc_peek.part_kinds(oc_peek.items({"type": "user", "text": "go"})), ["text"])
+        idle = {"id": "msg_1", "type": "idle", "time": {"created": 1}, "outcome": "succeeded"}
+        self.assertEqual(oc_peek.items(idle), [{"type": "idle", "text": '{"outcome": "succeeded"}'}])
 
     def test_parse_since(self):
         self.assertEqual(oc_peek.parse_since("10m"), 600)
@@ -752,9 +758,9 @@ class SeatBaseIdentity(unittest.TestCase):
             st.enter_context(patch.object(S, "warm", fake_warm))
             st.enter_context(patch.object(S, "session_of", lambda sid: {"id": sid} if sid and alive["yes"] else None))
             st.enter_context(patch.object(S, "manager_session", lambda: "068"))
-            base = dict(program="[ap:P]", agent="opus55", model="m", role="lead", maps=["[ap:MAP001]"],
+            base = dict(program="[ap:P]", agent="opus55", model="p/m", role="lead", maps=["[ap:MAP001]"],
                         skyview="[ap:SKY001]", skyview_note="", lines=[("ap [ap:R00001]", "the design")],
-                        label="x", parent=None)
+                        label="x", conductor=None)
             h1, sid1, new1 = S.create_base(**base)
             h2, sid2, new2 = S.create_base(**base)
             self.assertEqual((h2, sid2, new1, new2), (h1, sid1, True, False))   # byte-identical + alive: reused
@@ -769,7 +775,7 @@ class SeatBaseIdentity(unittest.TestCase):
             alive["yes"] = True
             variants = [dict(maps=["[ap:MAP002]"]), dict(skyview=None), dict(skyview_note="read me"),
                         dict(lines=[("ap [ap:R00001]", "another note")]), dict(label="y"), dict(role="helper"),
-                        dict(agent="fable51"), dict(model="m2")]
+                        dict(agent="fable51"), dict(model="p/m2"), dict(variant="max")]
             handles = {h1}
             for v in variants:
                 h, _, new = S.create_base(**{**base, **v})
@@ -804,18 +810,20 @@ class SeatBaseIdentity(unittest.TestCase):
                                 timeout=1)
         with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
              patch.object(S, "manager_session", return_value="068"), \
-             patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send_parts") as send:
+             patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send") as send, patch.object(S, "set_model") as setm:
             self.assertEqual(S.cmd_fork(ns), 0)
         meta = fork.call_args.kwargs["metadata"]
         self.assertEqual((meta["kind"], meta["seat_base"], meta["warm_sid"], meta["socket"], meta["parent_seat"]),
                          ("helper", "sb-h", "ses_w", "[ap:TASK01]", "ses_lead"))
         self.assertEqual(fork.call_args.args[0], "ses_w")
-        sid, parts, agent, model, variant = send.call_args.args
-        self.assertEqual((sid, len(parts), agent, model, variant), ("ses_f", 1, "ds41-flash", "p/m", None))
-        self.assertTrue(parts[0].endswith("Read [ap:6EKDRI], then read [ap:TASK01] and follow it exactly."))
+        sid, prompt = send.call_args.args
+        self.assertEqual(sid, "ses_f")
+        self.assertTrue(prompt.endswith("Read [ap:6EKDRI], then read [ap:TASK01] and follow it exactly."))
+        setm.assert_not_called()                                     # the fork runs on the base's model as copied
 
     def test_thinking_level_rides_the_base_into_every_fork(self):
-        """Manager-Session-089-a: a base created with --variant stamps it; a fork sends it; --variant overrides it."""
+        """Manager-Session-089-a: the level is part of the base's model, which every fork copies; --variant switches that
+        one fork's model."""
         import time as _t
         S = self.S
         parked = {"id": "ses_w", "time": {"created": int(_t.time() * 1000)},
@@ -826,10 +834,14 @@ class SeatBaseIdentity(unittest.TestCase):
                                     timeout=1, variant=override)
             with patch.object(S, "base_session", return_value=parked), patch.object(S, "conductor_of", return_value=None), \
                  patch.object(S, "manager_session", return_value="089-a"), \
-                 patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send_parts") as send:
+                 patch.object(S, "fork_session", return_value="ses_f") as fork, patch.object(S, "send") as send, patch.object(S, "set_model") as setm:
                 self.assertEqual(S.cmd_fork(ns), 0)
-            self.assertEqual(send.call_args.args[4], expect)
             self.assertEqual(fork.call_args.kwargs["metadata"]["variant"], expect)
+            if override:
+                setm.assert_called_once_with("ses_f", {"providerID": "openai", "id": "gpt-6.1-sol", "variant": override})
+            else:
+                setm.assert_not_called()
+            self.assertEqual(send.call_args.args[0], "ses_f")
 
     def test_base_handle_unchanged_without_variant_and_distinct_with_one(self):
         S = self.S
@@ -962,9 +974,9 @@ class SessionsView(unittest.TestCase):
     def test_resume_measures_the_seats_context_from_its_last_completed_turn(self):
         # Manager-Session-078: `oc_seat resume` checks the seat's context before a follow-up
         import oc_seat as S
-        turn = lambda i, r, w, o, done=True: {"info": {"role": "assistant", "time": {"created": 1, **({"completed": 2} if done else {})},  # noqa: E731
-                                                        "tokens": {"input": i, "output": o, "cache": {"read": r, "write": w}}}}
-        msgs = [{"info": {"role": "user"}}, turn(10, 100_000, 5_000, 2_000), turn(20, 300_000, 1_000, 3_000),
+        turn = lambda i, r, w, o, done=True: {"type": "assistant", "time": {"created": 1, **({"completed": 2} if done else {})},  # noqa: E731
+                                              "tokens": {"input": i, "output": o, "reasoning": 0, "cache": {"read": r, "write": w}}}
+        msgs = [{"type": "user", "text": "go"}, turn(10, 100_000, 5_000, 2_000), turn(20, 300_000, 1_000, 3_000),
                 turn(99, 999_999, 0, 0, done=False)]                      # an unfinished turn is ignored
         self.assertEqual(S.seat_context(msgs, "claude-opus-5-5"), (304_020, 1_000_000, 0.65))
         self.assertEqual(S.seat_context(msgs, "grok-4.7")[1:], (500_000, 0.90))    # grok's profile

@@ -87,7 +87,7 @@ def run_proxy(monkeypatch):
 
 def post(base: str, path: str, session: str = "ses_test"):
     req = urllib.request.Request(base + path, data=json.dumps({"model": "z-ai/glm-5.3-flashx"}).encode(),
-                                 headers={"Content-Type": "application/json", "X-Session-Id": session}, method="POST")
+                                 headers={"Content-Type": "application/json", "x-opencode-session-id": session}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             return r.status, r.read()
@@ -152,11 +152,11 @@ def test_oc_seat_wait_reporting_lines():
     import sys
     sys.path.insert(0, str(ROOT / "scripts"))
     import oc_seat
-    msgs = [{"info": {"role": "assistant"}},
-            {"info": {"role": "assistant", "error": {"name": "APIError", "data": {
-                "statusCode": 429, "isRetryable": True, "message": "rate limited upstream"}}}}]
-    assert oc_seat.last_api_error(msgs) == "APIError 429 (retryable): rate limited upstream"
-    assert oc_seat.last_api_error([{"info": {"role": "assistant"}}]) is None
+    msgs = [{"type": "assistant"},
+            {"type": "assistant", "retry": {"attempt": 3, "at": 1, "error": {"type": "api", "message": "x"}},
+             "error": {"type": "api", "status": 429, "message": "rate limited upstream"}}]
+    assert oc_seat.last_api_error(msgs) == "api 429 (after retry 3): rate limited upstream"
+    assert oc_seat.last_api_error([{"type": "assistant"}]) is None
     line = oc_seat.fmt_retry_state({"phase": "backoff", "last_status": 429, "route": "openrouter",
                                     "model": "z-ai/glm-5.3-flashx", "attempt": 4, "max_retries": 10, "next_in_s": 80})
     assert "retry 4/10" in line and "not hung" in line
@@ -169,7 +169,7 @@ def test_client_hangup_stops_the_retries(run_proxy):
         port = int(base.rsplit(":", 1)[1])
         body = b'{"model":"m"}'
         s = socket.create_connection(("127.0.0.1", port))
-        s.sendall(b"POST /openrouter/x HTTP/1.1\r\nHost: x\r\nX-Session-Id: ses_d\r\nContent-Length: "
+        s.sendall(b"POST /openrouter/x HTTP/1.1\r\nHost: x\r\nx-opencode-session-id: ses_d\r\nContent-Length: "
                   + str(len(body)).encode() + b"\r\n\r\n" + body)
         time.sleep(1.2)
         s.close()
