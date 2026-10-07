@@ -29,7 +29,8 @@
     "./plugins/tool-output-stub.ts",
     "./plugins/mcp-fetch-timeout.ts",
     "./plugins/session-id-guard.ts",
-    "./plugins/tool-args-display.ts"
+    "./plugins/tool-args-display.ts",
+    "./plugins/fetch-tap.ts"
   ],
   "tool_output": {
     "max_lines": 1000000,
