@@ -25,7 +25,7 @@ relayed, is retried with exponential backoff (5 s, doubling, each wait capped at
 retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
 has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
 (config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
-Retry state per OpenCode session (the X-Session-Id header) is served at GET /_proxy/status[?session=ses_…], which
+Retry state per OpenCode session (the x-opencode-session-id header) is served at GET /_proxy/status[?session=ses_…], which
 `oc_seat wait` prints so a conductor never mistakes a backoff for a hang.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
@@ -139,7 +139,7 @@ def parse_retry_after(headers) -> float | None:
 # ------------------------------------------------------------------------------------ retry state (for oc_seat wait)
 
 _state_lock = threading.Lock()
-RETRY_STATE: dict[str, dict] = {}     # key: OpenCode session id (X-Session-Id) or "-"
+RETRY_STATE: dict[str, dict] = {}     # key: OpenCode session id (x-opencode-session-id) or "-"
 STATE_KEEP_S = 3600                   # resolved entries linger an hour so a late `wait` still sees what happened
 
 
@@ -319,7 +319,7 @@ class Relay(BaseHTTPRequestHandler):
         headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))
-        sess = self.headers.get("X-Session-Id") or self.headers.get("x-session-affinity") or "-"
+        sess = self.headers.get("x-opencode-session-id") or "-"
         cfg = FEATURES["retry"]
         retryable = set(int(s) for s in cfg.get("statuses") or [])
         max_retries = int(cfg.get("max_retries", 0)) if cfg.get("enabled") else 0

@@ -50,7 +50,6 @@
     },
     "openai": {
       "settings": {
-        "baseURL": "http://127.0.0.1:4097/openai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }

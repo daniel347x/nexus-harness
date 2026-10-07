@@ -2,7 +2,7 @@
 # oc_payload_proxy.sh — start | stop | restart | status | log | tail  the Payload Extension for OpenCode (proxy/oc_payload_proxy.py).
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh start
 # Detached (setsid nohup), pid file + log under ~/.local/state/opencode-payload-proxy/. Idempotent start.
-# OpenCode must point at it: every provider's options.baseURL in config/opencode.json (http://127.0.0.1:4097/…).
+# OpenCode must point at it: every provider's settings.baseURL in config/opencode.json (http://127.0.0.1:4097/…).
 # The proxy must be UP before OpenCode makes a model call; the restart script (scripts/opencode_server.py) RESTARTS it
 # while OpenCode is down, so a code change to the proxy goes live with every OpenCode restart.
 # NEVER restart it by hand while OpenCode has a session mid-call: in-flight requests (and 429 backoffs) would drop.
