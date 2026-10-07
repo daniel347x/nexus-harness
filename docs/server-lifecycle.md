@@ -1,41 +1,35 @@
 # OpenCode server lifecycle (WSL)
 
-Run from PowerShell; the command stays in the foreground to report progress,
-while Python detaches **only** the server with `start_new_session=True` and
-redirected stdin/stdout/stderr. It then returns. Closing PowerShell after
-readiness does not terminate the server. No external `setsid`, `&` or sleep is
-needed. The old required-45-second-sleep explanation was not established.
+OpenCode runs as its own **background service** in WSL (`opencode serve --service`, started, registered and
+restarted by OpenCode itself): 127.0.0.1:4096, Basic auth with user `opencode` and the password in
+`~/.config/opencode/service.json`. Plain `opencode` (and the web app, OpenChamber, CodeNomad) attaches to it.
+`opencode service status | start | stop | restart | get | set` manage it.
+
+Install this repo's files and restart, from PowerShell:
 
 ```powershell
 wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"
 ```
 
 The script:
-1. Requires the configured broker destination to be reachable. In Dan's current
-   configuration this is the **Windows-hosted broker**; start Windows MCP first.
-   This is not a bidirectional automatic broker failover setup.
-2. Refuses a restart if OpenCode reports busy/retrying sessions.
-3. Stops the identified existing server and verifies exit/port release.
-4. Syncs `agents/AGENTS.md` **before** launch.
-5. Starts exactly one server and checks `/global/health`.
-6. Calls `/mcp` explicitly to initialize and verify MCP servers. In v1.18.30,
-   a successful `/session` response did not by itself start Workflowy MCP.
-7. Prints readiness and the attach command. Logs: `/tmp/opencode-serve.log`.
+1. Requires the Workflowy MCP daemon the config dials (the Windows-hosted daemon) to be reachable.
+2. **Checks the candidate config** on a throwaway `opencode serve` (port 4098, its own config, data and state homes,
+   its own password): any configuration diagnostic, any plugin that fails to load, or any repo agent missing from
+   `/api/agent` refuses the restart. OpenCode itself does not reject a bad config: it drops the bad value (or the
+   whole file, if the JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs
+   a session. An unknown top-level key is ignored silently and no check can see it.
+3. Refuses if any session is running (`/api/session/active`).
+4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `agents/AGENTS.md`,
+   `plugins/*.ts` and `agents/agent/*.md` (into `~/.config/opencode/agents/`). Copy-only: never deletes a file.
+5. Checks the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`).
+6. Restarts the payload proxy when a provider routes through it.
+7. Runs `opencode service restart`, then waits for a new server process and a connected Workflowy MCP.
 
-```powershell
-wsl bash -lc "opencode attach http://127.0.0.1:4096"
-wsl bash -lc "ss -ltnp 'sport = :4096'"
-```
+`--check` runs step 2 alone and changes nothing.
 
-MCP status is not tab-registry proof: use Workflowy's `system.broker.status` for
-that. Do not use bare `grep 4096` on `ss`; it also matches the backlog column.
+MCP connected is not tab-registry proof: use Workflowy's `system.broker.status` for that.
 
-Cache reset is separate and lives in `workflowy-nexus-mcp-tools/scripts/`.
-Stop all Windows hosts/broker manually, perform the WSL reset, clear Windows
-cache, restart Windows MCP/broker first, then run this launcher.
+A Workflowy cache reset is separate and lives in `workflowy-nexus-mcp-tools/scripts/`: restart the Windows MCP
+daemon first, then run this script.
 
-Test real detached-child lifetime and pipe closure without starting OpenCode:
-
-```sh
-python3 scripts/test_opencode_server.py -v
-```
+Tests (WSL): `python3 -m pytest scripts/test_opencode_server.py -q`.
