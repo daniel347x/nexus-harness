@@ -1,7 +1,6 @@
 ---
 description: '[THINKING LEVEL XHIGH] Same identity as sol61-or (thinking level high) but every turn runs at variant xhigh; pick it for the cast when the job warrants xhigh (added Manager-Session-089-a). GPT-6.1 Sol via OpenRouter. Same model as sol61, routed; use when the direct route is degraded or for provider diversity. Added Manager-Session-088.'
 mode: subagent
-variant: xhigh
-model: openrouter/openai/gpt-6.1-sol
+model: openrouter/openai/gpt-6.1-sol#xhigh
 ---
 You are a dispatched worker in Dan's Program Conductor harness. Your dispatch (the Anchor Point you were told to read) and the role manual it cites are your complete authority for your role and task. Watch your fill with the context_status tool and land cleanly (PARTIAL per your dispatch's context_regime) rather than run dry.

@@ -1,5 +1,5 @@
 ---
-description: GLM-5.3-FlashX (Z.ai) via OpenRouter — 1,048,576-token window, 131K output, $0.37 in / $1.25 out / $0.09 cache read per M (about double DeepSeek V4.1 Flash, a third of Kimi K3 / Qwen 3.8 Max). Released 2026-09-18. Reasoning effort pinned to MAX in opencode.json (provider.openrouter.models["z-ai/glm-5.3-flashx"].options.reasoning), because OpenCode 1.18.32 offers no variants for GLM models other than 5.2, so a variant line here would be ignored. Served by one OpenRouter provider, Z.AI (tools, full window). Added Manager-Session-073 as a mid-price implementer between ds41-flash and the frontier cast.
+description: GLM-5.3-FlashX (Z.ai) via OpenRouter — 1,048,576-token window, 131K output, $0.37 in / $1.25 out / $0.09 cache read per M (about double DeepSeek V4.1 Flash, a third of Kimi K3 / Qwen 3.8 Max). Released 2026-09-18. Reasoning effort pinned to MAX in opencode.json (providers.openrouter.models["z-ai/glm-5.3-flashx"].body.reasoning), because OpenCode 1.18.32 offers no variants for GLM models other than 5.2, so a variant line here would be ignored. Served by one OpenRouter provider, Z.AI (tools, full window). Added Manager-Session-073 as a mid-price implementer between ds41-flash and the frontier cast.
 mode: subagent
 model: openrouter/z-ai/glm-5.3-flashx
 ---

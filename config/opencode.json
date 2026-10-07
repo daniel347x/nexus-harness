@@ -1,6 +1,10 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
+    "timeout": {
+      "catalog": 3600000,
+      "execution": 3600000
+    },
     "servers": {
       "workflowy": {
         "type": "remote",
@@ -23,111 +27,86 @@
       }
     }
   },
-  "plugin": [
-    "opencode-token-tracker",
-    "./plugins/context-status.ts",
-    "./plugins/tool-output-stub.ts",
-    "./plugins/mcp-fetch-timeout.ts",
-    "./plugins/session-id-guard.ts",
-    "./plugins/tool-args-display.ts",
-    "./plugins/fetch-tap.ts"
-  ],
+  "plugins": [],
   "tool_output": {
     "max_lines": 1000000,
     "max_bytes": 16777216
   },
-  "permission": {
-    "edit": "allow",
-    "bash": "allow",
-    "external_directory": "allow",
-    "webfetch": "allow",
-    "doom_loop": "allow"
-  },
-  "experimental": {
-    "mcp_timeout": 3600000
-  },
-  "provider": {
+  "permissions": [
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" }
+  ],
+  "providers": {
     "anthropic": {
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:4097/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
     },
     "openai": {
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:4097/openai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
     },
     "google": {
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:4097/google/v1beta",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
     },
     "xai": {
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:4097/xai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
     },
     "moonshotai": {
-      "options": {
+      "settings": {
         "baseURL": "http://127.0.0.1:4097/moonshotai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
       }
     },
     "openrouter": {
+      "settings": {
+        "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",
+        "headerTimeout": 3600000,
+        "chunkTimeout": 3600000
+      },
       "models": {
         "deepseek/deepseek-v4.1-flash": {
-          "options": {
+          "body": {
             "provider": {
-              "order": [
-                "together",
-                "modal",
-                "novita",
-                "deepseek"
-              ],
+              "order": ["together", "modal", "novita", "deepseek"],
               "allow_fallbacks": true
             }
           }
         },
         "moonshotai/kimi-k3": {
-          "options": {
+          "body": {
             "provider": {
-              "order": [
-                "sail-research",
-                "parasail",
-                "baseten"
-              ],
+              "order": ["sail-research", "parasail", "baseten"],
               "allow_fallbacks": false
             }
           }
         },
         "z-ai/glm-5.3-flashx": {
-          "options": {
-            "reasoning": {
-              "effort": "max"
-            }
+          "body": {
+            "reasoning": { "effort": "max" }
           }
         },
         "z-ai/glm-5.3-flash": {
-          "options": {
-            "reasoning": {
-              "effort": "max"
-            }
+          "body": {
+            "reasoning": { "effort": "max" }
           }
         }
-      },
-      "options": {
-        "baseURL": "http://127.0.0.1:4097/openrouter/api/v1",
-        "headerTimeout": 3600000,
-        "chunkTimeout": 3600000
       }
     }
   }
