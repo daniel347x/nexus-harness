@@ -21,8 +21,10 @@
 #        · the plugin API our plugins call: tool.hook("execute.after") and tool.transform, session.get and
 #          session.context, model.list, mcp.transform
 #        · seats: a fork's prompt-cache key is its source's (session/affinity.ts), so top-level bases share it
-#        · mcp-fetch-timeout: whether the MCP transport looks the global fetch up per request (a known gap, reported,
-#          never fatal: the plugin wraps globalThis.fetch, which a fetch captured at module load never sees)
+#        · mcp-fetch-timeout: mcp/oauth.ts (the MCP transport's fetch) is loaded only by dynamic import, so the
+#          global fetch it captures is the plugin's wrapper (installed at plugin setup, before the first MCP connect);
+#          a static import would capture Bun's own fetch first and bring back the ~6-minute limit on silent MCP calls.
+#          The live proof is scripts/oc_mcp_silence_test.py 600 (survives with the plugin, dies without)
 #   3. shows how much the key files changed since the version we run (when that clone exists);
 # then (not --check) refuses if any session is running, upgrades (`opencode upgrade VERSION --method curl`), restarts
 # through restart_oc_server.sh (whose config check runs on the NEW binary, so a plugin that no longer loads refuses
@@ -160,11 +162,12 @@ grep -q 'session.parentID ?? session.fork?.sessionID ?? session.id' "$P/core/src
   && ok "seats: a fork's prompt-cache key is its source's (top-level seat bases share it with their forks)" \
   || bad "seats: session/affinity.ts changed — re-check that forks still share their base's prompt-cache key"
 
-if grep -qE '^const base: FetchLike = fetch' "$P/core/src/mcp/oauth.ts" 2>/dev/null; then
-  note "mcp-fetch-timeout: the MCP transport captures the global fetch at module load (mcp/oauth.ts), so the plugin's"
-  note "  globalThis.fetch wrapper does not reach MCP requests: a remote MCP call silent > 300 s may lose its reply (known gap)"
+if grep -q 'import("./oauth.js")' "$P/core/src/mcp/client.ts" 2>/dev/null \
+   && ! grep -rqE '^import .*from "(\./|\.\./mcp/)oauth(\.js)?"' "$P/core/src" 2>/dev/null; then
+  ok "mcp-fetch-timeout: mcp/oauth.ts is loaded only by dynamic import, after plugin setup (the wrapper reaches MCP)"
 else
-  ok "mcp-fetch-timeout: mcp/oauth.ts no longer captures fetch at module load — check whether the wrapper now reaches MCP"
+  bad "mcp-fetch-timeout: mcp/oauth.ts may now load before plugins (static import, or client.ts changed): MCP calls"
+  note "  silent > ~6 min may lose their reply again. Run scripts/oc_mcp_silence_test.py 600 against the new binary"
 fi
 
 if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then

@@ -1,16 +1,18 @@
 /**
  * mcp-fetch-timeout.ts — OpenCode plugin: no five-minute timeout on MCP calls.
  *
- * THE PROBLEM ([ap:TCQ45Q]; program [ap:FK0J3X]). OpenCode is a compiled Bun executable, and
- * Bun's `fetch` gives up on any request that stays silent for 300 seconds unless the request
- * passes Bun's own `timeout: false`. OpenCode's MCP client (core/src/mcp/client.ts) builds its
- * `StreamableHTTPClientTransport` with no custom `fetch`, so every call to a remote MCP server
- * (Dan's Workflowy daemon) inherits the 300 s: a call silent for longer loses its reply, and with
- * an SSE response the SDK never rejects it, so the tool sits "running" until the server's
- * `timeout.execution` fires.
+ * THE PROBLEM ([ap:TCQ45Q]). OpenCode is a compiled Bun executable, and Bun's `fetch` gives up on
+ * any request that stays silent for about six minutes (Bun 1.4.2: 360–380 s) unless the request
+ * passes Bun's own `timeout: false`. OpenCode passes it on model calls (core/src/aisdk.ts), not on
+ * MCP: the remote MCP transport (core/src/mcp/client.ts) uses `McpOAuth.loggedFetch`, built on the
+ * plain global `fetch`. So a call to a remote MCP server (the Workflowy daemon) that is silent for
+ * longer fails with "The operation timed out." and its reply is lost.
  *
- * THE FIX. The MCP SDK looks the global `fetch` up at EACH request, so wrapping
- * `globalThis.fetch` reaches every MCP request whatever the load order. The wrapper adds
+ * THE FIX. mcp/oauth.ts takes `const base = fetch` when the module is first evaluated, and every
+ * importer loads it with a dynamic `import("./oauth.js")` at the first remote MCP connect, which
+ * comes after plugin setup. So the wrapper installed here on `globalThis.fetch` is the fetch MCP
+ * uses. Verified live (scripts/oc_mcp_silence_test.py): a remote MCP request silent
+ * for 600 s succeeded with this plugin and failed at 366 s without it. The wrapper adds
  * `timeout: false` ONLY when:
  *   (a) the request is MCP traffic: its URL is the `url` of a `type: "remote"` MCP server
  *       (collected through the mcp domain), OR it carries the `mcp-protocol-version` header the
