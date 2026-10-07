@@ -17,12 +17,14 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]), absorbed 
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
-  4. POST /session {title, model} → GET verify the title (PATCH once if it differs, re-verify; no verify → no ignition)
-     → prompt_async with the explicit model → GET confirm the ignition landed → bind the sid into the row with a dated comment
+  4. POST /api/session {title, model} → GET verify the title AND the model (PATCH the title once if it differs, re-verify;
+     no verify → no ignition) → prompt the ignition → confirm it by its msg_ id → bind the sid into the row with a
+     dated comment
   Prints a LAUNCHED block ready to paste into the Manager's LAUNCHED AP.
   --dry-run prints every one of those (row YAML, note edit, title, ignition, model) and writes NOTHING.
 
-An API-created session with no explicit model silently spends Dan's default model — so --model is required, always.
+A session created without a model runs on the server's default (the config's `model`, else the first text model in
+the catalog): its agent does not supply one. So --model is required, always, and the readback must show it.
 An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
 """
 from __future__ import annotations
@@ -32,17 +34,19 @@ import asyncio
 import json
 import re
 import sys
-import time
 
 from oc_common import (
     IGNITION_ROOT,
     Workflowy,
     ap_core,
+    confirm_prompt,
     note_json,
-    oc_messages,
+    oc_create_session,
+    oc_prompt,
     oc_request,
     oc_sessions,
     oc_status,
+    oc_update_session,
     parse_model,
     program_short_name,
     registry_from_note,
@@ -276,13 +280,10 @@ async def run(args: argparse.Namespace) -> int:
             replacement = to_replace
 
         ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
-        create_body: dict = {"title": title, "model": {"providerID": provider, "id": model_id}}
+        model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
-            create_body["model"]["variant"] = args.variant
-        prompt_body: dict = {"model": {"providerID": provider, "modelID": model_id},
-                             "parts": [{"type": "text", "text": ignition}]}
-        if args.variant:
-            prompt_body["variant"] = args.variant
+            model_ref["variant"] = args.variant
+        create_body: dict = {"title": title, "model": model_ref}
 
         print(RULE)
         print(f"LAUNCH · {title}")
@@ -302,7 +303,7 @@ async def run(args: argparse.Namespace) -> int:
         print("ignition (fixed sentence):")
         print(f"  {ignition}")
         print(THIN)
-        print(f"title: {title!r}   POST /session body: {json.dumps(create_body)}")
+        print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
         anchor_lines = to_replace.splitlines()
         if adopt is None:
             print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
@@ -328,41 +329,48 @@ async def run(args: argparse.Namespace) -> int:
             raise SystemExit(f"❌ row -{n:03d} is already bound to {mine.get('opencode_session_id')} — someone else wrote it; no session created")
         print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
 
-        # ---- 3. create → verify title
-        code, created = oc_request("POST", "/session", create_body)
+        # ---- 3. create → verify title and model
+        code, created = oc_create_session(title=title, model=model_ref)
         if code != 200 or not isinstance(created, dict) or not created.get("id"):
-            print(f"❌ POST /session → {code}: {str(created)[:300]}")
+            print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
             print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
             return 1
         sid = created["id"]
         print(f"CREATED {sid}  title: {created.get('title')!r}")
-        code, got = oc_request("GET", f"/session/{sid}")
-        verified = code == 200 and isinstance(got, dict) and got.get("id") == sid and got.get("title") == title
-        if not verified:
-            print(f"VERIFY {code}: title={((got or {}) if isinstance(got, dict) else {}).get('title')!r} ≠ intended → PATCH once")
-            code, _p = oc_request("PATCH", f"/session/{sid}", {"title": title})
+
+        def readback() -> tuple[bool, bool, dict]:
+            c, g = oc_request("GET", f"/api/session/{sid}")
+            g = g if (c == 200 and isinstance(g, dict) and g.get("id") == sid) else {}
+            m = g.get("model") or {}
+            level = None if m.get("variant") in (None, "", "default") else m.get("variant")   # no level named → "default"
+            model_ok = (m.get("providerID") == provider and m.get("id") == model_id
+                        and level == (args.variant or None))
+            return g.get("title") == title, model_ok, g
+
+        title_ok, model_ok, got = readback()
+        if not title_ok and got:
+            print(f"VERIFY: title={got.get('title')!r} ≠ intended → PATCH once")
+            code, _p = oc_update_session(sid, title=title)
             print(f"PATCH → {code}")
-            code, got = oc_request("GET", f"/session/{sid}")
-            verified = code == 200 and isinstance(got, dict) and got.get("id") == sid and got.get("title") == title
-        if not verified:
-            print(f"❌ TITLE NOT VERIFIED for {sid} — not igniting. Row -{n:03d} reserved with sid null; session exists untitled/mis-titled.")
+            title_ok, model_ok, got = readback()
+        if not (title_ok and model_ok):
+            print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, model {got.get('model')!r}) — not "
+                  f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
             return 2
-        print(f"✅ VERIFY title ok: {title!r}")
+        print(f"✅ VERIFY title ok: {title!r} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
         # ---- 4. ignite → confirm → bind
-        code, resp = oc_request("POST", f"/session/{sid}/prompt_async", prompt_body)
-        print(f"IGNITION prompt_async → {code}" + ("" if code == 204 else f"  {str(resp)[:300]}"))
-        if code != 204:
+        code, item = oc_prompt(sid, ignition)
+        mid = item.get("id") if isinstance(item, dict) else None
+        print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
+        if code != 200 or not mid:
             print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
             return 1
-        time.sleep(3)
-        msgs = oc_messages(sid)
-        landed = any((m.get("info") or {}).get("role") == "user"
-                     and any(p.get("type") == "text" and p.get("text", "").strip() == ignition for p in m.get("parts", []))
-                     for m in msgs)
+        delivery, detail = confirm_prompt(sid, mid)
+        landed = delivery != "missing"
         _ok, st_now = oc_status()
         st = st_now.get(sid, "idle")
-        print(f"messages after 3s: {len(msgs)}  ignition delivered: {'yes' if landed else 'NOT SEEN'}  status: {st}")
+        print(f"ignition {delivery}: {detail} · status: {st}")
 
         # the sid line may carry a trailing comment (a hand-reserved row does); match the whole line
         bind_re = re.compile(rf"- number: {n}\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*")
@@ -373,8 +381,8 @@ async def run(args: argparse.Namespace) -> int:
         bind_search = bind_hits[0].group(0)
         row_indent = bind_hits[0].group(1)[:-2] if len(bind_hits[0].group(1)) >= 2 else bind_hits[0].group(1)
         bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
-                        f"# bound by oc_launch.py {today()} · title verified by GET · ignition via prompt_async → 204"
-                        f"{' · delivered' if landed else ' · delivery NOT confirmed'} · model {provider}/{model_id}"
+                        f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
+                        f" · model {provider}/{model_id}"
                         f"{(' variant ' + args.variant) if args.variant else ''}")
         reply = await wf.call("node", "edit", {"node_handle": program, "note_search": bind_search, "note_replace": bind_replace})
         j = note_json(reply)
@@ -405,10 +413,10 @@ async def run(args: argparse.Namespace) -> int:
 
     print(RULE)
     print(f"LAUNCHED · {title}")
-    print(f"  sid: {sid}   title verified: yes   model: {provider}/{model_id}" + (f" variant={args.variant}" if args.variant else ""))
+    print(f"  sid: {sid}   title and model verified: yes   model: {provider}/{model_id}" + (f" variant={args.variant}" if args.variant else ""))
     print(f"  registry row: -{n:03d} · {entry_action} · human_present={'true' if args.human_present else 'false'} · authority {args.authority} · briefs {briefs}")
     print(f"  ignition: {ignition}")
-    print(f"  prompt_async → 204 · delivered: {'yes' if landed else 'NOT confirmed'} · status after 3s: {st}")
+    print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
     print(f"  bound: opencode_session_id written {today()}" + ("" if bound else "  ⚠️ readback failed — check the root note"))
     print(RULE)
     return 0 if bound else 1

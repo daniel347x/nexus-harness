@@ -36,7 +36,6 @@ import argparse
 import asyncio
 import json
 import sys
-import time
 
 from oc_common import (
     CONFIG_SOURCE,
@@ -45,9 +44,8 @@ from oc_common import (
     load_config,
     newest_live_row,
     note_json,
-    oc_inbox,
+    confirm_prompt,
     oc_prompt,
-    oc_recent_messages,
     oc_sessions,
     oc_status,
     program_short_name,
@@ -209,28 +207,6 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
 
 
 # @beacon[
-#   id=auto-beacon@confirm_delivery-pu46,
-#   role=confirm_delivery,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def confirm_delivery(sid: str, mid: str, wait_s: float = 4.0) -> tuple[bool, str]:
-    """Confirm by the prompt's msg_ id → (ok, detail). In the history = delivered; still in the inbox at the deadline =
-    accepted and pending (a busy session takes it at its next step boundary). The inbox is read before the history:
-    delivery moves an item from one to the other in one write, so it cannot slip past both reads."""
-    deadline = time.time() + wait_s
-    while True:
-        pending = any(i.get("id") == mid for i in oc_inbox(sid))
-        if not pending and any(m.get("id") == mid for m in oc_recent_messages(sid, 50, type="user")):
-            return True, f"delivered: {mid} is in the session's history"
-        if time.time() >= deadline:
-            if pending:
-                return True, f"accepted: {mid} is pending in the session's inbox (taken at its next step boundary)"
-            return False, f"{mid} is in neither the session's history nor its inbox"
-        time.sleep(1.0)
-
-
-# @beacon[
 #   id=auto-beacon@record_steer-sgar,
 #   role=record_steer,
 #   slice_labels=opc-basic,
@@ -334,8 +310,9 @@ async def run(args: argparse.Namespace) -> int:
     if code != 200 or not mid:
         print("NOT confirmed — the server did not accept the send. Inspect before retrying; do not send twice blindly.")
         return 1
-    ok, detail = confirm_delivery(sid, mid)
-    print(("✅ " if ok else "❌ NOT confirmed: ") + detail)
+    state, detail = confirm_prompt(sid, mid)
+    ok = state != "missing"
+    print((f"✅ {state}: " if ok else "❌ NOT confirmed: ") + detail)
     if not ok:
         return 1
 

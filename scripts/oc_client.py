@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -176,6 +177,29 @@ def oc_inbox(sid: str) -> list[dict]:
     """Prompts accepted but not yet taken into the history, in delivery order. A prompt keeps its `msg_` id from the
     inbox into the history, so an id found here is pending and an id found in the history is delivered."""
     return oc_get(f"/api/session/{sid}/inbox") or []
+
+
+# @beacon[
+#   id=oc_client@confirm_prompt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Where a sent prompt is, by its msg_ id: delivered (in the history) / pending (still in the inbox; a busy session takes it at its next step boundary) / missing. Shared by oc_steer and oc_launch.,
+# ]
+def confirm_prompt(sid: str, mid: str, wait_s: float = 4.0) -> tuple[str, str]:
+    """Where a sent prompt is, by its msg_ id, waiting up to wait_s for it to be taken in → (state, detail):
+    "delivered" (in the history) · "pending" (still in the inbox: a busy session takes it at its next step boundary)
+    · "missing" (in neither). The inbox is read before the history: delivery moves an item from one to the other in
+    one write, so it cannot slip past both reads."""
+    deadline = time.time() + wait_s
+    while True:
+        pending = any(i.get("id") == mid for i in oc_inbox(sid))
+        if not pending and any(m.get("id") == mid for m in oc_recent_messages(sid, 50, type="user")):
+            return "delivered", f"{mid} is in the session's history"
+        if time.time() >= deadline:
+            if pending:
+                return "pending", f"{mid} is pending in the session's inbox (taken at its next step boundary)"
+            return "missing", f"{mid} is in neither the session's history nor its inbox"
+        time.sleep(1.0)
 
 
 def oc_create_session(*, title: str, agent: str | None = None, model: dict | None = None, parent: str | None = None,

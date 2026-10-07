@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_client import (  # noqa: E402  — the one OpenCode client
     OPENCODE_BASE,
     OpenCodeError,
+    confirm_prompt,
     model_ref_str,
     msg_cost,
     msg_created,
@@ -71,7 +72,7 @@ __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
     "oc_request", "oc_call", "oc_messages", "oc_recent_messages", "oc_inbox", "oc_session", "oc_children",
     "oc_create_session", "oc_update_session",
-    "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError",
+    "oc_prompt", "oc_wait", "oc_interrupt", "oc_fork", "oc_delete", "OpenCodeError", "confirm_prompt",
     "msg_type", "msg_text", "msg_tools", "msg_cost", "msg_tokens", "msg_created", "who",
     "parse_model_ref", "model_ref_str",
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
