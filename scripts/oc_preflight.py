@@ -9,7 +9,8 @@ r"""oc_preflight.py — can this program actually be launched? One line per chec
                                    [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
 
 Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
-  server   GET /global/health healthy · GET /mcp reachable and `workflowy` connected (MCP does not init until /mcp is asked)
+  server   GET /api/info answers (the version) · GET /api/mcp lists `workflowy` connected (a location boots lazily: an
+             empty first answer is asked again)
   tabs     system.broker.status → every expected tab present, with its mode settled against the expected one:
              URL `#?q=…` (search, no zoomed root) → modal · `#/‹root›…` (zoomed root, with or without q=) → live
              a BARE url (no fragment) carries no signal — the mode is then settled by READING the tab in its
@@ -44,7 +45,7 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              helpers block. --no-seats skips the check.
   cast     every `cast` row (and every helpers block in `seats`) names a registered agent FILE and its THINKING LEVEL (`variant`,
              Manager-Session-089-a): a level not named is a note (the agent file's applies); a level that differs from
-             the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain task-tool worker runs
+             the agent file's is a note (fine for a seat via `oc_seat create --variant`; a plain subagent worker runs
              at the agent file's level, so it needs the suffixed agent, e.g. sol61-max).
   attach   every attachment is where the worker will look ([ap:Y4DHSH] §Attachment reads · Manager-Session-040;
              `dock` and `slice_group` added Manager-Session-052; the full shared grammar [ap:NQEQ1Y] — attachments
@@ -81,6 +82,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -93,6 +95,7 @@ from oc_common import (
     oc_request,
     oc_sessions,
     oc_status,
+    parse_model_ref,
     registry_from_note,
     sessions_by_id,
 )
@@ -379,12 +382,18 @@ AGENT_DIR = Path(__file__).resolve().parents[1] / "agents" / "agent"
 
 
 def agent_file_variant(agent: str) -> tuple[bool, str | None]:
-    """(agent file exists?, its `variant:` or None). The file is the registered identity (CAST [ap:DDXU5A])."""
+    """(agent file exists?, its thinking level or None): the `#variant` of its `model: provider/model#variant` line.
+    The file is the registered identity (CAST [ap:DDXU5A])."""
     f = AGENT_DIR / f"{agent}.md"
     if not f.exists():
         return False, None
-    m = re.search(r"^variant:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return True, (m.group(1) if m else None)
+    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+    if not m:
+        return True, None
+    try:
+        return True, parse_model_ref(m.group(1)).get("variant")
+    except ValueError:
+        return True, None
 
 
 def cast_from_note(note: str) -> list[dict] | None:
@@ -427,9 +436,9 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool)
                "name `variant` unless that is obviously fine")
     elif fv and variant != fv:
         r.note(f"{label} thinking level {variant} ≠ agent file's {fv}",
-               "fine for a SEAT (oc_seat create --variant); a plain task-tool worker runs at the agent file's level, "
+               "fine for a SEAT (oc_seat create --variant); a plain subagent worker runs at the agent file's level, "
                "so name the suffixed agent (e.g. sol61-max) for it" if seat else
-               "a plain task-tool worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol61-max) instead")
+               "a plain subagent worker runs at the AGENT FILE's level: name the suffixed agent (e.g. sol61-max) instead")
     else:
         r.ok(f"{label} thinking level {variant}", "matches the agent file" if fv else "explicit (agent file names none)")
 
@@ -932,25 +941,31 @@ async def run(args: argparse.Namespace) -> int:
     print("-" * 96)
 
     # ---- server
-    code, health = oc_request("GET", "/global/health", timeout=20)
-    if code == 200 and isinstance(health, dict) and health.get("healthy"):
-        r.ok("server /global/health", f"v{health.get('version')}")
+    try:
+        code, info = oc_request("GET", "/api/info", timeout=20)
+    except Exception as e:  # noqa: BLE001  — refused / unreachable
+        code, info = 0, str(e)
+    if code == 200 and isinstance(info, dict) and info.get("version"):
+        r.ok("server /api/info", f"v{info.get('version')} · pid {info.get('pid')}")
     else:
-        r.bad("server /global/health", f"{code} {str(health)[:120]}")
+        r.bad("server /api/info", f"{code} {str(info)[:120]}")
         print("=" * 96)
         return 1
-    code, mcp = oc_request("GET", "/mcp", timeout=60)
-    if code == 200 and isinstance(mcp, dict):
-        wf_state = ((mcp.get("workflowy") or {}).get("status") if isinstance(mcp.get("workflowy"), dict) else None)
-        summary = ", ".join(f"{k}={v.get('status') if isinstance(v, dict) else v}" for k, v in mcp.items())
-        (r.ok if wf_state == "connected" else r.bad)("server /mcp", summary or "(no MCP servers)")
+    code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+    if code == 200 and not mcp:            # a location boots lazily: the first answer after a start can be empty
+        time.sleep(2)
+        code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+    if code == 200 and isinstance(mcp, list):
+        states = {str(s.get("name")): str((s.get("status") or {}).get("status") or "?") for s in mcp if isinstance(s, dict)}
+        summary = ", ".join(f"{k}={v}" for k, v in states.items())
+        (r.ok if states.get("workflowy") == "connected" else r.bad)("server /api/mcp", summary or "(no MCP servers)")
     else:
-        r.bad("server /mcp", f"{code} {str(mcp)[:120]}")
+        r.bad("server /api/mcp", f"{code} {str(mcp)[:120]}")
 
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
-        r.bad("server /session", str(e)[:120])
+        r.bad("server /api/session", str(e)[:120])
         sessions = []
     by_id = sessions_by_id(sessions)
     status_ok, status = oc_status()
@@ -1232,7 +1247,7 @@ async def run(args: argparse.Namespace) -> int:
                     if st == "idle":
                         r.ok(f"{label} idle", (by_id[sid].get("title") or "")[:70])
                     elif st == "unknown":
-                        r.bad(f"{label} status", "/session/status unavailable — cannot tell idle from busy")
+                        r.bad(f"{label} status", "/api/session/active unavailable — cannot tell idle from busy")
                     else:
                         kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
                         r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
