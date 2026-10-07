@@ -122,7 +122,10 @@ def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> 
 
 
 def worker_agent(session: dict) -> str | None:
-    """The `@agent` inside a worker session's title, e.g. 'Implement U7 … (@qwen3-max subagent)' → 'qwen3-max'."""
+    """A worker session's agent: the session's own `agent` field, else the `@agent` in its title
+    (e.g. 'Implement U7 … (@qwen3-max subagent)' → 'qwen3-max')."""
+    if session.get("agent"):
+        return str(session["agent"])
     import re
     m = re.search(r"@([A-Za-z0-9._-]+)", session.get("title") or "")
     return m.group(1) if m else None

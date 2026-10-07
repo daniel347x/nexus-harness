@@ -15,7 +15,7 @@ Sealed programs (Dan, Manager-Session-056): the --recent-sealed N (default 3) mo
 like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). "Sealed when"
 is the Program Seal node's creation time (last session activity, marked ≈, if the seal node can't be found).
 
---prune deletes (DELETE /session/{id}) every OpenCode session of each SEALED program whose seal is at least
+--prune deletes (DELETE /api/session/{id}) every OpenCode session of each SEALED program whose seal is at least
 --older-than old (default 7d). Never a live program, never a program with any busy session, never one whose seal
 date is unknown, never a PERSISTED program. The Workflowy record is untouched; only the tails go.
 It ALSO deletes unattributed sessions (tests, probes, plain sessions) idle at least --older-than, a whole
@@ -43,7 +43,7 @@ The shape (program → conductor -NNN → what that conductor started):
 How a session finds its place, in order:
   1. CONDUCTOR — its id is in a program root's `sessions` registry (authoritative); fallback: a top-level
      title `[ap:PROG]-NNN …`.
-  2. WORKER    — an OpenCode task child: its parentID chain leads to a conductor. It stays under the conductor
+  2. WORKER    — an OpenCode subagent child: its parentID chain leads to a conductor. It stays under the conductor
      that started it, even if that conductor has since handed off.
   3. SEAT/WARM — a top-level fork: `metadata.program` + `metadata.conductor_n` (or `conductor_sid`), or a title
      `[ap:PROG]-NNN ▸ seat|warm · …`. Program known but conductor not → under the program, "conductor unknown".
@@ -88,6 +88,9 @@ from oc_common import (  # noqa: E402
     ap_core,
     find_yaml_key,
     match_session_id,
+    msg_cost,
+    msg_text,
+    msg_type,
     note_json,
     oc_messages,
     oc_request,
@@ -172,7 +175,7 @@ def _account_session(s: dict) -> dict:
         if not msgs and raw:
             raise ValueError("nonzero session cost but no message history")
         _, inherited = split_session_turns(s, msgs)
-        copied_cost = sum(_cost(m.get("info") or {}) for m in inherited)
+        copied_cost = sum(msg_cost(m) for m in inherited)
         if copied_cost > raw + 1e-8:
             raise ValueError("copied-history cost exceeds server total; retry the snapshot")
     except Exception as e:  # noqa: BLE001
@@ -348,7 +351,7 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
         programs[core].conductors[n] = node
         programs[core].max_n = max(programs[core].max_n, n)
 
-    # 2 · workers: OpenCode task children, attached along the parentID chain (sub-workers nest)
+    # 2 · workers: OpenCode subagent children, attached along the parentID chain (sub-workers nest)
     def root_conductor(s: dict) -> str | None:
         seen = 0
         cur = s
@@ -364,8 +367,7 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
     attributed_workers = {s["id"] for s in children if root_conductor(s)}
     for s in sorted(children, key=lambda s: _t(s, "created")):
         if s["id"] in attributed_workers:
-            # a conductor's child is a `task` worker unless it says otherwise: `oc_seat ensure` warms a seat base as a
-            # child of the conductor (metadata.kind: warm) — a warm-up, not a worker (Manager-Session-058)
+            # a conductor's child is a subagent worker unless its metadata names a seat kind (a warm parked as a child)
             mk = str((s.get("metadata") or {}).get("kind") or "")
             nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else "worker")
     for sid in attributed_workers:
@@ -400,7 +402,7 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
         (host.children if host else programs[core].orphans).append(node)
 
     # 4 · children of a seat: a lead seat's HELPERS (`oc_seat spawn --fire` makes each a child of its lead, with
-    #     metadata.kind helper + parent_seat), and any `task` child a seat opened. A seat is a top-level fork, so
+    #     metadata.kind helper + parent_seat), and any subagent child a seat opened. A seat is a top-level fork, so
     #     step 2's conductor chain never reaches them (Manager-Session-058). Repeat until nothing more attaches.
     grew = True
     while grew:
@@ -522,8 +524,8 @@ async def attach_reports(progs: list[Program], with_sealed: bool, also: set[str]
                 msgs = oc_messages(w.sid)
             except Exception:  # noqa: BLE001
                 continue
-            first = next((m for m in msgs if (m.get("info") or {}).get("role") == "user"), None)
-            text = " ".join(pt.get("text", "") for pt in (first or {}).get("parts", []) if pt.get("type") == "text")
+            first = next((m for m in msgs if msg_type(m) == "user"), None)
+            text = msg_text(first) if first else ""
             w.socket = socket_of(text)
     async with Workflowy() as wf:
         for p in targets:
@@ -1145,7 +1147,7 @@ def _delete(sids: list[str]) -> tuple[int, int]:
     """DELETE each session in order. → (deleted, failed). A 404 counts as already gone (a parent's delete took it)."""
     ok = failed = 0
     for sid in sids:
-        code, body = oc_request("DELETE", f"/session/{sid}")
+        code, body = oc_request("DELETE", f"/api/session/{sid}")
         if code in (200, 204, 404):
             ok += 1
         else:
@@ -1158,7 +1160,7 @@ def _delete(sids: list[str]) -> tuple[int, int]:
 #   id=oc_sessions@run_prune,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=--prune: DELETE /session/{id} for every session of each SEALED program sealed ≥ --older-than ago (default 7d), plus unattributed families idle that long; never persisted (#oc-persist) or busy programs, unknown seal dates, or sessions under a program.,
+#   comment=--prune: DELETE /api/session/{id} for every session of each SEALED program sealed ≥ --older-than ago (default 7d), plus unattributed families idle that long; never persisted (#oc-persist) or busy programs, unknown seal dates, or sessions under a program.,
 # ]
 def run_prune(progs: list[Program], rest: list[dict], status: dict[str, str], older_than_s: float, dry_run: bool,
               prune_unattributed: bool = True) -> tuple[int, int]:
@@ -1626,7 +1628,7 @@ def main() -> int:
                 f"${total_tracked(progs, rest):,.2f} total tracked{scope}",
         "note": ("Generated by `scripts/oc_sessions.py --to-dock` (opencode-companion). **Transitory:** the next run "
                  "deletes this snapshot and writes a fresh one. Never edit it by hand; regenerate it.\n\n"
-                 "Kinds: 🎼 conductor · 🔧 worker (OpenCode task child) · 🪑 seat (top-level fork doing a worker's "
+                 "Kinds: 🎼 conductor · 🔧 worker (OpenCode subagent child) · 🪑 seat (top-level fork doing a worker's "
                  "job) · 🔥 warm (package base) · 💬 plain session. 🟢 = busy right now. Costs are the server's "
                  "`cost` field (USD); *total tracked* on this row sums every session shown (live and sealed programs "
                  "and unattributed sessions; pruned ones are gone from the server and no longer count). Each "
