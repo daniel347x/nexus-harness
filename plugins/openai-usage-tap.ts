@@ -17,12 +17,16 @@
  *
  * Read it from WSL:  tail -n 20 ~/.local/state/opencode-companion/openai-usage.jsonl
  */
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
 import { appendFile, mkdir } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 const DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode-companion")
 const LOG = join(DIR, "openai-usage.jsonl")
+// While this file exists, each line also fingerprints every tool definition (to find what changed in a prefix).
+const PER_TOOL_SWITCH = join(DIR, "per-tool")
 const KEEP_HEADERS = /^(x-ratelimit-|x-codex-(?!turn-state)|openai-processing-ms$|x-request-id$|openai-model$)/i
 const MAX_TEXT = 65536 // a non-stream (JSON / error) body is kept up to this many characters for parsing
 
@@ -41,14 +45,21 @@ function pickHeaders(headers: Headers): Record<string, string> {
   return out
 }
 
+/** A short fingerprint, so two requests' tools and instructions can be compared without logging their text. */
+function digest(value: unknown): string {
+  return createHash("sha1").update(typeof value === "string" ? value : JSON.stringify(value) ?? "").digest("hex").slice(0, 10)
+}
+
 /** The request settings that decide caching, never its content. */
 async function requestFacts(request: Request | undefined): Promise<Record<string, unknown>> {
   try {
     if (!request) return {}
     const text = await request.clone().text()
     const body = JSON.parse(text)
+    const tools: any[] = Array.isArray(body.tools) ? body.tools : []
     return {
       path: new URL(request.url).pathname,
+      session_id_header: request.headers.get("session-id") ?? undefined,
       request_model: body.model,
       prompt_cache_key: body.prompt_cache_key ?? null,
       prompt_cache_retention: body.prompt_cache_retention,
@@ -57,6 +68,25 @@ async function requestFacts(request: Request | undefined): Promise<Record<string
       reasoning: body.reasoning,
       input_items: Array.isArray(body.input) ? body.input.length : undefined,
       request_chars: text.length,
+      // what a cache prefix is made of, fingerprinted: a change here explains a cache miss
+      prefix: {
+        tools: digest(tools),
+        instructions: digest(body.instructions ?? ""),
+        tool_count: tools.length,
+        ...(existsSync(PER_TOOL_SWITCH)
+          ? {
+              per_tool: Object.fromEntries(tools.map((t) => [t?.name ?? t?.type ?? "?", digest(t)])),
+              settings: Object.fromEntries(
+                Object.entries(body)
+                  .filter(([k]) => !["input", "tools", "instructions"].includes(k))
+                  .map(([k, v]) => [k, digest(v)]),
+              ),
+              items: (Array.isArray(body.input) ? body.input : []).map(
+                (item: any) => `${item?.type ?? item?.role ?? "?"}:${digest(item)}`,
+              ),
+            }
+          : {}),
+      },
     }
   } catch {
     return {}

@@ -25,6 +25,9 @@
 #          global fetch it captures is the plugin's wrapper (installed at plugin setup, before the first MCP connect);
 #          a static import would capture Bun's own fetch first and bring back the ~6-minute limit on silent MCP calls.
 #          The live proof is scripts/oc_mcp_silence_test.py 600 (survives with the plugin, dies without)
+#        · the ChatGPT plan: the Codex sign-in (provider/openai.ts: chatgpt.com/backend-api/codex, device code) and
+#          its `session-id` header, which is how ChatGPT routes the prompt cache. The plan caches only on this route;
+#          the "Sign in with ChatGPT" route refuses every caching parameter and never caches
 #   3. shows how much the key files changed since the version we run (when that clone exists);
 # then (not --check) refuses if any session is running, upgrades (`opencode upgrade VERSION --method curl`), restarts
 # through restart_oc_server.sh (whose config check runs on the NEW binary, so a plugin that no longer loads refuses
@@ -170,11 +173,21 @@ else
   note "  silent > ~6 min may lose their reply again. Run scripts/oc_mcp_silence_test.py 600 against the new binary"
 fi
 
+OAI="$P/core/src/plugin/provider/openai.ts"
+if grep -qF 'https://chatgpt.com/backend-api/codex' "$OAI" 2>/dev/null && grep -qF 'headlessMethodID' "$OAI" 2>/dev/null \
+   && grep -qF 'evt.headers["session-id"]' "$OAI" 2>/dev/null; then
+  ok "ChatGPT plan: the Codex sign-in (chatgpt.com/backend-api/codex) and its session-id cache routing are still there"
+else
+  bad "ChatGPT plan: the Codex sign-in or its session-id cache routing changed (core/src/plugin/provider/openai.ts)."
+  note "  The plan's prompt caching depends on that route; the 'Sign in with ChatGPT' route never caches."
+fi
+
 if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
   say ""; say "── changed since v$current (lines of diff in the files we depend on) ──"
   for f in core/src/tool.ts core/src/tool-output.ts core/src/tool/plugin/shell.ts core/src/tool/plugin/read.ts \
            core/src/tool/plugin/subagent.ts core/src/session/affinity.ts core/src/model.ts core/src/mcp/client.ts \
-           core/src/mcp/oauth.ts plugin/src/promise/tool.ts plugin/src/promise/session.ts plugin/src/promise/mcp.ts; do
+           core/src/mcp/oauth.ts core/src/plugin/provider/openai.ts plugin/src/promise/tool.ts plugin/src/promise/session.ts \
+           plugin/src/promise/mcp.ts; do
     if [ -f "$OLD/packages/$f" ] || [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
       printf '  %-34s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"
