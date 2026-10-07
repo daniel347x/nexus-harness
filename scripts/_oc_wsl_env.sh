@@ -24,7 +24,7 @@ import json, os
 from urllib.parse import urlparse
 try:
     cfg = json.load(open(os.path.expanduser('~/.config/opencode/opencode.json')))
-    mcp = cfg.get('mcp', {}); wf = mcp.get('servers', mcp).get('workflowy', {})
+    wf = cfg.get('mcp', {}).get('servers', {}).get('workflowy', {})
     u = urlparse(wf.get('url', '')); print(u.hostname or '127.0.0.1')
 except Exception:
     print('127.0.0.1')
