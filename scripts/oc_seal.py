@@ -8,8 +8,9 @@
 What it does — the four steps of [ap:TE9FXV] § *Manager-direct sealing*, which is the cheapest of the
 three routes in [ap:EKJFXW] and needs no conductor turn at all:
   1. reads the program root LIVE and parses `program_interface` + the `sessions` registry
-  2. QUIESCENCE, checked live and never from stored words: every registry session and every worker
-     child of one must be idle on the server (`/session/status`). A busy session stops the seal.
+  2. QUIESCENCE, checked live and never from stored words: every registry session, every worker child of one, and
+     every seat, helper or warm the program forked (top-level sessions whose metadata names the program) must be idle
+     on the server (`/api/session/active`). A busy session stops the seal.
   3. refuses if the root carries no `program_interface`, or if `seal:` is already set (a sealed
      program is not sealed twice; reopening is a deliberate Manager edit, not this script)
   4. captures the `Program Seal` AP at the program root — the YAML block, a Manager/human guidance
@@ -37,6 +38,7 @@ from pathlib import Path
 
 from oc_common import (
     Workflowy,
+    ap_core,
     children_of,
     find_yaml_key,
     load_config,
@@ -88,8 +90,9 @@ async def read_root(program: str) -> tuple[str, str, dict, list[dict]]:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def quiescence(rows: list[dict]) -> tuple[bool, list[str], list[str]]:
-    """→ (clear, notes, blockers). Live status for every registry session AND its worker children."""
+def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[str]]:
+    """→ (clear, notes, blockers). Live status for every registry session AND its worker children, and for every
+    top-level seat, helper or warm whose metadata names this program (a fork is never a child of its conductor)."""
     notes: list[str] = []
     blockers: list[str] = []
     try:
@@ -99,7 +102,7 @@ def quiescence(rows: list[dict]) -> tuple[bool, list[str], list[str]]:
     by_id = sessions_by_id(sessions)
     ok, status = oc_status()
     if not ok:
-        return False, notes, ["/session/status unavailable — cannot tell idle from busy; not sealing blind"]
+        return False, notes, ["/api/session/active unavailable — cannot tell idle from busy; not sealing blind"]
 
     busy_total = [sid for sid, st in status.items() if st and st != "idle"]
     if not busy_total:
@@ -125,6 +128,15 @@ def quiescence(rows: list[dict]) -> tuple[bool, list[str], list[str]]:
                             + ", ".join(k["id"][:20] for k in live_kids))
         else:
             notes.append(f"{label} idle · {len(kids)} worker(s) all idle")
+    core = ap_core(program) or program
+    forks = [s for s in sessions if not s.get("parentID")
+             and (ap_core(str((s.get("metadata") or {}).get("program") or "")) == core)]
+    busy_forks = [s for s in forks if status.get(s["id"], "idle") != "idle"]
+    if busy_forks:
+        blockers.append(f"{len(busy_forks)} seat/helper session(s) of the program still busy: "
+                        + ", ".join(f"{s['id'][:20]} ({(s.get('metadata') or {}).get('kind') or '?'})" for s in busy_forks))
+    elif forks:
+        notes.append(f"{len(forks)} seat/helper/warm session(s) of the program, all idle")
     return not blockers, notes, blockers
 
 
@@ -288,7 +300,7 @@ async def run(args: argparse.Namespace) -> int:
         raise SystemExit(f"REFUSED — {program} already carries seal {seal_now}. A sealed program is not sealed "
                          f"twice; reopening is a deliberate Manager edit (state: reopened + a transition), not this script.")
 
-    clear, notes, blockers = quiescence(rows)
+    clear, notes, blockers = quiescence(rows, args.program)
     for n in notes:
         print(f"·  {n}")
     for b in blockers:
