@@ -1,7 +1,7 @@
 # chrome-extension — our Chrome extension for OpenCode's web view
 
 A small, unpacked Chrome extension that runs on the OpenCode web view
-(`http://127.0.0.1:4096/*`, served by the one `opencode serve`).
+(`http://127.0.0.1:4096/*`, served by OpenCode's background service).
 
 Why it exists: OpenCode has no plugin system for its web page, and the web
 view shows MCP tool calls by name only (no arguments, no output). This

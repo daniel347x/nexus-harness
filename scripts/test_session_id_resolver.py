@@ -1,5 +1,4 @@
-"""The shared session-id resolver (oc_common.match_session_id / resolve_session_id), Manager-Session-110 ([ap:V0616D]).
-Its TypeScript twin is plugins/session-id-guard.ts; keep the rules in step."""
+"""The shared session-id resolver (oc_common.match_session_id / resolve_session_id), Manager-Session-110 ([ap:V0616D])."""
 from __future__ import annotations
 
 import sys

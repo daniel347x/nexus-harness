@@ -8,9 +8,9 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 
 | Dir | What lives here |
 |---|---|
-| `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`. The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). The tests (`test_*.py`). |
-| `proxy/` | The **payload proxy** in front of every API-key provider: Anthropic prompt-cache TTL, 429/5xx backoff before OpenCode sees it, the request log. |
-| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status`, the MCP fetch timeout, and the OpenAI usage tap (`openai-usage-tap.ts`: one line per ChatGPT-plan call in `~/.local/state/opencode-companion/openai-usage.jsonl`, with the usage OpenAI reported, cache reads included). |
+| `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`. The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
+| `proxy/` | The **payload proxy** in front of every API-key provider (Anthropic, OpenRouter, xAI, Moonshot): Anthropic prompt-cache TTL, 429/5xx backoff before OpenCode sees it, the request log. The ChatGPT plan (`openai/*`) does not go through it. |
+| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout (`mcp-fetch-timeout.ts`), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the OpenAI usage tap (`openai-usage-tap.ts`: one line per ChatGPT-plan call in `~/.local/state/opencode-companion/openai-usage.jsonl`, with the usage OpenAI reported, cache reads included). |
 | `agents/` | **The cast** (`agents/agent/*.md`, each with `model: provider/model#variant`) and the global system prompt `AGENTS.md`. |
 | `config/` | `opencode.json`, the master config. |
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
@@ -18,7 +18,7 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 
 ## How it runs
 
-- **OpenCode (V2) runs as its own background service in WSL:** 127.0.0.1:4096, managed with `opencode service …`,
+- **OpenCode runs as its own background service in WSL:** 127.0.0.1:4096, managed with `opencode service …`,
   Basic auth (user `opencode`, password in `~/.config/opencode/service.json`). Plain `opencode` attaches to it.
 - **Install this repo's config, prompt, plugins and agents, and restart:**
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
