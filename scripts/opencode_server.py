@@ -1,13 +1,37 @@
 #!/usr/bin/env python3
-"""Restart OpenCode with genuine OS detachment and separate readiness checks.
+"""Restart OpenCode's background service with this repo's configuration, and report when it is ready.
 
-Run through restart_oc_server.sh from PowerShell or WSL. No outer background
-shell/sleep is necessary. This program exits; only the server remains running.
+Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode's own (`opencode service`,
+127.0.0.1:4096, password in ~/.config/opencode/service.json); this script installs the repo's files into
+~/.config/opencode and has the service restart itself:
+
+  config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
+  agents/AGENTS.md     → AGENTS.md (the global system prompt)
+  plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
+  agents/agent/*.md    → agents/ (the cast; copy-only)
+
+Nothing is installed, and the running service is not touched, unless:
+  · the Workflowy MCP daemon the config dials is reachable,
+  · OpenCode accepts the candidate config: a throwaway server on PROBE_PORT, with its own config, data and state
+    homes and its own password, loads it with no configuration diagnostic and no failed plugin, and lists every repo
+    agent. (OpenCode does not reject a bad config: it logs a diagnostic and DROPS the bad value, or the whole file if
+    the JSON is malformed or fails final validation; an agent file it cannot use is left out without a word; an
+    unknown top-level key is ignored silently, which no check here can see.) And
+  · no session is running on the live service.
+Then: the service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked, the payload proxy is restarted when a
+provider routes through it, `opencode service restart` runs, and the script waits for a new server process and a
+connected Workflowy MCP.
+
+  --check   the config check alone: installs nothing, restarts nothing.
 """
+from __future__ import annotations
+
+import base64
 import fcntl
 import json
 import os
-from pathlib import Path
+import re
+import secrets
 import shutil
 import signal
 import socket
@@ -17,119 +41,71 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
 
 HOME = Path.home()
 REPO = Path(__file__).resolve().parents[1]
-PORT = 4096
-OUTPUT_TOKEN_MAX = 128_000  # per-turn output cap for every model (clamped to each model's own limit); see spawn_server
-BASE = f'http://127.0.0.1:{PORT}'
-LOG = Path('/tmp/opencode-serve.log')
-PROBE_PORT = 4098  # the throwaway config-check server (probe_candidate_config); never the live port
+BINARY = HOME / '.opencode/bin/opencode'
+CONFIG_HOME = HOME / '.config/opencode'
+HOSTNAME, PORT = '127.0.0.1', 4096
+SERVICE_ENV = {'UV_PROJECT_ENVIRONMENT': '.venv-wsl'}   # keeps WSL uv out of Windows-built .venv dirs ([ap:RQZ6AT])
+PROBE_PORT = 4098                                       # the throwaway config-check server; never the live port
+# What the throwaway server logs about a config it could not fully use (anything else it logs, e.g. an MCP server
+# that cannot connect from the probe's environment, is not a property of the config and does not fail the check).
+PROBE_FAILURES = ('message="configuration normalization diagnostic"', 'message="failed to load plugin"')
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oc_client import oc_get, oc_info, oc_status  # noqa: E402  — the live service, with its password
 
 
-def get(path, timeout=5, base=BASE):
-    """GET a JSON endpoint. An HTTP error carries OpenCode's own error body (Manager-Session-089: a bare
-    'HTTP Error 400: Bad Request' hid a ConfigInvalidError that named the broken file and field)."""
+def http_get(base: str, path: str, password: str, timeout: float = 5):
+    """GET one /api route of a server with Basic auth → its unwrapped data. An HTTP error carries OpenCode's own
+    error body (Manager-Session-089: a bare 'HTTP Error 400' hid the broken file and field)."""
+    auth = base64.b64encode(f'opencode:{password}'.encode()).decode()
+    req = urllib.request.Request(base + path, headers={'Authorization': f'Basic {auth}', 'Accept': 'application/json'})
     try:
-        with urllib.request.urlopen(base + path, timeout=timeout) as response:
-            return json.load(response)
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = json.load(response)
     except urllib.error.HTTPError as e:
         body = e.read().decode('utf-8', errors='replace').strip()[:2000]
         raise RuntimeError(f'{path} -> HTTP {e.code}: {body or e.reason}') from e
+    return data['data'] if isinstance(data, dict) and 'data' in data else data
 
 
-def listen():
-    return subprocess.check_output(['ss', '-H', '-ltnp', f'sport = :{PORT}'], text=True, timeout=5).strip()
-
-
-def servers():
-    found = []
-    for path in Path('/proc').iterdir():
-        if not path.name.isdigit():
-            continue
-        try:
-            if path.stat().st_uid != os.getuid():
-                continue
-            argv = [s.decode() for s in (path / 'cmdline').read_bytes().split(b'\0') if s]
-            if len(argv) < 2 or argv[1] != 'serve' or Path(argv[0]).name != 'opencode':
-                continue
-            exe = Path(os.readlink(path / 'exe').removesuffix(' (deleted)')).name
-            stat = (path / 'stat').read_text().rsplit(')', 1)[1].split()
-            if stat[0] != 'Z' and exe == 'opencode' and len(argv) > 1 and argv[1] == 'serve':
-                found.append((int(path.name), stat[19], argv))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    return found
-
-
-def workflowy_config():
-    cfg = json.loads((HOME / '.config/opencode/opencode.json').read_text())
-    mcp = cfg.get('mcp', {})
-    return mcp.get('servers', mcp).get('workflowy', {})
-
-
-# @beacon[
-#   id=auto-beacon@sync_opencode_json-hj4o,
-#   role=sync_opencode_json,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def sync_opencode_json():
-    """The repo's config/opencode.json IS the config (Manager-Session-037): edit it there, commit, restart.
-
-    Synced FIRST, before the reachability gate reads the Workflowy URL from the installed copy. It must
-    parse as JSON or the restart refuses (a broken config would take the whole server down). When the
-    installed copy differs, the previous one is kept as opencode.json.bak-prev-sync. The Workflowy bearer
-    token is not in the repo: the header reads it at boot via {file:.../workflowy-mcp/broker_token}.
-    """
+def repo_config() -> dict:
+    """The repo's config/opencode.json IS the config (Manager-Session-037): edit it there, commit, restart."""
     source = REPO / 'config/opencode.json'
-    if not source.is_file():
-        print('No config/opencode.json in the repo; installed opencode.json left as is.', flush=True)
-        return
-    data = source.read_bytes()
     try:
-        json.loads(data)
+        return json.loads(source.read_text(encoding='utf-8'))
+    except FileNotFoundError as e:
+        raise RuntimeError(f'{source} is missing. Nothing was installed or restarted.') from e
     except ValueError as e:
-        raise RuntimeError(f'config/opencode.json is not valid JSON ({e}); fix it in the repo. OpenCode was not stopped.') from e
-    dest = HOME / '.config/opencode/opencode.json'
-    if dest.is_file() and dest.read_bytes() == data:
-        print('Synced opencode.json: already current.', flush=True)
-        return
-    if dest.is_file():
-        (dest.parent / 'opencode.json.bak-prev-sync').write_bytes(dest.read_bytes())
-    dest.write_bytes(data)
-    print('Synced opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
+        raise RuntimeError(f'config/opencode.json is not valid JSON ({e}); fix it in the repo. Nothing was installed or restarted.') from e
 
 
-# @beacon[
-#   id=auto-beacon@spawn_server-okrj,
-#   role=spawn_server,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def spawn_server(binary, log=LOG):
-    """No background shell can retain the caller's stdout/stderr pipe.
+def workflowy_gate(cfg: dict) -> tuple[str, int, str] | None:
+    """OpenCode is a Streamable-HTTP client of the one Workflowy MCP daemon on Windows: refuse to restart into an
+    absent daemon. → (host, port, label), or None when the config has no remote Workflowy server."""
+    wf = cfg.get('mcp', {}).get('servers', {}).get('workflowy', {})
+    if wf.get('type') != 'remote':
+        print('No remote Workflowy MCP server in the config; no daemon reachability check.', flush=True)
+        return None
+    u = urlparse(wf.get('url', ''))
+    host, port = u.hostname or '127.0.0.1', int(u.port or (443 if u.scheme == 'https' else 80))
+    label = f'Workflowy MCP daemon {wf.get("url")}'
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            pass
+    except OSError as e:
+        raise RuntimeError(f'{label} is not reachable. Start it on Windows (workflowy-mcp --transport http, or any '
+                           'stdio shim host such as the TypingMind connector), then rerun. Nothing was installed or restarted.') from e
+    print(f'Reachable: {label}', flush=True)
+    return host, port, label
 
-    Every worker subprocess inherits this environment. UV_PROJECT_ENVIRONMENT keeps
-    WSL uv out of the Windows-built `.venv` in repos shared over /mnt/e (a bare
-    `uv run` used to rebuild it as Linux -- [ap:RQZ6AT]); uv has no config-file
-    equivalent (astral-sh/uv#12587), so the launcher pins it. ~/.profile carries
-    the same export for interactive shells. Manager-Session-022, 2026-09-22.
 
-    OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX raises the per-turn output cap OpenCode sends
-    as max_tokens (default 32,000 -- provider/transform.ts OUTPUT_TOKEN_MAX, the cap that
-    killed four Fable spec writes on 2026-09-24). OpenCode sends min(model limit.output,
-    this), so 128,000 = the full maximum of Opus 5.5 / Fable 5.1 / Astra and is clamped
-    for smaller models. Manager-Session-059, 2026-09-25 (to-do [ap:GQ1MJD]).
-    """
-    env = dict(os.environ)
-    env.setdefault('UV_PROJECT_ENVIRONMENT', '.venv-wsl')
-    env.setdefault('OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX', str(OUTPUT_TOKEN_MAX))
-    with log.open('ab', buffering=0) as out:
-        return subprocess.Popen([str(binary), 'serve', '--port', str(PORT)],
-                                cwd=HOME, stdin=subprocess.DEVNULL, env=env,
-                                stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=True, close_fds=True)
+def repo_agents() -> list[str]:
+    return sorted(p.stem for p in (REPO / 'agents/agent').glob('*.md'))
 
 
 # @beacon[
@@ -137,46 +113,46 @@ def spawn_server(binary, log=LOG):
 #   role=probe_candidate_config,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before the live server is touched: stage the config the restart WILL install (installed files overlaid with the repo's) in a temp XDG_CONFIG_HOME and ask a throwaway OpenCode on PROBE_PORT whether it accepts it; a ConfigInvalidError refuses the restart and leaves the working server running.,
+#   comment=Before the live service is touched: stage the config this restart WILL install (installed files overlaid with the repo's) in temp homes and have a throwaway OpenCode on PROBE_PORT load it; a configuration diagnostic, a plugin that fails to load, or a repo agent missing from /api/agent refuses the restart and leaves the working service running.,
 # ]
-def probe_candidate_config(binary):
-    """Return None if OpenCode accepts the config this restart is about to install, else OpenCode's own error.
+def probe_candidate_config() -> str | None:
+    """None if OpenCode accepts the config this restart is about to install, else what went wrong.
 
-    Manager-Session-089: a description beginning with `[` made YAML read it as a list, OpenCode refused its whole
-    config, and every API call returned 400 after the old server had already been stopped. This check uses
-    OpenCode's OWN parser (PyYAML is stricter: it rejects files OpenCode accepts), on a throwaway server with its
-    own config, data and state homes, so the live server and its database are never touched. ~3 s.
-    The staged tree mirrors the sync below (copy-only overlay): installed files, then the repo's
-    config/opencode.json, agents/AGENTS.md, plugins/*.ts and agents/agent/*.md on top; node_modules is linked.
+    The staged tree mirrors the install below (copy-only overlay): the installed opencode.json, AGENTS.md, agents/
+    and plugins/, then the repo's config/opencode.json, agents/AGENTS.md, plugins/*.ts and agents/agent/*.md on top.
+    A foreground `opencode serve` with its own config, data and state homes and its own password never reads or writes
+    the service's settings, registration or database. It must answer /api/agent with every repo agent, and its warnings
+    (--print-logs) must hold no configuration diagnostic and no failed plugin. ~5 s.
     """
-    src = HOME / '.config/opencode'
     root = Path(tempfile.mkdtemp(prefix='oc-config-probe-'))
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
     try:
-        for name in ('opencode.json', 'AGENTS.md', 'package.json', 'package-lock.json', 'tui.json'):
-            if (src / name).is_file():
-                shutil.copy2(src / name, cfg / name)
-        if (src / 'node_modules').is_dir():
-            (cfg / 'node_modules').symlink_to(src / 'node_modules')
-        for sub in ('agent', 'plugins'):
-            if (src / sub).is_dir():
-                shutil.copytree(src / sub, cfg / sub)
+        for name in ('opencode.json', 'AGENTS.md'):
+            if (CONFIG_HOME / name).is_file():
+                shutil.copy2(CONFIG_HOME / name, cfg / name)
+        for sub in ('agents', 'plugins'):
+            if (CONFIG_HOME / sub).is_dir():
+                shutil.copytree(CONFIG_HOME / sub, cfg / sub)
         overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json'), (REPO / 'agents/AGENTS.md', cfg / 'AGENTS.md')]
         overlay += [(p, cfg / 'plugins' / p.name) for p in sorted((REPO / 'plugins').glob('*.ts'))]
-        overlay += [(p, cfg / 'agent' / p.name) for p in sorted((REPO / 'agents/agent').glob('*.md'))]
+        overlay += [(p, cfg / 'agents' / p.name) for p in sorted((REPO / 'agents/agent').glob('*.md'))]
         for s, d in overlay:
             if s.is_file():
                 d.parent.mkdir(parents=True, exist_ok=True)
                 d.write_bytes(s.read_bytes())
         if subprocess.run(['ss', '-H', '-ltn', f'sport = :{PROBE_PORT}'], capture_output=True, text=True, timeout=5).stdout.strip():
-            raise RuntimeError(f'config probe port {PROBE_PORT} is busy; free it and rerun. OpenCode was not stopped.')
+            return f'the config-check port {PROBE_PORT} is busy; free it and rerun'
+        password = secrets.token_urlsafe(24)
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
-                   XDG_STATE_HOME=str(root / 'state'))
+                   XDG_STATE_HOME=str(root / 'state'), OPENCODE_PASSWORD=password)
+        env.pop('OPENCODE_SERVER_PASSWORD', None)
         with (root / 'probe.log').open('wb') as out:
-            proc = subprocess.Popen([str(binary), 'serve', '--port', str(PROBE_PORT)], cwd=str(root), env=env,
-                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-        probe_base = f'http://127.0.0.1:{PROBE_PORT}'
+            proc = subprocess.Popen([str(BINARY), 'serve', '--hostname', '127.0.0.1', '--port', str(PROBE_PORT),
+                                     '--print-logs', '--log-level', 'warn'],
+                                    cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        base = f'http://127.0.0.1:{PROBE_PORT}'
         try:
             deadline = time.monotonic() + 40
             while True:
@@ -184,18 +160,35 @@ def probe_candidate_config(binary):
                     log = (root / 'probe.log').read_text(errors='replace')[-1500:]
                     return f'the config-check server exited {proc.returncode}: {log}'
                 try:
-                    if get('/global/health', timeout=2, base=probe_base).get('healthy'):
+                    if http_get(base, '/api/info', password, timeout=2).get('version'):
                         break
                 except (OSError, ValueError, RuntimeError):
                     pass
                 if time.monotonic() >= deadline:
-                    return 'the config-check server never became healthy (40 s)'
+                    return 'the config-check server never answered /api/info (40 s)'
                 time.sleep(.25)
-            try:
-                get('/session/status', timeout=20, base=probe_base)
-            except RuntimeError as e:
-                return str(e).replace(str(cfg), '~/.config/opencode')
-            return None
+            agents: list = []
+            for _ in range(3):                      # a location boots lazily: the first answer can be empty
+                try:
+                    agents = http_get(base, '/api/agent', password, timeout=30) or []
+                except RuntimeError as e:
+                    return str(e).replace(str(cfg), '~/.config/opencode')
+                if agents:
+                    break
+                time.sleep(2)
+            loaded = {a.get('id') for a in agents if isinstance(a, dict)}
+            problems = [f'agent file(s) not loaded by OpenCode: {", ".join(m)} (check their frontmatter and model line)'
+                        for m in [[a for a in repo_agents() if a not in loaded]] if m]
+            time.sleep(1.5)                         # let the boot-time warnings reach the log
+            seen: list[str] = []
+            for line in (root / 'probe.log').read_text(errors='replace').splitlines():
+                if any(f in line for f in PROBE_FAILURES):
+                    msg = re.sub(r'^timestamp=\S+ level=\S+ run=\S+ ', '', line)
+                    msg = re.sub(r' (http\.span|role|ref)=\S+', '', msg).replace(str(cfg), '~/.config/opencode')
+                    if msg not in seen:
+                        seen.append(msg)
+            problems += seen[:10]
+            return '\n  '.join(problems) if problems else None
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -206,180 +199,172 @@ def probe_candidate_config(binary):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def service_pid() -> int | None:
+    """The live service's server pid, or None when it does not answer."""
+    try:
+        return int(oc_info().get('pid') or 0) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def copy_if_changed(src: Path, dst: Path) -> bool:
+    data = src.read_bytes()
+    if dst.is_file() and dst.read_bytes() == data:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    return True
+
+
+# @beacon[
+#   id=oc-server@install_files,
+#   role=install_files,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Install the repo's config, global prompt, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync). Runs only after the config check and the idle check.,
+# ]
+def install_files() -> None:
+    """The repo's files into ~/.config/opencode. Copy-only: never deletes an installed file."""
+    dest = CONFIG_HOME / 'opencode.json'
+    data = (REPO / 'config/opencode.json').read_bytes()
+    if dest.is_file() and dest.read_bytes() == data:
+        print('Installed opencode.json: already current.', flush=True)
+    else:
+        if dest.is_file():
+            (CONFIG_HOME / 'opencode.json.bak-prev-sync').write_bytes(dest.read_bytes())
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
+    prompt = REPO / 'agents/AGENTS.md'
+    if prompt.is_file():
+        print(f"Installed AGENTS.md: {'updated' if copy_if_changed(prompt, CONFIG_HOME / 'AGENTS.md') else 'already current'}.", flush=True)
+    for label, pattern, sub in (('plugins', 'plugins/*.ts', 'plugins'), ('agents', 'agents/agent/*.md', 'agents')):
+        changed = [p.name for p in sorted(REPO.glob(pattern)) if copy_if_changed(p, CONFIG_HOME / sub / p.name)]
+        print(f"Installed {label}: {', '.join(changed) if changed else 'already current'}.", flush=True)
+
+
+def ensure_service_settings() -> None:
+    """Port, hostname and environment of the service, as this machine expects them; set what differs."""
+    out = subprocess.run([str(BINARY), 'service', 'get'], capture_output=True, text=True, timeout=30)
+    try:
+        current = json.loads(out.stdout or '{}')
+    except ValueError:
+        current = {}
+    wanted = [('hostname', HOSTNAME), ('port', PORT)] + [('env', (k, v)) for k, v in SERVICE_ENV.items()]
+    for key, value in wanted:
+        if key == 'env':
+            name, val = value
+            if (current.get('env') or {}).get(name) == val:
+                continue
+            args = ['env', name, val]
+        else:
+            if current.get(key) == value:
+                continue
+            args = [key, str(value)]
+        r = subprocess.run([str(BINARY), 'service', 'set', *args], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError(f'opencode service set {" ".join(args)} failed: {(r.stderr or r.stdout).strip()[:300]}')
+        print(f'Service setting: {" ".join(args)}', flush=True)
+
+
+def restart_proxy(cfg: dict) -> None:
+    """The payload proxy ([ap:NN279Q]) must be up before the first model call of any provider routed through it.
+    Restarted, not just started, so it serves its current code; no session is running at this point."""
+    bases = [((p or {}).get('settings') or {}).get('baseURL', '') for p in (cfg.get('providers') or {}).values()]
+    proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
+    if not proxied:
+        return
+    proxy_sh = REPO / 'proxy/oc_payload_proxy.sh'
+    r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True)
+    last = (r.stdout or r.stderr).strip().splitlines()
+    print(f"Payload proxy ({len(proxied)} provider(s) routed): {last[-1] if last else 'no output'}", flush=True)
+    if r.returncode != 0:
+        raise RuntimeError(f'payload proxy failed to start; every proxied provider would fail. See {proxy_sh}')
+
+
 # @beacon[
 #   id=auto-beacon@main-o7pk,
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def main():
+def main() -> int:
+    check_only = '--check' in sys.argv[1:]
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    binary = HOME / '.opencode/bin/opencode'
-    if not binary.is_file():
-        raise RuntimeError(f'OpenCode binary missing: {binary}')
-    sync_opencode_json()
-    wf = workflowy_config()
-    if wf.get('type') == 'remote':
-        # Single-daemon topology: OpenCode is a Streamable-HTTP CLIENT of the one
-        # Workflowy MCP daemon running on Windows. The reachability gate is the
-        # daemon URL itself (there is no WSL-side Workflowy process any more).
-        from urllib.parse import urlparse
-        u = urlparse(wf.get('url', ''))
-        host = u.hostname or '127.0.0.1'
-        broker_port = int(u.port or (443 if u.scheme == 'https' else 80))
-        dest_label = f'Workflowy MCP daemon {wf.get("url")}'
-        unreachable_msg = ('Configured Workflowy MCP daemon is not reachable. Start it on Windows '
-                           '(workflowy-mcp --transport http, or launch any stdio shim host such as the '
-                           'TypingMind connector), then rerun. OpenCode was not stopped.')
-    else:
-        # Legacy topology: a WSL-side stdio Workflowy MCP that dials the Windows broker.
-        env = wf.get('environment', {})
-        host = env.get('WORKFLOWY_BROKER_DIAL_HOST', '127.0.0.1')
-        broker_port = int(env.get('WORKFLOWY_BROKER_PORT', 8765))
-        dest_label = f'Workflowy broker {host}:{broker_port}'
-        unreachable_msg = ('Configured broker is not reachable. Start the Windows MCP connector/broker '
-                           'first, then rerun. OpenCode was not stopped.')
-    print(f'Configured {dest_label}', flush=True)
-    # This installation explicitly dials a Windows destination. Do not start
-    # OpenCode against an absent remote destination. No failover topology is
-    # invented here.
-    try:
-        with socket.create_connection((host, broker_port), timeout=3):
-            pass
-    except OSError as e:
-        raise RuntimeError(unreachable_msg) from e
-    # Check the config this restart will install BEFORE anything is stopped (Manager-Session-089).
-    problem = probe_candidate_config(binary)
+    if not BINARY.is_file():
+        raise RuntimeError(f'OpenCode binary missing: {BINARY}')
+    cfg = repo_config()
+    gate = None if check_only else workflowy_gate(cfg)
+    problem = probe_candidate_config()
     if problem:
         raise RuntimeError('OpenCode would REJECT the config this restart is about to install, so nothing was '
-                           f'stopped and the running server is untouched. Fix it in the repo and rerun.\n  {problem}')
-    print('Config check: the candidate config loads cleanly (throwaway server, own XDG homes).', flush=True)
-    if listen():
-        try:
-            state = get('/session/status')
-        except RuntimeError as e:
-            # A server that rejects its own config answers every call with ConfigInvalidError: it cannot be running
-            # anyone's work, so its idle check must not block replacing it (Manager-Session-089, three refused runs).
-            if 'ConfigInvalidError' not in str(e):
-                raise
-            print('WARNING: the running server rejects its own config (ConfigInvalidError), so no session can be '
-                  f'running on it; replacing it.\n  {e}', flush=True)
-            state = {}
-        if not isinstance(state, dict):
-            raise RuntimeError('Cannot establish session-idle state; refusing restart')
-        busy = [sid for sid, value in state.items() if value.get('type') not in ('idle',)]
-        if busy:
-            raise RuntimeError(f'{len(busy)} busy/retrying session(s); finish or interrupt them before restarting')
-    old = servers()
-    # This machine's doctrine is exactly one server on 4096; never kill an
-    # unexpected second server just because it also says "opencode serve".
-    for pid, start, argv in old:
-        if '--port' not in argv or argv[argv.index('--port') + 1] != str(PORT):
-            raise RuntimeError(f'Unexpected OpenCode serve PID {pid}; inspect manually')
-        print(f'Stopping OpenCode PID {pid} ...', flush=True)
-        os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + 15
-        while any(p == pid and s == start for p, s, _ in servers()):
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f'PID {pid} did not exit; no replacement server launched')
-            time.sleep(.15)
-    # The listener can outlive the PID by a moment (socket close lag; a bun worker draining). Poll instead
-    # of checking once: a one-shot check here made every restart a two-run affair ([ap:U655CW], Manager-Session-031).
-    deadline = time.monotonic() + 15
-    while listen():
+                           f'installed and the running service is untouched. Fix it in the repo and rerun.\n  {problem}')
+    print(f'Config check: the candidate config loads cleanly with all {len(repo_agents())} repo agents '
+          '(throwaway server, own homes).', flush=True)
+    if check_only:
+        return 0
+
+    old_pid = service_pid()
+    if old_pid:
+        ok, active = oc_status()
+        if not ok:
+            raise RuntimeError('Cannot establish whether a session is running (/api/session/active); refusing restart')
+        if active:
+            raise RuntimeError(f'{len(active)} session(s) running: {", ".join(sorted(active))}; finish or interrupt '
+                               'them before restarting. Nothing was installed or restarted.')
+    install_files()
+    ensure_service_settings()
+    restart_proxy(cfg)
+    verb = 'restart' if old_pid else 'start'
+    r = subprocess.run([str(BINARY), 'service', verb], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError(f'opencode service {verb} failed: {(r.stderr or r.stdout).strip()[:500]}')
+    print(f'opencode service {verb}: {(r.stdout or r.stderr).strip()[:200] or "ok"}', flush=True)
+
+    deadline = time.monotonic() + 60
+    while True:
+        pid = service_pid()
+        if pid and pid != old_pid:
+            break
         if time.monotonic() >= deadline:
-            raise RuntimeError('Port 4096 remains occupied 15 s after the old server exited; no replacement launched')
-        time.sleep(.25)
-    # Prompt must be synchronized BEFORE the server reads it.
-    source = REPO / 'agents/AGENTS.md'
-    if source.is_file():
-        dest = HOME / '.config/opencode/AGENTS.md'
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(source.read_bytes())
-        print('Synced global AGENTS.md.', flush=True)
-    # Plugins likewise (Manager-Session-036): opencode.json loads ./plugins/*.ts from ~/.config/opencode at boot,
-    # so the repo copies are synced here and a restart IS the install. Copy-only: never deletes an installed file.
-    plugin_src = REPO / 'plugins'
-    if plugin_src.is_dir():
-        plugin_dest = HOME / '.config/opencode/plugins'
-        plugin_dest.mkdir(parents=True, exist_ok=True)
-        synced = []
-        for src in sorted(plugin_src.glob('*.ts')):
-            dst = plugin_dest / src.name
-            data = src.read_bytes()
-            if not dst.is_file() or dst.read_bytes() != data:
-                dst.write_bytes(data)
-                synced.append(src.name)
-        print(f"Synced plugins: {', '.join(synced) if synced else 'already current'}.", flush=True)
-    # The cast likewise (Manager-Session-037): every agents/agent/*.md is copied into ~/.config/opencode/agent,
-    # so a new or edited cast file needs only a commit and a restart. Copy-only: never deletes an installed file.
-    agent_src = REPO / 'agents/agent'
-    if agent_src.is_dir():
-        agent_dest = HOME / '.config/opencode/agent'
-        agent_dest.mkdir(parents=True, exist_ok=True)
-        synced = []
-        for src in sorted(agent_src.glob('*.md')):
-            dst = agent_dest / src.name
-            data = src.read_bytes()
-            if not dst.is_file() or dst.read_bytes() != data:
-                dst.write_bytes(data)
-                synced.append(src.name)
-        print(f"Synced cast agents: {', '.join(synced) if synced else 'already current'}.", flush=True)
-    # The Payload Extension for OpenCode (Manager-Session-054, [ap:NN279Q]; every provider since Manager-Session-110,
-    # [ap:F29OSR]): if opencode.json routes ANY provider through the local proxy (options.baseURL on 127.0.0.1), make
-    # sure the proxy is running BEFORE the server takes its first model call, or every call fails with connection
-    # refused. RESTART it, not just start it: OpenCode is already stopped here, so nothing is mid-request, and a
-    # proxy left running from before would keep serving its old code (e.g. without the routes the new config uses).
-    try:
-        cfg = json.loads((REPO / 'config/opencode.json').read_text(encoding='utf-8'))
-        bases = [((p or {}).get('options') or {}).get('baseURL', '') for p in (cfg.get('provider') or {}).values()]
-    except Exception:  # noqa: BLE001
-        bases = []
-    proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
-    if proxied:
-        proxy_sh = REPO / 'proxy/oc_payload_proxy.sh'
-        r = subprocess.run(['bash', str(proxy_sh), 'restart'], capture_output=True, text=True)
-        print(f"Payload proxy ({len(proxied)} provider(s) routed): {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else 'no output'}", flush=True)
-        if r.returncode != 0:
-            raise RuntimeError(f'payload proxy failed to start; every proxied provider would fail. See {proxy_sh}')
-    child = spawn_server(binary)
-    print(f'Launched detached OpenCode PID {child.pid}; log: {LOG}', flush=True)
-    deadline = time.monotonic() + 40
+            raise RuntimeError('the service did not come back with a new server process within 60 s; '
+                               'inspect `opencode service status`')
+        time.sleep(.5)
+    info = oc_info()
+    print(f'OpenCode service: UP (pid {pid}, version {info.get("version")}).', flush=True)
+    print('Checking MCP servers (a fresh uv install may take time) ...', flush=True)
+    deadline = time.monotonic() + 120
+    states: dict = {}
     while time.monotonic() < deadline:
-        if child.poll() is not None:
-            raise RuntimeError(f'OpenCode exited {child.returncode}; inspect {LOG}')
         try:
-            health = get('/global/health', timeout=3)
-            if health.get('healthy'):
-                break
-        except (OSError, ValueError, RuntimeError):
+            states = {s.get('name'): (s.get('status') or {}).get('status') for s in (oc_get('/api/mcp', timeout=60) or [])}
+        except Exception:  # noqa: BLE001
+            states = {}
+        if states.get('workflowy') == 'connected':
+            break
+        time.sleep(2)
+    for name, st in states.items():
+        print(f'  MCP {name}: {st}', flush=True)
+    if states.get('workflowy') != 'connected':
+        raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /api/mcp; do not infer '
+                           'daemon readiness from HTTP 200.')
+    if gate:
+        with socket.create_connection(gate[:2], timeout=3):
             pass
-        time.sleep(.3)
-    else:
-        raise RuntimeError(f'OpenCode HTTP health not ready; inspect {LOG}')
-    print(f'OpenCode HTTP: HEALTHY (PID {child.pid}, version {health.get("version")}).', flush=True)
-    # In v1.18.30 /session alone does NOT initialize MCP. Explicitly request the
-    # MCP surface and report its independent readiness (no model turn/spend).
-    print('Initializing/checking MCP servers (fresh uv install may take time) ...', flush=True)
-    status = get('/mcp', timeout=120)
-    for name, value in status.items():
-        print(f'  MCP {name}: {value.get("status", "unknown")}', flush=True)
-    if status.get('workflowy', {}).get('status') != 'connected':
-        raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /mcp and the server log; do not infer broker readiness from HTTP 200.')
-    with socket.create_connection((host, broker_port), timeout=3):
-        pass
-    print(f'Windows destination TCP: reachable ({dest_label}).', flush=True)
+        print(f'Windows destination TCP: reachable ({gate[2]}).', flush=True)
     print('MCP connected is separate from browser-tab registration; verify tabs with system.broker.status when needed.', flush=True)
-    print('\nREADY. This command returns; the detached server survives closing PowerShell.')
-    print('Attach from PowerShell:')
-    print(f'wsl bash -lc "opencode attach {BASE}"')
+    print('\nREADY. Attach from PowerShell (plain `opencode` attaches to the service):')
+    print('wsl bash -lc "opencode"')
     return 0
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except BlockingIOError:
+        print('RESTART FAILED / NOT READY: another restart is running (lock held)', file=sys.stderr, flush=True)
+        sys.exit(1)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)
         sys.exit(1)
