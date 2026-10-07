@@ -13,10 +13,12 @@ r"""oc_seat.py — SEAT BASES and FORKS: many seats share one warm prompt cache 
 
 STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page [ap:MCC7MG]):
   packages/seatbases.json   handle → parked session id, nothing else. Deleting it only makes the handles unknown.
-  session metadata          the parked session: kind=warm, role, agent, model, program, maps, skyview, seat_base.
-                            A fork: kind (seat | helper), seat_base, warm_sid, program, socket, parent_seat (a helper's
-                            lead, when given), conductor. The boom and the managed-sessions snapshot use it to place
-                            sessions under their program; `wait` uses warm_sid for the cache check.
+  session metadata          the parked session: kind=warm, role, agent, model, variant, program, maps, skyview, seat_base,
+                            conductor_sid/_n. A fork: kind (seat | helper), seat_base, warm_sid, program, socket,
+                            parent_seat (a helper's lead, when given), conductor_sid/_n. The boom and the managed-sessions
+                            snapshot use it to place sessions under their program; `wait` uses warm_sid for the cache check.
+                            Both are TOP-LEVEL sessions: the server keys a session's prompt cache on its parent if it has
+                            one and a fork's on its source, so a parked session with no parent shares one key with its forks.
 
 Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
   create  --program "[ap:PROG]" --agent AGENT --role lead|helper --manifest-ap "[ap:M]" [--model P/M] [--label L]
@@ -31,18 +33,17 @@ Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash script
                                                              reports only the follow-up's own turns (Manager-Session-078)
   list    [--program "[ap:PROG]"]                          → every known handle: alive or gone, and when parked
 
-THE HANDLE is a hash of the exact snapshot bytes plus agent|model (plus the thinking level when --variant is given). A
+THE HANDLE is a hash of the exact snapshot bytes plus agent|model|thinking level. A
 `create` with byte-identical results gets the same
 handle, and if its parked session is still alive it is reused (no second warm-up). An unknown handle, or one whose
 session is gone, is a loud stop: run `create` again and use the handle it prints. Nothing is kept warm: forks run close
 together share the cache (~5 min); a later fork pays the cache write again on its first turn.
 
-THINKING LEVEL (Manager-Session-089-a). OpenCode picks it per message: an explicit `variant` in the prompt request wins,
-else the agent file's `variant:` line, else nothing (a config pin, or the provider default). `create --variant V` sends
-V on the warm-up and stamps it on the base, so every `fork` and `resume` of that base sends V too. Give it whenever the
-program's cast, `seats` or Brief names a level. `fork --variant` overrides one seat (warns: a level changed after the
-warm-up may miss the cache); `resume` keeps the seat's own level unless `--variant` says otherwise. A plain task-tool
-worker cannot be given a level this way: name a level-suffixed agent for it (sol61-max, opus55-xhigh, …).
+THINKING LEVEL (Manager-Session-089-a). The level is part of a session's model ({providerID, id, variant}). `create`
+stamps it on the base: --variant V, else the agent file's level (the `#variant` of its `model:` line). Every fork copies
+it and `resume` keeps it; `fork --variant` / `resume --variant` switch it on that one session (a fork whose level changes
+after the warm-up may miss the cache). Give --variant whenever the program's cast, `seats` or Brief names a level. A plain
+subagent worker runs at its agent file's level: name a level-suffixed agent for it (sol61-max, opus55-xhigh, …).
 
 A base parked on an EARLIER DAY misses the cache on its first fork (OpenCode's system prompt carries the date): `fork`
 warns and `list` marks it stale.
@@ -60,9 +61,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, current_conductor, load_config,  # noqa: E402
-                       oc_messages, oc_request, oc_sessions, oc_status, resolve_sid, split_session_turns)
+                       model_ref_str, msg_text, msg_type, oc_messages, oc_request, oc_sessions, oc_status,
+                       parse_model_ref, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
-                     render_items, send_parts, tok, warm)
+                     render_items, run_ended, send, set_model, tok, warm)
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -218,9 +220,8 @@ def canon_manifest(mf: dict, where: str) -> tuple[list[str], str | None, str, li
 
 
 def base_id(text: str, agent: str, model: str, variant: str | None = None) -> str:
-    """A seat base's handle: a hash of EXACTLY what the model receives (the rendered snapshot) plus agent|model, plus
-    the thinking level when one is given explicitly (no --variant = the old hash, so existing handles keep working).
-    It is never computed from a list of inputs, so nothing that reaches the model can be missing from it."""
+    """A seat base's handle: a hash of EXACTLY what the model receives (the rendered snapshot) plus agent|model and the
+    thinking level. It is never computed from a list of inputs, so nothing that reaches the model can be missing from it."""
     tail = f"\n#agent|model {agent}|{model}" + (f"\n#variant {variant}" if variant else "")
     return "sb-" + hashlib.sha256(f"{text}{tail}".encode("utf-8")).hexdigest()[:12]
 
@@ -239,24 +240,25 @@ def unknown_base(bid: str | None) -> SystemExit:
 # ------------------------------------------------------------------------------------ small helpers
 
 def agent_model(agent: str) -> str:
-    """The model pinned in the agent's definition file (agents/agent/<agent>.md) — seats must use exactly it."""
+    """The model pinned in the agent's definition file (agents/agent/<agent>.md) as `provider/model`, without its level:
+    seats must use exactly it."""
     f = REPO / "agents" / "agent" / f"{agent}.md"
     if not f.exists():
         raise SystemExit(f"❌ no agent file {f} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
     m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
     if not m:
         raise SystemExit(f"❌ {f} has no `model:` line — give --model")
-    return m.group(1)
+    return m.group(1).partition("#")[0]
 
 
 def agent_variant(agent: str) -> str | None:
-    """The thinking level (`variant:`) in the agent's definition file, or None (then a config pin or the provider
-    default applies). Display only: OpenCode itself applies it when no explicit variant is sent."""
+    """The thinking level in the agent's definition file (the `#variant` of its `model: provider/model#variant` line),
+    or None (then a config pin, e.g. GLM's max, or the provider default applies)."""
     f = REPO / "agents" / "agent" / f"{agent}.md"
     if not f.exists():
         return None
-    m = re.search(r"^variant:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
-    return m.group(1) if m else None
+    m = re.search(r"^model:\s*(\S+)\s*$", f.read_text(encoding="utf-8"), re.M)
+    return (m.group(1).partition("#")[2] or None) if m else None
 
 
 def level_label(explicit: str | None, agent: str | None) -> str:
@@ -292,18 +294,6 @@ def title_prefix(program: str | None, cond: tuple[str, int] | None) -> str:
     if core and cond:
         return f"[ap:{core}]-{cond[1]:03d}"
     return f"[ap:{core}]" if core else ""
-
-
-def poll_done(sid: str) -> tuple[bool, list[dict]]:
-    """Done = the newest message is a COMPLETED assistant message and the server does not list the session busy.
-    (Checking only 'last assistant completed' would return at once on a fork, whose inherited ACK is complete.)"""
-    msgs = oc_messages(sid)
-    if not msgs:
-        return False, msgs
-    info = msgs[-1].get("info") or {}
-    code, st = oc_request("GET", "/session/status")
-    busy = isinstance(st, dict) and sid in st
-    return (info.get("role") == "assistant" and bool((info.get("time") or {}).get("completed")) and not busy), msgs
 
 
 # ------------------------------------------------------------------------------------ the map: handle → session id
@@ -369,7 +359,7 @@ def session_of(sid: str | None) -> dict | None:
     """The OpenCode session, or None when it does not exist."""
     if not sid:
         return None
-    code, s = oc_request("GET", f"/session/{sid}")
+    code, s = oc_request("GET", f"/api/session/{sid}")
     return s if code == 200 and isinstance(s, dict) and s.get("id") else None
 
 
@@ -400,16 +390,16 @@ def prefix_of(warm_sid: str | None) -> int | None:
     """What the parked session's ACK turn put in the cache (read + write): what every fork should read back."""
     if not session_of(warm_sid):
         return None
-    asst = [m for m in oc_messages(warm_sid) if (m.get("info") or {}).get("role") == "assistant"]
+    asst = [m for m in oc_messages(warm_sid) if msg_type(m) == "assistant"]
     if not asst:
         return None
-    t = tok(asst[0]["info"])
+    t = tok(asst[0])
     return (t["cache_read"] + t["cache_write"]) or None
 
 
 def cache_verdict(first_turn: dict, prefix: int) -> str:
     """A fork's first new turn against its base's prefix: hit (read ≥ 90%) · miss (read < 10%) · partial."""
-    read = tok(first_turn["info"])["cache_read"]
+    read = tok(first_turn)["cache_read"]
     if read >= 0.9 * prefix:
         return "hit"
     if read < 0.1 * prefix:
@@ -444,21 +434,25 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
-                parent: str | None, variant: str | None = None) -> tuple[str, str, bool]:
+                conductor: tuple[str, int] | None, variant: str | None = None) -> tuple[str, str, bool]:
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
-    map line. → (handle, parked session id, newly parked?). An explicit `variant` (thinking level) is sent on the
-    warm-up, stamped on the base and part of its handle, so every fork and resume of it runs at that same level."""
+    map line. → (handle, parked session id, newly parked?). The thinking level (`variant`, else the agent file's) is part
+    of the parked session's model, stamped in its metadata and part of its handle, so every fork and resume of it runs
+    at that same level."""
+    level = variant or agent_variant(agent)
     text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
-    bid = base_id(text, agent, model, variant)
+    bid = base_id(text, agent, model, level)
     with map_lock():
         sid = read_map().get(bid)
     if session_of(sid):
         print(f"   byte-identical to seat base {bid}, whose parked session is alive: reusing it, no second warm-up")
         return bid, sid, False
-    meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "variant": variant or "", "program": program,
+    meta = {"kind": "warm", "role": role, "agent": agent, "model": model, "variant": level or "", "program": program,
             "maps": " ".join(maps), "skyview": skyview or "", "seat_base": bid, "manager_session": manager_session()}
-    title = f"{title_prefix(program, None)} ▸ warm · {label or bid}".strip()
-    sid, _ = warm(text, agent, model, title=title, parent=parent, metadata=meta, variant=variant)
+    if conductor:
+        meta["conductor_sid"], meta["conductor_n"] = conductor
+    title = f"{title_prefix(program, conductor)} ▸ warm · {label or bid}".strip()
+    sid, _ = warm(text, agent, parse_model_ref(model + (f"#{level}" if level else "")), title=title, metadata=meta)
     with map_lock():
         m = read_map()
         m[bid] = sid
@@ -495,7 +489,7 @@ def cmd_create(a) -> int:
         print("   ⚠️  no --variant: the thinking level is the agent file's default. Pass --variant (low|medium|high|xhigh|max) "
               "whenever the program's cast or Brief names one.")
     bid, sid, new = create_base(program=a.program, agent=a.agent, model=model, role=a.role, maps=maps, skyview=sky,
-                                skyview_note=sky_note, lines=lines, label=a.label, parent=cond[0] if cond else None,
+                                skyview_note=sky_note, lines=lines, label=a.label, conductor=cond,
                                 variant=getattr(a, "variant", None))
     print(f"SEAT BASE READY · {bid} · {a.role} · {a.agent}|{model} · {lvl} · parked session {sid}" + ("" if new else " (reused)"))
     print(f"   hold this handle: `oc_seat fork --base {bid} --socket …` for each seat. Forks run close together share the "
@@ -536,7 +530,7 @@ def cmd_fork(a) -> int:
                          "   Two seats on one socket race each other in the same worktree. Wait for it "
                          f"(`oc_seat wait {busy[0]['id']}`), or abort it first; `--force` only if you are certain.")
     if not known:
-        print("⚠️  could not read /session/status, so the one-seat-per-socket check was skipped")
+        print("⚠️  could not read /api/session/active, so the one-seat-per-socket check was skipped")
     s = base_session(a.base)
     md = s["metadata"]
     role = md.get("role") or "lead"
@@ -564,8 +558,10 @@ def cmd_fork(a) -> int:
     if variant:
         meta["variant"] = variant
     sid = fork_session(s["id"], title, metadata=meta)
+    if want and want != base_variant:
+        set_model(sid, parse_model_ref(f"{md['model']}#{want}"))
     prompt = seat_prompt(sid=sid, base=a.base, role=role, program=program, socket=a.socket)
-    send_parts(sid, [prompt], md["agent"], md["model"], variant)
+    send(sid, prompt)
     print(f"🚀 {kind.upper()} {sid} · forked from {a.base} ({md['agent']}|{md['model']} · "
           f"{level_label(variant, md['agent'])}) · socket {a.socket}"
           + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
@@ -603,24 +599,31 @@ def fmt_retry_state(s: dict) -> str:
 
 
 def last_api_error(msgs: list[dict]) -> str | None:
-    """The error on the session's newest assistant message, if it ended on one (e.g. an APIError 429 the proxy
-    finally passed on), as one line; None when the last turn ended cleanly."""
+    """The error on the session's newest assistant message, if it ended on one (e.g. a 429 the proxy finally passed on),
+    as one line; None when the last turn ended cleanly."""
     for m in reversed(msgs or []):
-        info = m.get("info") or {}
-        if info.get("role") != "assistant":
+        if msg_type(m) != "assistant":
             continue
-        err = info.get("error")
+        err = m.get("error")
         if not err:
             return None
-        data = err.get("data") or {}
-        bits = [err.get("name") or "error"]
-        if data.get("statusCode"):
-            bits.append(str(data["statusCode"]))
-        if data.get("isRetryable") is not None:
-            bits.append("(retryable)" if data.get("isRetryable") else "(not retryable)")
-        msg = str(data.get("message") or "").strip().replace("\n", " ")
+        if not isinstance(err, dict):
+            return str(err)[:300]
+        bits = [str(err.get("type") or "error")]
+        if err.get("status"):
+            bits.append(str(err["status"]))
+        retry = m.get("retry") or {}
+        if retry.get("attempt"):
+            bits.append(f"(after retry {retry['attempt']})")
+        msg = str(err.get("message") or "").strip().replace("\n", " ")
         return " ".join(bits) + (f": {msg[:300]}" if msg else "")
     return None
+
+
+def outcome_of(msgs: list[dict]) -> str:
+    """How the session's last run ended, from the server's closing `idle` marker: succeeded · failed · interrupted."""
+    o = (msgs[-1].get("outcome") if msgs and msg_type(msgs[-1]) == "idle" else None) or "?"
+    return str(o.get("type") or o) if isinstance(o, dict) else str(o)
 
 
 # @beacon[
@@ -638,7 +641,7 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
     time.sleep(3)
     seen = None
     while True:
-        done, msgs = poll_done(sid)
+        done, msgs = run_ended(sid)
         rs = proxy_retry_state(sid)
         key = (rs or {}).get("phase"), (rs or {}).get("attempt")
         if rs and key != seen and (rs.get("phase") == "backoff" or (rs.get("updated") or 0) >= t0 - 60):
@@ -655,7 +658,7 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
     api_err = last_api_error(msgs)
     if api_err:
         print(f"❌ {sid} idle on {api_err}")
-    code, session = oc_request("GET", f"/session/{sid}")
+    code, session = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(session, dict):
         raise SystemExit(f"❌ {sid} idle, but session accounting is unavailable (GET → {code}); no cost claimed")
     meta = session.get("metadata") or {}
@@ -665,11 +668,11 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
         raise SystemExit(f"❌ {sid} idle, but {e}; no cost claimed") from e
     if after:
         asst, inherited = asst[after:], []
-    total = sum(tok(m["info"])["cost"] for m in asst)
-    print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f}"
+    total = sum(tok(m)["cost"] for m in asst)
+    print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f} · outcome {outcome_of(msgs)}"
           + (" · follow-up only (earlier turns excluded)" if after else ""))
     if inherited:
-        copied_cost = sum(tok(m["info"])["cost"] for m in inherited)
+        copied_cost = sum(tok(m)["cost"] for m in inherited)
         print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))
@@ -678,10 +681,10 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
         if prefix is None:
             print("   cache check unavailable: the fork carries no live parked session to compare with")
         else:
-            t = tok(asst[0]["info"])
+            t = tok(asst[0])
             label = {"hit": "✅ CACHE HIT", "miss": "🚨 CACHE MISS", "partial": "⚠️ PARTIAL HIT"}[cache_verdict(asst[0], prefix)]
             print(f"{label} on the first turn: read={t['cache_read']:,} write={t['cache_write']:,} (parked prefix {prefix:,})")
-    final = "\n".join(p.get("text", "") for p in (asst[-1].get("parts", []) if asst else []) if p.get("type") == "text").strip()
+    final = msg_text(asst[-1]).strip() if asst else ""
     if final:
         print("-" * 96)
         print(final[-1500:])
@@ -703,7 +706,7 @@ def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
     [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead)."""
     sid = resolve_sid(a.sid)
-    code, s = oc_request("GET", f"/session/{sid}")
+    code, s = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(s, dict):
         raise SystemExit(f"❌ {sid}: GET → {code}")
     _, status = oc_status()
@@ -711,15 +714,16 @@ def cmd_info(a) -> int:
     msgs = oc_messages(sid)
     print(f"ℹ️  {sid} · {'BUSY' if sid in status else 'idle'} · {s.get('title') or ''}")
     print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
-          f"messages={len(msgs)}")
+          f"model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
+          + ("" if sid in status else f" · last outcome {outcome_of(msgs)}"))
     rs = proxy_retry_state(sid)
     if rs:
         print("   " + fmt_retry_state(rs))
     err = last_api_error(msgs)
     if err:
         print(f"   ❌ last turn ended on {err}")
-    last = next((m for m in reversed(msgs) if (m.get("info") or {}).get("role") == "assistant"), None)
-    text = "\n".join(p.get("text", "") for p in (last or {}).get("parts", []) if p.get("type") == "text").strip()
+    last = next((m for m in reversed(msgs) if msg_type(m) == "assistant"), None)
+    text = msg_text(last).strip() if last else ""
     if text:
         print("-" * 96)
         print(text[-a.tail:])
@@ -740,11 +744,10 @@ def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
     grok = "grok" in (model_id or "").lower()
     win = int(window or (500_000 if grok else 1_000_000))
     lb = float(land_by or (0.90 if grok else 0.65))
-    done = [m for m in msgs if (m.get("info") or {}).get("role") == "assistant"
-            and ((m.get("info") or {}).get("time") or {}).get("completed")]
+    done = [m for m in msgs if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")]
     if not done:
         return 0, win, lb
-    t = tok(done[-1]["info"])
+    t = tok(done[-1])
     return t["input"] + t["cache_read"] + t["cache_write"] + t["output"], win, lb
 
 
@@ -763,23 +766,19 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 # ]
 def cmd_resume(a) -> int:
     a.sid = resolve_sid(a.sid)
-    code, session = oc_request("GET", f"/session/{a.sid}")
+    code, session = oc_request("GET", f"/api/session/{a.sid}")
     if code != 200 or not isinstance(session, dict):
         raise SystemExit(f"❌ no session {a.sid} on the server (GET → {code})")
-    _, status = oc_request("GET", "/session/status")
-    if isinstance(status, dict) and a.sid in status:
+    _, status = oc_status()
+    if a.sid in status:
         raise SystemExit(f"❌ {a.sid} is busy: a follow-up goes only to an idle seat (wait for it first)")
     msgs = oc_messages(a.sid)
-    users = [m for m in msgs if (m.get("info") or {}).get("role") == "user"]
-    if not users:
-        raise SystemExit(f"❌ {a.sid} has no user message to take its agent and model from")
-    ui = users[-1]["info"]
-    mdl = ui.get("model") or {}
-    agent, provider, model_id = ui.get("agent"), mdl.get("providerID"), mdl.get("modelID")
+    mdl = session.get("model") or {}
+    agent, provider, model_id = session.get("agent"), mdl.get("providerID"), mdl.get("id")
     prior = mdl.get("variant") if mdl.get("variant") not in (None, "", "default") else None
     variant = getattr(a, "variant", None) or prior   # a follow-up keeps the seat's own thinking level unless told otherwise
     if not (provider and model_id):
-        raise SystemExit(f"❌ {a.sid}: its last message carries no model; refusing to guess one")
+        raise SystemExit(f"❌ {a.sid} carries no model; refusing to guess one")
     used, win, lb = seat_context(msgs, model_id, a.window, a.land_by)
     pct = used / win
     kind = (session.get("metadata") or {}).get("kind") or "session"
@@ -794,7 +793,9 @@ def cmd_resume(a) -> int:
         before = len(split_session_turns(session, msgs)[0])
     except ValueError as e:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
-    send_parts(a.sid, [follow_up_prompt(a.sid, a.socket)], agent, f"{provider}/{model_id}", variant)
+    if variant != prior:
+        set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
+    send(a.sid, follow_up_prompt(a.sid, a.socket))
     print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level_label(variant, agent)} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {a.sid} --max 540` until it exits 0 (it reports every own turn)")
@@ -851,8 +852,8 @@ def main() -> int:
                    "the cache). Omit = the base's level")
     f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
-    i = sub.add_parser("info", help="look at any session (status, socket, last error, proxy backoff, last words); "
-                       "use instead of raw curl on /session/…")
+    i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
+                       "use instead of raw curl on /api/session/…")
     i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500); i.set_defaults(fn=cmd_info)
     r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
     r.add_argument("sid"); r.add_argument("--socket", required=True, help="the seat's existing socket, holding the continuation")

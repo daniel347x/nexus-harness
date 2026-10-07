@@ -3,7 +3,7 @@
 
   manifest → text   parse_manifest, block_under, render_items (every section rendered in order; any failure aborts),
                     compose (one deterministic text: no timestamps, LF-normalized)
-  OpenCode          create_session, fork_session, send_parts, wait_idle, tok, fmt_turn
+  OpenCode          create_session, fork_session, send, set_model, run_ended, wait_idle, tok, fmt_turn
   park              warm: send the snapshot ONCE as the only message of a fresh session (the model replies ACK); every
                     seat is a FORK of that session, so its prefix is byte-identical by construction and the provider's
                     prefix cache serves it as a cache READ
@@ -17,7 +17,8 @@ import json, os, re, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import Workflowy, oc_request, oc_messages, parse_model  # noqa: E402
+from oc_common import (Workflowy, msg_cost, msg_tokens, msg_tools, msg_type, oc_create_session, oc_fork,  # noqa: E402
+                       oc_inbox, oc_messages, oc_prompt, oc_status, oc_switch_model, oc_update_session, oc_wait)
 
 REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
@@ -309,19 +310,14 @@ def compose(name: str, sections: list[tuple], opening: str) -> str:
 
 # ------------------------------------------------------------------------------------ OpenCode seat plumbing
 
-def create_session(title: str, parent: str | None = None, metadata: dict | None = None) -> str:
-    body: dict = {"title": title}
-    if parent:
-        body["parentID"] = parent
-    if metadata:
-        body["metadata"] = metadata
-    code, s = oc_request("POST", "/session", body)
+def create_session(title: str, *, agent: str | None, model: dict, metadata: dict | None = None) -> str:
+    """A new TOP-LEVEL session with its agent and its model ({providerID, id, variant}) pinned: a session's agent does not
+    supply its model. Top-level on purpose: the server keys a session's prompt cache on its parent if it has one, a fork's
+    on its source, so a seat base with no parent shares one cache key with every fork of it."""
+    code, s = oc_create_session(title=title, agent=agent, model=model, metadata=metadata)
     if code != 200 or not isinstance(s, dict) or not s.get("id"):
-        raise SystemExit(f"❌ POST /session → {code}: {str(s)[:300]}")
+        raise SystemExit(f"❌ POST /api/session → {code}: {str(s)[:300]}")
     return s["id"]
-
-def patch_session(sid: str, **fields) -> None:
-    oc_request("PATCH", f"/session/{sid}", fields)
 
 # @beacon[
 #   id=auto-beacon@fork_session-i7go,
@@ -330,37 +326,47 @@ def patch_session(sid: str, **fields) -> None:
 #   kind=ast,
 # ]
 def fork_session(source_sid: str, title: str, metadata: dict | None = None) -> str:
-    """Fork the warm session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
-    byte-identical to the cached one by construction (proven 2026-09-25 05:1x: two forks of a 121K-char base,
-    read 71,677 / wrote 56 each). This replaced the two-part [package][delta] shape, which coalesces above ~50K chars.
-    A fork is TOP-LEVEL (parentID is not inherited; PATCH cannot set it) but inherits the warm's metadata; we
-    re-tag it kind=seat."""
-    code, f = oc_request("POST", f"/session/{source_sid}/fork", {})
+    """Fork the parked session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
+    byte-identical to the cached one by construction. A fork is TOP-LEVEL with `fork: {sessionID: source}`, shares its
+    source's prompt-cache key, and copies its agent, model (thinking level included) and metadata; we re-tag it.
+    Its own `cost` starts at 0, but the copied messages keep their costs (split_session_turns separates them)."""
+    code, f = oc_fork(source_sid)
     if code != 200 or not isinstance(f, dict) or not f.get("id"):
-        raise SystemExit(f"❌ POST /session/{source_sid[:12]}/fork → {code}: {str(f)[:300]} — the warm session may be gone; create a new seat base")
+        raise SystemExit(f"❌ fork of {source_sid[:12]} → {code}: {str(f)[:300]} — the warm session may be gone; create a new seat base")
     sid = f["id"]
-    fields: dict = {"title": title}
-    if metadata:
-        fields["metadata"] = {**(f.get("metadata") or {}), **metadata}
-    patch_session(sid, **fields)
+    code, r = oc_update_session(sid, title=title, metadata={**(f.get("metadata") or {}), **(metadata or {})})
+    if code >= 400:
+        raise SystemExit(f"❌ re-tagging fork {sid} → {code}: {str(r)[:300]}")
     return sid
 
 # @beacon[
 #   id=auto-beacon@send_parts-f16k,
-#   role=send_parts,
+#   role=send,
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def send_parts(sid: str, parts: list[str], agent: str | None, model: str, variant: str | None = None) -> None:
-    provider, model_id = parse_model(model)
-    body = {"model": {"providerID": provider, "modelID": model_id}, "parts": [{"type": "text", "text": p} for p in parts]}
-    if agent:
-        body["agent"] = agent
-    if variant:
-        body["variant"] = variant
-    code, resp = oc_request("POST", f"/session/{sid}/prompt_async", body)
-    if code != 204:
-        raise SystemExit(f"❌ prompt_async → {code}: {str(resp)[:300]}")
+def send(sid: str, text: str) -> str:
+    """Prompt a session, which runs on its own agent and model → the prompt's msg_ id. A refusal stops loudly."""
+    code, item = oc_prompt(sid, text)
+    if code != 200 or not isinstance(item, dict) or not item.get("id"):
+        raise SystemExit(f"❌ prompt to {sid} → {code}: {str(item)[:300]}")
+    return item["id"]
+
+def set_model(sid: str, model: dict) -> None:
+    """Switch one session's model or thinking level ({providerID, id, variant}) before its next prompt."""
+    code, r = oc_switch_model(sid, model)
+    if code >= 400:
+        raise SystemExit(f"❌ switching {sid} to {model} → {code}: {str(r)[:300]}")
+
+def run_ended(sid: str) -> tuple[bool, list[dict]]:
+    """(has the session's run ended?, its messages). Ended = not running, nothing pending in its inbox, and the newest
+    message is the server's `idle` marker (its `outcome`: succeeded · failed · interrupted). A fork copies its source's
+    marker, so the running and inbox checks are what keep a just-prompted fork from reading as done."""
+    ok, active = oc_status()
+    if not ok or sid in active or oc_inbox(sid):
+        return False, []
+    msgs = oc_messages(sid)
+    return bool(msgs) and msg_type(msgs[-1]) == "idle", msgs
 
 # @beacon[
 #   id=auto-beacon@wait_idle-958i,
@@ -369,27 +375,30 @@ def send_parts(sid: str, parts: list[str], agent: str | None, model: str, varian
 #   kind=ast,
 # ]
 def wait_idle(sid: str, timeout_s: int) -> list[dict]:
-    """Poll until the session is idle and its last assistant message is completed; return assistant messages."""
-    t0 = time.time()
-    while time.time() - t0 < timeout_s:
+    """Block until the session's run has ended (the server's wait endpoint, then run_ended) → its assistant messages."""
+    deadline = time.time() + timeout_s
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            raise SystemExit(f"⏱️ session {sid} still busy after {timeout_s}s — inspect with oc_seat info {sid}")
+        try:
+            oc_wait(sid, timeout=int(max(5, min(left, 600))))
+        except Exception:  # noqa: BLE001  — a wait cut off by the timeout is just another lap
+            pass
+        done, msgs = run_ended(sid)
+        if done:
+            return [m for m in msgs if msg_type(m) == "assistant"]
         time.sleep(2)
-        code, status = oc_request("GET", "/session/status")
-        busy = isinstance(status, dict) and sid in status
-        msgs = oc_messages(sid)
-        asst = [m for m in msgs if (m.get("info") or {}).get("role") == "assistant"]
-        if asst and (asst[-1]["info"].get("time") or {}).get("completed") and not busy:
-            return asst
-    raise SystemExit(f"⏱️ session {sid} still busy after {timeout_s}s — inspect with oc_peek --sid {sid[:12]}")
 
-def tok(info: dict) -> dict:
-    t = info.get("tokens") or {}
-    c = t.get("cache") or {}
-    return {"input": t.get("input", 0) or 0, "output": t.get("output", 0) or 0, "reasoning": t.get("reasoning", 0) or 0,
-            "cache_read": c.get("read", 0) or 0, "cache_write": c.get("write", 0) or 0, "cost": info.get("cost", 0) or 0}
+def tok(m: dict) -> dict:
+    """One assistant message's tokens and cost, flat."""
+    t = msg_tokens(m)
+    return {"input": t["input"], "output": t["output"], "reasoning": t["reasoning"],
+            "cache_read": t["cache"]["read"], "cache_write": t["cache"]["write"], "cost": msg_cost(m)}
 
 def fmt_turn(k: int, m: dict) -> str:
-    t = tok(m["info"])
-    tools = [p.get("tool") for p in m.get("parts", []) if p.get("type") == "tool"]
+    t = tok(m)
+    tools = [x["name"] for x in msg_tools(m)]
     return (f"    turn {k:>2}: read={t['cache_read']:>8,}  write={t['cache_write']:>7,}  out={t['output']:>6,}"
             f"  ${t['cost']:.4f}" + (f"  tools={tools}" if tools else ""))
 
@@ -398,18 +407,20 @@ def fmt_turn(k: int, m: dict) -> str:
 #   role=warm,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Park a snapshot: a fresh session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
+#   comment=Park a snapshot: a fresh top-level session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
 # ]
-def warm(text: str, agent: str | None, model: str, *, title: str, parent: str | None = None,
-         metadata: dict | None = None, timeout_s: int = 600, variant: str | None = None) -> tuple[str, dict]:
+def warm(text: str, agent: str | None, model: dict, *, title: str, metadata: dict | None = None,
+         timeout_s: int = 600) -> tuple[str, dict]:
     """PARK a snapshot: a fresh session whose only message is `text`; the model replies ACK and the session stays as it
     is. Every seat forks from it, so a fork's prefix is byte-identical by construction and served as a cache READ.
-    `variant` (thinking level) is sent explicitly when given, so the warm-up matches the forks that will follow.
+    `model` is {providerID, id, variant}: the thinking level is part of it, and every fork inherits it.
     → (session id, token counts of the ACK turn). Keeps no state: the caller records the id."""
-    sid = create_session(title, parent=parent, metadata=metadata)
-    send_parts(sid, [text], agent, model, variant)
+    sid = create_session(title, agent=agent, model=model, metadata=metadata)
+    send(sid, text)
     asst = wait_idle(sid, timeout_s)
-    t = tok(asst[0]["info"])
+    if not asst:
+        raise SystemExit(f"❌ parked session {sid} ended without an answer — inspect with oc_seat info {sid}")
+    t = tok(asst[0])
     how = "WROTE (was cold)" if t["cache_write"] > t["cache_read"] else "READ (already warm)"
     print(f"   parked {sid} · prefix {t['cache_read'] + t['cache_write']:,} tokens · {how}: "
           f"write={t['cache_write']:,} read={t['cache_read']:,} · ${t['cost']:.4f}")
