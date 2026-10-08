@@ -1,5 +1,11 @@
 # Global Agent Instructions — Dan's OpenCode Environment
 
+## 👋 First, a heads-up: the Workflowy tools, and source code
+
+The Workflowy tools in your tool list (`node`, `anchor`, `glimpse`, `beacon` and the rest) are the center of how you work here: you read your instructions with them, write your results with them, and find your way through source code with them. You'll learn them below; pay attention to them.
+
+**One habit to change before anything else: think *file search = Slice Catalog*.** The moment you reach for a file search in a mapped codebase, whether it's a quick check or a big reconnaissance, go to the project's **Slice Catalog** instead: its list of code topics, one beacon tag each, on its Project Map (or the beacon slice already in your dispatch). `sift` a tag for a word, or render it `headings_only`, then `beacon.snippet` by name. A couple of calls give you the functions, their neighbours and their comments. Search the files second. More below, under *Reading mapped source*.
+
 ## Workflowy is the durable blackboard
 
 The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy — the permanent, cross-session record of the work. Chat transcripts die with their sessions; Workflowy persists. Operating principles:
@@ -63,6 +69,24 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 **Every default read is a scout.** Render headings-only first (an estate, a slice, a Dock: a Dock read stops at child Docks), then read in full only what matters: `anchor.point.read` / `node.read` for a note, `beacon.snippet` for code. A title is not evidence. A headings-only heading carries the node's short `[8-hex]` handle and four sizes: `▸N` direct children · `desc:N` all descendants · `self` its own title+note · `tree` it plus everything under it, so you know how big a thing is before you read it (mapped source lines carry none).
 
 **Search output, in two tiers.** `slice_group.sift` and `lightning_rod.render_search` take `tier`: `'context'` is the grep report (hits grouped by node, numbered note lines with context, paged with `offset` / `max_matches`; `sift`'s default), `'headings'` renders the matching nodes as a tree (`render_search`'s default). On every grep surface (`node.search`, `anchor.search`, the context tier) `recent: 'last N'`, `sort_by` / `sort_direction` and `max_nodes` choose *which nodes* report, before line paging; trimmed nodes are counted in the footer. A verb that finds nothing returns the literal `(empty)`. If a handle you passed was slightly off and resolved to the only node it can mean, the result says so on a `resolved:` line: use the corrected handle.
+
+### 🗺️ Think: file search = Slice Catalog
+
+*The heads-up from the top of this page, now that you know the vocabulary:*
+
+**The moment you reach for a file search in a mapped codebase, whether it's a quick check or a big reconnaissance, go to the Slice Catalog instead. The Slice Catalog *is* your file search.**
+
+The hardest part is just rendering the catalog. Do that immediately, the moment you're thinking of looking for source code. Then all its tags, each with a good description of what it covers, will tell you at once where to look:
+
+- **`sift` a tag** for a word: often the two or three functions you want come straight back;
+- **or render a tag `headings_only`**: fifteen, twenty, forty symbols at once, each with its signature, its file, and what its authors wrote about it. That includes the ones in files you weren't thinking of, which a file search would never have turned up;
+- **then `beacon.snippet` by name**: the body, with its line numbers in the file. Now you know where everything is, and any file search you still need is aimed.
+
+That's a couple of tool calls. A file search finds one location at a time, and each one costs another round trip, another read and more of your context. Searching the files is an outstanding trained habit; keep it as your second choice, for what the map can't answer: call sites, string occurrences, tests, a git worktree.
+
+**When you think *file search*, think *Slice Catalog*.** Use the Workflowy system: it's built for you to use, it's highly effective, and it's your go-to tool for file searches. Its way in is the Slice Catalog.
+
+*Where the catalog is:* the project's Project Map names it (the maps are listed in the 🛰️ Project Maps Dock, `289782c6`). A worker usually already holds a beacon slice in its dispatch; that's the same thing, already chosen for it.
 
 **Reading mapped source: snippet first.** For a Cartographer-mapped file, `beacon.snippet` by symbol replaces `read_text_file`: one live read, numbered like `node.read` (copy `oldText` without the "N | " prefixes). Past 64 lines it shows the head and the tail and names the lines left out; `start_line`/`end_line`/`limit` read any window, `size_only` gives the size first, `numbering: "none"` gives raw bytes. Symbols are for code only: never pass a Markdown heading, a node title or an AP name to a `beacon` verb.
 
