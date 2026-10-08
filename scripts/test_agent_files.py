@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 AGENT_DIR = Path(__file__).resolve().parents[1] / 'agents' / 'agent'
+WORKER_DENIED_TOOLS = ('subagent', 'execute', 'question', 'skill', 'websearch', 'webfetch')
 
 try:
     import yaml
@@ -45,6 +46,17 @@ class AgentFiles(unittest.TestCase):
                     if key in data:
                         self.assertIsInstance(data[key], str,
                                               f'{key} must be plain text; quote it if it starts with [ or {{ or contains ": "')
+
+    def test_every_agent_file_denies_the_tools_workers_never_use(self):
+        """Workers, lead seats and helpers never dispatch, ask, load skills or browse: denying those tools takes
+        about 6.3K tokens off every request (Manager-Session-146). A new agent file copies the same block."""
+        for path in sorted(AGENT_DIR.glob('*.md')):
+            with self.subTest(agent=path.name):
+                data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
+                denied = {r.get('action') for r in data.get('permissions') or []
+                          if r.get('effect') == 'deny' and r.get('resource') == '*'}
+                self.assertLessEqual(set(WORKER_DENIED_TOOLS), denied,
+                                     f'add the permissions block denying {", ".join(WORKER_DENIED_TOOLS)}')
 
 
 if __name__ == '__main__':
