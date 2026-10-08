@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""oc_sessions.py — the managed-sessions snapshot ([ap:HXRRRB]): every OpenCode session, grouped by program.
+"""oc_sessions.py — the OpenCode snapshot: every OpenCode session, grouped by program (and the shelf snapshot).
 
     python -X utf8 scripts\\oc_sessions.py                      # text view in the console; writes nothing
-    python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📡 OpenCode MANAGED SESSIONS
+    python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📸 OpenCode SNAPSHOTS
     python -X utf8 scripts\\oc_sessions.py --to-dock --recent 3 # only the 3 most recently active live programs in full (faster)
     python -X utf8 scripts\\oc_sessions.py --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
     python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
@@ -55,7 +55,7 @@ Manager-Session-055). Nothing else in the Dock is touched. Never hand-edit a sna
 
 Snapshot MODES (Dan, Manager-Session-075) — the root NAME identifies the mode, and a run only ever replaces
 its own mode's previous snapshot(s), never another mode's:
-    --mode program (default)  root `📸 Snapshot · program monitoring · …` — the managed-sessions view.
+    --mode program (default)  root `📸 Snapshot · program monitoring · …` — the program-monitoring view.
       (Legacy roots named `📸 Snapshot · ‹date› …` without a mode marker count as program snapshots and are
        replaced by a program-mode run; a shelves-mode run never touches them.)
     --mode shelves            root `📸 Shelf Snapshot · …` — the SHELF snapshot: an EXACT derivative copy of EVERY
@@ -101,7 +101,7 @@ from oc_common import (  # noqa: E402
     split_session_turns,
 )
 
-MANAGED_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"   # 📡 OpenCode MANAGED SESSIONS
+SNAPSHOT_DOCK = "f5e26e71-70b4-45b0-9f78-43350f4d850a"  # 📸 OpenCode SNAPSHOTS
 SNAPSHOT_PREFIX = "📸 Snapshot ·"                       # program-monitoring snapshots (legacy names match too)
 SHELF_SNAPSHOT_PREFIX = "📸 Shelf Snapshot ·"            # shelf snapshots (mode 'shelves'; Dan, Manager-Session-075)
 PROGRAM_SNAPSHOT_PREFIX = "📸 Program Snapshot ·"        # --program snapshots (mode 'scoped'; Dan, Manager-Session-132): never replace the full one
@@ -954,7 +954,7 @@ def _is_snapshot_of_mode(name: str | None, mode: str) -> bool:
 #   id=oc_sessions@write_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Write-then-delete: etch the new snapshot root under the MANAGED SESSIONS Dock, then node.delete every older snapshot OF THE SAME MODE (program monitoring vs shelves — Dan, Manager-Session-075). Never completes; never touches other children or the other mode's snapshots.,
+#   comment=Write-then-delete: etch the new snapshot root under the 📸 OpenCode SNAPSHOTS Dock, then node.delete every older snapshot OF THE SAME MODE (program monitoring vs shelves — Dan, Manager-Session-075). Never completes; never touches other children or the other mode's snapshots.,
 # ]
 async def write_snapshot(root: dict, dock: str, dry_run: bool, mode: str = "program",
                          modal_tab: str | None = None) -> int:
@@ -1485,13 +1485,13 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
 #   id=oc_sessions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Entry point of the managed-sessions snapshot: text view by default; --to-dock writes 📡 OpenCode MANAGED SESSIONS ([ap:HXRRRB]).,
+#   comment=Entry point of the OpenCode snapshot: text view by default; --to-dock writes into the 📸 OpenCode SNAPSHOTS Dock.,
 # ]
 def main() -> int:
-    ap = argparse.ArgumentParser(description="managed-sessions snapshot: OpenCode sessions grouped by program")
-    ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the MANAGED SESSIONS Dock (replacing the old one of the SAME mode)")
+    ap = argparse.ArgumentParser(description="OpenCode snapshot: OpenCode sessions grouped by program")
+    ap.add_argument("--to-dock", action="store_true", help="write the snapshot into the 📸 OpenCode SNAPSHOTS Dock (replacing the old one of the SAME mode)")
     ap.add_argument("--mode", choices=["program", "shelves"], default="program",
-                    help="snapshot mode (Dan, Manager-Session-075): 'program' = the managed-sessions view, root named "
+                    help="snapshot mode (Dan, Manager-Session-075): 'program' = the program-monitoring view, root named "
                          "'📸 Snapshot · program monitoring · …' (default); 'shelves' = every shelf's root note (the "
                          "at-a-glance tables; subshelves nested beneath their shelf), root named '📸 Shelf Snapshot · "
                          "…'. Each mode replaces only its own mode's previous snapshot(s)")
@@ -1506,7 +1506,7 @@ def main() -> int:
     ap.add_argument("--shelf", metavar="KEYS",
                     help="with --mode shelves: comma-separated shelf keys, fuzzy-matched (default: EVERY shelf — Dan, "
                          "Manager-Session-076; run `oc_shelves.py --list` for the table)")
-    ap.add_argument("--dock", default=MANAGED_DOCK, help="Dock handle (default: 📡 OpenCode MANAGED SESSIONS)")
+    ap.add_argument("--dock", default=SNAPSHOT_DOCK, help="Dock handle (default: 📸 OpenCode SNAPSHOTS)")
     ap.add_argument("--modal", nargs="?", const="OpenCode SNAPSHOT", metavar="TAB",
                     help="program mode: write the snapshot to the Dock (implies --to-dock) and push it into the "
                          "Markdown modal of this Workflowy tab (default 'OpenCode SNAPSHOT', Dan's tab for the "

@@ -15,7 +15,7 @@ STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page 
   packages/seatbases.json   handle → parked session id, nothing else. Deleting it only makes the handles unknown.
   session metadata          the parked session: kind=warm, role, agent, model, variant, program, maps, skyview, seat_base,
                             conductor_sid/_n. A fork: kind (seat | helper), seat_base, warm_sid, program, socket,
-                            parent_seat (a helper's lead, when given), conductor_sid/_n. The boom and the managed-sessions
+                            parent_seat (a helper's lead, when given), conductor_sid/_n. The boom and the OpenCode
                             snapshot use it to place sessions under their program; `wait` uses warm_sid for the cache check.
                             Both are TOP-LEVEL sessions: the server keys a session's prompt cache on its parent if it has
                             one and a fork's on its source, so a parked session with no parent shares one key with its forks.
