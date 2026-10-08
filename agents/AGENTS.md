@@ -80,7 +80,7 @@ The hardest part is just rendering the catalog. Do that immediately, the moment 
 
 - **`sift` a tag** for a word: often the two or three functions you want come straight back;
 - **or render a tag `headings_only`**: fifteen, twenty, forty symbols at once, each with its signature, its file, and what its authors wrote about it. That includes the ones in files you weren't thinking of, which a file search would never have turned up;
-- **then `beacon.snippet` by name**: the body, with its line numbers in the file. Now you know where everything is, and any file search you still need is aimed.
+- **then `beacon.snippet` by name**: the body, with its line numbers in the file (guarded, so read freely: a long function comes back as its head and tail with the skipped lines named, never a flood of context, and you read just the window you need). Now you know where everything is, and any file search you still need is aimed.
 
 That's a couple of tool calls. A file search finds one location at a time, and each one costs another round trip, another read and more of your context. Searching the files is an outstanding trained habit; keep it as your second choice, for what the map can't answer: call sites, string occurrences, tests, a git worktree.
 
