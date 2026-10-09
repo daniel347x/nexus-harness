@@ -60,7 +60,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, context_profile, current_conductor, load_config,  # noqa: E402
                        model_ref_str, msg_text, msg_type, oc_messages, oc_request, oc_sessions, oc_status,
                        parse_model_ref, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
@@ -557,6 +557,11 @@ def cmd_fork(a) -> int:
               f"base with --variant {want}.")
     if variant:
         meta["variant"] = variant
+    target = getattr(a, "target", None)
+    if target is not None:
+        if not 0 < target <= 1:
+            raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+        meta["context_target"] = target
     sid = fork_session(s["id"], title, metadata=meta)
     if want and want != base_variant:
         set_model(sid, parse_model_ref(f"{md['model']}#{want}"))
@@ -736,14 +741,15 @@ FOLLOW_UP_CLAUSE = "[ap:BQP053]"   # ↩️ FOLLOW-UP ON AN EXISTING SEAT (the s
 
 
 def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
-                 land_by: float | None = None) -> tuple[int, int, float]:
+                 land_by: float | None = None, target: float | None = None) -> tuple[int, int, float]:
     """(tokens in use, window, land_by) from the server's own accounting: the prompt the seat's LAST completed turn was
     served (input + cache read + cache write) plus what it wrote (output), i.e. what its next turn starts from. Window and
-    land_by default to the CAST's profiles (grok-4.x: 500K · 0.90; every other model: 1M · 0.65, the context_status
-    plugin's defaults); pass --window / --land-by from the dispatch for precision."""
-    grok = "grok" in (model_id or "").lower()
-    win = int(window or (500_000 if grok else 1_000_000))
-    lb = float(land_by or (0.90 if grok else 0.65))
+    land_by come from the same profile table the context_status tool uses (plugins/context-status.ts), and a target
+    stamped on the seat at fork (metadata.context_target) beats the profile, exactly as in the tool; --window /
+    --land-by override both."""
+    prof = context_profile(model_id)
+    win = int(window or prof.get("window") or 1_000_000)
+    lb = float(land_by or target or prof["land_by"])
     done = [m for m in msgs if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")]
     if not done:
         return 0, win, lb
@@ -779,7 +785,12 @@ def cmd_resume(a) -> int:
     variant = getattr(a, "variant", None) or prior   # a follow-up keeps the seat's own thinking level unless told otherwise
     if not (provider and model_id):
         raise SystemExit(f"❌ {a.sid} carries no model; refusing to guess one")
-    used, win, lb = seat_context(msgs, model_id, a.window, a.land_by)
+    stamped = (session.get("metadata") or {}).get("context_target")
+    try:
+        stamped = float(stamped) if stamped not in (None, "") else None
+    except (TypeError, ValueError):
+        stamped = None
+    used, win, lb = seat_context(msgs, model_id, a.window, a.land_by, stamped if stamped and 0 < stamped <= 1 else None)
     pct = used / win
     kind = (session.get("metadata") or {}).get("kind") or "session"
     print(f"🧮 {a.sid} · {kind} · {agent or '?'}|{provider}/{model_id} · context {used:,} / {win:,} tokens = {pct:.0%} "
@@ -850,6 +861,9 @@ def main() -> int:
                    "(normally refused: two seats on one socket race each other in the same worktree)")
     f.add_argument("--variant", choices=VARIANTS, help="override the base's thinking level for this seat (warns: may miss "
                    "the cache). Omit = the base's level")
+    f.add_argument("--target", type=float, help="this seat's context target as a fraction of its window (e.g. 0.40), "
+                   "stamped on the seat; its context_status (called with no arguments) uses it instead of the model's "
+                   "land_by. Omit = the model's profile")
     f.set_defaults(fn=cmd_fork)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
@@ -859,8 +873,8 @@ def main() -> int:
     r.add_argument("sid"); r.add_argument("--socket", required=True, help="the seat's existing socket, holding the continuation")
     r.add_argument("--check-only", action="store_true", help="print the seat's context and exit (0 ok · 3 too full)")
     r.add_argument("--no-wait", action="store_true"); r.add_argument("--timeout", type=int, default=540)
-    r.add_argument("--window", type=int, help="the seat model's true window in tokens (default: 1M; 500K for grok-4.x)")
-    r.add_argument("--land-by", type=float, help="threshold as a fraction (default 0.65; 0.90 for grok-4.x)")
+    r.add_argument("--window", type=int, help="override the seat model's window in tokens (default: the context profile's, else 1M)")
+    r.add_argument("--land-by", type=float, help="override the target as a fraction (default: the seat's stamped target, else its model's land_by)")
     r.add_argument("--force", action="store_true", help="send even at or past land_by")
     r.add_argument("--variant", choices=VARIANTS, help="thinking level for the follow-up. Omit = the seat's own level")
     r.set_defaults(fn=cmd_resume)

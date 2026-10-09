@@ -208,6 +208,15 @@ async def run(args: argparse.Namespace) -> int:
                 args.model = m2.group(1)
                 if not args.variant and m2.group(2):
                     args.variant = m2.group(2)
+            if args.target is None:   # a target set for the predecessor travels to its successor
+                c_me, s_me = oc_request("GET", f"/api/session/{me.get('opencode_session_id')}")
+                t_me = ((s_me or {}).get("metadata") or {}).get("context_target") if c_me == 200 and isinstance(s_me, dict) else None
+                try:
+                    args.target = float(t_me) if t_me not in (None, "") else None
+                except (TypeError, ValueError):
+                    args.target = None
+        if args.target is not None and not 0 < args.target <= 1:
+            raise SystemExit(f"❌ --target {args.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
         provider, model_id = parse_model(args.model)
         if not args.variant:
             print("⚠️  no --variant: this conductor gets NO thinking level, so the provider's default applies (a silent "
@@ -334,7 +343,8 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
 
         # ---- 3. create → verify title and model
-        code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref)
+        code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
+                                          metadata={"context_target": args.target} if args.target is not None else None)
         if code != 200 or not isinstance(created, dict) or not created.get("id"):
             print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
             print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
@@ -443,6 +453,10 @@ def main() -> None:
                     help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
                          "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "
                          "applies (the conductor runs with no agent file) and a warning is printed")
+    ap.add_argument("--target", type=float,
+                    help="the conductor's context target as a fraction of its window (e.g. 0.40), stamped on the session; its "
+                         "context_status (called with no arguments) uses it instead of the model's handoff. Omitted: the "
+                         "model's profile (--self-resume carries the predecessor's, if it had one)")
     ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
     ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")

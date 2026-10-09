@@ -615,3 +615,27 @@ def find_yaml_key(obj: Any, key: str) -> Any:
 
 def _unused() -> None:  # keep static checkers quiet about the re-exported names
     _ = (ago, oc_status, time)
+
+
+# ----------------------------------------------------------------------------- context profiles
+
+CONTEXT_PROFILE_FILE = Path(__file__).resolve().parent.parent / "plugins" / "context-status.ts"
+
+
+def context_profiles() -> list[dict]:
+    """The per-model context profiles, read from the ONE table: the JSON block between the
+    `// <context-profiles>` markers in plugins/context-status.ts (the context_status tool's own source)."""
+    txt = CONTEXT_PROFILE_FILE.read_text(encoding="utf-8")
+    m = re.search(r"//\s*<context-profiles>\s*const CONTEXT_PROFILE_DATA\s*=\s*(\[.*?\])\s*//\s*</context-profiles>", txt, re.S)
+    if not m:
+        raise RuntimeError(f"no <context-profiles> block in {CONTEXT_PROFILE_FILE}")
+    return json.loads(m.group(1))
+
+
+def context_profile(model_id: str) -> dict:
+    """The first profile whose `match` (a case-insensitive regex) hits the model id; the last row is the fallback."""
+    rows = context_profiles()
+    for p in rows:
+        if re.search(p["match"], model_id or "", re.I):
+            return p
+    return rows[-1]
