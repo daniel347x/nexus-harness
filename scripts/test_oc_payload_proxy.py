@@ -95,6 +95,29 @@ def post(base: str, path: str, session: str = "ses_test"):
         return e.code, e.read()
 
 
+def test_manager_sessions_get_the_1h_ttl_everything_else_keeps_cache_ttl():
+    def body(system_first_line):
+        return json.dumps({"model": "claude-opus-5-5", "max_tokens": 10,
+                           "system": [{"type": "text", "text": system_first_line + "\nmore prompt",
+                                       "cache_control": {"type": "ephemeral"}}],
+                           "messages": [{"role": "user", "content": [{"type": "text", "text": "hi",
+                                                                     "cache_control": {"type": "ephemeral"}}]}]}).encode()
+    saved = dict(proxy.FEATURES)
+    try:
+        proxy.FEATURES.update({"cache_ttl": "5m", "manager_cache_ttl": "1h"})
+        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"))
+        assert summary["manager"] is True and summary["ttl_rewritten"] == "1h"
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
+        assert all(b["cache_control"]["ttl"] == "1h" for b in json.loads(new)["system"])
+        new, summary = proxy.transform_messages_body(body("You are a dispatched worker"))
+        assert summary["manager"] is False and {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
+        proxy.FEATURES["manager_cache_ttl"] = "off"
+        new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"))
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
+    finally:
+        proxy.FEATURES.clear(); proxy.FEATURES.update(saved)
+
+
 def test_route_mapping():
     assert proxy.route("/openrouter/api/v1/chat/completions")[0] == "openrouter"
     assert proxy.route("/openrouter/api/v1/chat/completions")[2] == "/api/v1/chat/completions"

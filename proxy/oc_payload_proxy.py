@@ -36,6 +36,11 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       once runs became sequenced seats (Manager-Session-064). "off" forwards OpenCode's blocks untouched.
                       Legacy key `cache_ttl_1h: true|false` is still honoured (= "1h" | "5m"). The package scripts read
                       the same file (oc_pack.proxy_cache_ttl) to price cache writes.
+  manager_cache_ttl   "1h" (default) | "5m" | "off": the exception to cache_ttl for MANAGER SESSIONS. A request whose
+                      system prompt contains `manager_marker` (default "# CONVERSATION CONTINUITY AGENT", the first line
+                      of agents/agent/manager.md) gets this TTL instead. Dan steps away from a Manager Session for
+                      minutes or an hour; five minutes would make every break a full cache miss. Programs call
+                      constantly, so they keep cache_ttl. "off" = no exception (the Manager gets cache_ttl too).
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
@@ -66,7 +71,8 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529]}
-FEATURES = {"cache_ttl": "5m", "log_summary": True, "dump_bodies": False, "retry": dict(RETRY_DEFAULTS)}
+FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
+            "log_summary": True, "dump_bodies": False, "retry": dict(RETRY_DEFAULTS)}
 try:
     _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
     if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
@@ -82,6 +88,9 @@ except Exception as e:  # noqa: BLE001
 if FEATURES.get("cache_ttl") not in ("5m", "1h", "off"):
     print(f"[proxy] cache_ttl {FEATURES.get('cache_ttl')!r} not one of 5m|1h|off; using 5m", file=sys.stderr)
     FEATURES["cache_ttl"] = "5m"
+if FEATURES.get("manager_cache_ttl") not in ("5m", "1h", "off"):
+    print(f"[proxy] manager_cache_ttl {FEATURES.get('manager_cache_ttl')!r} not one of 5m|1h|off; using 1h", file=sys.stderr)
+    FEATURES["manager_cache_ttl"] = "1h"
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
@@ -201,6 +210,13 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
     if not isinstance(j, dict):
         return body, {"parse": "not-object"}
     rewrite = FEATURES.get("cache_ttl") if FEATURES.get("cache_ttl") in ("5m", "1h") else None
+    sysv = j.get("system")
+    system_text = ("\n".join(b.get("text", "") for b in sysv if isinstance(b, dict)) if isinstance(sysv, list)
+                   else (sysv if isinstance(sysv, str) else ""))
+    marker = FEATURES.get("manager_marker") or ""
+    is_manager = bool(marker) and marker in system_text
+    if is_manager and FEATURES.get("manager_cache_ttl") in ("5m", "1h"):
+        rewrite = FEATURES["manager_cache_ttl"]
     breakpoints: list[dict] = []
     _walk_cache_control(j.get("system"), "system", breakpoints, rewrite)
     _walk_cache_control(j.get("tools"), "tools", breakpoints, rewrite)
@@ -217,13 +233,12 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
                 t = b.get("type"); s = b.get("text") if t == "text" else json.dumps(b.get("input") or b.get("content") or "", ensure_ascii=False)
                 out.append({"type": t, "chars": len(s) if isinstance(s, str) else 0, "cc": "cache_control" in b})
         return out
-    sysv = j.get("system")
     summary = {
         "model": j.get("model"), "stream": bool(j.get("stream")), "max_tokens": j.get("max_tokens"),
         "system_blocks": (len(sysv) if isinstance(sysv, list) else (1 if sysv else 0)),
         "system_chars": (sum(len(b.get("text", "")) for b in sysv if isinstance(b, dict)) if isinstance(sysv, list) else len(sysv or "")),
         "tools": len(j.get("tools") or []), "messages": len(msgs),
-        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False,
+        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False, "manager": is_manager,
         "last_user_blocks": block_sizes(last_user) if last_user else [],
         "top_level_keys": list(j.keys()),
     }
