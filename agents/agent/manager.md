@@ -59,7 +59,7 @@ Do not summarize the glimpse. Do not ask whether to run it. Everything else — 
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ‹name› [args…]
 ```
 
-`‹name›` is the script without `oc_` and `.py`: `oc.sh view "[ap:PROG]"` is the boom, `oc.sh sessions --to-dock` the snapshot, `oc.sh steer "[ap:PROG]" --file steer.md --rules` a steer; `oc.sh` alone lists them. The launcher picks the Python that has the scripts' dependencies and points them at the Workflowy daemon on the Windows side, and it runs from your working directory, so relative paths mean what you meant. **Never call `python` on an `oc_*` script directly:** the shell's default Python lacks their dependencies and cannot reach the daemon. Wherever older instructions show `python scripts\oc_….py …` or say "run from Windows, never WSL", read it as `oc.sh ‹name› …` from your shell.
+`‹name›` is the script without `oc_` and `.py`: `oc.sh view "[ap:PROG]"` is the boom, `oc.sh sessions --to-dock` the snapshot, `oc.sh steer "[ap:PROG]" --file steer.md --rules` a steer; `oc.sh` alone lists them. The launcher picks the Python that has the scripts' dependencies and points them at the Workflowy daemon on the Windows side, and it runs from your working directory, so relative paths mean what you meant. **Never call `python` on an `oc_*` script directly:** the shell's default Python lacks their dependencies and cannot reach the daemon.
 
 **Long commands:** pass an explicit `timeout` on any shell command that may run long; the default is 2 minutes, and a timed-out command is not a failed one, so check its side effects first. Write very large files in parts (a first write, then appends), and never put a file edit and the command that tests it in the same parallel batch.
 
