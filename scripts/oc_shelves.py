@@ -23,13 +23,13 @@ Subshelves (Manager-Session-076): a shelf may hold child Docks that are shelves 
 the shelf snapshot nests each subshelf's derivative copy beneath its shelf's copy.
 
 Usage (Windows, from the repo root):
-    python -X utf8 scripts\\oc_shelves.py                     # every shelf, previews for the first N
-    python -X utf8 scripts\\oc_shelves.py --list              # just the shelf table
-    python -X utf8 scripts\\oc_shelves.py --shelf clauses     # one shelf (fuzzy name match)
-    python -X utf8 scripts\\oc_shelves.py --all               # previews for EVERY child
-    python -X utf8 scripts\\oc_shelves.py --full              # full notes instead of 2-line previews
-    python -X utf8 scripts\\oc_shelves.py --limit 20          # more previews per shelf (default 8)
-    python -X utf8 scripts\\oc_shelves.py --modal             # + push the shelves into the Markdown modal
+    oc.sh shelves                     # every shelf, previews for the first N
+    oc.sh shelves --list              # just the shelf table
+    oc.sh shelves --shelf clauses     # one shelf (fuzzy name match)
+    oc.sh shelves --all               # previews for EVERY child
+    oc.sh shelves --full              # full notes instead of 2-line previews
+    oc.sh shelves --limit 20          # more previews per shelf (default 8)
+    oc.sh shelves --modal             # + push the shelves into the Markdown modal
 
 TWO SURFACES, TWO DEFAULTS (Dan, Manager-Session-075) — a run can serve both at once, and each surface
 has its own independent default, so no flag combinations ever need thinking about:

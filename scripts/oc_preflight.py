@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""oc_preflight.py — can this program actually be launched? One line per check, ✅/❌, exit 1 on any ❌.
 
-    python scripts/oc_preflight.py "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
+    oc.sh preflight "[ap:PROG]" [--tabs 'Load GLIMPSE:modal' 'CARTOGRAPHER DOCS:modal' 'X:live']
                                    [--estates "[ap:E1]" "[ap:E2]" ...] [--no-estates]
                                    [--worker-clauses "[ap:C1]" ...] [--no-worker-clauses]
                                    [--conductor-clauses "[ap:C1]" ...] [--no-conductor-clauses]
@@ -643,13 +643,21 @@ def attachments_from_note(note: str) -> list[dict] | None:
 
 
 def _estate_temp_pattern(display: str) -> tuple[str, bool]:
-    """Where the daemon writes the throwaway headings-only files. The daemon runs on WINDOWS, so the path must be a
-    Windows path; from Windows we use the user's temp dir and clean up. (From WSL we cannot clean a Windows temp
-    path reliably, so we point at C:\\temp and leave the tiny files — oc_* scripts are meant to run on Windows.)"""
+    """Where the daemon writes the throwaway headings-only files. The daemon runs on WINDOWS: from Windows we use the
+    user's temp dir; from WSL, /mnt/c/temp (the daemon translates it to C:\\temp). Either side cleans up afterwards."""
     tag = re.sub(r"[^A-Za-z0-9]+", "", display)[:24] or "estate"
     if os.name == "nt":
         return os.path.join(tempfile.gettempdir(), f"oc_preflight_estate_{tag}_{{index}}.md"), True
-    return f"C:\\temp\\oc_preflight_estate_{tag}_{{index}}.md", False
+    os.makedirs("/mnt/c/temp", exist_ok=True)
+    return f"/mnt/c/temp/oc_preflight_estate_{tag}_{{index}}.md", True
+
+
+def _local_path(path: str) -> str:
+    """A path the daemon reports (Windows form) as this process can open it: X:\\a\\b → /mnt/x/a/b off Windows."""
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path or "")
+    if os.name == "nt" or not m:
+        return path
+    return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/")
 
 
 # @beacon[
@@ -682,7 +690,7 @@ async def check_estate(wf: "Workflowy", handle, entries: list | None, display: s
     if can_clean:
         for f in j.get("output_files") or []:
             try:
-                os.remove(f.get("path", ""))
+                os.remove(_local_path(f.get("path", "")))
             except OSError:
                 pass
     if j.get("success") is False and not j.get("estate"):

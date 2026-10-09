@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """oc_sessions.py — the OpenCode snapshot: every OpenCode session, grouped by program (and the shelf snapshot).
 
-    python -X utf8 scripts\\oc_sessions.py                      # text view in the console; writes nothing
-    python -X utf8 scripts\\oc_sessions.py --to-dock            # + write a fresh snapshot into 📸 OpenCode SNAPSHOTS
-    python -X utf8 scripts\\oc_sessions.py --to-dock --recent 3 # only the 3 most recently active live programs in full (faster)
-    python -X utf8 scripts\\oc_sessions.py --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
-    python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D]" [--to-dock]
-    python -X utf8 scripts\\oc_sessions.py --program "[ap:B6900D],[ap:515SIP]"   # several programs (or repeat --program)
-    python -X utf8 scripts\\oc_sessions.py --to-dock --dry-run  # show what would be written/deleted; write nothing
-    python -X utf8 scripts\\oc_sessions.py --prune --dry-run    # which sealed programs' sessions --prune would delete
-    python -X utf8 scripts\\oc_sessions.py --prune --to-dock    # delete them, then write a fresh snapshot
+    oc.sh sessions                      # text view in the console; writes nothing
+    oc.sh sessions --to-dock            # + write a fresh snapshot into 📸 OpenCode SNAPSHOTS
+    oc.sh sessions --to-dock --recent 3 # only the 3 most recently active live programs in full (faster)
+    oc.sh sessions --to-dock --mode shelves --recent 5   # SHELF snapshot instead of program monitoring
+    oc.sh sessions --program "[ap:B6900D]" [--to-dock]
+    oc.sh sessions --program "[ap:B6900D],[ap:515SIP]"   # several programs (or repeat --program)
+    oc.sh sessions --to-dock --dry-run  # show what would be written/deleted; write nothing
+    oc.sh sessions --prune --dry-run    # which sealed programs' sessions --prune would delete
+    oc.sh sessions --prune --to-dock    # delete them, then write a fresh snapshot
 
 Sealed programs (Dan, Manager-Session-056): the --recent-sealed N (default 3) most recently sealed appear in full,
 like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). "Sealed when"
@@ -596,7 +596,7 @@ def session_note(s: dict) -> str:
         bits.append(f"parent `{s['parentID']}`")
     if md:
         bits.append("metadata `" + json.dumps(md, ensure_ascii=False)[:300] + "`")
-    return " · ".join(b for b in bits if b) + f"\n\nRead it: `python scripts/oc_peek.py --sid {s['id'][:14]} --index`"
+    return " · ".join(b for b in bits if b) + f"\n\nRead it: `oc.sh peek --sid {s['id'][:14]} --index`"
 
 
 def program_label(p: Program, status: dict[str, str]) -> str:
@@ -722,7 +722,7 @@ def workers_note(p: Program, title: str, ws: list[Node], status: dict[str, str],
         where = f"socket {_handle(w.socket)}" if w.socket else (f"answer {_handle(ap_core(w.direct) or w.direct)}" if w.direct else "socket —")
         sections += ["---", "", f"## {i + 1} · {_row(w, status)}", "",
                      f"`{w.sid}` · {where} · model `{_model(s)}` · "
-                     f"read it: `python scripts/oc_peek.py --sid {w.sid[:14]} --index`", "", body, ""]
+                     f"read it: `oc.sh peek --sid {w.sid[:14]} --index`", "", body, ""]
         console.append(f"{i + 1:>3} {mark} {_row(w, status)}")
     head = [f"# {title}", "",
             "One section per session, in the order they ran. Under each, the `🗣️ For the human` report its socket "

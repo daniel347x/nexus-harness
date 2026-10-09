@@ -5,15 +5,15 @@ A sub-session is a second chat working inside the Manager Sessions system while 
 open (Dan, Manager-Sessions 083-084; spec [ap:5GCCXZ], history [ap:LBFJFX]). This script does the
 bookkeeping. The judgment (what to carry, what to let go, what to fold into Residue) stays with the agents.
 
-    python -X utf8 scripts\\oc_session.py setup                    # once: the 🧩 SUB-SESSIONS container + the shared group
-    python -X utf8 scripts\\oc_session.py sub [--parent 084] [--topic "…"]   # start one: sub-Dock + its 🟢 page
-    python -X utf8 scripts\\oc_session.py list [--all]              # every page: 🟢 live · 🔚 closed · (--all) folded
-    python -X utf8 scripts\\oc_session.py tail 084-b                # its uncurated tail (headings only; re-rooted)
-    python -X utf8 scripts\\oc_session.py checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
-    python -X utf8 scripts\\oc_session.py close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
-    python -X utf8 scripts\\oc_session.py fold 084-b --merged       # the PRIMARY, after merging: complete the page
-    python -X utf8 scripts\\oc_session.py ledgers                   # every open program Ledger (the primary's default)
-    python -X utf8 scripts\\oc_session.py ledgers --program [ap:X]  # one program's Ledger (a sub-session's way)
+    oc.sh session setup                    # once: the 🧩 SUB-SESSIONS container + the shared group
+    oc.sh session sub [--parent 084] [--topic "…"]   # start one: sub-Dock + its 🟢 page
+    oc.sh session list [--all]              # every page: 🟢 live · 🔚 closed · (--all) folded
+    oc.sh session tail 084-b                # its uncurated tail (headings only; re-rooted)
+    oc.sh session checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
+    oc.sh session close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
+    oc.sh session fold 084-b --merged       # the PRIMARY, after merging: complete the page
+    oc.sh session ledgers                   # every open program Ledger (the primary's default)
+    oc.sh session ledgers --program [ap:X]  # one program's Ledger (a sub-session's way)
 
 How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
   * Each sub-session gets a local sub-Dock `Manager-Session-NNN-x` INSIDE its parent session Dock, tagged
@@ -31,7 +31,7 @@ How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
     owns it); it passes `--session NNN-x` to oc_steer / oc_seal / oc_seat.
 
 Test overrides (point every command at a miniature Manager Sessions): --root, --primary-family, --sub-family,
---group, --container; `sub` also takes --parent-dock. Run from the repo root, on Windows.
+--group, --container; `sub` also takes --parent-dock. Run through the launcher, `oc.sh session …`.
 """
 from __future__ import annotations
 
@@ -287,7 +287,7 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
             f"- **Sub-Dock:** `{sub_dock}` (Manager-Session-{sid}; every capture goes there)\n"
             f"- **Stamp:** `--session {sid}` on every `oc_steer` / `oc_seal` / `oc_seat` call "
             f"(never write it to `.oc_config.json`)\n"
-            f"- **Tail:** `python -X utf8 scripts\\oc_session.py tail {sid}` · **checkpoint** · **close** (final)\n\n"
+            f"- **Tail:** `oc.sh session tail {sid}` · **checkpoint** · **close** (final)\n\n"
             f"## Residue\n\n"
             f"*Current focus, active items, cautions: what the primary merges into Residue when it folds this "
             f"page.*\n\n(nothing yet)\n\n"

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """oc_cache_check.py — live check that the ChatGPT plan's prompt cache works through OpenCode.
 
-    python -X utf8 scripts\\oc_cache_check.py                    (Windows, repo root as the working directory)
-    python -X utf8 scripts\\oc_cache_check.py --model openai/gpt-6-astra#medium --turns 5 --forks 3
+    oc.sh cache_check                    (the launcher, scripts/oc.sh; from any folder)
+    oc.sh cache_check --model openai/gpt-6-astra#medium --turns 5 --forks 3
 
 One session of N short turns, then F forks of it with one turn each, on the given model (default
 openai/gpt-6.1-sol#medium, on Dan's ChatGPT plan). Prints how much of each turn OpenCode recorded as read from the

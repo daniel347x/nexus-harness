@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_steer.py — send a `Dan rules:` / `Dan asks:` relay into a program's live Conductor session.
 
-    python scripts/oc_steer.py "[ap:PROG]" --file steer.md (--rules | --asks)
+    oc.sh steer "[ap:PROG]" --file steer.md (--rules | --asks)
                                [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):

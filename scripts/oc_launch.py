@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_launch.py — seat a Conductor session end to end: registry reserve → fixed ignition → bind.
 
-    python scripts/oc_launch.py "[ap:PROG]" (--seeded | --resume) --model providerID/modelID [--variant high]
+    oc.sh launch "[ap:PROG]" (--seeded | --resume) --model providerID/modelID [--variant high]
                                 [--brief "[ap:X]" ...] --authority "[ap:Y]" [--human-present] [--name 'short name']
                                 [--force] [--dry-run]
 

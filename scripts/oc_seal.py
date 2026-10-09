@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_seal.py — seal a program Manager-direct: quiescence checked live, seal written, pointer set.
 
-    python scripts/oc_seal.py "[ap:PROG]" --authority "Dan, Manager-Session-NNN, <date> — '…'"
+    oc.sh seal "[ap:PROG]" --authority "Dan, Manager-Session-NNN, <date> — '…'"
                               [--outcome completed|stopped] [--evidence "[ap:X]" ...]
                               [--account FILE] [--session NNN] [--board "[ap:QHUADA]"] [--dry-run]
 

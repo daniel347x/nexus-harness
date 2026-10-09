@@ -6,11 +6,11 @@ This reads OpenCode's own database directly (read-only), so a question about the
 of hundreds of API reads: *was `webfetch` ever called? which seats ran `ssh-gpu1_*`? where did anyone write
 "journal replay"?*
 
-    python -X utf8 scripts\\oc_search.py --grep TEXT [--regex] [--case]    search every session's messages: text,
+    oc.sh search --grep TEXT [--regex] [--case]    search every session's messages: text,
                                                                          reasoning, tool inputs and tool outputs,
                                                                          user and system messages
-    python -X utf8 scripts\\oc_search.py --tools [--by-agent]             tool-call counts across every session
-    python -X utf8 scripts\\oc_search.py --tool NAME [--grep TEXT]        the calls of one tool (its input), optionally
+    oc.sh search --tools [--by-agent]             tool-call counts across every session
+    oc.sh search --tool NAME [--grep TEXT]        the calls of one tool (its input), optionally
                                                                          only those whose input or output matches
 
   Filters (combine freely):  --program "[ap:X]" (every session whose title carries the handle: conductors, seats,
@@ -18,8 +18,8 @@ of hundreds of API reads: *was `webfetch` ever called? which seats ran `ssh-gpu1
   Output:  --max-hits 60 (total, default) · --per-session 5 · --crop 220 (characters of context per hit)
 
 Each hit prints `#N` = the message's position in the session (oldest first), the same index `oc_peek --at` takes, and
-each session block ends with the oc_peek command that opens it. Run from Windows like every oc_* script (it re-runs
-itself inside WSL, where the database lives: ~/.local/share/opencode/opencode.db) or from WSL directly. Read-only: it
+each session block ends with the oc_peek command that opens it. Run it like every oc_* script, through `oc.sh` (from
+Windows it re-runs itself inside WSL, where the database lives: ~/.local/share/opencode/opencode.db). Read-only: it
 opens the database with mode=ro and never writes, sends or pushes to the modal. Sessions deleted through OpenCode are
 gone from the database too, so they cannot be found. (Built Manager-Session-146.)
 """
@@ -204,7 +204,7 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
 
 def footer(sid: str, hits: int, args: argparse.Namespace) -> None:
     more = f" (+{hits - args.per_session} more in this session)" if hits > args.per_session else ""
-    print(f"   ⇒ python -X utf8 scripts\\oc_peek.py --sid {sid} --at N{more}")
+    print(f"   ⇒ oc.sh peek --sid {sid} --at N{more}")
 
 
 # @beacon[

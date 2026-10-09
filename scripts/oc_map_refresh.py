@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """oc_map_refresh.py — ONE blocking Cartographer map refresh at a unit boundary ([ap:GIAWVR] · contract [ap:DOCIEN]).
 
-    python -X utf8 scripts/oc_map_refresh.py "<FOLDER-or-FILE node uuid | [ap:X]>" --mode folder|file
+    oc.sh map_refresh "<FOLDER-or-FILE node uuid | [ap:X]>" --mode folder|file
         [--repo-path PATH] [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 
 What it does, and refuses to do:

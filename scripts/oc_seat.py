@@ -20,7 +20,7 @@ STATE OUTSIDE WORKFLOWY: exactly two things (listed on the package-manager page 
                             Both are TOP-LEVEL sessions: the server keys a session's prompt cache on its parent if it has
                             one and a fork's on its source, so a parked session with no parent shares one key with its forks.
 
-Commands (Windows: python -X utf8 scripts\oc_seat.py …   ·   WSL: bash scripts/oc_seat.sh …):
+Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scripts/oc_seat.sh …):
   create  --program "[ap:PROG]" --agent AGENT --role lead|helper --manifest-ap "[ap:M]" [--model P/M] [--label L]
           [--variant low|medium|high|xhigh|max]           → renders, parks once, prints `SEAT BASE READY · sb-…`
   fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540] [--variant V]

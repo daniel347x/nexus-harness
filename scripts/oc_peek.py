@@ -2,7 +2,7 @@
 """oc_peek.py — grep → pin → window over a session's history. The boom answers *what's the status?*;
 oc_peek answers *what exactly happened here?*
 
-    python scripts/oc_peek.py ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default
+    oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default
         --index                        one line per message for the WHOLE history:
                                        '#126 13:48 assistant (build) [thinking, tool:shell, tool:context_status] "first ~90 chars"'
         --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —

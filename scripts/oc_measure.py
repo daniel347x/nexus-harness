@@ -20,7 +20,7 @@ TOKENS are estimated: bytes ÷ a fixed bytes-per-token figure per model family (
 content, DeepSeek ≈ 4.6, Qwen ≈ 3.3; fitted from earlier warm-ups). Tokenizers differ, so a target is always "on the
 agent that will read it". The real number is the parked prefix `oc_seat create` prints after its warm-up.
 
-USAGE (Windows: python -X utf8 scripts\oc_measure.py …  ·  WSL / RECON: bash scripts/oc_measure.sh …)
+USAGE (the Manager: oc.sh measure …  ·  RECON in WSL: bash scripts/oc_measure.sh …)
   Measure a manifest (the conductor's `🪑 Seat base · …` node: the ONE fenced block under its `## Manifest` heading;
   a file: the whole file), or a RECON's PROPOSED LINES (its socket: the ONE fenced block under `## Proposed lines`;
   RECON drafts lines, only the conductor writes the manifest). No fallback: a missing heading is an error.

@@ -707,7 +707,7 @@ async def run(args: argparse.Namespace) -> int:
                 pass
         rest = len(rows) - len(shown)
         if rest > 0:
-            print(f"  … {rest} older, all idle (--full for every tail; oc_peek.py --sid ‹sid› to read one)")
+            print(f"  … {rest} older, all idle (--full for every tail; oc.sh peek --sid ‹sid› to read one)")
 
     def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None) -> None:
         t = s.get("time") or {}
@@ -737,7 +737,7 @@ async def run(args: argparse.Namespace) -> int:
                     wt = w.get("time") or {}
                     print(f"    · {w['id'][:12]} · {w.get('agent') or '?'} · {(w.get('title') or '')[:60]} · "
                           f"{st_of(w['id'], wt)} · {ago(wt.get('updated'))}")
-                print(f"    (peek one: python scripts/oc_peek.py --sid {chosen[0]['id'][:12]} --turns 3)" if chosen else "")
+                print(f"    (peek one: oc.sh peek --sid {chosen[0]['id'][:12]} --turns 3)" if chosen else "")
             else:
                 for w in newest_first[:6]:
                     wt = w.get("time") or {}
