@@ -1,7 +1,10 @@
 ---
-description: 'The MANAGER: Dan''s own conversation agent for Manager Sessions (a primary agent: selectable in the TUI, and the default in the manager-sessions project through its opencode.json default_agent). Its body below is the whole Manager system prompt and replaces OpenCode''s built-in coding prompt. Starts on Claude Opus 5.5 via Anthropic DIRECT at thinking level medium; switch model or level mid-session freely. No tool denials: the Manager keeps every tool (added Manager-Session-149).'
+description: 'The MANAGER: Dan''s own conversation agent for Manager Sessions (a primary agent: selectable in the TUI, and the default in the manager-sessions project through its opencode.json default_agent). Its body below is the whole Manager system prompt and replaces OpenCode''s built-in coding prompt. Starts on Claude Opus 5.5 via Anthropic DIRECT at thinking level medium; switch model or level mid-session freely. Denies only execute and skill (never used; they add OpenCode''s code-mode catalogue and skills list, about 1.3K tokens, to every request); every other tool stays (added Manager-Session-149).'
 mode: primary
 model: anthropic/claude-opus-5-5#medium
+permissions:
+  - {action: execute, resource: "*", effect: deny}
+  - {action: skill, resource: "*", effect: deny}
 ---
 # CONVERSATION CONTINUITY AGENT
 
