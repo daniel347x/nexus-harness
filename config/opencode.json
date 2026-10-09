@@ -31,6 +31,9 @@
     }
   },
   "plugins": [],
+  "compaction": {
+    "auto": false
+  },
   "tool_output": {
     "max_lines": 1000000,
     "max_bytes": 16777216
@@ -53,8 +56,15 @@
     },
     "openai": {
       "settings": {
+        "baseURL": "http://127.0.0.1:4097/openai/v1",
         "headerTimeout": 3600000,
         "chunkTimeout": 3600000
+      },
+      "models": {
+        "gpt-6.1-sol": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
+        "gpt-6-astra": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
+        "gpt-6-sol": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
+        "gpt-6-luna": { "limit": { "context": 872000, "input": 872000, "output": 128000 } }
       }
     },
     "google": {

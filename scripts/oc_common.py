@@ -639,3 +639,31 @@ def context_profile(model_id: str) -> dict:
         if re.search(p["match"], model_id or "", re.I):
             return p
     return rows[-1]
+
+
+def catalog_window(provider_id: str | None, model_id: str | None) -> int:
+    """The model's window as the context_status tool reads it: the catalog's `limit.input` when smaller than
+    `limit.context`, else `limit.context` (the ChatGPT plan's 872K comes from config/opencode.json this way);
+    0 when the server or the model is unavailable."""
+    if not model_id:
+        return 0
+    try:
+        from oc_client import oc_models
+        for m in oc_models():
+            if (m.get("id") == model_id or m.get("modelID") == model_id) and (not provider_id or m.get("providerID") == provider_id):
+                lim = m.get("limit") or {}
+                ctx, inp = int(lim.get("context") or 0), int(lim.get("input") or 0)
+                return inp if inp and (not ctx or inp < ctx) else ctx
+    except Exception:  # noqa: BLE001
+        return 0
+    return 0
+
+
+def profile_target(prof: dict, window: int, worker: bool = True) -> float:
+    """A profile's target as a fraction of THIS window: an absolute token target (GPT's price line) is divided by it,
+    exactly as in plugins/context-status.ts."""
+    key = "land_by" if worker else "handoff"
+    tokens = prof.get(f"{key}_tokens")
+    if tokens:
+        return float(tokens) / max(1, window)
+    return float(prof.get(key) or (0.65 if worker else 0.55))

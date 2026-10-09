@@ -60,9 +60,9 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, context_profile, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
                        model_ref_str, msg_text, msg_type, oc_messages, oc_request, oc_sessions, oc_status,
-                       parse_model_ref, resolve_sid, split_session_turns)
+                       parse_model_ref, profile_target, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 
@@ -741,15 +741,16 @@ FOLLOW_UP_CLAUSE = "[ap:BQP053]"   # ↩️ FOLLOW-UP ON AN EXISTING SEAT (the s
 
 
 def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
-                 land_by: float | None = None, target: float | None = None) -> tuple[int, int, float]:
+                 land_by: float | None = None, target: float | None = None,
+                 provider_id: str | None = None) -> tuple[int, int, float]:
     """(tokens in use, window, land_by) from the server's own accounting: the prompt the seat's LAST completed turn was
     served (input + cache read + cache write) plus what it wrote (output), i.e. what its next turn starts from. Window and
-    land_by come from the same profile table the context_status tool uses (plugins/context-status.ts), and a target
-    stamped on the seat at fork (metadata.context_target) beats the profile, exactly as in the tool; --window /
-    --land-by override both."""
+    land_by come from the same profile table the context_status tool uses (plugins/context-status.ts), the window from
+    the server's catalog when the profile names none (as the tool does), and a target stamped on the seat at fork
+    (metadata.context_target) beats the profile, exactly as in the tool; --window / --land-by override both."""
     prof = context_profile(model_id)
-    win = int(window or prof.get("window") or 1_000_000)
-    lb = float(land_by or target or prof["land_by"])
+    win = int(window or prof.get("window") or catalog_window(provider_id, model_id) or 1_000_000)
+    lb = float(land_by or target or profile_target(prof, win, worker=True))
     done = [m for m in msgs if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")]
     if not done:
         return 0, win, lb
@@ -790,7 +791,8 @@ def cmd_resume(a) -> int:
         stamped = float(stamped) if stamped not in (None, "") else None
     except (TypeError, ValueError):
         stamped = None
-    used, win, lb = seat_context(msgs, model_id, a.window, a.land_by, stamped if stamped and 0 < stamped <= 1 else None)
+    used, win, lb = seat_context(msgs, model_id, a.window, a.land_by, stamped if stamped and 0 < stamped <= 1 else None,
+                                 provider_id=provider)
     pct = used / win
     kind = (session.get("metadata") or {}).get("kind") or "session"
     print(f"🧮 {a.sid} · {kind} · {agent or '?'}|{provider}/{model_id} · context {used:,} / {win:,} tokens = {pct:.0%} "

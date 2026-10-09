@@ -21,26 +21,33 @@
  *   - ctx.model.list      → the catalog limits: `limit.input` (the usable input budget, when the
  *     model has one smaller than its window) else `limit.context`. A profile's `window` beats the
  *     catalog; the window_override argument beats both; the 1M regime default is the last resort.
+ *     The ChatGPT plan's real ceiling (872K) is set as those models' `limit` in config/opencode.json,
+ *     so the catalog lookup returns it: it is a setting, never hard-coded here.
  */
 
 const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog lookup fails
 
 /**
  * Per-model context profiles: fractions of the TRUE window. One row per model family in the cast.
- *   handoff: where a conductor / primary session aims to stop dispatching and hand off.
- *   land_by: where a worker aims to stop taking on new work and land (output or PARTIAL).
- *   window:  the real ceiling in tokens, when the catalog's is wrong (optional).
+ *   handoff: where a conductor / primary session aims to stop dispatching and hand off (a fraction).
+ *   land_by: where a worker aims to stop taking on new work and land (output or PARTIAL; a fraction).
+ *   handoff_tokens / land_by_tokens: the same targets as ABSOLUTE token counts, for a model whose line is
+ *            a token count rather than a share of the window (GPT's price line). The fraction is then
+ *            worked out at run time against the window, so it adjusts whenever the window does.
+ *   price_line: the token count above which the provider bills the whole call at a higher rate (shown).
+ *   window:  the real ceiling in tokens, when the catalog's is wrong (optional; prefer the config limit).
  *   note:    shown to the agent in the output, to explain an unusual target (optional).
  * Why they differ: 0.55 / 0.65 is a DEGRADATION line for ~1M models. xAI caps Grok 4.x at 500K where
  * it is still reliable, so Grok runs close to its window. GPT's target is a PRICE line: above 272K of
- * context OpenAI bills the whole call double (Dan, Manager-Session-148). First match wins (regex on
+ * context OpenAI bills the whole call double (Dan, Manager-Session-148), whatever the window is, so its
+ * targets are tokens: just under the line to hand off, a little over it to land. First match wins (regex on
  * the model id, case-insensitive); the last row is the fallback for a model with no row of its own.
  * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna): the 272K price line", "match": "gpt-(6|5\\.6)", "window": 872000, "handoff": 0.31, "land_by": 0.35,
-    "note": "Why this target is low: above 272K tokens of context, OpenAI bills the whole call at double the rate (every token of it, cache reads included), and on the ChatGPT plan it drains the allowance twice as fast, so the target sits just around that line. It is a target, not a wall: if finishing the task in hand matters and a handoff now would risk more, going well over is fine, up to about 50-60% of the window; otherwise keep to it." },
+  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna): the 272K price line", "match": "gpt-(6|5\\.6)", "price_line": 272000, "handoff_tokens": 270000, "land_by_tokens": 305000,
+    "note": "Why this target is low: above 272K tokens of context, OpenAI bills the whole call at double the rate (every token of it, cache reads included), and on the ChatGPT plan it drains the allowance twice as fast, so the target sits just around that line (as a share of the window it depends on the window: about 31-35% of the plan's 872K). It is a target, not a wall: if finishing the task in hand matters and a handoff now would risk more, going well over is fine, up to about 50-60% of the window; otherwise keep to it." },
   { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "handoff": 0.9, "land_by": 0.9 },
   { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.55, "land_by": 0.65 },
   { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.55, "land_by": 0.65 },
@@ -57,11 +64,23 @@ const CONTEXT_PROFILE_DATA = [
 interface ContextProfile {
   name: string
   match: string
-  handoff: number
-  land_by: number
+  handoff?: number
+  land_by?: number
+  handoff_tokens?: number
+  land_by_tokens?: number
+  price_line?: number
   window?: number
   note?: string
   fallback?: boolean
+}
+
+/** A profile's two targets as fractions of THIS window: absolute token targets are divided by it. */
+function targetFractions(p: ContextProfile, window: number): { handoff: number; land_by: number } {
+  const w = Math.max(1, window)
+  return {
+    handoff: p.handoff_tokens ? p.handoff_tokens / w : (p.handoff ?? 0.55),
+    land_by: p.land_by_tokens ? p.land_by_tokens / w : (p.land_by ?? 0.65),
+  }
 }
 
 const CONTEXT_PROFILES = (CONTEXT_PROFILE_DATA as ContextProfile[]).map((p) => ({ ...p, re: new RegExp(p.match, "i") }))
@@ -166,15 +185,6 @@ const ContextStatusPlugin = {
           const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
           const role = isWorker ? "worker" : "conductor/primary"
           const profile = resolveProfile(modelID)
-          const explicit = typeof args.threshold === "number" && args.threshold > 0 && args.threshold <= 1
-          const stamped = Number(session?.metadata?.context_target)
-          const hasStamp = Number.isFinite(stamped) && stamped > 0 && stamped <= 1
-          const threshold = explicit ? (args.threshold as number) : hasStamp ? stamped : isWorker ? profile.land_by : profile.handoff
-          const thresholdSource = explicit
-            ? "threshold(arg)"
-            : hasStamp
-              ? "set for this session at launch (metadata.context_target)"
-              : `model profile '${profile.name}' — ${isWorker ? "land_by" : "handoff"}`
           if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback 55% / 65%`)
 
           // 3. Window: override > profile window > catalog (input budget, else context window) > regime default
@@ -219,6 +229,21 @@ const ContextStatusPlugin = {
             )
           }
 
+          // 3b. The target: the override argument > a target stamped at launch > the profile (token targets are
+          //     divided by THIS window, so they follow the window wherever it comes from).
+          const fractions = targetFractions(profile, window)
+          const explicit = typeof args.threshold === "number" && args.threshold > 0 && args.threshold <= 1
+          const stamped = Number(session?.metadata?.context_target)
+          const hasStamp = Number.isFinite(stamped) && stamped > 0 && stamped <= 1
+          const threshold = explicit ? (args.threshold as number) : hasStamp ? stamped : isWorker ? fractions.land_by : fractions.handoff
+          const tokenTarget = isWorker ? profile.land_by_tokens : profile.handoff_tokens
+          const thresholdSource = explicit
+            ? "threshold(arg)"
+            : hasStamp
+              ? "set for this session at launch (metadata.context_target)"
+              : `model profile '${profile.name}' — ${isWorker ? "land_by" : "handoff"}` +
+                (tokenTarget ? ` = ${n(tokenTarget)} tokens of the ${n(window)} window` : "")
+
           // 4. Threshold arithmetic against the TRUE window, with NO output reserve ([ap:EZ6JGQ]).
           //    The output ceiling is informational only; subtracting it once made a DeepSeek conductor
           //    hand off while still holding ~208K of real headroom (Manager-Session-028).
@@ -244,7 +269,10 @@ const ContextStatusPlugin = {
             `window: ${n(effectiveWindow)} — true window, no output reserve applied` +
               (contextLimit && contextLimit !== effectiveWindow ? ` (context window ${n(contextLimit)})` : "") +
               (outputLimit ? ` (model output ceiling ${n(outputLimit)}, informational only)` : ""),
-            `role: ${role} · model profile: ${profile.name} (handoff ${(profile.handoff * 100).toFixed(0)}% · land_by ${(profile.land_by * 100).toFixed(0)}%)`,
+            `role: ${role} · model profile: ${profile.name} (handoff ${(fractions.handoff * 100).toFixed(0)}% · land_by ${(fractions.land_by * 100).toFixed(0)}%` +
+              (profile.handoff_tokens ? ` = ${n(profile.handoff_tokens)} · ${n(profile.land_by_tokens ?? 0)} tokens` : "") +
+              (profile.price_line ? ` · price line ${n(profile.price_line)} tokens` : "") +
+              ")",
             `occupancy: ${(pct * 100).toFixed(1)}% · your target: ${(threshold * 100).toFixed(0)}% (${n(thresholdTokens)} tokens) · source: ${thresholdSource}`,
             `verdict: ${verdict}`,
             profile.note ? `note: ${profile.note}` : "",
@@ -269,7 +297,7 @@ const ContextStatusPlugin = {
               usedTokens,
               percentUsed: Number(pct.toFixed(4)),
               role,
-              profile: { name: profile.name, handoff: profile.handoff, land_by: profile.land_by },
+              profile: { name: profile.name, handoff: fractions.handoff, land_by: fractions.land_by, handoff_tokens: profile.handoff_tokens ?? null, land_by_tokens: profile.land_by_tokens ?? null, price_line: profile.price_line ?? null },
               threshold,
               thresholdSource,
               thresholdTokens,
