@@ -24,8 +24,8 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`
   (`--check` checks the candidate config only). What it does: `docs/server-lifecycle.md`.
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
-- **The Manager CLI runs on Windows** from the repo root: `python -X utf8 scripts\oc_….py`. The conductor's wrappers
-  run in WSL. Every edit is committed and pushed.
+- **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
+  is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
 - **Tests:** `python -X utf8 -m pytest scripts -q --ignore=scripts/test_opencode_server.py` (Windows) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
 
