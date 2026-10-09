@@ -224,7 +224,7 @@ def main() -> int:
     ap.add_argument("--tool", help="only this tool's calls (its input; with --grep, input or output must match)")
     ap.add_argument("--program", help="sessions whose title carries this handle, e.g. \"[ap:9ONSIN]\"")
     ap.add_argument("--title", help="sessions whose title contains this text")
-    ap.add_argument("--agent", help="sessions run as this agent (build = a conductor or Dan's own session)")
+    ap.add_argument("--agent", help="sessions run as this agent (conductor = a conductor since Manager-Session-149, build before it; manager = a Manager Session)")
     ap.add_argument("--since", help="sessions active in the last 30m / 6h / 7d")
     ap.add_argument("--sid", help="one session id, or a unique prefix")
     ap.add_argument("--max-hits", type=int, default=60)

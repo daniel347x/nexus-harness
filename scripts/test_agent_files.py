@@ -72,6 +72,16 @@ class AgentFiles(unittest.TestCase):
                 data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
                 self.assertIn(data.get('mode'), ('subagent', 'primary'), 'set mode: subagent (a worker) or primary')
 
+    def test_the_conductor_agent_keeps_subagent_and_oc_launch_uses_it(self):
+        """Conductors dispatch workers, so conductor.md must not deny `subagent`; oc_launch sets the agent by name."""
+        path = AGENT_DIR / 'conductor.md'
+        data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
+        self.assertEqual(data.get('mode'), 'primary')
+        denied = {r.get('action') for r in data.get('permissions') or [] if r.get('effect') == 'deny'}
+        self.assertNotIn('subagent', denied)
+        launch = (AGENT_DIR.parents[1] / 'scripts' / 'oc_launch.py').read_text(encoding='utf-8')
+        self.assertIn('CONDUCTOR_AGENT = "conductor"', launch)
+
 
 if __name__ == '__main__':
     unittest.main()

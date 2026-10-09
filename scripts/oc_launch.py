@@ -17,7 +17,8 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
-  4. POST /api/session {title, model} → GET verify the title AND the model (PATCH the title once if it differs, re-verify;
+  4. POST /api/session {title, agent: conductor, model} → GET verify the title, the agent AND the model (PATCH the title
+     once if it differs, re-verify;
      no verify → no ignition) → prompt the ignition → confirm it by its msg_ id → bind the sid into the row with a
      dated comment
   Prints a LAUNCHED block ready to paste into the Manager's LAUNCHED AP.
@@ -25,6 +26,8 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
 
 A session created without a model runs on the server's default (the config's `model`, else the first text model in
 the catalog): its agent does not supply one. So --model is required, always, and the readback must show it.
+The session runs as the `conductor` agent (agents/agent/conductor.md, Manager-Session-149): its body replaces
+OpenCode's built-in coding prompt, and ~/AGENTS.md follows it as for every worker.
 An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
 """
 from __future__ import annotations
@@ -56,6 +59,7 @@ from oc_common import (
 
 RULE = "=" * 96
 THIN = "-" * 96
+CONDUCTOR_AGENT = "conductor"   # agents/agent/conductor.md: its body replaces OpenCode's coding prompt (Manager-Session-149)
 
 
 # ----------------------------------------------------------------------------- registry row composition
@@ -283,13 +287,13 @@ async def run(args: argparse.Namespace) -> int:
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant
-        create_body: dict = {"title": title, "model": model_ref}
+        create_body: dict = {"title": title, "agent": CONDUCTOR_AGENT, "model": model_ref}
 
         print(RULE)
         print(f"LAUNCH · {title}")
         print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
               + (f"ADOPTING reserved row -{n:03d} (unbound; hand-reserved at seeding)" if adopt else f"new number {n:03d}"))
-        print(f"  model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
+        print(f"  agent: {CONDUCTOR_AGENT}   model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
         if me is not None:
             print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me.get('opencode_session_id')}) is the caller; it will be marked stopped · handed off after the bind")
         print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
@@ -330,7 +334,7 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
 
         # ---- 3. create → verify title and model
-        code, created = oc_create_session(title=title, model=model_ref)
+        code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref)
         if code != 200 or not isinstance(created, dict) or not created.get("id"):
             print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
             print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
@@ -344,7 +348,7 @@ async def run(args: argparse.Namespace) -> int:
             m = g.get("model") or {}
             level = None if m.get("variant") in (None, "", "default") else m.get("variant")   # no level named → "default"
             model_ok = (m.get("providerID") == provider and m.get("id") == model_id
-                        and level == (args.variant or None))
+                        and level == (args.variant or None) and g.get("agent") == CONDUCTOR_AGENT)
             return g.get("title") == title, model_ok, g
 
         title_ok, model_ok, got = readback()
@@ -354,10 +358,10 @@ async def run(args: argparse.Namespace) -> int:
             print(f"PATCH → {code}")
             title_ok, model_ok, got = readback()
         if not (title_ok and model_ok):
-            print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, model {got.get('model')!r}) — not "
+            print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, model {got.get('model')!r}) — not "
                   f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
             return 2
-        print(f"✅ VERIFY title ok: {title!r} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
+        print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
         # ---- 4. ignite → confirm → bind
         code, item = oc_prompt(sid, ignition)
