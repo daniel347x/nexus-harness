@@ -61,9 +61,10 @@ Env:
     OPENCODE_BASE                  default http://127.0.0.1:4096
     OPENCODE_PASSWORD              the service password; else read from WSL ~/.config/opencode/service.json
     WORKFLOWY_MCP_URL              default http://<dial-host>:8766/mcp
-    WORKFLOWY_MCP_HTTP_DIAL_HOST   default 127.0.0.1 (WSL: the Windows gateway, e.g. 172.18.176.1)
+    WORKFLOWY_MCP_HTTP_DIAL_HOST   default 127.0.0.1 on Windows; from WSL, the host in
+                                   ~/.config/opencode/opencode.json (the Windows gateway)
     WORKFLOWY_BROKER_TOKEN         bearer token; else WORKFLOWY_BROKER_TOKEN_FILE; else
-                                   %LOCALAPPDATA%/workflowy-mcp/broker_token (~/.local/share on POSIX)
+                                   %LOCALAPPDATA%/workflowy-mcp/broker_token (from WSL through /mnt/c)
 
 The output is meant to be read by the human AND the agent together. Header facts
 (session number, idle/busy, pending_halt, handoff) come from structured state; the
@@ -74,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import glob
 import html
 import json
 import os
@@ -81,6 +83,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -164,26 +167,53 @@ def tail_text(sid: str, budget: int, show_tools: bool) -> tuple[list[str], int]:
 # ----------------------------------------------------------------------------- Workflowy MCP
 
 
+def _token_candidates() -> list[str]:
+    """Where the daemon's broker_token may be, in order. The daemon runs on Windows; from WSL its
+    %LOCALAPPDATA% is reached through /mnt/c (the same lookup as _oc_wsl_env.sh)."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        return [os.path.join(base, "workflowy-mcp", "broker_token")] if base else []
+    found = [os.path.expanduser("~/.local/share/workflowy-mcp/broker_token")]
+    found += sorted(glob.glob("/mnt/c/Users/*/AppData/Local/workflowy-mcp/broker_token"))
+    return found
+
+
 def _token() -> str | None:
     tok = os.environ.get("WORKFLOWY_BROKER_TOKEN")
     if tok:
         return tok.strip()
-    path = os.environ.get("WORKFLOWY_BROKER_TOKEN_FILE")
-    if not path:
-        base = os.environ.get("LOCALAPPDATA") if sys.platform == "win32" else os.path.expanduser("~/.local/share")
-        if base:
-            path = os.path.join(base, "workflowy-mcp", "broker_token")
-    if path and os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip()
+    explicit = os.environ.get("WORKFLOWY_BROKER_TOKEN_FILE")
+    for path in [explicit] if explicit else _token_candidates():
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
     return None
+
+
+def _dial_host() -> str:
+    """The Workflowy daemon's host. On Windows it is local. From WSL, 127.0.0.1 is WSL itself, so the host
+    comes from OpenCode's own MCP config, the address every agent's Workflowy tools already use."""
+    host = os.environ.get("WORKFLOWY_MCP_HTTP_DIAL_HOST")
+    if host:
+        return host
+    if sys.platform != "win32":
+        try:
+            with open(os.path.expanduser("~/.config/opencode/opencode.json"), encoding="utf-8") as f:
+                cfg = json.load(f)
+            url = cfg.get("mcp", {}).get("servers", {}).get("workflowy", {}).get("url", "")
+            parsed = urllib.parse.urlparse(url).hostname
+            if parsed:
+                return parsed
+        except (OSError, ValueError, AttributeError):
+            pass
+    return "127.0.0.1"
 
 
 def _mcp_url() -> str:
     explicit = os.environ.get("WORKFLOWY_MCP_URL")
     if explicit:
         return explicit
-    host = os.environ.get("WORKFLOWY_MCP_HTTP_DIAL_HOST", "127.0.0.1")
+    host = _dial_host()
     port = os.environ.get("WORKFLOWY_MCP_HTTP_PORT", "8766")
     path = os.environ.get("WORKFLOWY_MCP_HTTP_PATH", "/mcp")
     return f"http://{host}:{port}{path}"
