@@ -47,16 +47,30 @@ class AgentFiles(unittest.TestCase):
                         self.assertIsInstance(data[key], str,
                                               f'{key} must be plain text; quote it if it starts with [ or {{ or contains ": "')
 
-    def test_every_agent_file_denies_the_tools_workers_never_use(self):
+    def test_every_worker_agent_file_denies_the_tools_workers_never_use(self):
         """Workers, lead seats and helpers never dispatch, ask, load skills or browse: denying those tools takes
-        about 6.3K tokens off every request (Manager-Session-146). A new agent file copies the same block."""
+        about 6.3K tokens off every request (Manager-Session-146). A new worker agent file copies the same block.
+        Only `mode: subagent` files are worker agents; a `mode: primary` agent (the Manager, manager.md) is a
+        conversation the human holds and keeps every tool."""
+        workers = 0
         for path in sorted(AGENT_DIR.glob('*.md')):
+            data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
+            if data.get('mode') != 'subagent':
+                continue
+            workers += 1
             with self.subTest(agent=path.name):
-                data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
                 denied = {r.get('action') for r in data.get('permissions') or []
                           if r.get('effect') == 'deny' and r.get('resource') == '*'}
                 self.assertLessEqual(set(WORKER_DENIED_TOOLS), denied,
                                      f'add the permissions block denying {", ".join(WORKER_DENIED_TOOLS)}')
+        self.assertTrue(workers, 'no mode: subagent agent files found')
+
+    def test_every_agent_file_names_its_mode(self):
+        """The tool-denial rule keys on `mode`, so a file without one would slip past it silently."""
+        for path in sorted(AGENT_DIR.glob('*.md')):
+            with self.subTest(agent=path.name):
+                data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
+                self.assertIn(data.get('mode'), ('subagent', 'primary'), 'set mode: subagent (a worker) or primary')
 
 
 if __name__ == '__main__':

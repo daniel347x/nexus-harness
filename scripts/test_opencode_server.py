@@ -17,7 +17,8 @@ import opencode_server as s  # noqa: E402
 class InstallTests(unittest.TestCase):
     def test_installs_copy_only_keeps_the_previous_config_and_puts_agents_in_agents(self):
         with tempfile.TemporaryDirectory() as temp:
-            repo, home = Path(temp, 'repo'), Path(temp, 'home')
+            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
+            user.mkdir()
             for d in ('config', 'agents/agent', 'plugins'):
                 (repo / d).mkdir(parents=True)
             (repo / 'config/opencode.json').write_text('{"new": true}')
@@ -27,12 +28,14 @@ class InstallTests(unittest.TestCase):
             (home / 'plugins').mkdir(parents=True)
             (home / 'opencode.json').write_text('{"old": true}')
             (home / 'plugins/kept.ts').write_text('installed by hand')
-            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home):
+            (home / 'AGENTS.md').write_text('old global prompt')
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user):
                 s.install_files()
                 s.install_files()                                   # a second run changes nothing
             self.assertEqual((home / 'opencode.json').read_text(), '{"new": true}')
             self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
-            self.assertEqual((home / 'AGENTS.md').read_text(), 'prompt')
+            self.assertEqual((user / 'AGENTS.md').read_text(), 'prompt')       # the home folder, not the config
+            self.assertFalse((home / 'AGENTS.md').exists())                     # the global copy is removed
             self.assertTrue((home / 'agents/a1.md').is_file())
             self.assertFalse((home / 'agent').exists())
             self.assertEqual((home / 'plugins/kept.ts').read_text(), 'installed by hand')   # never deleted

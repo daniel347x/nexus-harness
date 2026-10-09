@@ -6,7 +6,11 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
 ~/.config/opencode and has the service restart itself:
 
   config/opencode.json → opencode.json (the previous copy kept as opencode.json.bak-prev-sync)
-  agents/AGENTS.md     → AGENTS.md (the global system prompt)
+  agents/AGENTS.md     → ~/AGENTS.md, NOT into ~/.config/opencode (any copy left there is removed). The worker
+                         instructions. OpenCode reads it as a PROJECT instruction file for every session located
+                         in the home folder (every conductor, seat, helper and worker), and never for a session
+                         outside home, such as the Manager's in manager-sessions on /mnt/e (Manager-Session-149,
+                         [ap:1UAPGC]). The Manager's own prompt is the body of agents/agent/manager.md.
   plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
   agents/agent/*.md    → agents/ (the cast; copy-only)
 
@@ -131,8 +135,9 @@ def probe_failures(log_text: str, staged: Path) -> list[str]:
 def probe_candidate_config() -> str | None:
     """None if OpenCode accepts the config this restart is about to install, else what went wrong.
 
-    The staged tree mirrors the install below (copy-only overlay): the installed opencode.json, AGENTS.md, agents/
-    and plugins/, then the repo's config/opencode.json, agents/AGENTS.md, plugins/*.ts and agents/agent/*.md on top.
+    The staged tree mirrors the install below (copy-only overlay): the installed opencode.json, agents/ and plugins/,
+    then the repo's config/opencode.json, plugins/*.ts and agents/agent/*.md on top. (agents/AGENTS.md is not
+    config: it installs to ~/AGENTS.md, a plain instruction file OpenCode does not validate.)
     A foreground `opencode serve` with its own config, data and state homes and its own password never reads or writes
     the service's settings, registration or database. It must answer /api/agent with every repo agent, and its warnings
     (--print-logs) must hold no configuration diagnostic and no failed plugin. ~5 s.
@@ -141,13 +146,12 @@ def probe_candidate_config() -> str | None:
     cfg = root / 'config' / 'opencode'
     cfg.mkdir(parents=True)
     try:
-        for name in ('opencode.json', 'AGENTS.md'):
-            if (CONFIG_HOME / name).is_file():
-                shutil.copy2(CONFIG_HOME / name, cfg / name)
+        if (CONFIG_HOME / 'opencode.json').is_file():
+            shutil.copy2(CONFIG_HOME / 'opencode.json', cfg / 'opencode.json')
         for sub in ('agents', 'plugins'):
             if (CONFIG_HOME / sub).is_dir():
                 shutil.copytree(CONFIG_HOME / sub, cfg / sub)
-        overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json'), (REPO / 'agents/AGENTS.md', cfg / 'AGENTS.md')]
+        overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json')]
         overlay += [(p, cfg / 'plugins' / p.name) for p in sorted((REPO / 'plugins').glob('*.ts'))]
         overlay += [(p, cfg / 'agents' / p.name) for p in sorted((REPO / 'agents/agent').glob('*.md'))]
         for s, d in overlay:
@@ -227,10 +231,11 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
 #   role=install_files,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Install the repo's config, global prompt, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync). Runs only after the config check and the idle check.,
+#   comment=Install the repo's config, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync), and the worker instructions agents/AGENTS.md into ~/AGENTS.md (removing any global copy, so it never reaches the Manager in manager-sessions). Runs only after the config check and the idle check.,
 # ]
 def install_files() -> None:
-    """The repo's files into ~/.config/opencode. Copy-only: never deletes an installed file."""
+    """The repo's files into ~/.config/opencode, and the worker instructions into ~/AGENTS.md. Copy-only: never
+    deletes an installed file, except a global ~/.config/opencode/AGENTS.md, which would reach every session."""
     dest = CONFIG_HOME / 'opencode.json'
     data = (REPO / 'config/opencode.json').read_bytes()
     if dest.is_file() and dest.read_bytes() == data:
@@ -243,7 +248,11 @@ def install_files() -> None:
         print('Installed opencode.json (previous copy kept as opencode.json.bak-prev-sync).', flush=True)
     prompt = REPO / 'agents/AGENTS.md'
     if prompt.is_file():
-        print(f"Installed AGENTS.md: {'updated' if copy_if_changed(prompt, CONFIG_HOME / 'AGENTS.md') else 'already current'}.", flush=True)
+        print(f"Installed ~/AGENTS.md (the worker instructions): {'updated' if copy_if_changed(prompt, HOME / 'AGENTS.md') else 'already current'}.", flush=True)
+    stale = CONFIG_HOME / 'AGENTS.md'
+    if stale.is_file():
+        stale.unlink()
+        print('Removed the global ~/.config/opencode/AGENTS.md (it would reach every session, the Manager\'s included).', flush=True)
     for label, pattern, sub in (('plugins', 'plugins/*.ts', 'plugins'), ('agents', 'agents/agent/*.md', 'agents')):
         changed = [p.name for p in sorted(REPO.glob(pattern)) if copy_if_changed(p, CONFIG_HOME / sub / p.name)]
         print(f"Installed {label}: {', '.join(changed) if changed else 'already current'}.", flush=True)

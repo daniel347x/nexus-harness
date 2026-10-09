@@ -19,8 +19,12 @@ The script:
    whole file, if the JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs
    a session. An unknown top-level key is ignored silently and no check can see it.
 3. Refuses if any session is running (`/api/session/active`).
-4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `agents/AGENTS.md`,
-   `plugins/*.ts` and `agents/agent/*.md` (into `~/.config/opencode/agents/`). Copy-only: never deletes a file.
+4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `plugins/*.ts` and
+   `agents/agent/*.md` (into `~/.config/opencode/agents/`), and the worker instructions `agents/AGENTS.md` into the
+   **home folder**, `~/AGENTS.md`, removing any global `~/.config/opencode/AGENTS.md`. Copy-only otherwise: never
+   deletes a file. Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in
+   home (every conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
+   `manager-sessions` on `/mnt/e`, whose prompt is the `manager` agent's body (`agents/agent/manager.md`).
 5. Checks the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`).
 6. Restarts the payload proxy when a provider routes through it.
 7. Runs `opencode service restart`, then waits for a new server process and a connected Workflowy MCP.
