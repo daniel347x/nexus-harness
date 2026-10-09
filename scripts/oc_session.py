@@ -8,6 +8,7 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
     oc.sh session setup                    # once: the 🧩 SUB-SESSIONS container + the shared group
     oc.sh session sub [--parent 084] [--topic "…"]   # start one: sub-Dock + its 🟢 page
     oc.sh session list [--all]              # every page: 🟢 live · 🔚 closed · (--all) folded
+    oc.sh session resume 084-b              # a NEW chat continuing 084-b: confirm it exists and is valid (read-only)
     oc.sh session tail 084-b                # its uncurated tail (headings only; re-rooted)
     oc.sh session checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
     oc.sh session close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
@@ -319,6 +320,45 @@ async def cmd_list(ctx: Ctx, a: argparse.Namespace) -> int:
     return 0
 
 
+# @beacon[
+#   id=oc_session_resume@0,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`resume NNN-x`: a NEW chat taking over an existing sub-session confirms it exists and is valid (page found and live, sub-Dock present and named for it), then prints its handles, stamp and uncurated-tail count. Read-only: never creates, never flips an emoji.,
+# ]
+async def cmd_resume(ctx: Ctx, a: argparse.Namespace) -> int:
+    """Confirm a sub-session can be taken over by a new chat. Writes nothing."""
+    async with Workflowy() as wf:
+        p = await ctx.page(wf, a.id)
+        sid = p["id"]
+        try:
+            dock_name, _ = await wf.read_note(p["sub_dock"])
+        except Exception as e:  # noqa: BLE001
+            raise SystemExit(f"❌ {sid}: its page names sub-Dock {p['sub_dock']}, which cannot be read ({e})")
+        if f"Manager-Session-{sid}" not in dock_name:
+            raise SystemExit(f"❌ {sid}: sub-Dock {p['sub_dock'][:8]} is not named Manager-Session-{sid} "
+                             f"(it reads: {dock_name[:100]})")
+        n = _tail_items(await _tail_text(wf, ctx, p["sub_dock"]))
+    page = p.get("ap_id") or p["uuid"]
+    if p["state"] == "folded":
+        raise SystemExit(f"❌ {sid} was folded by the primary (its page is completed): it cannot be resumed. "
+                         f"Start a fresh sub-session with `oc.sh session sub` instead.")
+    if p["state"] == CLOSED:
+        print(f"⚠️  {sid} is 🔚 closed, not folded. If the work continues, reopen it first: change the page's "
+              f"leading {CLOSED} back to {LIVE} (node.update_emoji on {page}).")
+    elif p["state"] != LIVE:
+        print(f"⚠️  {sid}: the page's state is unclear (name: {p['name'][:80]})")
+    else:
+        print(f"✅ {sid} is 🟢 live and valid: you may take it over")
+    print(f"   page     : {page}  ({p['uuid']}; last touched {when(p['modified_at'])})")
+    print(f"   sub-Dock : {p['sub_dock']}  ({dock_name[:80]})")
+    print(f"   stamp    : --session {sid}   (never write .oc_config.json)")
+    print(f"   tail     : {n} uncurated item(s)  (`oc.sh session tail {sid}`)")
+    print("   next     : read the primary's Residue and Board, then this page in full (its Residue and Board "
+          "sections are now yours), then the tail headings; read the Anchor Points they point at as needed")
+    return 0
+
+
 async def _tail_text(wf: Workflowy, ctx: Ctx, sub_dock: str) -> str:
     return await wf.call("glimpse", "run", {
         "group_handle": await ctx.find_group(wf), "root_handle": sub_dock, "recent": "curated",
@@ -460,7 +500,7 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc_session.py CLI — SUB-SESSIONS of the Manager Sessions stream (Manager-Session-084; spec [ap:5GCCXZ]): setup · sub · list · tail · checkpoint · close · fold · ledgers (085: print program Ledgers for curation; all by default, --program for one). Mechanics only; the judgment stays with the agents.,
+#   comment=oc_session.py CLI — SUB-SESSIONS of the Manager Sessions stream (Manager-Session-084; spec [ap:5GCCXZ]): setup · sub · list · resume · tail · checkpoint · close · fold · ledgers (085: print program Ledgers for curation; all by default, --program for one). Mechanics only; the judgment stays with the agents.,
 # ]
 def main() -> int:
     for s in (sys.stdout, sys.stderr):
@@ -486,6 +526,10 @@ def main() -> int:
     ls = sp.add_parser("list", help="every sub-session page and its state")
     ls.add_argument("--all", action="store_true", help="include folded (completed) pages")
     ls.set_defaults(fn=cmd_list)
+    rs = sp.add_parser("resume", help="a NEW chat taking over an existing sub-session: confirm it exists and is "
+                                         "valid, print its handles (read-only)")
+    rs.add_argument("id", help="the sub-session, e.g. 084-b")
+    rs.set_defaults(fn=cmd_resume)
     for name, fn, hlp in (("tail", cmd_tail, "the uncurated tail, re-rooted at its sub-Dock (headings only)"),
                           ("checkpoint", cmd_checkpoint, "a 🔖 checkpoint inside its sub-Dock")):
         c = sp.add_parser(name, help=hlp)
