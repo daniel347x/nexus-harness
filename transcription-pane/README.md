@@ -41,3 +41,7 @@ reaches the page; base URL and password come from `scripts/oc_client.py`), and r
 (`/api/active-session`).
 
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
+
+## Checks
+
+    node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed

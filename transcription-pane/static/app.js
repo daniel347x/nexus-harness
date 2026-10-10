@@ -94,6 +94,8 @@ async function loadSessions() {
       || ((b.time.updated || 0) - (a.time.updated || 0)));
     state.sessions = recent;
     renderSelect();
+    // Dismiss our recovered failure, but leave Send/Refine messages alone.
+    if ($('status').textContent.startsWith('session list failed: ')) status('');
   } catch (e) { status('session list failed: ' + e.message, 'err'); }
 }
 
