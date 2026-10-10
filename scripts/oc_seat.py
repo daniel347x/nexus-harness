@@ -25,6 +25,10 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
           [--variant low|medium|high|xhigh|max]           → renders, parks once, prints `SEAT BASE READY · sb-…`
   fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540] [--variant V]
                                                            → forks one seat and tells it to read its socket
+  quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…] [--variant V] [--target F]
+          [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
+                                                             session in the quick-worker folder, whose AGENTS.md is its whole
+                                                             doctrine; no base, no manifest; the socket's note is its prompt
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
@@ -61,7 +65,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
-                       model_ref_str, msg_text, msg_type, oc_messages, oc_request, oc_sessions, oc_status,
+                       model_ref_str, msg_text, msg_type, oc_create_session, oc_messages, oc_request, oc_sessions, oc_status,
                        parse_model_ref, profile_target, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
@@ -576,6 +580,98 @@ def cmd_fork(a) -> int:
     return do_wait(sid, a.timeout)
 
 
+# ------------------------------------------------------------------------------------ quick workers
+
+# The folder every quick worker and quick helper runs in: it holds only the quick workers' AGENTS.md, and it lies outside
+# home, so OpenCode's instruction walk never reaches ~/AGENTS.md (core/src/config/plugin/instruction.ts). That folder's
+# AGENTS.md is the quick worker's whole doctrine. A `subagent` call cannot choose a folder, which is why this script exists.
+QUICK_DIR = "/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker"
+
+
+def quick_prompt(*, sid: str, socket: str, program: str | None, helper: bool) -> str:
+    """The one message a quick worker or quick helper receives: who it is, its session id, and its socket, whose note is
+    its prompt."""
+    who = "a QUICK HELPER" if helper else "a QUICK WORKER"
+    return (f"You are {who} (session {sid})" + (f" in program {program}" if program else "") + ". "
+            f"Your socket is {socket}: its note is your prompt. Read it in full and follow it, "
+            "as your instructions file says.")
+
+
+def wait_quick_mcp(max_s: int = 90) -> None:
+    """Wait until the Workflowy MCP server is connected for QUICK_DIR. A folder's first request starts its OpenCode
+    instance, and a prompt sent before its MCP servers connect runs with no Workflowy tools (seen live, 161-a)."""
+    import urllib.parse
+    q = "/api/mcp?" + urllib.parse.urlencode({"location[directory]": QUICK_DIR})
+    t0 = time.time()
+    while True:
+        code, servers = oc_request("GET", q)
+        if code == 200 and isinstance(servers, list):
+            wf = next((s for s in servers if s.get("name") == "workflowy"), None)
+            st = ((wf or {}).get("status") or {}).get("status")
+            if st == "connected":
+                return
+            if st and st not in ("connecting", "pending"):
+                raise SystemExit(f"❌ Workflowy MCP for the quick folder is '{st}', not connected: nothing sent")
+        if time.time() - t0 > max_s:
+            raise SystemExit(f"❌ Workflowy MCP for {QUICK_DIR} not connected after {max_s}s (GET → {code}): nothing sent")
+        time.sleep(2)
+
+
+# @beacon[
+#   id=oc-seat@cmd_quick,
+#   role=cmd_quick,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat quick`: start a QUICK worker or helper, a fresh top-level session in the quick-worker folder (its AGENTS.md is the whole doctrine, never ~/AGENTS.md) · no seat base, no manifest · waits for the folder's Workflowy MCP before the one message · the socket's note is the prompt.,
+# ]
+def cmd_quick(a) -> int:
+    if not Path(QUICK_DIR, "AGENTS.md").exists():
+        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
+    helper = bool(a.parent_seat)
+    if a.parent_seat:
+        a.parent_seat = resolve_sid(a.parent_seat)
+    known, busy = busy_seats_on_socket(a.socket)
+    if busy and not a.force:
+        rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
+        raise SystemExit(f"❌ refusing to start: socket {a.socket} already has a session that is still running:\n{rows}\n"
+                         f"   Wait for it (`oc_seat wait {busy[0]['id']}`), or `--force` only if you are certain.")
+    if not known:
+        print("⚠️  could not read /api/session/active, so the one-session-per-socket check was skipped")
+    model_str = a.model or agent_model(a.agent)
+    variant = a.variant or agent_variant(a.agent)
+    model = parse_model_ref(f"{model_str}#{variant}" if variant else model_str)
+    program = a.program
+    if not program and a.parent_seat:
+        program = ((session_of(a.parent_seat) or {}).get("metadata") or {}).get("program")
+    cond = conductor_of(program)
+    kind = "helper" if helper else "seat"
+    title = f"{title_prefix(program, cond)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {a.title or a.socket}".strip()
+    meta = {"kind": kind, "quick": True, "program": program, "socket": a.socket, "agent": a.agent,
+            "model": model_str, "manager_session": manager_session()}
+    if variant:
+        meta["variant"] = variant
+    if a.parent_seat:
+        meta["parent_seat"] = a.parent_seat
+    if cond:
+        meta["conductor_sid"], meta["conductor_n"] = cond
+    if a.target is not None:
+        if not 0 < a.target <= 1:
+            raise SystemExit(f"❌ --target {a.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+        meta["context_target"] = a.target
+    wait_quick_mcp()
+    code, s = oc_create_session(title=title, agent=a.agent, model=model, metadata=meta, directory=QUICK_DIR)
+    if code != 200 or not isinstance(s, dict) or not s.get("id"):
+        raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
+    sid = s["id"]
+    send(sid, quick_prompt(sid=sid, socket=a.socket, program=program, helper=helper))
+    print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {a.agent} ({model_str} · {level_label(variant, a.agent)}) · "
+          f"socket {a.socket}" + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
+    if a.no_wait:
+        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
+        return 0
+    return do_wait(sid, a.timeout)
+
+
 # ------------------------------------------------------------------------------------ wait
 
 def proxy_retry_state(sid: str) -> dict | None:
@@ -681,7 +777,7 @@ def do_wait(sid: str, max_s: int, after: int = 0) -> int:
         print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
     for k, m in enumerate(asst):
         print(fmt_turn(k, m))
-    if meta.get("kind") in ("seat", "helper") and asst and not after:
+    if meta.get("kind") in ("seat", "helper") and not meta.get("quick") and asst and not after:
         prefix = prefix_of(meta.get("warm_sid"))
         if prefix is None:
             print("   cache check unavailable: the fork carries no live parked session to compare with")
@@ -867,6 +963,18 @@ def main() -> int:
                    "stamped on the seat; its context_status (called with no arguments) uses it instead of the model's "
                    "land_by. Omit = the model's profile")
     f.set_defaults(fn=cmd_fork)
+    q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
+                       "folder: no seat base, no manifest; its socket's note is its prompt")
+    q.add_argument("--agent", required=True, help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash)")
+    q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
+    q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
+    q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id")
+    q.add_argument("--model", help="override the agent file's provider/model")
+    q.add_argument("--variant", choices=VARIANTS, help="thinking level; default the agent file's")
+    q.add_argument("--target", type=float, help="this session's context target as a fraction of its window")
+    q.add_argument("--title"); q.add_argument("--no-wait", action="store_true"); q.add_argument("--timeout", type=int, default=540)
+    q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
+    q.set_defaults(fn=cmd_quick)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
                        "use instead of raw curl on /api/session/…")
