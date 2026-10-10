@@ -68,8 +68,13 @@
       if (record?.id !== entry.ids[2] || !Array.isArray(record.content)) throw new Error('Unexpected message record');
       const parts = new Map();
       for (const part of record.content) {
-        if (part.type === 'tool' && part.id) parts.set(part.id, {
-          input: part.state?.input, text: preview(part.state?.input, part.name),
+        if (part.type !== 'tool' || !part.id) continue;
+        const state = part.state;
+        // The pinned SDK streams serialized JSON starting at input: ""; only `called`
+        // replaces it with the final input. Display text alone cannot establish readiness.
+        const pending = state?.status === 'streaming' || state?.status === 'pending';
+        parts.set(part.id, {
+          input: state?.input, pending, text: pending ? '' : preview(state?.input, part.name),
         });
       }
       entry.parts = parts;
@@ -132,8 +137,10 @@
       for (const row of group.rows) annotate(row, entry);
       // Running calls already have final inputs. Re-read only for new parts or pending input,
       // not to repeatedly download completed outputs while their assistant message is live.
-      const missing = group.rows.some(row => !entry.parts.has(row.dataset.partId)
-        || (!entry.complete && !entry.parts.get(row.dataset.partId)?.text));
+      const missing = group.rows.some(row => {
+        const part = entry.parts.get(row.dataset.partId);
+        return !part || (!entry.complete && (part.pending || part.input === undefined));
+      });
       if (activeReads < 3 && !entry.loading && now >= entry.nextRead && (missing || entry.failed)) {
         void readMessage(entry);
       }

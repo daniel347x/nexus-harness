@@ -19,6 +19,10 @@ Loaded unpacked in Chrome, this extension does three small jobs on CodeNomad's l
   short strings are unchanged. Workflowy tool families keep `verb` first and sort only immediate
   `params` keys short-value-first, measured from original JSON values before cropping, with stable ties.
   Other tools keep their key order; nested objects are never reordered.
+  Streaming inputs are serialized JSON fragments (initially an empty string), not final arguments.
+  They remain hidden and refresh until the SDK reports parsed running/completed input; genuine final
+  string inputs are still shown as strings, without speculative JSON parsing. This fixes previews
+  getting stuck at `""`. Completed/aborted messages do not poll indefinitely for unfinished input.
   Offline/login failures retry after 15 seconds and show `arguments unavailable`; no credentials are
   stored and nothing is sent outside CodeNomad. Inspector and size reporting are not implemented.
 

@@ -22,8 +22,8 @@ function row(partId, messageId = 'message', sessionId = 'session', instanceId = 
 
 function record(parts, completed = true, id = 'message') {
   return { data: { id, type: 'assistant', time: completed ? { completed: 1 } : {},
-    content: parts.map(([id, input, name = 'bash']) => ({ id, type: 'tool', name,
-      state: { status: completed ? 'completed' : 'running', input } })) } };
+    content: parts.map(([id, input, name = 'bash', status = completed ? 'completed' : 'running']) => ({ id, type: 'tool', name,
+      state: { status, input } })) } };
 }
 
 function harness(rows, fetcher) {
@@ -89,6 +89,67 @@ test('pending inputs update, complete records cache, native replacement is annot
   await h.tick(2000);
   assert.equal(rows[0].summary.label.textContent, '{"command":"pwd"}');
   assert.equal(h.requests.length, 2);
+});
+
+test('SDK streaming empty input recovers to completed point.capture with large original content', async () => {
+  const input = { verb: 'point.capture', params: { parent_handle: '[ap:47K1C8]',
+    name: '⚡ Worker Clause · QUICK WORKER — ' + 'long title '.repeat(20) + ' · rev 1',
+    ap_id: 'auto', tags: ['pct', 'pct-manager'],
+    content: '# ⚡ QUICK WORKER\n\nYou are a **quick worker** ' + 'large original content\n'.repeat(2000)
+      + 'plus its handle: done, partial or failed.' } };
+  const rows = [row('part')];
+  const h = harness(rows, (_, call) => call === 1
+    ? record([['part', '', 'workflowy_anchor', 'streaming']], false)
+    : record([['part', input, 'workflowy_anchor']]));
+  await h.tick();
+  assert.equal(rows[0].summary.label.textContent, '');
+  assert.equal(rows[0].summary.label.hidden, true);
+  await h.tick(2000);
+  const display = JSON.parse(rows[0].summary.label.textContent);
+  assert.equal(display.verb, 'point.capture');
+  assert.equal(display.params.parent_handle, '[ap:47K1C8]');
+  assert.equal(Array.from(display.params.content).length, 129);
+  assert.ok(display.params.content.endsWith('plus its handle: done, partial or failed.'));
+  assert.equal([...h.cache.values()][0].parts.get('part').input, input);
+  await h.tick(10000);
+  assert.equal(h.requests.length, 2); // Stop downloading output once final inputs are known.
+});
+
+test('serialized streaming input (even complete-looking JSON) stays pending until parsed running input', async () => {
+  const rows = [row('part')];
+  const input = { command: 'pwd' };
+  const h = harness(rows, (_, call) => record([['part', call === 1 ? '{"command":'
+    : call === 2 ? JSON.stringify(input) : input, 'bash', call < 3 ? 'streaming' : 'running']], false));
+  await h.tick();
+  assert.equal(rows[0].summary.label.textContent, '');
+  await h.tick(2000);
+  assert.equal(rows[0].summary.label.textContent, '');
+  await h.tick(2000);
+  assert.equal(rows[0].summary.label.textContent, '{"command":"pwd"}');
+  await h.tick(10000);
+  assert.equal(h.requests.length, 3);
+});
+
+test('genuine final string inputs, including empty and JSON-looking strings, are not reinterpreted or repolled', async () => {
+  const rows = [row('empty'), row('string'), row('json')];
+  const h = harness(rows, () => record([['empty', '', 'custom_tool', 'running'],
+    ['string', 'a genuine string', 'custom_tool', 'completed'],
+    ['json', '{"verb":"read"}', 'workflowy_anchor', 'completed']], false));
+  await h.tick();
+  assert.equal(rows[0].summary.label.textContent, '""');
+  assert.equal(rows[1].summary.label.textContent, '"a genuine string"');
+  assert.equal(JSON.parse(rows[2].summary.label.textContent), '{"verb":"read"}');
+  await h.tick(10000);
+  assert.equal(h.requests.length, 1);
+});
+
+test('completed or aborted message with unfinished streaming input does not poll indefinitely', async () => {
+  const rows = [row('part')];
+  const h = harness(rows, () => record([['part', '', 'bash', 'streaming']], true));
+  await h.tick();
+  assert.equal(rows[0].summary.label.textContent, '');
+  await h.tick(10000);
+  assert.equal(h.requests.length, 1);
 });
 
 test('record association survives session/instance changes and row reuse', async () => {
