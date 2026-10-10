@@ -71,3 +71,11 @@ Open `tests/tool-previews.html` for a narrow/wide header layout fixture; its `da
 must be `true`. After activation, check real Workflowy and shell rows, an in-flight call,
 session switching, native row actions/expansion and the existing paragraph spacing.
 The adapter targets the installed CodeNomad 0.20.1 DOM and pinned OpenCode V2 response shape.
+
+## Known upstream limitation: long ordinary Markdown
+
+CodeNomad 0.20.1 applies a 10,000-character tool-output display cap to ordinary user/assistant
+Markdown too. Extension 0.1.7 does **not** fix that cap. See
+[LONG-MARKDOWN-INVESTIGATION.md](LONG-MARKDOWN-INVESTIGATION.md) for the tested native-renderer
+reuse hazards, the concrete maintained source-patch alternative, and an isolated diagnostic fixture.
+The diagnostic/test files are not loaded by the extension; this investigation needs no activation.
