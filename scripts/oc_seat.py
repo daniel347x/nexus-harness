@@ -627,7 +627,7 @@ def wait_quick_mcp(max_s: int = 90) -> None:
 def cmd_quick(a) -> int:
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
-    helper = bool(a.parent_seat)
+    helper = bool(a.parent_seat) or a.helper
     if a.parent_seat:
         a.parent_seat = resolve_sid(a.parent_seat)
         pmd = (session_of(a.parent_seat) or {}).get("metadata") or {}
@@ -973,6 +973,8 @@ def main() -> int:
     q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id")
+    q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
+                   "manager-quick subagents, which do not know their own session id); it can never start helpers itself")
     q.add_argument("--model", help="override the agent file's provider/model")
     q.add_argument("--variant", choices=VARIANTS, help="thinking level; default the agent file's")
     q.add_argument("--target", type=float, help="this session's context target as a fraction of its window")

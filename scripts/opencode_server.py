@@ -310,6 +310,11 @@ def main() -> int:
     if not BINARY.is_file():
         raise RuntimeError(f'OpenCode binary missing: {BINARY}')
     cfg = repo_config()
+    # manager-quick.md is generated from quick-worker/AGENTS.md (its one source) before the config check reads the agents.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build_manager_quick_agent
+    if build_manager_quick_agent.build():
+        print('Regenerated agents/agent/manager-quick.md from quick-worker/AGENTS.md (commit it).', flush=True)
     gate = None if check_only else workflowy_gate(cfg)
     problem = probe_candidate_config()
     if problem:
