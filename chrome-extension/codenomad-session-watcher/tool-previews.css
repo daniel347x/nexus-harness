@@ -1,0 +1,20 @@
+/* Keep native title/status/actions, reserving the flexible middle of the row for arguments. */
+.tool-call-summary.opc-tool-preview-summary > .tool-call-summary-title {
+  flex: 0 1 auto;
+  max-width: 30%;
+}
+.tool-call-summary > .opc-tool-argument-preview {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
+  font-family: var(--font-family-mono, monospace);
+  font-size: inherit;
+  font-weight: normal;
+  color: var(--text-secondary, inherit);
+}
+.tool-call-summary > .opc-tool-argument-preview[hidden] {
+  display: none;
+}
