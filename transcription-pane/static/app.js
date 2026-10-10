@@ -27,6 +27,8 @@ const K = {
   targetMode: 'pane_target_mode',
   lastSent: 'pane_last_sent',
   draft: 'pane_draft',
+  recovery: 'pane_originals_v1',
+  outputTokens: 'pane_refine_output_tokens',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -41,6 +43,8 @@ const ENDPOINT = {
 };
 const ANTHROPIC_PRICING = { opus: [5, 25, 0.5], sonnet: [3, 15, 0.3], haiku: [1, 5, 0.1] }; // $/MTok in, out, cache read
 const MAX_TOKENS = 8192;
+const RECOVERY_LIMIT = 2 * 1024 * 1024; // serialized UTF-16 bytes; browser quota is shared with settings/draft
+const RECOVERY_COUNT = 10;
 const PARTS = [
   { id: 'system', label: 'System prompt (cleanup behavior)', storage: 'refine_system_prompt', def: REFINE_DEFAULT_SYSTEM_PROMPT, requires: [] },
   { id: 'context', label: 'Context preamble (before <context>)', storage: 'refine_context_preamble', def: REFINE_DEFAULT_CONTEXT_PREAMBLE, requires: ['{{context}}'] },
@@ -57,7 +61,69 @@ const ls = {
 function status(msg, kind = '') { const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; }
 function kb(bytes) { return (bytes / 1024).toFixed(1) + ' KB'; }
 function utf8len(s) { return new TextEncoder().encode(s).length; }
+function utf8Tail(s, maxBytes) {
+  const bytes = new TextEncoder().encode(s);
+  let start = Math.max(0, bytes.length - maxBytes);
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++; // no split Unicode code point
+  return new TextDecoder().decode(bytes.subarray(start));
+}
 function short(sid) { return sid ? sid.slice(0, 12) + '…' : ''; }
+
+// @beacon[
+//   id=opc-pane@retainOriginal,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Bounded browser-local recovery before Refine/Send/restore; verify persistence or block the destructive operation without cropping the original.,
+// ]
+function retainOriginal(text, action) {
+  try {
+    const old = readOriginals();
+    const entry = { text, action, at: new Date().toISOString() };
+    const next = [entry, ...old.filter((e) => e.text !== text)].slice(0, RECOVERY_COUNT);
+    while (next.length > 1 && JSON.stringify(next).length * 2 > RECOVERY_LIMIT) next.pop();
+    const encoded = JSON.stringify(next);
+    if (encoded.length * 2 > RECOVERY_LIMIT) throw new Error('original exceeds the 2 MiB recovery limit; save it externally or work in smaller pieces');
+    ls.set(K.recovery, encoded); // atomic setItem: a quota failure leaves the previous history intact
+    if (ls.get(K.recovery) !== encoded) throw new Error('recovery write could not be verified');
+    return true;
+  } catch (e) {
+    status('original NOT saved: ' + e.message + ' — operation blocked; text unchanged', 'err');
+    return false;
+  }
+}
+function readOriginals() {
+  const entries = JSON.parse(ls.get(K.recovery, '[]'));
+  if (!Array.isArray(entries) || entries.some((e) => !e || typeof e.text !== 'string' || typeof e.at !== 'string' || typeof e.action !== 'string')) {
+    throw new Error('invalid recovery history; export it before clearing browser storage');
+  }
+  return entries;
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
+}
+function showRecovery() {
+  try {
+    const entries = readOriginals(), sel = $('recovery-select');
+    sel.innerHTML = '';
+    entries.forEach((e, i) => sel.add(new Option(e.at + ' · before ' + e.action + ' · ' + kb(utf8len(e.text)), String(i))));
+    const preview = () => { $('recovery-text').value = entries[Number(sel.value)]?.text || ''; };
+    sel.onchange = preview; preview();
+    $('recovery-restore').disabled = !entries.length;
+    $('recovery-restore').onclick = () => {
+      if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
+      const text = entries[Number(sel.value)]?.text;
+      if (text === undefined) return;
+      const box = $('transcript');
+      if (box.value && box.value !== text) {
+        if (!confirm('Restore this original? The current box will also be saved in recovery.')) return;
+        if (!retainOriginal(box.value, 'restore')) return;
+      }
+      box.value = text; const saved = saveDraft(); box.focus(); $('recovery-dialog').close();
+      status('original restored from browser-local recovery' + (saved ? '' : ' · draft NOT saved; keep page open/save externally'), saved ? 'ok' : 'err');
+    };
+    $('recovery-dialog').showModal();
+  } catch (e) { status('recovery unavailable: ' + e.message, 'err'); }
+}
 
 // ---------------------------------------------------------------- OpenCode (through server.py's /oc proxy)
 async function oc(method, path, body) {
@@ -205,7 +271,7 @@ async function buildContext(sid) {
         // Keep the tail of the oldest block that only partly fits.
         const room = budget - used - utf8len(label) - 10;
         if (room < 400) { used = budget; continue; }
-        block = label + '\n…' + text.slice(-room);
+        block = label + '\n…' + utf8Tail(text, room);
       }
       blocks.push(block); used += utf8len(block) + 7; turns++; if (m.type === 'user') users++;
     }
@@ -254,6 +320,11 @@ function getModels(p) {
 }
 function getModel(p) { const m = ls.get(K.model[p]); const list = getModels(p); return m && list.includes(m) ? m : list[0]; }
 function getThink() { const v = ls.get(K.think, 'medium'); return ['low', 'medium', 'high'].includes(v) ? v : 'medium'; }
+function getOutputTokens() {
+  const n = Number(ls.get(K.outputTokens, String(MAX_TOKENS)));
+  if (!Number.isInteger(n) || n < 1024 || n > 65536) throw new Error('Refine output budget must be 1024–65536 tokens');
+  return n;
+}
 function thinkClampFor(model, level) {
   const m = String(model || '').toLowerCase();
   if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
@@ -314,6 +385,40 @@ function estimateAnthropicCost(model, usage) {
     + (usage.cache_read_input_tokens || 0) * readPer + (usage.cache_creation_input_tokens || 0) * inPer) / 1e6;
 }
 
+function incompleteResponse(reason) {
+  const e = new Error('Refine output not accepted (' + reason + '). Original intact in the box/recovery. For an output limit, increase the Refine output budget deliberately or refine smaller selections.');
+  e.noRetry = true; // a semantic failure is not a network error; never pay for automatic retries
+  return e;
+}
+function responseText(p, j) {
+  if (!j || j.error) throw incompleteResponse('provider error/invalid response');
+  if (j.status && j.status !== 'completed') throw incompleteResponse('status ' + j.status);
+  if (j.incomplete_details) throw incompleteResponse('incomplete response');
+  if (p === 'anthropic') {
+    if (j.stop_reason !== 'end_turn') throw incompleteResponse('stop_reason ' + (j.stop_reason || 'missing'));
+    if (!Array.isArray(j.content) || j.content.some((b) => b?.type === 'refusal' || (b?.type !== 'text' && b?.type !== 'thinking' && b?.type !== 'redacted_thinking'))) {
+      throw incompleteResponse('refusal/unsupported content');
+    }
+    const text = j.content.filter((b) => b?.type === 'text').map((b) => b.text).join('');
+    if (j.content.some((b) => b?.type === 'text' && typeof b.text !== 'string') || !text.trim()) throw incompleteResponse('empty/invalid text');
+    return text;
+  }
+  const c = j.choices?.[0];
+  if (c?.finish_reason !== 'stop') throw incompleteResponse('finish_reason ' + (c?.finish_reason || 'missing'));
+  // OpenRouter may expose the underlying provider stop reason in addition to its normalized one.
+  if (c.native_finish_reason && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(c.native_finish_reason)) throw incompleteResponse('native_finish_reason ' + c.native_finish_reason);
+  if (c.message?.refusal || c.message?.tool_calls?.length || c.message?.function_call) throw incompleteResponse('refusal/tool response');
+  const text = c.message?.content;
+  if (typeof text !== 'string' || !text.trim()) throw incompleteResponse('empty/invalid text');
+  return text;
+}
+
+// @beacon[
+//   id=opc-pane@callOnce,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=One budgeted Refine provider request; require complete stop status and all text blocks, fail closed on incomplete/refusal output without automatic semantic retries.,
+// ]
 async function callOnce(p, model, apiKey, system, user, ctrl) {
   const timer = setInterval(() => {
     if (ctrl.signal.aborted) return clearInterval(timer);
@@ -322,7 +427,7 @@ async function callOnce(p, model, apiKey, system, user, ctrl) {
   try {
     const lvl = getThink();
     if (p === 'openrouter' || p === 'deepinfra') {
-      const b = { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], usage: { include: true } };
+      const b = { model, max_tokens: getOutputTokens(), messages: [{ role: 'system', content: system }, { role: 'user', content: user }], usage: { include: true } };
       if (p === 'openrouter') b.reasoning = { effort: thinkClampFor(model, lvl) }; else b.reasoning_effort = thinkClampFor(model, lvl);
       const resp = await fetch(ENDPOINT[p], {
         method: 'POST', signal: ctrl.signal,
@@ -331,17 +436,17 @@ async function callOnce(p, model, apiKey, system, user, ctrl) {
       });
       const j = await resp.json().catch(() => null);
       if (!resp.ok) { const e = new Error((j && j.error && (j.error.message || j.error)) || 'HTTP ' + resp.status); e.status = resp.status; throw e; }
-      const txt = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-      if (!txt) throw new Error('Empty response from ' + PROVIDERS[p].label + '.');
+      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const txt = responseText(p, j);
       const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
       return { text: txt, cost, estimated: false };
     }
-    const b = { model, max_tokens: MAX_TOKENS, system, messages: [{ role: 'user', content: user }] };
+    const b = { model, max_tokens: getOutputTokens(), system, messages: [{ role: 'user', content: user }] };
     const m = String(model).toLowerCase();
     if (/claude-3|claude-(opus|sonnet|haiku)-4-[0-5](?![0-9])/.test(m)) {
       const budget = { low: 4096, medium: 10240, high: 20480 }[lvl] || 10240;
       b.thinking = { type: 'enabled', budget_tokens: budget };
-      if (!(b.max_tokens > budget)) b.max_tokens = budget + 4096;
+      b.max_tokens += budget; // reserve the selected text allowance separately from fixed thinking
     } else {
       b.thinking = { type: 'adaptive' };
       b.output_config = { effort: lvl };
@@ -353,8 +458,8 @@ async function callOnce(p, model, apiKey, system, user, ctrl) {
     });
     const j = await resp.json().catch(() => null);
     if (!resp.ok) { const e = new Error((j && j.error && (j.error.message || j.error.type)) || 'HTTP ' + resp.status); e.status = resp.status; throw e; }
-    const txt = j && j.content && ((j.content.find((bk) => bk && bk.type === 'text' && bk.text)) || {}).text;
-    if (!txt) throw new Error('Empty response from Anthropic.');
+    if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const txt = responseText(p, j);
     return { text: txt, cost: estimateAnthropicCost(model, j.usage), estimated: true };
   } catch (err) {
     if (err && err.name === 'AbortError') {
@@ -371,7 +476,7 @@ async function callWithRetry(p, model, apiKey, system, user, ctrl) {
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     try { return await callOnce(p, model, apiKey, system, user, ctrl); } catch (err) {
       lastErr = err;
-      if (err.userCanceled || err.wasAbort) throw err;
+      if (err.userCanceled || err.wasAbort || err.noRetry) throw err;
       const isNetwork = err.status === undefined;
       const transient = isNetwork || err.status === 429 || (err.status >= 500 && err.status <= 599);
       if (!transient || attempt === delays.length) throw err;
@@ -408,10 +513,11 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The widget's Refine, ported: selection or everything; fresh context; the four prompt parts in anti-injection order (context, protected terms, transcription, final fence); replace in place with before/after on the clipboard.,
+//   comment=Refine selection/everything with budgeted context and full-original recovery before request; replace only complete output and unchanged input, clipboard is supplemental.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
+  if (state.sending) return status('a Send is running', 'err');
   const box = $('transcript');
   const full = box.value;
   if (!full.trim()) return status('nothing to refine', 'err');
@@ -420,41 +526,46 @@ async function refine() {
   if (!usingSel) { a = 0; b = full.length; }
   const target = full.substring(a, b);
   if (!target.trim()) return status('the selection is empty', 'err');
-  navigator.clipboard.writeText(target).catch(() => {});
-
   const p = getProvider(), model = getModel(p);
   const apiKey = ensureKey(p);
   if (!apiKey) return;
-  status('reading context…', 'info');
-  const ctx = state.target ? (await refreshContext(false)) : null;
-  const context = ctx ? ctx.text : '';
-  const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-  const user = (context.trim() ? substitute(part.context, { '{{context}}': context }) + '\n\n' : '')
-    + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n' + part.finalfence;
-
+  if (!retainOriginal(full, 'Refine')) return;
   const ctrl = new AbortController();
   state.refineAbort = ctrl;
   state.refineTimeoutEnd = Date.now() + 120000;
   box.readOnly = true; $('send-btn').disabled = true;
   showRefineRunning(ctrl);
   const t0 = Date.now();
-  status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
-    + (ctx ? ' · context ' + kb(ctx.bytes) : ' · no context'), 'info');
   let doneLabel = null;
   try {
+    await copyText(target);
+    status('reading context…', 'info');
+    const ctx = state.target ? (await refreshContext(false)) : null;
+    if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
+    const context = ctx ? ctx.text : '';
+    const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
+    const user = (context.trim() ? substitute(part.context, { '{{context}}': context }) + '\n\n' : '')
+      + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n' + part.finalfence;
+    status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
+      + ' · output cap ' + getOutputTokens() + ' tokens (thinking may share it)'
+      + (ctx ? ' · context ' + kb(ctx.bytes) : ' · no context'), 'info');
     const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
     const cleaned = (res.text || '').replace(/\s+$/, '');
-    navigator.clipboard.writeText(cleaned).catch(() => {});
+    if (!cleaned.trim()) throw incompleteResponse('empty text');
+    if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
+    const copied = await copyText(cleaned);
+    if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0);
-    if (usingSel && box.value.substring(a, b) !== target) {
-      status('refined, but the selection changed meanwhile: result is on the clipboard', 'err');
+    if (box.value !== full) {
+      status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable'), 'err');
       doneLabel = '⚠ Selection changed';
     } else {
       box.value = full.substring(0, a) + cleaned + full.substring(b);
       box.focus({ preventScroll: true });
       box.setSelectionRange(a, a + cleaned.length);
-      saveDraft();
-      status('✨ refined ✓', 'ok');
+      const draftSaved = saveDraft();
+      status('✨ refined ✓ · original in recovery' + (copied ? '' : ' · clipboard unavailable')
+        + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
       doneLabel = usingSel ? '✓ Replaced selection' : '✓ Refined';
     }
   } catch (err) {
@@ -480,12 +591,12 @@ function showCost(cost, estimated, ms) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send via the server's validated thinking bridge; await switch before prompt, keep draft on failure, never switch for queue/manual/stale sends. Preserves target confirmations and shortcuts.,
+//   comment=Send full text via validated thinking bridge with durable original before submission/clear; keep edits and failures, preserve queue/manual/stale confirmations and shortcuts.,
 // ]
 async function send() {
   if (state.sending) return;
   const box = $('transcript');
-  const text = box.value.trim();
+  const full = box.value, text = full.trim();
   if (!text) return status('nothing to send', 'err');
   if (state.refineAbort) return status('a refine is running', 'err');
   const t = state.target && { ...state.target }; // immutable target snapshot across awaits
@@ -507,14 +618,19 @@ async function send() {
     } catch (e) { /* server rechecks busy status before any thinking switch */ }
     if (state.target?.id !== t.id || ls.get(K.targetMode, 'follow') !== mode ||
         (mode === 'follow' && state.watcher?.revision !== revision)) throw new Error('target/selection changed; check it and Send again');
+    if (!retainOriginal(full, 'Send')) return;
     const resp = await fetch('/api/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const r = await resp.json();
     if (!resp.ok) throw new Error(r.error || ('HTTP ' + resp.status));
     const id = r.data && r.data.id;
-    ls.set(K.lastSent, text);
-    navigator.clipboard.writeText(text).catch(() => {});
-    if (box.value.trim() === text) { box.value = ''; saveDraft(); } // retain edits made during Send
-    status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking, 'ok');
+    let lastSaved = true;
+    try { ls.set(K.lastSent, text); } catch (e) { lastSaved = false; }
+    const copied = await copyText(text);
+    let draftSaved = true;
+    if (box.value.trim() === text) { box.value = ''; draftSaved = saveDraft(); } // retain edits made during Send
+    status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking
+      + ' · original in recovery' + (copied ? '' : ' · clipboard unavailable') + (lastSaved ? '' : ' · last-sent shortcut not saved')
+      + (draftSaved ? '' : ' · cleared draft NOT saved (reload may restore already-sent text)'), draftSaved ? 'ok' : 'err');
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
@@ -579,6 +695,12 @@ function wireSettings() {
   $('key-clear').onclick = () => { const p = getProvider(); if (confirm('Clear the stored ' + PROVIDERS[p].label + ' API key?')) { ls.del(K.key[p]); status('key cleared', 'ok'); } };
   $('ctx-kb').value = ls.get(K.ctxKb, '50');
   $('ctx-kb').onchange = (e) => { ls.set(K.ctxKb, String(Math.max(5, parseInt(e.target.value, 10) || 50))); refreshContext(); };
+  $('output-tokens').value = ls.get(K.outputTokens, String(MAX_TOKENS));
+  $('output-tokens').onchange = (e) => {
+    const n = Number(e.target.value);
+    if (!Number.isInteger(n) || n < 1024 || n > 65536) return status('output budget must be 1024–65536 tokens', 'err');
+    ls.set(K.outputTokens, String(n));
+  };
 
   for (const part of PARTS) $('part-select').add(new Option(part.label, part.id));
   $('part-select').onchange = renderPart;
@@ -612,7 +734,10 @@ function wireSettings() {
 
 // ---------------------------------------------------------------- wiring
 let draftTimer = null;
-function saveDraft() { ls.set(K.draft, $('transcript').value); }
+function saveDraft() {
+  try { ls.set(K.draft, $('transcript').value); return true; }
+  catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }
+}
 
 function wire() {
   const box = $('transcript');
@@ -621,10 +746,14 @@ function wire() {
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
   $('restore-btn').onclick = () => {
+    if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
     const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
     if (box.value.trim() && !confirm('Replace what is in the box with the last sent message?')) return;
+    if (box.value && !retainOriginal(box.value, 'last-sent restore')) return;
     box.value = last; saveDraft(); box.focus();
   };
+  $('recovery-btn').onclick = showRecovery;
+  $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('target-select').onchange = (e) => { ls.set(K.targetMode, e.target.value); state.target = null; resolveTarget(); };
   $('ctx-refresh').onclick = () => refreshContext(true);
   $('ctx-view').onclick = async () => {

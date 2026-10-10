@@ -55,6 +55,75 @@ included**: Anthropic flags tool inputs sent back inside a user message.
 
 The `cache` row shows the last assistant turn's tokens and cache reads, straight from OpenCode's records.
 
+### Long inputs and Refine completion safety
+
+Refine now **requires a complete provider response before replacing any text**: Anthropic `stop_reason=end_turn`,
+OpenRouter/DeepInfra `finish_reason=stop`. Limit stops (`max_tokens`/`length`), incomplete/cancelled/refusal/tool
+responses, empty output, and missing/unknown completion statuses fail visibly with the original intact. These
+semantic failures are **not automatically retried** (they are not network errors). All Anthropic text blocks are
+concatenated in order; thinking is not treated as transcription. A provider can still omit material while claiming
+a normal stop: completion status is not proof of semantic fidelity. Keep/check the recovered original.
+
+**Output cap** in Refine settings defaults to 8192 tokens, explicitly sent for all three providers. It is manually
+adjustable from 1024 to 65536, not inferred from character count or a model catalog. For long dumps, refine smaller
+selections or deliberately raise the cap after checking the model's supported output limit and likely cost. The
+cap is a maximum, not guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For
+older fixed-budget Claude thinking, the selected text allowance is added to the existing thinking budget
+(4096/10240/20480). Providers may reject unsupported budgets; that preserves the original. There is no automatic
+limit-escalation/retry/continuation spending. Rejected/incomplete provider output can still incur a charge.
+
+Conversation **context remains separately budgeted** (default 50 KB, newest user/assistant prose only, no tools).
+Its partial oldest block is cropped by UTF-8 bytes without splitting code points. The transcription target is
+never cropped to that budget: a selection is sent whole, or the entire box if no selection.
+
+### Recovery (not just the clipboard)
+
+**↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
+request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. This
+also preserves unselected text when refining a selection. Clipboard before/after remains supplemental; denied
+clipboard access is shown, but does not jeopardize recovery. Restoring over a nonempty box first saves that box
+too. Restore is disabled operationally while Send/Refine runs. Draft storage failures are visible.
+
+History retains **up to 10 distinct originals / 2 MiB of serialized UTF-16 data**, whichever is smaller, newest
+first. Re-saving identical text promotes it without a duplicate. Oldest entries are evicted only by a successful
+atomic storage write. Quota, unavailable/corrupt storage, failed verification, or a single original too large for
+the recovery bound **blocks Refine/Send before the request**, with text unchanged; no prefix/tail-only backup.
+Save an oversized original externally and work in smaller pieces. Settings/API keys are not copied into history.
+
+This is browser-profile/origin-local recovery, **not an archive or server backup**: `localhost:9911` and
+`127.0.0.1:9911` have separate storage, browser-data clearing/private-mode shutdown can remove it, and repeated
+work evicts older entries. Use one pane tab; concurrent tabs are not a transactional archive. Copy/export important
+brain dumps to a file. Unsaved dictation before any Refine/Send still depends on the ordinary debounced draft save.
+No earlier lost originals can be reconstructed by this update.
+
+### Send integrity and evidence boundaries
+
+The textarea has no `maxlength`. Send intentionally trims **boundary whitespace only**; internal newlines,
+Unicode and the entire body/tail pass via `JSON.stringify` to `/api/send`, server `Content-Length` read, and the
+OpenCode JSON text prompt. The old `/oc/api/session/:id/prompt` proxy forwards the entire raw body too. Neither
+pane route imposes a character limit or slices text. Offline tests exercise 25K/200K ASCII and long Unicode,
+both the app and actual ephemeral HTTP pane handler → stub upstream, including queued Send and legacy proxy.
+
+Version-matched **OpenCode 2.0.24 source review** (not a live provider proof): `server/src/handlers/session.ts`
+forwards `ctx.payload.text`; protocol/schema prompt input is `Schema.String` with no length cap; `SessionPrompt.prepare`
+clones the full text through the prompt hook; durable inbox/projector retain the payload; runner `to-llm-message.ts`
+uses `Message.text(message.text)` without slicing. OpenAI Responses lowering (`ai/src/protocols/open-responses.ts`)
+also uses `input_text: part.text` whole. Its optional provider `truncation=auto` setting is a separate history-drop
+feature, not selected by the pane's text-only prompt; this review is not proof of all existing provider settings.
+`model-request.ts` fits the **output** allowance to context room
+(catalog output, capped at 256K; fallback 32K, floor 1024), not a crop of user text. With automatic compaction off,
+source refuses automatic/overflow compaction; provider context overflow is an error, not intentional silent input
+cropping. Manual compaction/history boundaries and third-party hooks are separate mechanisms. Framework dependency
+body limits and all downstream provider adapters were not runtime-tested here; no live prompts were submitted.
+
+A Refine limit stop previously could silently replace the original; that is a confirmed code defect, **not proof
+of the cause of any particular missing brain dump** without its original/provider response. CodeNomad rendering
+clipping, stored-message integrity, model context windows, and explicit saved tool-output stubs are distinct.
+These tests prove the offline pane transport, not what a dictation tool typed or a provider saw in a past incident.
+
+**Activate this safety update:** reload the pane page after saving any unsaved text externally. Only static assets
+changed; no pane/OpenCode/proxy server restart or extension reload is required for these changes.
+
 ## Running it
 
     bash transcription-pane/start.sh            # start (WSL, 127.0.0.1:9911)
@@ -78,5 +147,8 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v
 
-Python tests mock every OpenCode request; no live prompts, credentials or paid calls are involved.
+Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live prompts, credentials or paid calls
+are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/
+refusal/empty/missing statuses, cancellation, full-original retention with denied clipboard and quota failures,
+multi-block/normal output, budgets, recovery restore/eviction, and Send text/target/queue/thinking regressions.
 The extension's `tests/watcher.html` checks the installed-version selector structure in isolated headless Chrome.

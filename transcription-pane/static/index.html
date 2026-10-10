@@ -35,6 +35,7 @@
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
     <button id="send-btn" class="btn btn-send">📤 Send</button>
     <button id="restore-btn" class="btn btn-quiet" title="Put the last sent message back in the box">↩ last sent</button>
+    <button id="recovery-btn" class="btn btn-quiet" title="View/restore recent full originals saved before Refine and Send">↩ originals</button>
     <span class="spacer"></span>
     <span id="cost-info" class="dim small"></span>
   </section>
@@ -58,6 +59,10 @@
     <div class="row small">
       <label>context budget <input id="ctx-kb" type="number" min="5" max="400" step="5"> KB</label>
       <span class="dim">(your messages and the assistant's replies, newest first; tool calls never included)</span>
+    </div>
+    <div class="row small">
+      <label>Refine output cap <input id="output-tokens" type="number" min="1024" max="65536" step="1024"> tokens</label>
+      <span class="dim">Default 8192. Long text: increase deliberately (cost/model limits apply), or refine selections. Adaptive/reasoning output shares this cap; fixed Claude thinking is added separately. Incomplete output never replaces input.</span>
     </div>
 
     <h4>📜 Prompt</h4>
@@ -89,6 +94,13 @@
   <dialog id="ctx-dialog">
     <div class="row"><strong>Context Refine will send</strong><span class="spacer"></span><button id="ctx-close" class="mini">close</button></div>
     <pre id="ctx-pre"></pre>
+  </dialog>
+  <dialog id="recovery-dialog">
+    <div class="row"><strong>Recent originals</strong><span class="spacer"></span><button id="recovery-close" class="mini">close</button></div>
+    <p class="small dim">Browser-local, this origin only. Up to 10 distinct originals / 2 MiB total; oldest evicted on successful save. Not a permanent archive. Clearing browser data removes these. Copy/export important dumps elsewhere.</p>
+    <select id="recovery-select" aria-label="Saved original"></select>
+    <textarea id="recovery-text" readonly rows="16" aria-label="Full saved original"></textarea>
+    <button id="recovery-restore" class="btn">Restore to box</button>
   </dialog>
 
   <script src="refine-defaults.js"></script>

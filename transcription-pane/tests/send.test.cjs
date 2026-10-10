@@ -30,7 +30,8 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
       return { ok: !error, json: async () => error ? { error } : { data: { id: 'fixture-id' }, thinking: busy ? 'thinking unchanged (queued: selector not applied)' : 'thinking xhigh' } };
     },
     navigator: { clipboard: { writeText: async () => {} } },
-    saveDraft: () => { draftSaves++; }, setTimeout: () => {}, refreshContext: () => {},
+    retainOriginal: () => true, copyText: async () => true,
+    saveDraft: () => { draftSaves++; return true; }, setTimeout: () => {}, refreshContext: () => {},
   };
   vm.createContext(ctx); vm.runInContext(app.slice(start, end), ctx);
   return { ctx, box, button, writes, confirmations, statuses, storage, saves: () => draftSaves };
