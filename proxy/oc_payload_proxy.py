@@ -45,6 +45,9 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
   dump_bodies         (off) also write each full request body to dumps/<ts>.json — for deep debugging only.
+  fold_effort_updates (on) OpenAI /v1/responses: remove OpenCode V2's `configuration_update` input items (a mid-session
+                      thinking-level change, which the ChatGPT plan rejects with a 400 that breaks the session for good)
+                      and set the top-level reasoning.effort to the last one's level (transform_responses_body).
   retry               {enabled, max_retries, initial_s, factor, max_wait_s, max_retry_after_s, statuses}: the
                       429 backoff above. features.json may override any key (e.g. {"retry": {"max_retries": 12}}).
 
@@ -72,7 +75,7 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529]}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
-            "log_summary": True, "dump_bodies": False, "retry": dict(RETRY_DEFAULTS)}
+            "log_summary": True, "dump_bodies": False, "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
 try:
     _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
     if "cache_ttl_1h" in _loaded and "cache_ttl" not in _loaded:      # legacy switch
@@ -246,6 +249,48 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         body = json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return body, summary
 
+# @beacon[
+#   id=auto-beacon@transform_responses_body-k3e7,
+#   role=transform_responses_body,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=ChatGPT plan: fold OpenCode V2's configuration_update input items into top-level reasoning.effort,
+# ]
+def transform_responses_body(body: bytes) -> tuple[bytes, dict]:
+    """OpenAI /v1/responses: fold `configuration_update` input items into the top-level `reasoning.effort`.
+
+    Why: OpenCode V2 turns a same-model thinking-level change (a `model-switched` history event where only the
+    variant differs) into an input item `{"type": "configuration_update", "reasoning": {"effort": …}}` and sets the
+    top-level effort to the level BEFORE the change, to keep the prompt cache frozen. The ChatGPT plan's token-sharing
+    route rejects that item (HTTP 400 `subscription_sharing_unsupported_capability`), and since the event stays in the
+    history, every later turn re-sends it and the session is broken for good. Here every such item is removed and the
+    top-level effort becomes the LAST item's effort, which is the session's current level (V2 already drops all the
+    items itself whenever the last one disagrees with the requested level). Cost: one cache miss on the turn where the
+    level changes. No item → the body is forwarded byte-for-byte; OpenCode sets the effort, never this proxy.
+    Never raises to the caller."""
+    if b"configuration_update" not in body:          # the common case: no parse, no change
+        return body, {}
+    try:
+        j = json.loads(body.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return body, {"parse": "not-json"}
+    items = j.get("input") if isinstance(j, dict) else None
+    if not isinstance(items, list):
+        return body, {}
+    updates = [it for it in items if isinstance(it, dict) and it.get("type") == "configuration_update"]
+    if not updates:
+        return body, {}
+    effort = next((u["reasoning"]["effort"] for u in reversed(updates)
+                   if isinstance(u.get("reasoning"), dict) and isinstance(u["reasoning"].get("effort"), str)), None)
+    j["input"] = [it for it in items if not (isinstance(it, dict) and it.get("type") == "configuration_update")]
+    before = (j.get("reasoning") or {}).get("effort") if isinstance(j.get("reasoning"), dict) else None
+    if effort is not None:
+        reasoning = j.get("reasoning") if isinstance(j.get("reasoning"), dict) else {}
+        reasoning["effort"] = effort
+        j["reasoning"] = reasoning
+    summary = {"effort_updates_folded": len(updates), "effort_before": before, "effort_after": effort}
+    return json.dumps(j, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), summary
+
 # ------------------------------------------------------------------------------------ logging
 
 _log_lock = threading.Lock()
@@ -325,7 +370,11 @@ class Relay(BaseHTTPRequestHandler):
             dump_body(ts, body)
             body, more = transform_messages_body(body)
             summary.update(more)
-        elif body and "model" not in summary:
+        elif (name == "openai" and self.command == "POST" and up_path.startswith("/v1/responses") and body
+              and FEATURES.get("fold_effort_updates") and not self.headers.get("Content-Encoding")):
+            body, more = transform_responses_body(body)
+            summary.update(more)
+        if body and "model" not in summary:
             try:
                 summary["model"] = json.loads(body.decode("utf-8")).get("model")
             except Exception:  # noqa: BLE001
