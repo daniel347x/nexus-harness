@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "CodeNomad Session Watcher (opencode-companion)",
-  "version": "0.1.0",
-  "description": "Read-only: tells the transcription pane (127.0.0.1:9911) which OpenCode session CodeNomad has open. Changes nothing on the page.",
+  "version": "0.1.1",
+  "description": "Reports CodeNomad's open session to the transcription pane and preserves paragraph spacing in user messages. Never changes message text.",
   "content_scripts": [
     {
       "matches": ["http://127.0.0.1:9899/*", "http://localhost:9899/*"],
       "js": ["watcher.js"],
+      "css": ["message-format.css"],
       "run_at": "document_idle"
     }
   ]

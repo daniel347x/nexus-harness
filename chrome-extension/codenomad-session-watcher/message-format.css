@@ -1,0 +1,6 @@
+/* Preserve a visibly blank text line between user-authored Markdown blocks.
+ * Display only: message bytes, assistant replies, nested lists and code are untouched.
+ */
+.message-text[data-role="user"] .markdown-body > :is(p, ul, ol, blockquote):not(:last-child) {
+  margin-block-end: 1lh;
+}
