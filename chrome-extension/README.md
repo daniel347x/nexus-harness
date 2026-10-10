@@ -1,21 +1,19 @@
-# chrome-extension — our Chrome extension for OpenCode's web view
+# chrome-extension: our Chrome extensions
 
-A small, unpacked Chrome extension that runs on the OpenCode web view
-(`http://127.0.0.1:4096/*`, served by OpenCode's background service).
+Small, unpacked Chrome extensions, one per folder. Install each from chrome://extensions → Developer mode →
+Load unpacked → the folder.
 
-Why it exists: OpenCode has no plugin system for its web page, and the web
-view shows MCP tool calls by name only (no arguments, no output). This
-extension adds what we need, reading OpenCode's own HTTP API rather than
-the page, so OpenCode upgrades don't break it.
+## codenomad-session-watcher/
 
-Planned modules, in order:
+Read-only. Runs on CodeNomad's page (`http://127.0.0.1:9899`) and tells the transcription pane
+(`../transcription-pane/`, `http://127.0.0.1:9911`) which OpenCode session CodeNomad has open, by watching the
+labels CodeNomad itself puts on the visible conversation (`data-session-id` on the active
+`.message-stream-container`). It never clicks, types or changes anything on the page.
 
-1. **Tool-call panel** — every tool call in the current session with its full
-   arguments and output, plus reasoning; live as new turns arrive.
-2. **Transcription control widget** — ported from the TypingMind extension.
-3. **Payload visuals** — the TypingMind payload extension's displays
-   (functionality stays server-side, in `proxy/` and `plugins/`).
+## Planned: the OpenCode web view (`http://127.0.0.1:4096`)
 
-Install: chrome://extensions → Developer mode → Load unpacked → this folder.
+OpenCode's own web view has no plugin system and shows MCP tool calls by name only. If we ever work there
+again, an extension reading OpenCode's HTTP API (not the page) could add a tool-call panel and the payload
+visuals. CodeNomad already shows full tool inputs and outputs, so this is not needed today.
 
-Documentation lives in Workflowy (OpenCode EXTENSIONS, PLUGINS AND PROXIES Dock).
+Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock, and 🧩 BUILT ON OpenCode).

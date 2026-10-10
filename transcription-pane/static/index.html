@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>🎙️ Transcription Control · OpenCode</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="title">🎙️ Transcription Control <span class="dim">· OpenCode</span></div>
+    <div id="status" class="status">starting…</div>
+  </header>
+
+  <section id="target-row" class="row">
+    <span class="label">→</span>
+    <span id="target-pill" class="pill pill-none">no session</span>
+    <select id="target-select" title="Which session Send and Refine use"></select>
+  </section>
+
+  <section class="row small">
+    <span class="label">context</span>
+    <span id="ctx-info" class="dim">—</span>
+    <button id="ctx-refresh" class="mini" title="Re-read the context now">↻</button>
+    <button id="ctx-view" class="mini" title="Show exactly what Refine will send as context">view</button>
+  </section>
+
+  <section class="row small">
+    <span class="label">cache</span>
+    <span id="cache-info" class="dim">—</span>
+  </section>
+
+  <textarea id="transcript" spellcheck="true" placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)   ·   Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send"></textarea>
+
+  <section class="row buttons">
+    <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
+    <button id="send-btn" class="btn btn-send">📤 Send</button>
+    <button id="restore-btn" class="btn btn-quiet" title="Put the last sent message back in the box">↩ last sent</button>
+    <span class="spacer"></span>
+    <span id="cost-info" class="dim small"></span>
+  </section>
+
+  <details id="settings">
+    <summary>⚙ Refine settings</summary>
+    <div class="row small">
+      <label>provider <select id="provider-select">
+        <option value="anthropic">Anthropic (Claude)</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="deepinfra">DeepInfra</option>
+      </select></label>
+      <label>model <select id="model-select"></select></label>
+      <button id="model-add" class="mini" title="Add a model id">➕</button>
+      <button id="model-remove" class="mini" title="Remove the selected model">🗑️</button>
+      <label>thinking <select id="think-select">
+        <option value="low">low</option><option value="medium">medium</option><option value="high">high</option>
+      </select></label>
+      <button id="key-clear" class="mini" title="Clear the stored API key for this provider">🔑 clear key</button>
+    </div>
+    <div class="row small">
+      <label>context budget <input id="ctx-kb" type="number" min="5" max="400" step="5"> KB</label>
+      <span class="dim">(your messages and the assistant's replies, newest first; tool calls never included)</span>
+    </div>
+
+    <h4>📜 Prompt</h4>
+    <div class="row small">
+      <select id="part-select"></select>
+      <button id="part-save" class="mini">Save</button>
+      <button id="part-restore" class="mini">Restore default</button>
+      <span id="part-note" class="dim"></span>
+    </div>
+    <textarea id="part-text" class="code" rows="12"></textarea>
+
+    <h4>📖 Dictionary <span id="dict-count" class="dim"></span></h4>
+    <div class="row small">
+      <input id="dict-file" type="file" accept=".json,.txt">
+      <button id="dict-save" class="mini">Save pasted list</button>
+    </div>
+    <textarea id="dict-text" class="code" rows="4" placeholder='["GLIMPSE", "AcmeCorp", "read_text_snippet"]'></textarea>
+
+    <h4>⇪ Import settings from the TypingMind widget</h4>
+    <div class="small dim">In TypingMind, open DevTools (F12) → Console, paste this, press Enter (it copies your Refine settings, keys included, to the clipboard), then paste the result below.</div>
+    <div class="row small">
+      <code id="export-snippet" class="snippet"></code>
+      <button id="export-copy" class="mini">copy</button>
+    </div>
+    <textarea id="import-text" class="code" rows="3" placeholder='{"refine_provider":"anthropic", ...}'></textarea>
+    <div class="row small"><button id="import-btn" class="mini">Import</button><span id="import-note" class="dim"></span></div>
+  </details>
+
+  <dialog id="ctx-dialog">
+    <div class="row"><strong>Context Refine will send</strong><span class="spacer"></span><button id="ctx-close" class="mini">close</button></div>
+    <pre id="ctx-pre"></pre>
+  </dialog>
+
+  <script src="refine-defaults.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
