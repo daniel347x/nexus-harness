@@ -630,6 +630,10 @@ def cmd_quick(a) -> int:
     helper = bool(a.parent_seat)
     if a.parent_seat:
         a.parent_seat = resolve_sid(a.parent_seat)
+        pmd = (session_of(a.parent_seat) or {}).get("metadata") or {}
+        if pmd.get("kind") == "helper":
+            raise SystemExit(f"❌ refusing: {a.parent_seat} is itself a quick HELPER, and a helper never starts helpers "
+                             "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
     known, busy = busy_seats_on_socket(a.socket)
     if busy and not a.force:
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
