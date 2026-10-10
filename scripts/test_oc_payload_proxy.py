@@ -203,3 +203,17 @@ def test_client_hangup_stops_the_retries(run_proxy):
         assert proxy.RETRY_STATE["ses_d"]["phase"] == "abandoned"
     finally:
         up.close()
+
+
+def test_effort_updates_folded_last_wins_and_untouched_without_them():
+    f = proxy.transform_responses_body
+    plain = json.dumps({"reasoning": {"effort": "medium"}, "input": [{"type": "message", "content": "configuration_update"}]}).encode()
+    assert f(plain)[0] is plain                                   # no item (the word only in text): original bytes
+    body = json.dumps({"reasoning": {"summary": "auto"}, "input": [
+        {"type": "configuration_update", "reasoning": {"effort": "xhigh"}}, {"type": "message"},
+        {"type": "configuration_update", "reasoning": {"effort": "medium"}}, {"type": "message"}]}).encode()
+    out, summary = f(body)
+    j = json.loads(out)
+    assert j["reasoning"] == {"summary": "auto", "effort": "medium"}
+    assert [i["type"] for i in j["input"]] == ["message", "message"]
+    assert summary["effort_updates_folded"] == 2
