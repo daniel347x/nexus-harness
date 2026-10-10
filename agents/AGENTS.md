@@ -94,6 +94,30 @@ That's a couple of tool calls. A file search finds one location at a time, and e
 
 **Keeping beacons in sync when you change mapped code.** A beacon is a comment block beside a function that puts it in a beacon slice; slices stay current only because agents keep them current. **Curate, don't carpet-bomb:** give a new function its own beacon only if it is an entry point a future agent would look for (a public handler, a multi-step function), not a thin helper its parent already shows. Write or update the block **in the same `edit`** as the code. For a label-only change use `beacon(verb='tags.ensure' | 'tags.remove')`; those write the file on disk only, and Workflowy shows the change after the next map refresh. Labels match **exactly** per symbol (ensuring `mci` never touches `mci-lease`; removal never cascades to a tag family), a failed item doesn't block the rest (`atomic: True` for all-or-nothing), and `detail.summary_line` sums up the result in one line. The conductor runs that refresh at unit boundaries; you don't.
 
+**The block, exactly.** It sits directly above the definition (`kind=ast`), one field per comment line, each line ending in a comma; `comment` is optional and is what the slice shows beside the signature. Several labels are comma-separated in `slice_labels`. Python:
+
+```python
+# @beacon[
+#   id=myproj@load_rows,
+#   slice_labels=myproj-ingest,
+#   kind=ast,
+#   comment=Reads one batch of rows and validates them before anything is written.,
+# ]
+def load_rows(path: str) -> list[dict]:
+```
+
+JavaScript (the same fields, behind `//`):
+
+```javascript
+// @beacon[
+//   id=myproj@renderRow,
+//   slice_labels=myproj-ui,
+//   kind=ast,
+//   comment=Builds one table row from a stored record; never refetches.,
+// ]
+function renderRow(record) {
+```
+
 ### Guardrails (each has cost a real run)
 
 1. **Read before you edit.** `node.read` the live note; never edit from a render or from memory.
