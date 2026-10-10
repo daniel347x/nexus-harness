@@ -101,7 +101,7 @@ To start one:
 ## 8 · Your result
 
 - **Write it into your socket**, under `## Result` appended to its note (`node(verb='append_note', …)`), or as flat children if it is large: what you did, what you found, the files and commits, tests and their outcome, your changed-symbol list, and anything the conductor must decide.
-- **If your prompt asks for an account for the human**, add one child to your socket titled `🗣️ For the human · ‹what›`, created with `tags: ['prog-human']` (through the parameter, never typed into the name): plain prose for a skilled colleague who hasn't seen the code, saying which part of the product changed, why it matters and what to try.
+- **If you are a quick worker and your prompt asks for an account for the human** (a quick helper never writes one; its lead does), add one child to your socket titled `🗣️ For the human · ‹what›`, created with `tags: ['prog-human']` (through the parameter, never typed into the name): plain prose for a skilled colleague who hasn't seen the code, saying which part of the product changed, why it matters and what to try.
 - **Write only what your prompt grants:** files, commits and pushes, Workflowy nodes. If the job turns out bigger or different than your prompt assumed, stop and say so in your socket rather than widen it.
 - **Your final reply:** one short summary of what you wrote into the socket, then `done`, `partial` or `failed` and the socket handle.
 
