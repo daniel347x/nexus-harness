@@ -11,11 +11,39 @@
     return ids.every(Boolean) ? { key: JSON.stringify(ids), ids } : null;
   }
 
-  function preview(input) {
+  function cropString(value) {
+    const characters = Array.from(value);
+    return characters.length > 64 ? characters.slice(0, 32).join('') + '…' + characters.slice(-32).join('') : value;
+  }
+
+  // @beacon[
+  //   id=auto-beacon@preview-opc-tools,
+  //   role=preview,
+  //   slice_labels=opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=Preview-only Workflowy params ordering and Unicode string crops; original inputs stay untouched.,
+  // ]
+  function preview(input, toolName) {
     if (input === undefined) return '';
-    const text = JSON.stringify(input);
-    // JSON escapes embedded newlines; also flatten literal whitespace in strings for a single line.
-    return text ? text.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW) + (text.length > MAX_PREVIEW ? '…' : '') : '';
+    let display = input;
+    const workflowy = /(?:^|[.:/_-])workflowy[.:/_-]+(?:node|anchor|beacon|glimpse|lightning_rod|slice_group|system|tag)$/i.test(toolName || '');
+    if (workflowy && input && typeof input === 'object' && !Array.isArray(input)) {
+      // Only the immediate params object is reordered. Measure before cropping; ties retain order.
+      const params = input.params;
+      display = { ...(Object.hasOwn(input, 'verb') ? { verb: input.verb } : {}), ...input };
+      if (params && typeof params === 'object' && !Array.isArray(params)) {
+        const entries = Object.entries(params).map(([key, value], index) => ({ key, value, index,
+          length: Array.from(JSON.stringify(value) ?? '').length }));
+        entries.sort((a, b) => a.length - b.length || a.index - b.index);
+        display.params = Object.fromEntries(entries.map(({ key, value }) => [key, value]));
+      }
+    }
+    // A stringify replacer crops string values at any depth, without sorting nested objects or
+    // mutating the original input. Code points preserve emoji/surrogate pairs at both crop edges.
+    const text = JSON.stringify(display, (_, value) => typeof value === 'string' ? cropString(value) : value);
+    if (!text) return '';
+    const characters = Array.from(text.replace(/\s+/g, ' '));
+    return characters.slice(0, MAX_PREVIEW).join('') + (characters.length > MAX_PREVIEW ? '…' : '');
   }
 
   // @beacon[
@@ -23,7 +51,7 @@
   //   role=readMessage,
   //   slice_labels=opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One authenticated same-origin GET per message; retain bounded input previews, never output.,
+  //   comment=One authenticated same-origin GET per message; retain original inputs and bounded previews, never output.,
   // ]
   async function readMessage(entry) {
     entry.loading = true;
@@ -40,7 +68,9 @@
       if (record?.id !== entry.ids[2] || !Array.isArray(record.content)) throw new Error('Unexpected message record');
       const parts = new Map();
       for (const part of record.content) {
-        if (part.type === 'tool' && part.id) parts.set(part.id, preview(part.state?.input));
+        if (part.type === 'tool' && part.id) parts.set(part.id, {
+          input: part.state?.input, text: preview(part.state?.input, part.name),
+        });
       }
       entry.parts = parts;
       entry.complete = !!record.time?.completed;
@@ -66,7 +96,7 @@
       label.className = 'opc-tool-argument-preview';
       summary.insertBefore(label, summary.querySelector('.tool-call-header-status'));
     }
-    const text = entry.parts.get(row.dataset.partId) || (entry.failed ? 'arguments unavailable' : '');
+    const text = entry.parts.get(row.dataset.partId)?.text || (entry.failed ? 'arguments unavailable' : '');
     if (label.textContent !== text) label.textContent = text;
     label.hidden = !text;
     label.setAttribute('aria-label', text ? `Tool arguments: ${text}` : 'Tool arguments loading');
@@ -103,7 +133,7 @@
       // Running calls already have final inputs. Re-read only for new parts or pending input,
       // not to repeatedly download completed outputs while their assistant message is live.
       const missing = group.rows.some(row => !entry.parts.has(row.dataset.partId)
-        || (!entry.complete && !entry.parts.get(row.dataset.partId)));
+        || (!entry.complete && !entry.parts.get(row.dataset.partId)?.text));
       if (activeReads < 3 && !entry.loading && now >= entry.nextRead && (missing || entry.failed)) {
         void readMessage(entry);
       }

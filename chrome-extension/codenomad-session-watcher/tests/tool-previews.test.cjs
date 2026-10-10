@@ -22,7 +22,8 @@ function row(partId, messageId = 'message', sessionId = 'session', instanceId = 
 
 function record(parts, completed = true, id = 'message') {
   return { data: { id, type: 'assistant', time: completed ? { completed: 1 } : {},
-    content: parts.map(([id, input]) => ({ id, type: 'tool', state: { status: completed ? 'completed' : 'running', input } })) } };
+    content: parts.map(([id, input, name = 'bash']) => ({ id, type: 'tool', name,
+      state: { status: completed ? 'completed' : 'running', input } })) } };
 }
 
 function harness(rows, fetcher) {
@@ -34,7 +35,7 @@ function harness(rows, fetcher) {
     createElement: () => ({ textContent: '', setAttribute() {} }),
     addEventListener() {},
   };
-  vm.runInNewContext(source, {
+  const context = {
     document, Date: { now: () => now }, AbortSignal,
     setTimeout: callback => { timeout = callback; return 1; },
     setInterval: callback => { interval = callback; },
@@ -44,9 +45,11 @@ function harness(rows, fetcher) {
       const body = await fetcher(url, requests.length);
       return { ok: true, json: async () => body };
     },
-  });
+  };
+  // Test-only visibility verifies originals remain retained; production exports no page globals.
+  vm.runInNewContext(source.replace('const cache = new Map();', 'const cache = new Map(); globalThis.testCache = cache;'), context);
   return {
-    requests, document,
+    requests, document, cache: context.testCache,
     mutate: () => observer(),
     async tick(ms = 0) {
       now += ms;
@@ -119,10 +122,86 @@ test('bounded safe JSON preview reads original input, not inline HTML', async ()
   const label = rows[0].summary.label;
   assert.match(label.textContent, /^\{"verb":"edit"/);
   assert.match(label.textContent, /<img onerror=alert\(1\)>/);
-  assert.equal(label.textContent.length, 1201);
-  assert.ok(label.textContent.endsWith('…'));
+  const input = JSON.parse(label.textContent);
+  assert.equal(Array.from(input.note).length, 65);
+  assert.ok(input.note.includes('…'));
+  assert.ok(input.note.endsWith('x'.repeat(32)));
   assert.ok(!label.textContent.includes('\n'));
   assert.equal(label.innerHTML, undefined);
+});
+
+test('Workflowy params sort by original rendered lengths, stable ties, verb first; originals retained', async () => {
+  const nested = Object.freeze({ z: 1, a: 2 });
+  const params = Object.freeze({ longest: 'L'.repeat(500), shorter: 'S'.repeat(200),
+    firstTie: 'equal', secondTie: '12345', number: 9, nested });
+  const input = Object.freeze({ params, extra: true, verb: 'edit' });
+  const before = JSON.stringify(input);
+  const rows = [row('part')];
+  const h = harness(rows, () => record([['part', input, 'workflowy_node']]));
+  await h.tick();
+  const display = JSON.parse(rows[0].summary.label.textContent);
+  assert.equal(Object.keys(display)[0], 'verb');
+  assert.deepEqual(Object.keys(display.params), ['number', 'firstTie', 'secondTie', 'nested', 'shorter', 'longest']);
+  assert.deepEqual(Object.keys(display.params.nested), ['z', 'a']);
+  assert.equal(display.params.shorter.length, 65);
+  assert.equal(display.params.longest.length, 65); // Cropped lengths tie, originals do not.
+  assert.equal(JSON.stringify(input), before);
+  const retained = [...h.cache.values()][0].parts.get('part').input;
+  assert.equal(retained, input);
+  assert.equal(retained.params.longest.length, 500);
+});
+
+test('Workflowy family detection covers native and qualified names; other tools keep all key orders', async () => {
+  const names = ['workflowy_node', 'functions.workflowy_anchor', 'mcp__workflowy__beacon',
+    'workflowy.slice_group', 'workflowy_lightning_rod', 'bash', 'custom_node', 'notworkflowy_node'];
+  const input = { params: { long: 'a long value', short: 1 }, verb: 'read' };
+  const rows = names.map((_, i) => row(`part${i}`));
+  const h = harness(rows, () => record(names.map((name, i) => [`part${i}`, input, name])));
+  await h.tick();
+  for (let i = 0; i < names.length; i++) {
+    const display = JSON.parse(rows[i].summary.label.textContent);
+    assert.deepEqual(Object.keys(display), i < 5 ? ['verb', 'params'] : ['params', 'verb'], names[i]);
+    assert.deepEqual(Object.keys(display.params), i < 5 ? ['short', 'long'] : ['long', 'short'], names[i]);
+  }
+});
+
+test('Workflowy ordering measures original JSON rendering, including escaped string characters', async () => {
+  const input = { verb: 'edit', params: { escaped: '\n'.repeat(10), plain: 'a'.repeat(15), null: null, boolean: true } };
+  const rows = [row('part')];
+  const h = harness(rows, () => record([['part', input, 'workflowy_node']]));
+  await h.tick();
+  const display = JSON.parse(rows[0].summary.label.textContent);
+  assert.deepEqual(Object.keys(display.params), ['null', 'boolean', 'plain', 'escaped']);
+  assert.equal(display.params.escaped, input.params.escaped);
+});
+
+test('string crops preserve first/last 32 Unicode code points, short strings and nested key order', async () => {
+  const unicode = '😀'.repeat(32) + 'discard me' + '🚀'.repeat(32);
+  const input = { exact: '😀'.repeat(64), longer: 'a'.repeat(32) + 'x' + 'b'.repeat(32),
+    nested: { z: unicode, a: ['short', unicode] } };
+  const rows = [row('part')];
+  const h = harness(rows, () => record([['part', input, 'bash']]));
+  await h.tick();
+  const display = JSON.parse(rows[0].summary.label.textContent);
+  assert.equal(display.exact, input.exact);
+  assert.equal(display.longer, 'a'.repeat(32) + '…' + 'b'.repeat(32));
+  assert.equal(display.nested.z, '😀'.repeat(32) + '…' + '🚀'.repeat(32));
+  assert.equal(Array.from(display.nested.z).length, 65);
+  assert.equal(display.nested.a[0], 'short');
+  assert.equal(display.nested.a[1], display.nested.z);
+  assert.deepEqual(Object.keys(display.nested), ['z', 'a']);
+  assert.equal([...h.cache.values()][0].parts.get('part').input.nested.z, unicode);
+});
+
+test('overall previews remain bounded after per-string crops without splitting surrogate pairs', async () => {
+  const input = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`field${i}`, '😀'.repeat(100)]));
+  const rows = [row('part')];
+  const h = harness(rows, () => record([['part', input]]));
+  await h.tick();
+  const text = rows[0].summary.label.textContent;
+  assert.equal(Array.from(text).length, 1201);
+  assert.ok(text.endsWith('…'));
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text));
 });
 
 test('failures are throttled, retry and wrong-message data never gets associated', async () => {

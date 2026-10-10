@@ -7,12 +7,18 @@ Loaded unpacked in Chrome, this extension does three small jobs on CodeNomad's l
 - `message-format.css` gives user and assistant Markdown paragraphs and top-level lists/quotes a full text-line
   gap. Double newlines become paragraph boundaries in CodeNomad; this makes that separation clearly visible.
   It does not rewrite message text or alter nested lists and code blocks.
-- `tool-previews.js` / `tool-previews.css` put one-line JSON input previews in every tool header,
+- `tool-previews.js` / `tool-previews.css` put compact JSON input previews in every tool header,
   not just Workflowy calls. Native titles, status, actions and expand/collapse remain intact.
   Inputs come from CodeNomad's authenticated, same-origin message GET, not its cropped inline panel.
   Reads are shared by rows in each message (at most three concurrent). Pending inputs/new parts
   refresh at most every two seconds; available inputs are cached even while the message is live,
-  avoiding repeated downloads of its completed outputs. Only bounded previews are retained, not outputs.
+  avoiding repeated downloads of its completed outputs. Full original inputs are retained unmodified
+  alongside bounded preview text for a later inspector; outputs are not retained.
+  Previews use a font exactly 1pt smaller than the native header and wrap to at most two lines.
+  String values keep the first/last 32 Unicode code points (64 original characters plus a middle `…`);
+  short strings are unchanged. Workflowy tool families keep `verb` first and sort only immediate
+  `params` keys short-value-first, measured from original JSON values before cropping, with stable ties.
+  Other tools keep their key order; nested objects are never reordered.
   Offline/login failures retry after 15 seconds and show `arguments unavailable`; no credentials are
   stored and nothing is sent outside CodeNomad. Inspector and size reporting are not implemented.
 

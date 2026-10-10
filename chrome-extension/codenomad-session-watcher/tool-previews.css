@@ -7,11 +7,16 @@
   flex: 1 1 0%;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+  max-height: 2.7em;
   text-align: start;
   font-family: var(--font-family-mono, monospace);
-  font-size: inherit;
+  font-size: calc(1em - 1pt);
   font-weight: normal;
   color: var(--text-secondary, inherit);
 }
