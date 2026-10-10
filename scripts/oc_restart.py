@@ -25,9 +25,8 @@ LOG = Path("/tmp/opencode/oc_restart.log")
 def popup(title: str, text: str) -> None:
     """A topmost Windows message box, shown through powershell.exe from WSL; never blocks the caller."""
     t = text.replace("'", "''")[:1500]
-    ps = ("Add-Type -AssemblyName System.Windows.Forms; "
-          "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; "
-          f"[void][System.Windows.Forms.MessageBox]::Show($f, '{t}', '{title}'); $f.Dispose()")
+    # WScript.Shell Popup with 0x1000 (system modal) shows above every window; a TopMost owner form did not (161-a).
+    ps = f"[void](New-Object -ComObject WScript.Shell).Popup('{t}', 0, '{title}', 0x1000 + 0x40)"
     subprocess.Popen(["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
