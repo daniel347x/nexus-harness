@@ -13,7 +13,7 @@
 
   function cropString(value) {
     const characters = Array.from(value);
-    return characters.length > 64 ? characters.slice(0, 32).join('') + '…' + characters.slice(-32).join('') : value;
+    return characters.length > 128 ? characters.slice(0, 64).join('') + '…' + characters.slice(-64).join('') : value;
   }
 
   // @beacon[

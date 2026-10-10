@@ -123,9 +123,9 @@ test('bounded safe JSON preview reads original input, not inline HTML', async ()
   assert.match(label.textContent, /^\{"verb":"edit"/);
   assert.match(label.textContent, /<img onerror=alert\(1\)>/);
   const input = JSON.parse(label.textContent);
-  assert.equal(Array.from(input.note).length, 65);
+  assert.equal(Array.from(input.note).length, 129);
   assert.ok(input.note.includes('…'));
-  assert.ok(input.note.endsWith('x'.repeat(32)));
+  assert.ok(input.note.endsWith('x'.repeat(64)));
   assert.ok(!label.textContent.includes('\n'));
   assert.equal(label.innerHTML, undefined);
 });
@@ -143,8 +143,8 @@ test('Workflowy params sort by original rendered lengths, stable ties, verb firs
   assert.equal(Object.keys(display)[0], 'verb');
   assert.deepEqual(Object.keys(display.params), ['number', 'firstTie', 'secondTie', 'nested', 'shorter', 'longest']);
   assert.deepEqual(Object.keys(display.params.nested), ['z', 'a']);
-  assert.equal(display.params.shorter.length, 65);
-  assert.equal(display.params.longest.length, 65); // Cropped lengths tie, originals do not.
+  assert.equal(display.params.shorter.length, 129);
+  assert.equal(display.params.longest.length, 129); // Cropped lengths tie, originals do not.
   assert.equal(JSON.stringify(input), before);
   const retained = [...h.cache.values()][0].parts.get('part').input;
   assert.equal(retained, input);
@@ -175,18 +175,18 @@ test('Workflowy ordering measures original JSON rendering, including escaped str
   assert.equal(display.params.escaped, input.params.escaped);
 });
 
-test('string crops preserve first/last 32 Unicode code points, short strings and nested key order', async () => {
-  const unicode = '😀'.repeat(32) + 'discard me' + '🚀'.repeat(32);
-  const input = { exact: '😀'.repeat(64), longer: 'a'.repeat(32) + 'x' + 'b'.repeat(32),
+test('string crops preserve first/last 64 Unicode code points, short strings and nested key order', async () => {
+  const unicode = '😀'.repeat(64) + 'discard me' + '🚀'.repeat(64);
+  const input = { exact: '😀'.repeat(128), longer: 'a'.repeat(64) + 'x' + 'b'.repeat(64),
     nested: { z: unicode, a: ['short', unicode] } };
   const rows = [row('part')];
   const h = harness(rows, () => record([['part', input, 'bash']]));
   await h.tick();
   const display = JSON.parse(rows[0].summary.label.textContent);
   assert.equal(display.exact, input.exact);
-  assert.equal(display.longer, 'a'.repeat(32) + '…' + 'b'.repeat(32));
-  assert.equal(display.nested.z, '😀'.repeat(32) + '…' + '🚀'.repeat(32));
-  assert.equal(Array.from(display.nested.z).length, 65);
+  assert.equal(display.longer, 'a'.repeat(64) + '…' + 'b'.repeat(64));
+  assert.equal(display.nested.z, '😀'.repeat(64) + '…' + '🚀'.repeat(64));
+  assert.equal(Array.from(display.nested.z).length, 129);
   assert.equal(display.nested.a[0], 'short');
   assert.equal(display.nested.a[1], display.nested.z);
   assert.deepEqual(Object.keys(display.nested), ['z', 'a']);

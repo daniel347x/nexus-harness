@@ -9,11 +9,11 @@
   overflow: hidden;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   white-space: normal;
   overflow-wrap: anywhere;
   line-height: 1.35;
-  max-height: 2.7em;
+  max-height: 4.05em;
   text-align: start;
   font-family: var(--font-family-mono, monospace);
   font-size: calc(1em - 1pt);

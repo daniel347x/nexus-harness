@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>CodeNomad two-line tool argument preview regression</title>
+<title>CodeNomad three-line tool argument preview regression</title>
 <link rel="stylesheet" href="../tool-previews.css">
 <style>
   body { font: 13px monospace; --text-secondary: #555; }
@@ -19,7 +19,7 @@
   .action { flex: 0 0 auto; }
 </style>
 <body>
-<h1>Up-to-two-line argument previews: narrow and wide headers</h1>
+<h1>Up-to-three-line argument previews: narrow and wide headers</h1>
 <div id="rows"></div>
 <pre id="testResults">Waiting…</pre>
 <script>
@@ -65,7 +65,7 @@
       const action = wrapper.querySelector('.action');
       const box = wrapper.getBoundingClientRect(), p = preview.getBoundingClientRect();
       const style = getComputedStyle(preview), lineHeight = parseFloat(style.lineHeight);
-      check(`${wrapper.className}: at most two lines`, style.whiteSpace === 'normal' && p.height <= lineHeight * 2 + 1);
+      check(`${wrapper.className}: at most three lines`, style.whiteSpace === 'normal' && p.height <= lineHeight * 3 + 1);
       check(`${wrapper.className}: exactly 1pt smaller`, Math.abs(parseFloat(getComputedStyle(preview.parentElement).fontSize)
         - parseFloat(style.fontSize) - 4 / 3) < 0.02);
       check(`${wrapper.className}: preview has space`, p.width > 40);
@@ -77,8 +77,8 @@
     check('native expansion still receives clicks', toggles === 2);
     check('native action still receives clicks', actions === 2);
     const narrowStyle = getComputedStyle(previews[0]);
-    check('narrow preview wraps to two lines', Math.abs(previews[0].getBoundingClientRect().height - parseFloat(narrowStyle.lineHeight) * 2) < 1);
-    check('narrow preview clamps overflow', previews[0].scrollHeight > previews[0].clientHeight && narrowStyle.webkitLineClamp === '2');
+    check('narrow preview wraps to three lines', Math.abs(previews[0].getBoundingClientRect().height - parseFloat(narrowStyle.lineHeight) * 3) < 1);
+    check('narrow preview clamps overflow', previews[0].scrollHeight > previews[0].clientHeight && narrowStyle.webkitLineClamp === '3');
     check('wide short preview stays on one line', Math.abs(previews[1].getBoundingClientRect().height - parseFloat(getComputedStyle(previews[1]).lineHeight)) < 1);
     document.body.dataset.testPassed = String(results.every(result => result.startsWith('PASS')));
     document.querySelector('#testResults').textContent = results.join('\n');

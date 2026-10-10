@@ -14,8 +14,8 @@ Loaded unpacked in Chrome, this extension does three small jobs on CodeNomad's l
   refresh at most every two seconds; available inputs are cached even while the message is live,
   avoiding repeated downloads of its completed outputs. Full original inputs are retained unmodified
   alongside bounded preview text for a later inspector; outputs are not retained.
-  Previews use a font exactly 1pt smaller than the native header and wrap to at most two lines.
-  String values keep the first/last 32 Unicode code points (64 original characters plus a middle `…`);
+  Previews use a font exactly 1pt smaller than the native header and wrap to at most three lines.
+  String values keep the first/last 64 Unicode code points (128 original characters plus a middle `…`);
   short strings are unchanged. Workflowy tool families keep `verb` first and sort only immediate
   `params` keys short-value-first, measured from original JSON values before cropping, with stable ties.
   Other tools keep their key order; nested objects are never reordered.
