@@ -546,7 +546,9 @@ function parseDict(v) {
   });
   return out;
 }
-const EXPORT_SNIPPET = "copy(JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]))))";
+// DevTools' copy() returns undefined, which reads like a failure; the wrapper returns a confirmation instead
+// (the count and the key NAMES, never the values, so no API key is echoed into the console).
+const EXPORT_SNIPPET = "(()=>{const o=Object.fromEntries(Object.keys(localStorage).filter(k=>/^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/.test(k)).map(k=>[k,localStorage.getItem(k)]));copy(JSON.stringify(o));return 'Copied '+Object.keys(o).length+' Refine settings: '+Object.keys(o).join(', ')+'. Now paste them into the pane: Refine settings > Import.'})()";
 
 function wireSettings() {
   $('provider-select').onchange = (e) => { ls.set(K.provider, e.target.value); renderModelSelect(); };
