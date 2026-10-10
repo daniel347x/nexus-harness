@@ -146,6 +146,8 @@ async function resolveTarget() {
     if (sid) {
       try {
         const s = (await oc('GET', '/api/session/' + encodeURIComponent(sid))).data;
+        // A manual pick or watcher update may have won while this GET was pending.
+        if (ls.get(K.targetMode, 'follow') !== mode || state.target?.id !== sid) return;
         state.target = { id: sid, title: s.title || sid, agent: s.agent, model: s.model };
       } catch (e) { /* keep the watcher's title */ }
       refreshContext(false);
@@ -478,37 +480,45 @@ function showCost(cost, estimated, ms) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send straight to OpenCode (POST /api/session/<sid>/prompt); CodeNomad renders it. Queues behind a busy turn on confirm; warns on a non-manager or stale target. No model field, so the session keeps its own model and thinking level.,
+//   comment=Send via the server's validated thinking bridge; await switch before prompt, keep draft on failure, never switch for queue/manual/stale sends. Preserves target confirmations and shortcuts.,
 // ]
 async function send() {
+  if (state.sending) return;
   const box = $('transcript');
   const text = box.value.trim();
   if (!text) return status('nothing to send', 'err');
   if (state.refineAbort) return status('a refine is running', 'err');
-  const t = state.target;
+  const t = state.target && { ...state.target }; // immutable target snapshot across awaits
   if (!t) return status('no session to send to: open one in CodeNomad, or pick one', 'err');
   if (state.targetSource === 'stale' && !confirm('The CodeNomad watcher has gone quiet. Send to the last known session anyway?\n\n' + t.title)) return;
   if (t.agent && t.agent !== 'manager' && !confirm('This session is not a Manager Session (agent: ' + t.agent + '). Send anyway?\n\n' + t.title)) return;
-  const body = { text };
-  try {
-    const active = (await oc('GET', '/api/session/active')).data || {};
-    if (active && typeof active === 'object' && t.id in active) {
-      if (!confirm('The session is busy. Queue this message for after the current turn ends?')) return;
-      body.delivery = 'queue';
-    }
-  } catch (e) { /* status unknown: send normally */ }
+  const mode = ls.get(K.targetMode, 'follow');
+  const revision = state.watcher?.revision;
+  const body = { text, sessionId: t.id, targetMode: mode === 'follow' ? 'follow' : 'manual', watcherRevision: revision };
+  state.sending = true;
   $('send-btn').disabled = true;
   try {
-    const r = await oc('POST', '/api/session/' + encodeURIComponent(t.id) + '/prompt', body);
+    try {
+      const active = (await oc('GET', '/api/session/active')).data || {};
+      if (active && typeof active === 'object' && t.id in active) {
+        if (!confirm('The session is busy. Queue this message for after the current turn ends?\n\nQueued Send will NOT apply the CodeNomad thinking selector or change the current generation.')) return;
+        body.delivery = 'queue';
+      }
+    } catch (e) { /* server rechecks busy status before any thinking switch */ }
+    if (state.target?.id !== t.id || ls.get(K.targetMode, 'follow') !== mode ||
+        (mode === 'follow' && state.watcher?.revision !== revision)) throw new Error('target/selection changed; check it and Send again');
+    const resp = await fetch('/api/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const r = await resp.json();
+    if (!resp.ok) throw new Error(r.error || ('HTTP ' + resp.status));
     const id = r.data && r.data.id;
     ls.set(K.lastSent, text);
     navigator.clipboard.writeText(text).catch(() => {});
-    box.value = ''; saveDraft();
-    status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : ''), 'ok');
+    if (box.value.trim() === text) { box.value = ''; saveDraft(); } // retain edits made during Send
+    status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking, 'ok');
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { $('send-btn').disabled = false; box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = false; box.focus(); }
 }
 
 // ---------------------------------------------------------------- settings UI

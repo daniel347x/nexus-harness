@@ -3,7 +3,8 @@
 Loaded unpacked in Chrome, this extension does three small jobs on CodeNomad's loopback page:
 
 - `watcher.js` reads the visible session labels and reports the open session to the transcription pane.
-  It never clicks, types or changes the conversation.
+  In 0.1.7 it also reports that session's scoped model identity and thinking-selector choice.
+  It never clicks, types, switches models or sends prompts itself.
 - `message-format.css` gives user and assistant Markdown paragraphs and top-level lists/quotes a full text-line
   gap. Double newlines become paragraph boundaries in CodeNomad; this makes that separation clearly visible.
   It does not rewrite message text or alter nested lists and code blocks.
@@ -30,6 +31,29 @@ Loaded unpacked in Chrome, this extension does three small jobs on CodeNomad's l
 
 Reload the unpacked extension in `chrome://extensions`, then reload the CodeNomad tab.
 No OpenCode or transcription-pane server restart is needed. A display update also applies to existing messages.
+For the **thinking bridge** update, also restart the pane server and reload its page (see its README).
+
+## Thinking selector → pane Send (0.1.7)
+
+The adapter is pinned to **CodeNomad 0.20.1, English UI**. It reads the sr-only combobox inputs' `aria-label`
+under `.prompt-context-controls`, inside the visible active `.session-cache-pane` belonging to the stream's
+same session **and instance**. `[data-model-selector]` provides the exact provider/model ID;
+`[data-thinking-selector]` provides the selected variant. It never uses assistant labels, search inputs,
+popup text, global selectors or arbitrary page text. Missing/ambiguous/hidden controls or other-language
+labels report **unknown**, not Default. Explicit `Thinking: Default` is a known choice with `variant: null`.
+
+Thinking/model/session label changes are observed (including `aria-label` mutations); unchanged reports
+heartbeat every 15 seconds. Writes are serialized/coalesced, with observation time and sequence to reject
+out-of-order arrival, including old-tab reports. The pane relay remains one latest visible tab, not a tab
+picker: use one CodeNomad tab for reliable following. There is a short observation/relay delay (normally
+120 ms plus the pane's 700 ms poll); let the selector settle before Send. A detected revision/model change
+refuses Send rather than applying another selection, retaining the draft for retry.
+
+The **pane server**, not this extension, validates the supported variant in the session-location's OpenCode
+catalog and applies it immediately before a normal followed Send. It preserves provider/model, awaits the
+switch and checks acknowledgement. Manual/stale/unknown-selector sends keep the existing level and say so;
+queued Send deliberately does not apply the selector or change a generation already running.
+No new extension permissions, credentials or npm bundle edits are involved.
 
 ## Browser regression check
 
@@ -40,6 +64,9 @@ full-line user and assistant paragraph/list gaps, unchanged nested-list/other-UI
 and unchanged literal blank lines in code.
 
 Run `node --test tests/tool-previews.test.cjs` for record lookup/cache/lifecycle checks.
+Run `node --test tests/watcher.test.cjs` for session/thinking observation and ordered-report checks.
+`tests/watcher.html` is an isolated real-DOM fixture with mocked fetch (no live browser injection or prompts);
+headless Chrome `--virtual-time-budget=5000 --dump-dom` must report `data-test-passed="true"` (10 checks).
 Open `tests/tool-previews.html` for a narrow/wide header layout fixture; its `data-test-passed`
 must be `true`. After activation, check real Workflowy and shell rows, an in-flight call,
 session switching, native row actions/expansion and the existing paragraph spacing.
