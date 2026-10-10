@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "CodeNomad Session Watcher (opencode-companion)",
-  "version": "0.1.1",
-  "description": "Reports CodeNomad's open session to the transcription pane and preserves paragraph spacing in user messages. Never changes message text.",
+  "version": "0.1.2",
+  "description": "Reports CodeNomad's open session to the transcription pane and preserves paragraph spacing in user and assistant messages. Never changes message text.",
   "content_scripts": [
     {
       "matches": ["http://127.0.0.1:9899/*", "http://localhost:9899/*"],
