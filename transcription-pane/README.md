@@ -64,13 +64,37 @@ semantic failures are **not automatically retried** (they are not network errors
 concatenated in order; thinking is not treated as transcription. A provider can still omit material while claiming
 a normal stop: completion status is not proof of semantic fidelity. Keep/check the recovered original.
 
-**Output cap** in Refine settings defaults to 8192 tokens, explicitly sent for all three providers. It is manually
-adjustable from 1024 to 65536, not inferred from character count or a model catalog. For long dumps, refine smaller
-selections or deliberately raise the cap after checking the model's supported output limit and likely cost. The
-cap is a maximum, not guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For
+**Output cap** is model-specific: **Anthropic direct `claude-opus-5-5` defaults to its supported 128,000 tokens**
+(Manager verified 1,000,000 context / 128,000 output in the live catalogue). Medium adaptive thinking is unchanged.
+Its input accepts 1024–128000, not the former artificial 65536 ceiling. Other providers/models keep the existing
+8192 default / 65536 editable ceiling; no inference that aliases/routed models support the same allowance.
+An **explicit saved override is preserved**, even an old 8192 value. Click **Use model default** to remove it;
+changing provider/model updates the displayed default and allowed maximum, not the override. An override outside
+the newly selected model's allowed range fails visibly, never silently clamps or changes the model.
+
+The cap is a maximum, not a request to generate that many tokens; actual generated tokens cost money. It is not
+guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For
 older fixed-budget Claude thinking, the selected text allowance is added to the existing thinking budget
 (4096/10240/20480). Providers may reject unsupported budgets; that preserves the original. There is no automatic
 limit-escalation/retry/continuation spending. Rejected/incomplete provider output can still incur a charge.
+
+**Anthropic direct now requests `stream: true` internally**, including older Claude models. SSE is buffered in
+memory, **never streamed into the box or result clipboard**. Only a completed message with closed content blocks,
+final `stop_reason=end_turn`, cumulative usage, terminal `message_stop`, and clean stream end can replace input.
+The parser handles UTF-8 split boundaries, LF/CRLF/CR framing, multi-line data, comments/pings, and multiple indexed
+text blocks; thinking/signatures/citations are not transcription text. It merges usage by overwriting cumulative
+counters, not summing them, for the existing cost estimate. Unknown future event names are ignored; unsupported
+content/deltas, malformed known events, refusals/tools, stream errors, read failure, EOF without completion,
+max_tokens, empty output, or cancel/timeout leave the original intact. A started stream failure is not automatically
+retried or continued. HTTP pre-stream/network retry behavior remains as before. OpenRouter/DeepInfra remain JSON
+completion calls with their existing finish checks, not Anthropic SSE.
+
+Cancel / **+30s** remain active during stream reads. The existing two-minute deadline still applies; extend it for
+slow/long generations or a timeout will safely retain the original. Native limits can still be exhausted and the
+provider can still reject unsupported allowances. No automatic chunking, continuation or extra paid requests.
+Protocol references: [Anthropic streaming](https://docs.anthropic.com/en/api/messages-streaming), and the official
+`anthropics/anthropic-sdk-typescript` `src/core/streaming.ts`, `src/lib/MessageStream.ts`, and
+`src/resources/messages/messages.ts` (SSE events, block deltas, cumulative usage and terminal message_stop).
 
 Conversation **context remains separately budgeted** (default 50 KB, newest user/assistant prose only, no tools).
 Its partial oldest block is cropped by UTF-8 bytes without splitting code points. The transcription target is
@@ -150,5 +174,8 @@ Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIO
 Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live prompts, credentials or paid calls
 are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/
 refusal/empty/missing statuses, cancellation, full-original retention with denied clipboard and quota failures,
-multi-block/normal output, budgets, recovery restore/eviction, and Send text/target/queue/thinking regressions.
+multi-block/normal output, model-specific budgets/explicit overrides, recovery restore/eviction, and Send
+text/target/queue/thinking regressions. Anthropic stream fixtures cover output beyond both former caps (70,000 mock
+output tokens / over 420K characters), split Unicode/SSE framing, errors/EOF/malformed streams, cumulative usage,
+terminal completion, cancellation/pending reads/+30s, and no partial input or result-clipboard replacement.
 The extension's `tests/watcher.html` checks the installed-version selector structure in isolated headless Chrome.

@@ -1,48 +1,8 @@
 // Offline VM/DOM doubles only. No browser, keys, upstream requests or paid calls.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
-const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
-const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
-
-function pane({ provider = 'anthropic', response, clipboardFails = false, storage, fetchHook } = {}) {
-  storage ||= new Map();
-  storage.set('refine_provider', provider);
-  storage.set(`refine_${provider}_api_key`, 'offline-fixture-not-a-key');
-  const elements = new Map(), requests = [], copies = [];
-  const el = id => {
-    if (!elements.has(id)) elements.set(id, {
-      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0,
-      focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
-      add(o) { if (!this.value) this.value = o.value; }, showModal() {}, close() {},
-    });
-    return elements.get(id);
-  };
-  let failWrite = false;
-  const ctx = {
-    document: { getElementById: el }, TextEncoder, TextDecoder, AbortController, DOMException,
-    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => {
-      if (failWrite) throw new Error('fixture quota exceeded'); storage.set(k, v);
-    }, removeItem: k => storage.delete(k) },
-    navigator: { clipboard: { writeText: async t => { copies.push(t); if (clipboardFails) throw new Error('denied'); } } },
-    confirm: () => true, prompt: () => { throw new Error('no live keys'); },
-    Option: function(text, value) { this.text = text; this.value = value; },
-    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
-    fetch: async (url, options) => {
-      requests.push([url, options?.body && JSON.parse(options.body)]);
-      if (fetchHook) await fetchHook(ctx, url);
-      if (url === '/oc/api/session/active') return { ok: true, json: async () => ({ data: {} }) };
-      if (url === '/api/send') return { ok: true, json: async () => ({ data: { id: 'offline-id' }, thinking: 'unchanged' }) };
-      if (!url.startsWith('https://')) throw new Error('unexpected offline request ' + url);
-      return { ok: true, json: async () => response };
-    },
-  };
-  vm.createContext(ctx);
-  vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, showRecovery, saveDraft, buildContext};', ctx);
-  return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage, failWrites: () => { failWrite = true; } };
-}
+const { pane } = require('./pane-fixture.cjs');
 const original = 'Start\n\n' + 'brain dump with detail '.repeat(10000) + '\nTAIL: 你好 👩🏽‍💻 e\u0301';
 function anth(reason = 'end_turn') { return { stop_reason: reason, content: [{ type: 'text', text: 'cleaned' }] }; }
 function chat(reason = 'stop') { return { choices: [{ finish_reason: reason, message: { content: 'cleaned' } }] }; }
@@ -83,7 +43,7 @@ test('normal multi-block Anthropic success retains full selection original even 
   assert.doesNotMatch(p.requests[0][1].messages[0].content, /prefix ORIGINAL suffix/);
 });
 
-test('normal chat provider output applies; budgets are explicit and user controlled, no huge default', async () => {
+test('normal provider output applies; explicit overrides and generic/fixed-thinking budgets are preserved', async () => {
   for (const provider of ['anthropic', 'openrouter', 'deepinfra']) {
     const p = pane({ provider, response: provider === 'anthropic' ? anth() : chat() });
     p.storage.set('pane_refine_output_tokens', '16384'); p.box.value = 'original';
