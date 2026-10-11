@@ -24,7 +24,9 @@
         else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},fetchedAt:Date.now()}; }
         else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
         else throw new Error('No real network permitted: '+url);
-        return new Response(JSON.stringify(data), {headers:{'Content-Type':'application/json'}});
+         let wire = JSON.stringify(data);
+         if (url.startsWith('/api/tool-record') && fixture.rawStateWire) wire = wire.replace(JSON.stringify(fixture.state), () => fixture.rawStateWire);
+         return new Response(wire, {headers:{'Content-Type':'application/json'}});
       };
       Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => fixture.copied.push(text)}, configurable:true});
     `;
@@ -54,7 +56,7 @@
     check('keyboard divider changes size', input.getBoundingClientRect().height > before);
     // Pointer capture/move/cancel are tested in Node; synthetic DOM events cannot
     // establish a real active browser pointer. Keyboard resize uses actual layout here.
-    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output')]) {
+    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output'), el('inspector-pretty-input'), el('inspector-pretty-output')]) {
       node.focus();
       for (const params of [{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'F11',shiftKey:true},{key:'F4'},{key:'r',altKey:true}]) node.dispatchEvent(new w.KeyboardEvent('keydown', {...params,bubbles:true,cancelable:true}));
     }
@@ -72,6 +74,35 @@
     el('inspector-collapse').click();
     w.fixture.state.status = 'completed'; await sleep(2300); const n = w.fixture.readCount; await sleep(2300);
     check('terminal snapshot stops regular record fetches', w.fixture.readCount === n);
+    const toggle = (kind, checked) => { const node = el('inspector-pretty-' + kind); node.checked = checked; node.dispatchEvent(new w.Event('change', {bubbles:true})); };
+    check('independent accessible native checkboxes default ON', ['input','output'].every(kind => {
+      const node = el('inspector-pretty-' + kind);
+      return node.type === 'checkbox' && node.checked && node.labels.length === 1 && node.getAttribute('aria-label') === 'Pretty JSON ' + kind;
+    }));
+    const raw = ' \r\n{"big":900719925474099312345,"s":"\\u0041","nested":[true,null]}\t\n';
+    w.fixture.state = {status:'completed',input:raw,content:[{type:'text',text:raw}]};
+    el('inspector-retry').click(); await sleep(100);
+    check('whole text JSON pretty prints both regions losslessly', input.textContent.includes('\n  "big": 900719925474099312345') && output.textContent.includes('"\\u0041"'));
+    const prettyOutput = output.textContent, readsBeforeToggle = w.fixture.readCount;
+    toggle('input', false);
+    check('input OFF is exact original, output remains pretty', input.textContent === raw && output.textContent === prettyOutput);
+    toggle('output', false); check('output OFF is exact original', output.textContent === raw);
+    toggle('input', true); toggle('output', true);
+    el('inspector-copy-input').click(); el('inspector-copy-output').click(); await sleep(10);
+    check('both copy controls use original raw even when pretty is ON', w.fixture.copied.slice(-2).every(text => text === raw));
+    check('formatting controls never fetch, retarget or alter dictation', w.fixture.readCount === readsBeforeToggle && box.value === 'dictation\n\nkept' && el('inspector-origin').textContent.includes('ses_origin'));
+    const prefix = '[{"s":"} ] \\\"","big":900719925474099312345}]', suffix = '\r\n\r\nExact prose suffix.  \t😀';
+    w.fixture.state = {status:'completed',input:{},content:[{type:'text',text:prefix + suffix}]};
+    el('inspector-retry').click(); await sleep(100);
+    check('leading container pretty prints and keeps prose suffix exactly', output.textContent.startsWith('[\n') && output.textContent.endsWith(suffix));
+    toggle('output', false); check('mixed prefix OFF restores all original text', output.textContent === prefix + suffix);
+    w.fixture.rawStateWire = '{"status":"completed","input":{"big":900719925474099312345,"n":-0},"content":[{"type":"text","text":"not JSON"}]}';
+    toggle('input', true); el('inspector-retry').click(); await sleep(100);
+    check('real response structured values bypass JS numeric rounding', input.textContent.includes('900719925474099312345') && input.textContent.includes('"n": -0'));
+    w.fixture.rawStateWire = null;
+    w.fixture.state = {status:'completed',input:'{"unfinished":',content:[{type:'text',text:'prefix {"json":true}'}]};
+    toggle('output', true); el('inspector-retry').click(); await sleep(100);
+    check('invalid fragments and middle JSON remain literal', input.textContent === '{"unfinished":' && output.textContent === 'prefix {"json":true}');
     el('inspector-close').click(); await sleep(900);
     check('explicit close clears display and heartbeat cannot reopen', panel.hidden && output.textContent === '');
     document.body.dataset.testPassed = 'true';

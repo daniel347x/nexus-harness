@@ -12,7 +12,7 @@ const record = (state, revision = 1, partId = 'prt_a') => ({ epoch: 'epoch', rev
 
 function fixture() {
   let now = 10000, range = null, mailbox = mail(), reads = [], nextResponse = record({ status: 'running', input: { command: 'pwd' } });
-  let hook = null, failClipboard = false;
+  let hook = null, failClipboard = false, wire = null;
   const elements = new Map(), listeners = new Map(), copies = [], requests = [], timers = new Map(); let timerId = 0;
   const el = id => {
     if (!elements.has(id)) {
@@ -43,17 +43,19 @@ function fixture() {
         if (mailbox.epoch === epoch && mailbox.revision === revision) mailbox = { epoch, revision: revision + 1, selection: null };
         data = { ok: true };
       } else throw new Error('Unexpected route: ' + url);
-      const bytes = new TextEncoder().encode(JSON.stringify(data));
+      const bytes = new TextEncoder().encode(wire && url.startsWith('/api/tool-record') ? wire : JSON.stringify(data));
       const body = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
       return { ok: !data?.error, status: data?.error ? data.status || 502 : 200, body };
     },
   };
   // No production page globals: expose closure state only in this isolated fixture.
   const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
-    state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
+     prettyJSON, rawMembers,
+     state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
   vm.runInNewContext(code, ctx);
   return { api: ctx.api, ctx, el, listeners, copies, requests, reads, timers,
-    mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; }, hook: value => { hook = value; },
+    wire: value => { wire = value; },
+    mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; wire = null; }, hook: value => { hook = value; },
     advance: (ms = 2100) => { now += ms; }, range: value => { range = value; }, denyClipboard: () => { failClipboard = true; } };
 }
 
@@ -74,7 +76,7 @@ test('streaming fragments, running output and terminal/error are distinct; termi
   const f = fixture();
   f.response(record({ status: 'streaming', input: '{"command":' })); await f.api.pollInspection();
   assert.match(f.el('inspector-input-label').textContent, /streaming fragment \(not final\)/);
-  assert.equal(f.el('inspector-input').textContent, JSON.stringify('{"command":'));
+  assert.equal(f.el('inspector-input').textContent, '{"command":');
   assert.match(f.el('inspector-output-label').textContent, /pending/);
   f.response(record({ status: 'running', input: { command: 'pwd' }, output: 'partial\n' }));
   f.advance(); await f.api.pollInspection(); assert.equal(f.el('inspector-output').textContent, 'partial\n');
@@ -98,8 +100,11 @@ test('full >10k Unicode/object/string/falsy/empty/stub data is safe and not prev
   for (const value of ['', false, 0, null, '{"not":"parsed"}']) {
     f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: value, output: value }, 2));
     await f.api.readInspection();
-    assert.equal(f.el('inspector-input').textContent, JSON.stringify(value));
-    assert.equal(f.el('inspector-output').textContent, typeof value === 'string' ? value : JSON.stringify(value));
+    const raw = typeof value === 'string' ? value : JSON.stringify(value);
+    assert.equal(f.api.state().snapshot.input, raw);
+    assert.equal(f.api.state().snapshot.output, raw);
+    assert.equal(f.el('inspector-input').textContent, f.api.prettyJSON(raw, 8 * 1024 * 1024).text);
+    assert.equal(f.el('inspector-output').textContent, f.api.prettyJSON(raw, 8 * 1024 * 1024).text);
     if (value === '') assert.match(f.el('inspector-output-label').textContent, /empty string/);
     // Make the next repeated deliberate click a fresh revision even when the identity is unchanged.
     f.api.selectInspection({ epoch: 'epoch', revision: 3, selection: null });
@@ -129,7 +134,7 @@ test('raw V2 content keeps block order, literal text and non-text block data', a
   ] }));
   await f.api.pollInspection();
   assert.equal(f.el('inspector-output').textContent,
-    'First\n\n{"literal":"not parsed"}\n\n' + JSON.stringify(image, null, 2));
+    'First\n\n{"literal":"not parsed"}\n\n' + JSON.stringify(image));
 });
 
 test('canonical V2 empty content is available and takes precedence over legacy output', async () => {
@@ -245,7 +250,7 @@ test('collapse retains selection; copy is explicit and never modifies transcript
   const selection = f.api.state().selected;
   f.el('inspector-collapse').onclick(); assert.equal(f.el('tool-inspector').classList.contains('collapsed'), true);
   assert.equal(f.el('inspector-outer-divider').hidden, true); assert.equal(f.api.state().selected, selection);
-  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], f.el('inspector-input').textContent);
+  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], f.api.state().snapshot.input);
   f.denyClipboard(); await f.el('inspector-copy-output').onclick(); assert.match(f.el('inspector-note').textContent, /Clipboard unavailable/);
   f.el('inspector-collapse').onclick(); assert.equal(f.el('inspector-outer-divider').hidden, false);
 });
@@ -293,4 +298,135 @@ test('global Send and Refine shortcuts are blocked only while inspector/divider 
     assert.equal(prevented, true);
   }
   assert.equal(sends, 4); assert.equal(refines, 1);
+});
+
+function toggle(f, kind, checked) {
+  const el = f.el('inspector-pretty-' + kind); el.checked = checked; el.onchange();
+}
+
+test('independent defaults ON, exact OFF, raw copy, no reads/target/draft/focus changes; new page resets defaults', async () => {
+  const f = fixture(), raw = ' \r\n{"x":[1,{"y":"a\\nb"}]}\t\n';
+  f.response(record({ status: 'completed', input: raw, output: raw })); await f.api.pollInspection();
+  assert.equal(f.el('inspector-pretty-input').checked, true);
+  assert.equal(f.el('inspector-pretty-output').checked, true);
+  assert.notEqual(f.el('inspector-input').textContent, raw);
+  const selected = f.api.state().selected, count = f.reads.length;
+  f.ctx.sendTarget = 'unrelated'; f.ctx.draft = 'kept';
+  f.el('inspector-input').scrollTop = 17; f.el('inspector-output').scrollLeft = 9;
+  toggle(f, 'input', false);
+  assert.equal(f.el('inspector-input').textContent, raw);
+  assert.notEqual(f.el('inspector-output').textContent, raw);
+  await f.el('inspector-copy-input').onclick(); await f.el('inspector-copy-output').onclick();
+  assert.deepEqual(f.copies, [raw, raw]);
+  toggle(f, 'output', false); assert.equal(f.el('inspector-output').textContent, raw);
+  toggle(f, 'input', true); assert.notEqual(f.el('inspector-input').textContent, raw);
+  assert.equal(f.reads.length, count); assert.equal(f.api.state().selected, selected);
+  assert.equal(f.ctx.sendTarget, 'unrelated'); assert.equal(f.ctx.draft, 'kept');
+  assert.equal(f.el('inspector-input').focusCount, 0);
+  assert.equal(f.el('inspector-input').scrollTop, 17); assert.equal(f.el('inspector-output').scrollLeft, 9);
+  f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: {}, output: '[1,2]' }, 2));
+  await f.api.readInspection(); assert.equal(f.el('inspector-output').textContent, '[1,2]');
+  assert.equal(fixture().el('inspector-pretty-output').checked, true);
+});
+
+test('formatter preserves number/string/key tokens and duplicates, not parse/stringify values', () => {
+  const f = fixture();
+  const raw = String.raw`{"n":9007199254740993123456789,"n":-0,"exp":1.234567890123456789e+300,"overflow":1e9999,"s":"\u0041\/\\\"\n","\u006b":"😀"}`;
+  const result = f.api.prettyJSON(raw, 8 * 1024 * 1024);
+  assert.equal(result.reason, 'JSON');
+  for (const token of ['9007199254740993123456789', '-0', '1.234567890123456789e+300', '1e9999', String.raw`"\u0041\/\\\"\n"`, String.raw`"\u006b"`]) assert.ok(result.text.includes(token));
+  assert.equal((result.text.match(/"n"/g) || []).length, 2);
+  assert.ok(result.text.includes('\n  '));
+  for (const raw of [' \t1e9999\r\n', '  -0  ', '"\\u0061"', 'true', 'false', 'null', '[]', '{}']) {
+    assert.equal(f.api.prettyJSON(raw, 1000).text, raw);
+  }
+});
+
+test('wire extraction retains structured input/output/error and non-text block numbers before JS coercion', async () => {
+  const f = fixture();
+  const input = String.raw`{"n":900719925474099312345,"x":-0,"s":"\u0041","nest":[{"a":1e9999}]}`;
+  const block = '{"type":"image","n":900719925474099399999}';
+  f.wire(`{"epoch":"epoch","revision":1,"part":{"id":"prt_a","type":"tool","state":{"status":"completed","input":${input},"content":[${block}]}}}`);
+  await f.api.pollInspection();
+  assert.equal(f.api.state().snapshot.input, input);
+  assert.equal(f.api.state().snapshot.output, block);
+  toggle(f, 'input', false); toggle(f, 'output', false);
+  assert.equal(f.el('inspector-input').textContent, input); assert.equal(f.el('inspector-output').textContent, block);
+  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], input);
+  f.api.selectInspection(mail(2));
+  f.wire(`{"epoch":"epoch","revision":2,"part":{"id":"prt_a","type":"tool","state":{"status":"error","input":false,"error":{"n":900719925474099399999},"output":900719925474099312345}}}`);
+  await f.api.readInspection();
+  assert.equal(f.el('inspector-output').textContent, 'Error:\n{"n":900719925474099399999}\n\nAvailable output:\n900719925474099312345');
+});
+
+test('wire span extraction handles escaped keys, punctuation in strings, duplicate fields and nested arrays', () => {
+  const f = fixture();
+  const text = String.raw` { "\u0061": {"s":"} , : [ \"","b":[[],{}]}, "a":-0, "b": ["\\",null,1e9999] } `;
+  const fields = f.api.rawMembers(text);
+  assert.equal(fields.get('a'), '-0');
+  assert.equal(fields.get('b'), String.raw`["\\",null,1e9999]`);
+  assert.equal(f.api.rawMembers(fields.get('b')).get(2), '1e9999');
+});
+
+test('invalid/fragment/prose remains untouched; leading JSON containers keep suffix exactly', () => {
+  const f = fixture();
+  for (const raw of ['', 'plain\ntext', 'prefix {"a":1}', '[output guard stub: original not retained]', '{"a":', '[1,]', '{"a":01}', '[}', '{"x":"bad\\q"}', '{"a":1}{"b":2}', '[] true', '{} null', '{} 123', '[]]', '1 prose', '"str" prose', '\ufeff{"a":1}']) {
+    assert.equal(f.api.prettyJSON(raw, 10000).text, raw, raw);
+  }
+  const prefix = String.raw`{"a":[1,{"s":"} ] \" \\"}],"big":900719925474099312345}`;
+  for (const suffix of ['\r\n\r\nDone exactly.  \t', '\nnotes {not JSON}\n😀', 'prose without a separator']) {
+    const raw = ' \t' + prefix + suffix, result = f.api.prettyJSON(raw, 10000);
+    assert.equal(result.reason, 'JSON + text'); assert.ok(result.text.startsWith(' \t{\n'));
+    assert.ok(result.text.endsWith(suffix)); assert.ok(result.text.includes('900719925474099312345'));
+  }
+  const array = f.api.prettyJSON('[1,{"x":[true,null]}]\nTAIL\r\n', 10000);
+  assert.equal(array.reason, 'JSON + text'); assert.ok(array.text.endsWith('\nTAIL\r\n'));
+});
+
+test('deterministic nested JSON corpus matches ordinary pretty layout without changing token spelling', () => {
+  const f = fixture(); let seed = 73421;
+  const random = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  const build = depth => {
+    if (!depth || random(3) === 0) return [null, false, true, 123.456, 'x,:[{}]\\"\n😀'][random(5)];
+    return random(2) ? Array.from({ length: random(6) }, () => build(depth - 1))
+      : Object.fromEntries(Array.from({ length: random(6) }, (_, n) => ['key' + n, build(depth - 1)]));
+  };
+  for (let n = 0; n < 300; n++) {
+    const value = build(5), raw = JSON.stringify(value);
+    const result = f.api.prettyJSON(raw, 8 * 1024 * 1024);
+    assert.equal(result.text, JSON.stringify(value, null, 2));
+    assert.deepEqual(JSON.parse(result.text), value);
+  }
+});
+
+test('explicit size/depth/token/expansion bounds return entire raw text, no cropped fake snapshot', async () => {
+  const f = fixture();
+  const values = ['{"long":"' + 'x'.repeat(1024 * 1024) + '"}', '['.repeat(129) + '0' + ']'.repeat(129), '[' + '0,'.repeat(60000) + '0]'];
+  for (const raw of values) {
+    const result = f.api.prettyJSON(raw, 8 * 1024 * 1024);
+    assert.equal(result.reason, 'format limit'); assert.equal(result.text, raw);
+  }
+  const raw = '[1,2,3]'; assert.equal(f.api.prettyJSON(raw, raw.length).text, raw);
+  f.response(record({ status: 'completed', input: values[0], output: 'TAIL' })); await f.api.pollInspection();
+  assert.equal(f.el('inspector-input').textContent, values[0]);
+  assert.match(f.el('inspector-input-label').textContent, /raw \(format limit\)/);
+  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], values[0]);
+  // Near the combined snapshot cap, optional expansion falls back rather than
+  // making a valid complete raw record unreadable.
+  f.api.selectInspection(mail(2));
+  const small = '[1,2,3,4]', big = 'x'.repeat(8 * 1024 * 1024 - small.length);
+  f.response(record({ status: 'completed', input: small, output: big }, 2)); await f.api.readInspection();
+  assert.equal(f.el('inspector-input').textContent, small); assert.equal(f.el('inspector-output').textContent, big);
+});
+
+test('toggle and streaming refresh defer repaint while text selected; copy uses latest raw held snapshot', async () => {
+  const f = fixture(), old = '[1,2]', next = '[3,4]';
+  f.response(record({ status: 'running', input: {}, output: old })); await f.api.pollInspection();
+  const before = f.el('inspector-output').textContent;
+  f.range({ isCollapsed: false, anchorNode: { owner: 'inspector-output' }, focusNode: { owner: 'inspector-output' } });
+  toggle(f, 'output', false); assert.equal(f.el('inspector-output').textContent, before);
+  f.response(record({ status: 'running', input: {}, output: next })); f.advance(); await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent, before);
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies[0], next);
+  f.range(null); f.listeners.get('selectionchange')(); assert.equal(f.el('inspector-output').textContent, next);
 });

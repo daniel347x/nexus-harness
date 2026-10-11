@@ -36,7 +36,25 @@ do **not** close or retarget it. Only another deliberate Inspect click replaces 
 origin, workspace/instance, session, message and part IDs separately from Send's target. Inspection never
 changes model/thinking, transcript/draft/originals, Refine prompts or conversation context. Send/Refine hotkeys
 are suppressed while focus is in the inspector or its outer divider: return to dictation for hotkeys, or
-use the deliberate Refine/Send buttons. Copy controls copy the full available displayed representation.
+use the deliberate Refine/Send buttons. **Pretty JSON** is independent for input/output and defaults ON
+after each page reload; preferences are page-local and survive new selections. OFF shows the exact held raw
+text. **copy raw input/output** always copies that original snapshot, not display formatting (even while a
+text selection defers repaint). Manual browser selection/copy uses the displayed text.
+
+Only complete valid JSON is formatted, preserving number/string/key tokens, escapes and duplicate keys:
+large integers, negative zero and exponents are never parse/stringify-rounded for display. A valid leading
+object/array followed by non-JSON prose can also be formatted, with its suffix unchanged. Invalid/truncated
+input, middle/trailing JSON and ambiguous concatenated JSON/delimiters stay raw. Tool strings remain literal
+text, including input fragments; structured values use their server-response JSON representation, with
+wire lexemes retained before browser numeric coercion. This cannot recover syntax/precision already lost
+upstream before the snapshot, or any saved guard stub.
+
+Formatting work is bounded to 1 Mi UTF-16 code units, 128 nested containers and 100,000 tokens per region,
+and the combined rendered input/output remains within 8 MiB UTF-8 in any ON/OFF combination. Above a
+format/expansion bound, the entire original text remains readable/copyable and the label says
+**raw (format limit)**; there is no cosmetic crop or failed raw read. Views are computed once per fetched
+snapshot, not on every toggle/poll repaint. Formatting is safe plain text only and changes no stored data,
+identity, selection/polling, Send/Refine target, draft, context or recovery behavior.
 
 The independent `/api/tool-selection` mailbox is memory-only and epoch/revision ordered, separate from
 `/api/active-session`. Compare-and-clear and stale-response checks prevent old clicks/reads or unrelated
@@ -72,6 +90,9 @@ Send/Refine is in flight):
 
 Reload `http://127.0.0.1:9911`. No OpenCode/proxy restart is needed. These activation/live-browser steps have
 not been performed by the implementation job; isolated fixtures are not a live CodeNomad confirmation.
+
+For the Pretty JSON controls alone, **reload the pane page**. Only browser assets changed; no pane-server,
+OpenCode/proxy restart or extension/CodeNomad reload is needed.
 
 ## CodeNomad thinking level on Send
 
@@ -246,3 +267,8 @@ wiring with mocked transport and inert Send/Refine spies: use isolated headless 
 `data-test-passed="true"`. It checks narrow/wide layout, dividers, scrollers/text selection, focus, copy,
 shortcuts, collapse/close and terminal polling. Real pointer capture is VM-tested; physical drag ergonomics,
 real authenticated association and live remount/virtual-scroll/session-switch behavior still need Dan's check.
+JSON tests also cover exact raw OFF/copy, independent defaults/selection changes, numeric/string lexeme
+fidelity including structured wire values, mixed-prefix suffix preservation, invalid/ambiguous input,
+format/expansion bounds, selected-text repaint deferral and a deterministic nested JSON corpus. Browser
+fixtures exercise the actual labeled controls and narrow/wide layout with mocked requests; physical keyboard
+activation and real tool formatting/copy remain live checks.

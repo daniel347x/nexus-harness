@@ -4,6 +4,9 @@
   const $ = id => document.getElementById(id);
   const panel = $('tool-inspector'), input = $('inspector-input'), output = $('inspector-output');
   const LIMIT = 16 * 1024 * 1024, SNAPSHOT_LIMIT = 8 * 1024 * 1024;
+  // Formatting is optional: large/deep/token-dense text stays complete and raw.
+  const FORMAT_LIMIT = 1024 * 1024, FORMAT_DEPTH = 128, FORMAT_TOKENS = 100000;
+  const pretty = { input: true, output: true };
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
   let recordController = null, collapsed = false;
@@ -30,6 +33,13 @@
       const error = new Error(data.error || `HTTP ${response.status}`);
       error.status = response.status; throw error;
     }
+    if (url.startsWith('/api/tool-record')) {
+      // JSON.parse is for envelope/provenance only. Never stringify its rounded
+      // numeric tool values: retain the validated wire lexemes for presentation.
+      const part = rawMembers(text).get('part');
+      const state = part && rawMembers(part).get('state');
+      data.rawState = state ? rawMembers(state) : new Map();
+    }
     return data;
   }
 
@@ -37,8 +47,108 @@
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
   }
-  function format(value, rawString = false) {
-    return rawString && typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  // These span readers accept ONLY a complete JSON.parse-validated response.
+  // They skip nested values without building another AST or coercing numbers.
+  function valueEnd(text, start) {
+    let quoted = false, depth = 0;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (quoted) {
+        if (c === '\\') i++;
+        else if (c === '"') { quoted = false; if (!depth) return i + 1; }
+      } else if (c === '"') quoted = true;
+      else if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') { if (!depth) return i; if (!--depth) return i + 1; }
+      else if (!depth && (c === ',' || /[\x20\t\r\n]/.test(c))) return i;
+    }
+    return text.length;
+  }
+  function rawMembers(text) {
+    const fields = new Map();
+    let i = 0;
+    const whitespace = () => { while (/[\x20\t\r\n]/.test(text[i] || '\0')) i++; };
+    whitespace(); const object = text[i] === '{';
+    if (!object && text[i] !== '[') return fields;
+    i++; let index = 0;
+    while (i < text.length) {
+      whitespace(); if (text[i] === '}' || text[i] === ']') break;
+      let key = index++;
+      if (object) {
+        const end = valueEnd(text, i); key = JSON.parse(text.slice(i, end));
+        i = end; whitespace(); i++; whitespace(); // validated colon
+      }
+      const end = valueEnd(text, i); fields.set(key, text.slice(i, end)); i = end;
+      whitespace(); if (text[i] !== ',') break; i++;
+    }
+    return fields;
+  }
+  function storedText(raw) {
+    return raw?.startsWith('"') ? JSON.parse(raw) : raw;
+  }
+
+  // @beacon[
+  //   id=opc-pane@prettyJSON,
+  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=Bounded lossless JSON display: preserve literal tokens; validate one whole value or one leading container and leave its suffix exact. Never changes raw copy.,
+  // ]
+  function prettyJSON(raw, budget) {
+    const unchanged = reason => ({ text: raw, reason });
+    if (raw.length > FORMAT_LIMIT) return unchanged('format limit');
+    // One lexical pass finds tokens and the first balanced container boundary.
+    // Validate that completed value once, never a series of guessed prefixes.
+    const tokens = []; let i = 0, depth = 0, end = 0, lastEnd = 0;
+    while (/[\x20\t\r\n]/.test(raw[i] || '\0')) i++;
+    const start = i, container = raw[i] === '{' || raw[i] === '[';
+    while (i < raw.length) {
+      const c = raw[i];
+      if (/[\x20\t\r\n]/.test(c)) { i++; continue; }
+      const begin = i;
+      if (c === '"') {
+        i++; let closed = false;
+        while (i < raw.length) {
+          if (raw[i] === '\\') i += 2;
+          else if (raw[i++] === '"') { closed = true; break; }
+        }
+        if (!closed) return unchanged('non-JSON');
+      } else if ('{}[],:'.includes(c)) i++;
+      else { while (i < raw.length && !/[\x20\t\r\n{}\[\],:"]/.test(raw[i])) i++; }
+      tokens.push(raw.slice(begin, i));
+      lastEnd = i;
+      if (tokens.length > FORMAT_TOKENS) return unchanged('format limit');
+      if (c === '{' || c === '[') { if (++depth > FORMAT_DEPTH) return unchanged('format limit'); }
+      else if (c === '}' || c === ']') {
+        depth--;
+        if (container && depth === 0) { end = i; break; }
+      }
+    }
+    if (!end) end = tokens.length ? lastEnd : raw.length;
+    try { JSON.parse(raw.slice(start, end)); } catch { return unchanged('non-JSON'); }
+    // Scalars are accepted only as whole content. Containers may carry an exact
+    // prose suffix; no searching for JSON in the middle or at the end of text.
+    const suffix = raw.slice(end);
+    const mixed = /[^\x20\t\r\n]/.test(suffix);
+    if (mixed && !container) return unchanged('non-JSON');
+    // Concatenated containers / unmatched JSON delimiters are ambiguous rather
+    // than prose. Conservatively leave them untouched (no second-prefix search).
+    if (mixed && /^[\x20\t\r\n]*[{}\[\],:"]/.test(suffix)) return unchanged('non-JSON');
+    if (mixed) {
+      try { JSON.parse(suffix); return unchanged('non-JSON'); }
+      catch { /* Non-JSON prose, not a second concatenated JSON value. */ }
+    }
+    let text = raw.slice(0, start), level = 0;
+    const append = chunk => { text += chunk; return text.length <= budget; };
+    const newline = () => '\n' + '  '.repeat(level);
+    for (let n = 0; n < tokens.length; n++) {
+      const token = tokens[n]; let chunk = token;
+      if (token === '{' || token === '[') { level++; if (tokens[n + 1] !== '}' && tokens[n + 1] !== ']') chunk += newline(); }
+      else if (token === '}' || token === ']') { level--; if (tokens[n - 1] !== '{' && tokens[n - 1] !== '[') chunk = newline() + token; }
+      else if (token === ',') chunk += newline();
+      else if (token === ':') chunk += ' ';
+      if (!append(chunk)) return unchanged('format limit');
+    }
+    if (!append(suffix) || new TextEncoder().encode(text).length > budget) return unchanged('format limit');
+    return { text, reason: mixed ? 'JSON + text' : 'JSON' };
   }
   function readerSelecting(element) {
     const range = document.getSelection();
@@ -52,9 +162,13 @@
   }
   function render() {
     if (!snapshot) return;
-    paint(input, snapshot.input); paint(output, snapshot.output);
-    $('inspector-input-label').textContent = snapshot.inputLabel;
-    $('inspector-output-label').textContent = snapshot.outputLabel;
+    for (const kind of ['input', 'output']) {
+      paint(kind === 'input' ? input : output, pretty[kind] ? snapshot.views[kind].text : snapshot[kind]);
+      const reason = snapshot.views[kind].reason;
+      $('inspector-' + kind + '-label').textContent = snapshot[kind + 'Label'] +
+        (pretty[kind] && reason === 'format limit' ? ' · raw (format limit)' : '');
+      $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
+    }
   }
 
   // @beacon[
@@ -91,7 +205,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read the selected call's raw V2 content blocks; one in-flight read, stale rejection, bounded snapshots, live backoff and terminal stop.,
+  //   comment=Read raw V2 content with lossless wire lexemes and bounded cached JSON views; one in-flight read, stale rejection, live backoff and terminal stop.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -108,17 +222,26 @@
       const hasInput = Object.hasOwn(state, 'input'), hasContent = Object.hasOwn(state, 'content');
       const hasOutput = hasContent || Object.hasOwn(state, 'output');
       const hasError = Object.hasOwn(state, 'error');
-      const inputText = hasInput ? format(state.input) : '(input not available)';
+      const raw = data.rawState;
+      const inputText = hasInput ? storedText(raw.get('input')) : '(input not available)';
       // OpenCode V2 stores tool results as content blocks. CodeNomad's normalized
       // display model (and legacy records) may instead expose an output field.
       const storedOutput = hasContent ? (Array.isArray(state.content)
-        ? state.content.map(block => block?.type === 'text' && typeof block.text === 'string'
-          ? block.text : format(block)).join('\n\n')
-        : state.content) : state.output;
-      let outputText = hasOutput ? format(storedOutput, true) : '(output not available)';
-      if (hasError) outputText = `Error:\n${format(state.error, true)}` + (hasOutput ? `\n\nAvailable output:\n${outputText}` : '');
+        ? [...rawMembers(raw.get('content')).values()].map((block, index) =>
+          state.content[index]?.type === 'text' && typeof state.content[index].text === 'string'
+            ? state.content[index].text : block).join('\n\n')
+        : storedText(raw.get('content'))) : storedText(raw.get('output'));
+      let outputText = hasOutput ? storedOutput : '(output not available)';
+      if (hasError) outputText = `Error:\n${storedText(raw.get('error'))}` + (hasOutput ? `\n\nAvailable output:\n${outputText}` : '');
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
+      // Budget for the largest combination of independent ON/OFF states. Optional
+      // expansion never makes an otherwise-readable raw snapshot unavailable.
+      const rawInputBytes = new TextEncoder().encode(inputText).length;
+      const rawOutputBytes = new TextEncoder().encode(outputText).length;
+      const inputView = prettyJSON(inputText, SNAPSHOT_LIMIT - rawOutputBytes);
+      const outputView = prettyJSON(outputText, SNAPSHOT_LIMIT - Math.max(rawInputBytes, new TextEncoder().encode(inputView.text).length));
       snapshot = { input: inputText, output: outputText,
+        views: { input: inputView, output: outputView },
         inputLabel: pending ? `Input · ${status} fragment (not final)` : hasInput ? 'Input · stored' : 'Input · missing',
         outputLabel: hasError ? 'Output · error' : !hasOutput ? `Output · ${pending || status === 'running' ? 'pending' : 'missing'}`
           : storedOutput === '' ? (hasContent ? 'Output · empty content' : 'Output · empty string') : 'Output · stored' };
@@ -204,13 +327,19 @@
     $('inspector-collapse').textContent = collapsed ? 'expand' : 'collapse';
     $('inspector-collapse').setAttribute('aria-expanded', String(!collapsed));
   };
-  for (const kind of ['input', 'output']) $('inspector-copy-' + kind).onclick = async () => {
-    if (!snapshot) return;
-    const version = generation;
-    // Copy what the reader currently sees; painting may be deferred while text is selected.
-    try { await navigator.clipboard.writeText((kind === 'input' ? input : output).textContent); }
-    catch { if (version === generation) note('Clipboard unavailable; select and copy the text manually.', true); }
-  };
+  for (const kind of ['input', 'output']) {
+    const toggle = $('inspector-pretty-' + kind);
+    toggle.checked = true; // Page-local defaults, not persistent settings.
+    toggle.onchange = () => { pretty[kind] = toggle.checked; render(); };
+    $('inspector-copy-' + kind).onclick = async () => {
+      if (!snapshot) return;
+      const version = generation;
+      // Always the held raw snapshot, even when presentation is pretty or repaint
+      // is deferred by a text selection. Manual browser selection copies the view.
+      try { await navigator.clipboard.writeText(snapshot[kind]); }
+      catch { if (version === generation) note('Clipboard unavailable; turn Pretty JSON off, then select and copy the original text manually.', true); }
+    };
+  }
   document.addEventListener('selectionchange', render);
   document.addEventListener('visibilitychange', () => { void pollInspection(); });
   setInterval(() => { void pollInspection(); }, 700);

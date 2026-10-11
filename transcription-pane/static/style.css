@@ -43,6 +43,9 @@ textarea { padding: 8px 10px; resize: vertical; width: 100%; }
 .inspector-region { display: flex; flex-direction: column; min-height: 40px; overflow: hidden; gap: 3px; }
 #inspector-input-region { flex: 0 0 var(--inspector-input-height, 45%); }
 .inspector-output-region { flex: 1; }
+.inspector-pretty { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; cursor: pointer; }
+.inspector-pretty input { margin: 0; accent-color: var(--blue); }
+.inspector-pretty input:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .inspector-region pre { flex: 1; min-height: 0; margin: 0; padding: 5px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Consolas, monospace; background: var(--panel); user-select: text; }
 .inspector-divider { height: 8px; flex: 0 0 8px; cursor: row-resize; touch-action: none; border-block: 1px solid var(--line); background: var(--panel); }
 .inspector-divider:focus-visible { outline: 2px solid var(--blue); }
