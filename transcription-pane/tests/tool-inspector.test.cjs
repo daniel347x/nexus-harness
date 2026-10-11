@@ -1,0 +1,241 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const source = fs.readFileSync(path.join(__dirname, '../static/tool-inspector.js'), 'utf8');
+const selection = (partId = 'prt_a') => ({ origin: 'http://127.0.0.1:9899', instanceId: 'workspace',
+  sessionId: 'ses_original', messageId: 'msg_original', partId, toolName: 'bash', sessionTitle: 'Original' });
+const mail = (revision = 1, partId = 'prt_a', epoch = 'epoch') => ({ epoch, revision, selection: selection(partId) });
+const record = (state, revision = 1, partId = 'prt_a') => ({ epoch: 'epoch', revision,
+  part: { id: partId, type: 'tool', name: 'bash', state }, messageCompleted: false, fetchedAt: 123 });
+
+function fixture() {
+  let now = 10000, range = null, mailbox = mail(), reads = [], nextResponse = record({ status: 'running', input: { command: 'pwd' } });
+  let hook = null, failClipboard = false;
+  const elements = new Map(), listeners = new Map(), copies = [], requests = [], timers = new Map(); let timerId = 0;
+  const el = id => {
+    if (!elements.has(id)) {
+      const classes = new Set(), events = new Map();
+      elements.set(id, { id, hidden: false, textContent: '', scrollTop: 0, scrollLeft: 0,
+        attributes: {}, events, focusCount: 0, style: { values: {}, setProperty(k, v) { this.values[k] = v; } },
+        classList: { toggle(k, v) { v ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k) },
+        addEventListener: (k, f) => events.set(k, f), setAttribute(k, v) { this.attributes[k] = v; },
+        contains: node => node?.owner === id, getBoundingClientRect: () => ({ height: 400 }),
+        setPointerCapture() {}, focus() { this.focusCount++; },
+      });
+    }
+    return elements.get(id);
+  };
+  const ctx = { document: { hidden: false, getElementById: el, getSelection: () => range,
+    addEventListener: (k, f) => listeners.set(k, f) },
+    AbortSignal, AbortController, TextEncoder, TextDecoder,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: f => { timers.set(++timerId, f); return timerId; }, clearTimeout: id => timers.delete(id), setInterval() {},
+    navigator: { clipboard: { writeText: async text => { if (failClipboard) throw new Error('denied'); copies.push(text); } } },
+    fetch: async (url, opts) => {
+      requests.push([url, opts]);
+      let data;
+      if (url === '/api/tool-selection') data = mailbox;
+      else if (url.startsWith('/api/tool-record')) { reads.push(url); data = hook ? await hook(url, opts) : nextResponse; }
+      else if (url === '/api/tool-selection/clear') {
+        const { epoch, revision } = JSON.parse(opts.body);
+        if (mailbox.epoch === epoch && mailbox.revision === revision) mailbox = { epoch, revision: revision + 1, selection: null };
+        data = { ok: true };
+      } else throw new Error('Unexpected route: ' + url);
+      const bytes = new TextEncoder().encode(JSON.stringify(data));
+      const body = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
+      return { ok: !data?.error, status: data?.error ? data.status || 502 : 200, body };
+    },
+  };
+  // No production page globals: expose closure state only in this isolated fixture.
+  const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
+    state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
+  vm.runInNewContext(code, ctx);
+  return { api: ctx.api, ctx, el, listeners, copies, requests, reads, timers,
+    mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; }, hook: value => { hook = value; },
+    advance: (ms = 2100) => { now += ms; }, range: value => { range = value; }, denyClipboard: () => { failClipboard = true; } };
+}
+
+test('selected call is independent of Send target, heartbeats, new calls and row lifetime; shell stays mounted', async () => {
+  const f = fixture(); await f.api.pollInspection();
+  const input = f.el('inspector-input'), shell = f.el('tool-inspector');
+  input.scrollTop = 81; input.scrollLeft = 13;
+  f.ctx.sendTarget = 'ses_other'; f.ctx.activeHeartbeat = { sessionId: 'ses_new', revision: 87 };
+  f.ctx.nativeRows = []; f.advance(); await f.api.pollInspection();
+  assert.equal(f.api.state().selected.sessionId, 'ses_original');
+  assert.equal(f.el('inspector-input'), input); assert.equal(f.el('tool-inspector'), shell);
+  assert.equal(input.scrollTop, 81); assert.equal(input.scrollLeft, 13);
+  assert.equal(shell.hidden, false); assert.equal(input.focusCount, 0);
+  assert.ok(f.requests.every(([url]) => url.startsWith('/api/tool-')));
+});
+
+test('streaming fragments, running output and terminal/error are distinct; terminal stops regular reads', async () => {
+  const f = fixture();
+  f.response(record({ status: 'streaming', input: '{"command":' })); await f.api.pollInspection();
+  assert.match(f.el('inspector-input-label').textContent, /streaming fragment \(not final\)/);
+  assert.equal(f.el('inspector-input').textContent, JSON.stringify('{"command":'));
+  assert.match(f.el('inspector-output-label').textContent, /pending/);
+  f.response(record({ status: 'running', input: { command: 'pwd' }, output: 'partial\n' }));
+  f.advance(); await f.api.pollInspection(); assert.equal(f.el('inspector-output').textContent, 'partial\n');
+  f.response(record({ status: 'error', input: { command: 'pwd' }, error: 'failed <script>oops</script>' }));
+  f.advance(); await f.api.pollInspection();
+  assert.match(f.el('inspector-output').textContent, /Error:\nfailed <script>/);
+  assert.equal(f.api.state().terminal, true);
+  f.advance(100000); await f.api.pollInspection(); assert.equal(f.reads.length, 3);
+  f.el('inspector-retry').onclick(); await new Promise(setImmediate);
+  assert.equal(f.reads.length, 4);
+});
+
+test('full >10k Unicode/object/string/falsy/empty/stub data is safe and not preview-cropped', async () => {
+  const f = fixture();
+  const full = '<img src=x onerror=alert(1)>\n' + '😀🚀\n'.repeat(6000) + 'LAST';
+  f.response(record({ status: 'completed', input: { full, empty: '', zero: 0, false: false, null: null }, output: full }));
+  await f.api.pollInspection();
+  assert.equal(JSON.parse(f.el('inspector-input').textContent).full, full);
+  assert.equal(f.el('inspector-output').textContent, full);
+  assert.equal(f.el('inspector-output').innerHTML, undefined);
+  for (const value of ['', false, 0, null, '{"not":"parsed"}']) {
+    f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: value, output: value }, 2));
+    await f.api.readInspection();
+    assert.equal(f.el('inspector-input').textContent, JSON.stringify(value));
+    assert.equal(f.el('inspector-output').textContent, typeof value === 'string' ? value : JSON.stringify(value));
+    if (value === '') assert.match(f.el('inspector-output-label').textContent, /empty string/);
+    // Make the next repeated deliberate click a fresh revision even when the identity is unchanged.
+    f.api.selectInspection({ epoch: 'epoch', revision: 3, selection: null });
+  }
+  f.api.selectInspection(mail(4));
+  f.response(record({ status: 'completed', input: {}, output: '[output guard stub: original not retained]' }, 4));
+  await f.api.readInspection(); assert.match(f.el('inspector-output').textContent, /original not retained/);
+});
+
+test('delayed old response cannot overwrite a later deliberate click, including same-identity clicks', async () => {
+  const f = fixture(); let release;
+  f.hook(() => new Promise(resolve => { release = resolve; }));
+  const pending = f.api.pollInspection(); await new Promise(setImmediate);
+  f.api.selectInspection(mail(2, 'prt_b'));
+  release(record({ status: 'completed', input: 'old', output: 'old' })); await pending;
+  assert.equal(f.api.state().selected.partId, 'prt_b'); assert.equal(f.api.state().snapshot, null);
+  f.hook(null); f.response(record({ status: 'completed', input: 'new', output: 'new' }, 2, 'prt_b'));
+  await f.api.readInspection(); assert.equal(f.el('inspector-output').textContent, 'new');
+  f.api.selectInspection(mail(3, 'prt_b')); assert.equal(f.api.state().snapshot, null);
+});
+
+test('close rejects pending results, clears memory, ignores consumed revision, accepts newer deliberate click', async () => {
+  const f = fixture(); let release;
+  f.hook(() => new Promise(resolve => { release = resolve; }));
+  const pending = f.api.pollInspection(); await new Promise(setImmediate);
+  await f.api.closeInspection(); release(record({ status: 'completed', output: 'old', input: {} })); await pending;
+  assert.equal(f.api.state().selected, null); assert.equal(f.api.state().snapshot, null);
+  assert.equal(f.el('tool-inspector').hidden, true);
+  f.mailbox(mail()); await f.api.pollInspection(); assert.equal(f.el('tool-inspector').hidden, true);
+  f.hook(null); f.mailbox(mail(3, 'prt_b')); f.response(record({ status: 'completed', input: {}, output: 'new' }, 3, 'prt_b'));
+  await f.api.pollInspection(); assert.equal(f.el('tool-inspector').hidden, false);
+});
+
+test('compare-and-clear never erases a newer click arriving before close POST; polling never overlaps', async () => {
+  const f = fixture(); await f.api.pollInspection();
+  f.mailbox(mail(2, 'prt_b')); await f.api.closeInspection();
+  f.response(record({ status: 'completed', input: {}, output: 'B' }, 2, 'prt_b')); await f.api.pollInspection();
+  assert.equal(f.api.state().selected.partId, 'prt_b');
+  let release; f.hook(() => new Promise(resolve => { release = resolve; }));
+  f.el('inspector-retry').onclick(); await new Promise(setImmediate);
+  const count = f.reads.length;
+  await f.api.pollInspection(); await f.api.readInspection(); assert.equal(f.reads.length, count);
+  release(record({ status: 'completed', input: {}, output: 'B' }, 2, 'prt_b')); await new Promise(setImmediate);
+});
+
+test('offline/missing/mismatched records retain labeled snapshot, throttle retries, never select another tool', async () => {
+  const f = fixture(); await f.api.pollInspection(); const initial = f.el('inspector-input').textContent;
+  f.response({ error: 'record missing / unsupported backend' }); f.advance(); await f.api.pollInspection();
+  assert.equal(f.el('inspector-input').textContent, initial);
+  assert.match(f.el('inspector-note').textContent, /last successful snapshot retained/);
+  const n = f.reads.length; await f.api.pollInspection(); assert.equal(f.reads.length, n);
+  f.advance(15000); f.response(record({ status: 'running', input: 'wrong' }, 1, 'prt_wrong')); await f.api.pollInspection();
+  assert.match(f.el('inspector-note').textContent, /association changed/);
+  assert.equal(f.api.state().selected.partId, 'prt_a');
+});
+
+test('restart/clear does not erase held snapshot or read a different service until another click', async () => {
+  const f = fixture(); await f.api.pollInspection(); const n = f.reads.length;
+  f.mailbox({ epoch: 'new_epoch', revision: 0, selection: null }); f.advance(); await f.api.pollInspection();
+  assert.equal(f.api.state().disconnected, true); assert.equal(f.el('tool-inspector').hidden, false);
+  assert.match(f.el('inspector-note').textContent, /restarted.*snapshot retained/);
+  f.advance(); await f.api.pollInspection(); assert.equal(f.reads.length, n);
+});
+
+test('text selection, scroll and divider survive streaming updates; reading never auto-follows output', async () => {
+  const f = fixture(); await f.api.pollInspection();
+  const input = f.el('inspector-input'), output = f.el('inspector-output');
+  input.scrollTop = 27; output.scrollTop = 41; output.scrollLeft = 9;
+  f.range({ isCollapsed: false, anchorNode: { owner: 'inspector-output' }, focusNode: { owner: 'inspector-output' } });
+  f.response(record({ status: 'running', input: { command: 'pwd' }, output: 'NEW OUTPUT' })); f.advance(); await f.api.pollInspection();
+  assert.equal(output.textContent, '(output not available)');
+  f.range(null); f.listeners.get('selectionchange')(); assert.equal(output.textContent, 'NEW OUTPUT');
+  assert.equal(output.scrollTop, 41); assert.equal(output.scrollLeft, 9); assert.equal(input.scrollTop, 27);
+  const divider = f.el('inspector-divider');
+  const event = key => ({ key, preventDefault() {} });
+  divider.events.get('keydown')(event('End')); assert.equal(divider.attributes['aria-valuenow'], 85);
+  divider.events.get('keydown')(event('ArrowDown')); assert.equal(divider.attributes['aria-valuenow'], 85);
+  divider.events.get('keydown')(event('Home')); assert.equal(divider.attributes['aria-valuenow'], 15);
+  divider.events.get('pointerdown')({ button: 0, pointerId: 1, clientY: 100, preventDefault() {} });
+  divider.events.get('pointermove')({ pointerId: 1, clientY: 180 }); assert.equal(divider.attributes['aria-valuenow'], 35);
+  divider.events.get('pointercancel')(); divider.events.get('pointermove')({ pointerId: 1, clientY: 300 });
+  assert.equal(divider.attributes['aria-valuenow'], 35);
+  f.advance(); await f.api.pollInspection(); assert.equal(divider.attributes['aria-valuenow'], 35);
+});
+
+test('collapse retains selection; copy is explicit and never modifies transcript, context or target', async () => {
+  const f = fixture(); await f.api.pollInspection();
+  const selection = f.api.state().selected;
+  f.el('inspector-collapse').onclick(); assert.equal(f.el('tool-inspector').classList.contains('collapsed'), true);
+  assert.equal(f.el('inspector-outer-divider').hidden, true); assert.equal(f.api.state().selected, selection);
+  await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], f.el('inspector-input').textContent);
+  f.denyClipboard(); await f.el('inspector-copy-output').onclick(); assert.match(f.el('inspector-note').textContent, /Clipboard unavailable/);
+  f.el('inspector-collapse').onclick(); assert.equal(f.el('inspector-outer-divider').hidden, false);
+});
+
+test('oversized snapshots fail visibly without a falsely full cropped display', async () => {
+  const f = fixture(); f.response(record({ status: 'completed', input: {}, output: 'x'.repeat(8 * 1024 * 1024) }));
+  await f.api.pollInspection(); assert.equal(f.api.state().snapshot, null);
+  assert.match(f.el('inspector-note').textContent, /8 MiB.*nothing cropped/);
+});
+
+test('16 MiB response read bound, permanent missing-call stop and manual retry are explicit', async () => {
+  const f = fixture(); f.response(record({ status: 'completed', input: {}, output: 'x'.repeat(16 * 1024 * 1024) }));
+  await f.api.pollInspection(); assert.equal(f.api.state().snapshot, null);
+  assert.match(f.el('inspector-note').textContent, /16 MiB.*nothing cropped/);
+  f.advance(16000); f.response({ error: 'selected tool part missing', status: 404 }); await f.api.pollInspection();
+  assert.equal(f.api.state().terminal, true);
+  const n = f.reads.length; f.advance(16000); await f.api.pollInspection(); assert.equal(f.reads.length, n);
+  f.response(record({ status: 'completed', input: {}, output: 'found on manual retry' }));
+  f.el('inspector-retry').onclick(); await new Promise(setImmediate);
+  assert.equal(f.el('inspector-output').textContent, 'found on manual retry');
+});
+
+test('read timeout releases one-in-flight guard with backoff; hidden pages do not download', async () => {
+  const f = fixture();
+  f.hook((_, options) => new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('timed out')))));
+  const read = f.api.pollInspection(); await new Promise(setImmediate);
+  assert.equal(f.reads.length, 1); assert.equal(f.timers.size, 1);
+  [...f.timers.values()][0](); await read;
+  assert.equal(f.api.state().polling, false); assert.match(f.el('inspector-note').textContent, /timed out/);
+  f.hook(null); f.ctx.document.hidden = true; f.advance(16000); await f.api.pollInspection(); assert.equal(f.reads.length, 1);
+  f.ctx.document.hidden = false; await f.api.pollInspection(); assert.equal(f.reads.length, 2);
+});
+
+test('global Send and Refine shortcuts are blocked only while inspector/divider is focused', () => {
+  const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
+  const start = app.indexOf("  document.addEventListener('keydown', (e) => {");
+  const end = app.indexOf('\n  });', start) + 6;
+  let handler, sends = 0, refines = 0;
+  vm.runInNewContext(app.slice(start, end), { document: { addEventListener: (_, f) => { handler = f; } },
+    send: () => sends++, refine: () => refines++ });
+  const keys = [{ key: 'Enter', ctrlKey: true }, { key: 'Enter', ctrlKey: true, altKey: true, shiftKey: true },
+    { key: 'F11', shiftKey: true }, { key: 'F4' }, { key: 'r', altKey: true }];
+  for (const scoped of [true, false]) for (const key of keys) {
+    let prevented = false; handler({ ...key, target: { closest: () => scoped }, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+  }
+  assert.equal(sends, 4); assert.equal(refines, 1);
+});

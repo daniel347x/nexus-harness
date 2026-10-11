@@ -877,6 +877,12 @@ function saveDraft() {
   catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }
 }
 
+// @beacon[
+//   id=opc-pane@wire,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Dictation controls and global shortcuts; tool reading/copy/resize focus never sends or refines a draft.,
+// ]
 function wire() {
   const box = $('transcript');
   box.value = ls.get(K.draft, '');
@@ -904,6 +910,11 @@ function wire() {
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
+    // Reading/copying/resizing a tool must never submit or refine dictation.
+    if ((sendKey || (e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key))) &&
+        e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
+      e.preventDefault(); return;
+    }
     if (sendKey) { e.preventDefault(); send(); return; }
     if (e.altKey && !e.ctrlKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); refine(); }
   });

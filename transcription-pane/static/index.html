@@ -29,6 +29,8 @@
     <span id="cache-info" class="dim">—</span>
   </section>
 
+  <main id="work-area">
+  <section id="dictation-area" aria-label="Dictation">
   <textarea id="transcript" spellcheck="true" placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)   ·   Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send"></textarea>
 
   <section class="row buttons">
@@ -39,6 +41,31 @@
     <span class="spacer"></span>
     <span id="cost-info" class="dim small"></span>
   </section>
+
+  </section>
+  <div id="inspector-outer-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize dictation and tool inspector" aria-orientation="horizontal" hidden></div>
+  <section id="tool-inspector" aria-label="Selected tool call" hidden>
+    <div class="row inspector-toolbar">
+      <strong id="inspector-title">Tool inspector</strong><span class="spacer"></span>
+      <button id="inspector-retry" class="mini">refresh</button>
+      <button id="inspector-collapse" class="mini" aria-expanded="true">collapse</button>
+      <button id="inspector-close" class="mini">close</button>
+    </div>
+    <div id="inspector-origin" class="small dim"></div>
+    <div id="inspector-note" class="small" role="status"></div>
+    <div id="inspector-content">
+      <section id="inspector-input-region" class="inspector-region">
+        <div class="row small"><strong id="inspector-input-label">Input</strong><span class="spacer"></span><button id="inspector-copy-input" class="mini">copy input</button></div>
+        <pre id="inspector-input" tabindex="0" aria-label="Full available tool input"></pre>
+      </section>
+      <div id="inspector-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize tool input and output" aria-orientation="horizontal"></div>
+      <section class="inspector-region inspector-output-region">
+        <div class="row small"><strong id="inspector-output-label">Output</strong><span class="spacer"></span><button id="inspector-copy-output" class="mini">copy output</button></div>
+        <pre id="inspector-output" tabindex="0" aria-label="Full available tool output"></pre>
+      </section>
+    </div>
+  </section>
+  </main>
 
   <details id="settings">
     <summary>⚙ Refine settings</summary>
@@ -106,5 +133,6 @@
 
   <script src="refine-defaults.js"></script>
   <script src="app.js"></script>
+  <script src="tool-inspector.js"></script>
 </body>
 </html>

@@ -28,6 +28,24 @@ select, input { padding: 2px 6px; }
 #target-select { max-width: 40%; }
 textarea { padding: 8px 10px; resize: vertical; width: 100%; }
 #transcript { flex: 1; min-height: 220px; font-size: 15px; line-height: 1.5; }
+#work-area { display: flex; flex-direction: column; flex: 1; min-height: 400px; gap: 6px; }
+#dictation-area { display: flex; flex-direction: column; flex: 1; min-height: 120px; gap: 6px; }
+#dictation-area #transcript { min-height: 100px; resize: none; }
+#tool-inspector { flex: 0 0 var(--inspector-height, 55%); min-height: 240px; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; overflow: hidden; }
+#tool-inspector[hidden], #inspector-outer-divider[hidden] { display: none; }
+#tool-inspector.collapsed { flex: 0 0 auto; min-height: 0; }
+#tool-inspector.collapsed #inspector-content { display: none; }
+#inspector-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
+#inspector-origin { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 3.5em; overflow: auto; flex-shrink: 0; }
+#inspector-note { color: var(--blue); max-height: 3em; overflow: auto; flex-shrink: 0; }
+#inspector-note.error { color: var(--red); }
+#inspector-content { display: flex; flex-direction: column; flex: 1; min-height: 96px; gap: 4px; }
+.inspector-region { display: flex; flex-direction: column; min-height: 40px; overflow: hidden; gap: 3px; }
+#inspector-input-region { flex: 0 0 var(--inspector-input-height, 45%); }
+.inspector-output-region { flex: 1; }
+.inspector-region pre { flex: 1; min-height: 0; margin: 0; padding: 5px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Consolas, monospace; background: var(--panel); user-select: text; }
+.inspector-divider { height: 8px; flex: 0 0 8px; cursor: row-resize; touch-action: none; border-block: 1px solid var(--line); background: var(--panel); }
+.inspector-divider:focus-visible { outline: 2px solid var(--blue); }
 textarea.code { font: 12px/1.4 ui-monospace, Consolas, monospace; }
 button { cursor: pointer; padding: 4px 10px; }
 button:disabled { opacity: 0.5; cursor: default; }

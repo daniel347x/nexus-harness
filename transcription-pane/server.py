@@ -11,18 +11,25 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   (a "simple" request, so no CORS preflight)
   GET  /api/active-session        latest report, selection revision and freshness (memory only)
   POST /api/send                  pane-only JSON Send: validate/switch thinking before prompt; never switch for queue
+  POST /api/tool-selection        exact CodeNomad-origin text/plain deliberate click; metadata-only CORS ACK
+  GET  /api/tool-selection        pane-only independent inspector epoch/revision/selection (memory only)
+  POST /api/tool-selection/clear  pane-only JSON compare-and-clear; retain click ordering watermark
+  GET  /api/tool-record           pane-only revision-bound, locally associated selected tool part; bounded read
 """
 from __future__ import annotations
 
+import copy
 import json
 import mimetypes
 import pathlib
+import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlencode
+import uuid
+from urllib.parse import quote, urlencode, urlsplit, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -36,6 +43,246 @@ _lock = threading.Lock()
 _send_lock = threading.Lock()  # serialize pane sends, never block incoming watcher reports
 _observation = (0, None, 0)
 FRESH_SECONDS = 45
+CODENOMAD_ORIGINS = ("http://127.0.0.1:9899", "http://localhost:9899")
+PANE_ORIGINS = ("http://127.0.0.1:9911", "http://localhost:9911")
+TOOL_SELECTION_LIMIT = 32 * 1024
+TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
+TOOL_PART_LIMIT = 8 * 1024 * 1024
+
+
+class ToolError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def strict_json(raw):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("non-finite JSON number")
+
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def safe_segment(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+# @beacon[
+#   id=opc-pane@tool_backend_json,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Inspector-only fixed-service authenticated GET with 10s timeout and bounded response; no redirects or browser-supplied URLs.,
+# ]
+def tool_backend_json(path):
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    try:
+        req = urllib.request.Request(OPENCODE_BASE + path, method="GET", headers={
+            "Authorization": auth_header(), "Accept": "application/json",
+        })
+        # Do not follow redirects (including same-origin ones): the read must be
+        # exactly this service's selected session/message, never another URL.
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=10) as resp:
+            length = resp.headers.get("Content-Length")
+            if length is not None and int(length) > TOOL_UPSTREAM_LIMIT:
+                raise ToolError(413, "OpenCode selected record exceeds the 16 MiB read bound")
+            raw = resp.read(TOOL_UPSTREAM_LIMIT + 1)
+            if len(raw) > TOOL_UPSTREAM_LIMIT:
+                raise ToolError(413, "OpenCode selected record exceeds the 16 MiB read bound")
+            try:
+                envelope = strict_json(raw)
+            except (ValueError, UnicodeError, RecursionError) as e:
+                raise ToolError(409, "unsupported OpenCode record JSON") from e
+            if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
+                raise ToolError(409, "unsupported OpenCode record envelope (expected data object)")
+            return envelope["data"]
+    except ToolError:
+        raise
+    except urllib.error.HTTPError as e:
+        code = 404 if e.code == 404 else 409 if 300 <= e.code < 400 else 502
+        e.close()
+        raise ToolError(code, f"OpenCode selected record HTTP {e.code}") from e
+    except Exception as e:
+        # Do not reflect upstream bodies, URLs, credentials or raw exceptions.
+        raise ToolError(502, "OpenCode selected record unavailable or unreadable") from e
+
+
+# @beacon[
+#   id=opc-pane@ToolMailbox,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Independent memory-only deliberate-click inspector mailbox; compare-and-clear ordering and revision-bound local association before one selected message read.,
+# ]
+class ToolMailbox:
+    def __init__(self):
+        self.epoch = str(uuid.uuid4())
+        self.revision = 0
+        self.selection = None
+        self.watermark = (0, None, 0)
+        self.lock = threading.Lock()
+        self.read_lock = threading.Lock()  # at most one bounded record read at a time
+        self.association_cache = None  # (revision, error-or-None), never history/bodies
+
+    def snapshot(self):
+        with self.lock:
+            return {"epoch": self.epoch, "revision": self.revision,
+                    "selection": copy.deepcopy(self.selection)}
+
+    def accept(self, d):
+        fields = {"origin", "instanceId", "sessionId", "messageId", "partId", "selectorId",
+                  "sequence", "observedAt", "toolName", "sessionTitle", "workspaceName",
+                  "association", "sourceError"}
+        if not isinstance(d, dict) or set(d) - fields:
+            raise ToolError(400, "invalid tool selection object or fields")
+        if d.get("origin") not in CODENOMAD_ORIGINS:
+            raise ToolError(400, "invalid selection origin")
+        for key in ("instanceId", "sessionId", "messageId", "partId", "selectorId"):
+            if not safe_segment(d.get(key)) or (key == "sessionId" and
+                                                (not d[key].startswith("ses_") or len(d[key]) <= 4)):
+                raise ToolError(400, "invalid " + key)
+        seq, observed, selector = d.get("sequence"), d.get("observedAt"), d["selectorId"]
+        if (type(seq) is not int or not 1 <= seq <= 2**53 - 1 or type(observed) is not int or
+                not 0 < observed <= (time.time() + 5) * 1000):
+            raise ToolError(400, "invalid tool selection observation")
+        for key, limit in (("toolName", 256), ("sessionTitle", 4096),
+                           ("workspaceName", 4096), ("sourceError", 4096)):
+            if key in d and d[key] is not None and (not isinstance(d[key], str) or len(d[key]) > limit):
+                raise ToolError(400, "invalid " + key)
+            if key in ("toolName", "sourceError") and key in d and d[key] == "":
+                raise ToolError(400, "invalid " + key)
+        witness = d.get("association")
+        if witness is not None:
+            if (not isinstance(witness, dict) or set(witness) != {
+                    "sessionCreated", "directory", "messageCreated", "toolName", "callId"} or
+                    any(type(witness.get(k)) is not int or not 0 < witness[k] <= 2**53 - 1
+                        for k in ("sessionCreated", "messageCreated")) or
+                    not isinstance(witness.get("directory"), str) or not 0 < len(witness["directory"]) <= 4096 or
+                    not isinstance(witness.get("toolName"), str) or not 0 < len(witness["toolName"]) <= 256 or
+                    (witness.get("callId") is not None and not safe_segment(witness["callId"]))):
+                raise ToolError(400, "invalid local association witness")
+        try:
+            serialized = json.dumps(d, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (ValueError, UnicodeError, RecursionError) as e:
+            raise ToolError(400, "invalid selection JSON text") from e
+        if len(serialized) > TOOL_SELECTION_LIMIT:
+            raise ToolError(413, "tool selection exceeds 32 KiB")
+        with self.lock:
+            old_time, old_selector, old_seq = self.watermark
+            if observed < old_time or (observed == old_time and (selector != old_selector or seq <= old_seq)):
+                raise ToolError(409, "stale tool selection observation")
+            self.watermark = (observed, selector, seq)
+            self.selection = copy.deepcopy(d)
+            self.revision += 1  # every deliberate click, including the same identity
+            self.association_cache = None
+
+    def _check(self, epoch, revision):
+        if epoch != self.epoch or type(revision) is not int or revision != self.revision:
+            raise ToolError(409, "stale inspector epoch/revision")
+
+    def clear(self, epoch, revision):
+        with self.lock:
+            self._check(epoch, revision)
+            self.selection = None
+            self.revision += 1
+            self.association_cache = None
+            # Keep the ordering watermark: an old delayed click cannot reopen.
+            return {"epoch": self.epoch, "revision": self.revision, "selection": None}
+
+    def read_record(self, epoch, revision, request=None):
+        request = request or tool_backend_json
+
+        def current():
+            with self.lock:
+                self._check(epoch, revision)
+
+        # Incoming deliberate clicks and Close never wait for a network read.
+        with self.read_lock:
+            with self.lock:
+                self._check(epoch, revision)
+                selected = copy.deepcopy(self.selection)
+                cached = self.association_cache
+            if selected is None:
+                raise ToolError(404, "no selected tool call")
+            try:
+                if selected.get("sourceError"):
+                    raise ToolError(409, "CodeNomad source association failed: " + selected["sourceError"])
+                witness = selected.get("association")
+                if not witness:
+                    raise ToolError(409, "local backend association witness unavailable; select the call again")
+                path = "/api/session/" + quote(selected["sessionId"], safe="")
+                if cached is None or cached[0] != revision:
+                    error = None
+                    try:
+                        session = request(path)
+                        current()
+                        if (not isinstance(session, dict) or session.get("id") != selected["sessionId"] or
+                                not isinstance(session.get("time"), dict) or
+                                type(session["time"].get("created")) is not int or
+                                session["time"]["created"] != witness["sessionCreated"] or
+                                not isinstance(session.get("location"), dict) or
+                                session["location"].get("directory") != witness["directory"]):
+                            raise ToolError(409, "local backend session association mismatch")
+                    except ToolError as e:
+                        error = (e.code, str(e))
+                    with self.lock:
+                        self._check(epoch, revision)
+                        # Cache established association/permanent mismatch, not a
+                        # transient outage: Refresh/backoff must recover offline reads.
+                        if error is None or error[0] != 502:
+                            self.association_cache = (revision, error)
+                    if error:
+                        raise ToolError(*error)
+                elif cached[1]:
+                    raise ToolError(*cached[1])
+                current()
+                message = request(path + "/message/" + quote(selected["messageId"], safe=""))
+                current()
+                if (not isinstance(message, dict) or message.get("id") != selected["messageId"] or
+                        ("sessionID" in message and message["sessionID"] != selected["sessionId"]) or
+                        not isinstance(message.get("time"), dict) or
+                        type(message["time"].get("created")) is not int or
+                        message["time"].get("created") != witness["messageCreated"] or
+                        not isinstance(message.get("content"), list)):
+                    raise ToolError(409, "local backend message association mismatch or unsupported record")
+                matches = [p for p in message["content"] if isinstance(p, dict) and p.get("id") == selected["partId"]]
+                if not matches:
+                    raise ToolError(404, "selected tool part missing")
+                if len(matches) != 1 or matches[0].get("type") != "tool":
+                    raise ToolError(409, "selected part is ambiguous or not a tool")
+                part = matches[0]
+                if (part.get("name") != witness["toolName"] or part.get("callID") != witness["callId"] or
+                        (selected.get("toolName") is not None and part.get("name") != selected["toolName"])):
+                    raise ToolError(409, "local backend tool association mismatch")
+                try:
+                    serialized = json.dumps(part, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                except (ValueError, UnicodeError, RecursionError) as e:
+                    raise ToolError(409, "unsupported selected tool part JSON") from e
+                if len(serialized) > TOOL_PART_LIMIT:
+                    raise ToolError(413, "selected tool part exceeds 8 MiB; not cropped")
+                result = {"epoch": epoch, "revision": revision, "selection": selected, "part": part,
+                          "messageCompleted": bool(message["time"].get("completed")),
+                          "fetchedAt": int(time.time() * 1000)}
+                current()
+                return result
+            except ToolError:
+                current()  # stale takes precedence even over an in-flight error
+                raise
+            except Exception as e:
+                current()
+                raise ToolError(409, "unsupported local backend record") from e
+
+
+_tools = ToolMailbox()
 
 
 class SendError(Exception):
@@ -204,7 +451,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The pane server: static files, authenticated /oc proxy, ordered session/thinking relay and guarded /api/send bridge; credentials stay server-side.,
+#   comment=Pane server: authenticated proxy, ordered session/thinking relay, guarded Send and independent revision-bound tool inspector; credentials and tool bodies never reach the watcher.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -213,22 +460,83 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- helpers
-    def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool = False):
+    def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if cors:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", cors if isinstance(cors, str) else "*")
+            if isinstance(cors, str):
+                self.send_header("Vary", "Origin")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
-    def _json(self, code: int, obj, cors: bool = False):
-        self._send(code, json.dumps(obj).encode("utf-8"), cors=cors)
+    def _json(self, code: int, obj, cors: bool | str = False):
+        self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), cors=cors)
 
     def _body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
+
+    def _bounded_json(self, limit):
+        length = self.headers.get("Content-Length", "")
+        duplicate_lengths = hasattr(self.headers, "get_all") and len(self.headers.get_all("Content-Length", [])) != 1
+        if self.headers.get("Transfer-Encoding") or duplicate_lengths or not re.fullmatch(r"[0-9]{1,10}", length):
+            raise ToolError(400, "a bounded Content-Length JSON body is required")
+        n = int(length)
+        if n > limit:
+            raise ToolError(413, "request body exceeds size bound")
+        raw = self.rfile.read(n)
+        if len(raw) != n:
+            raise ToolError(400, "incomplete JSON body")
+        try:
+            return strict_json(raw)
+        except (ValueError, UnicodeError, RecursionError) as e:
+            raise ToolError(400, "invalid JSON body") from e
+
+    def _tool_route(self, path, query):
+        origin = self.headers.get("Origin")
+        cors = False
+        try:
+            if path == "/api/tool-selection" and self.command == "POST":
+                if origin not in CODENOMAD_ORIGINS:
+                    raise ToolError(403, "exact CodeNomad origin required")
+                cors = origin  # ACK/error only; never a mailbox or tool body
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "text/plain":
+                    raise ToolError(403, "CodeNomad text/plain selection only")
+                d = self._bounded_json(TOOL_SELECTION_LIMIT)
+                if not isinstance(d, dict) or d.get("origin") != origin:
+                    raise ToolError(400, "selection origin does not match request origin")
+                _tools.accept(d)
+                return self._json(200, {"ok": True}, cors=cors)
+            if origin not in (None, *PANE_ORIGINS) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                raise ToolError(403, "pane-only inspector route")
+            if path == "/api/tool-selection" and self.command == "GET":
+                if query:
+                    raise ToolError(400, "unexpected selection query")
+                return self._json(200, _tools.snapshot())
+            if path == "/api/tool-selection/clear" and self.command == "POST":
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ToolError(403, "pane JSON clear only")
+                d = self._bounded_json(TOOL_SELECTION_LIMIT)
+                if not isinstance(d, dict) or set(d) != {"epoch", "revision"}:
+                    raise ToolError(400, "clear requires epoch and revision only")
+                return self._json(200, _tools.clear(d["epoch"], d["revision"]))
+            if path == "/api/tool-record" and self.command == "GET":
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+                    if (set(q) != {"epoch", "revision"} or any(len(v) != 1 for v in q.values()) or
+                            not safe_segment(q["epoch"][0]) or not re.fullmatch(r"[0-9]{1,16}", q["revision"][0])):
+                        raise ValueError("invalid query")
+                    revision = int(q["revision"][0])
+                except ValueError as e:
+                    raise ToolError(400, "tool-record requires one epoch and revision") from e
+                return self._json(200, _tools.read_record(q["epoch"][0], revision))
+            raise ToolError(405, "method not allowed")
+        except ToolError as e:
+            return self._json(e.code, {"error": str(e)}, cors=cors)
 
     # ---- OpenCode proxy
     def _proxy(self):
@@ -248,6 +556,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routes
     def _route(self):
+        parsed = urlsplit(self.path)
+        if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
+            return self._tool_route(parsed.path, parsed.query)
         if self.path == "/api/send":
             # Only the pane submits here, not the cross-origin watcher. No CORS
             # grant and no arbitrary browser-control/model mutation endpoint.
@@ -285,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, f.read_bytes(), ctype)
 
     def do_OPTIONS(self):
+        if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
+            return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if self.path == "/api/send":
             return self._json(403, {"error": "pane same-origin Send only"})
         self.send_response(204)
@@ -293,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
-    do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _route
+    do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_HEAD = _route
 
 
 def main() -> int:

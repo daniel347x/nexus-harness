@@ -17,6 +17,57 @@ session CodeNomad has open; the pane follows it (green). Pick a session by hand 
 (amber). If the watcher goes quiet for 45 s, the pane keeps the last known session and shows it red, and Send
 asks first. A session whose agent isn't `manager` also asks first.
 
+## Persistent selected-tool inspector
+
+With CodeNomad Session Watcher **0.1.8**, click the distinct **Inspect** control on a CodeNomad tool header.
+The pane shows the latest deliberately selected call while CodeNomad's live history stays visible. Full
+available stored input is above output, with two independent scrollers and a movable internal divider.
+Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
+dictation; **collapse** frees space without losing the call, **close** clears it. On small windows the page can
+scroll rather than squash dictation or the reading regions to nothing. No incoming selection steals focus.
+
+New calls, native row remounts, virtual scrolling, completion, heartbeats and followed/manual session changes
+do **not** close or retarget it. Only another deliberate Inspect click replaces the held identity. It retains
+origin, workspace/instance, session, message and part IDs separately from Send's target. Inspection never
+changes model/thinking, transcript/draft/originals, Refine prompts or conversation context. Send/Refine hotkeys
+are suppressed while focus is in the inspector or its outer divider: return to dictation for hotkeys, or
+use the deliberate Refine/Send buttons. Copy controls copy the full available displayed representation.
+
+The independent `/api/tool-selection` mailbox is memory-only and epoch/revision ordered, separate from
+`/api/active-session`. Compare-and-clear and stale-response checks prevent old clicks/reads or unrelated
+heartbeats from reopening a closed call. The extension supplies metadata only, not tool bodies: it checks
+the local CodeNomad workspace/proxy and reads its authenticated same-origin session/message once per click.
+The pane server validates immutable session creation time/location, message creation time, unique tool part,
+tool name/call ID against its **fixed local OpenCode service**, with auth held server-side. Unsupported/remote,
+missing or mismatched records fail visibly; there is no arbitrary URL router or password in browser code.
+This is record association for the current shared-local-service, single-CodeNomad-tab/single-pane workflow,
+not generalized remote routing or proof against deliberately cloned record identities.
+
+Only the selected message is fetched, one in-flight read at a time, with timeout and 2 s live throttling,
+3–15 s transient-failure backoff and stale-generation rejection. Terminal state/message completion stops
+regular record fetching; **refresh** rereads it. Missing/mismatch/oversize errors stop automatic reads; transient
+backend outages can recover on retry. If source preparation failed, click Inspect again to recheck CodeNomad.
+The shell, divider, unchanged text and scroll positions stay mounted; active text selections defer repaint,
+and output never auto-scrolls to the end. An unavailable call shows an error and labeled last snapshot when
+one exists, never a substitute call. Tool text is untrusted and rendered as safe plain text/pretty JSON only.
+
+Native inline 10,000-character caps do not crop this stored-record view; upstream saved guard stubs remain the
+available result, not recoverable originals. Streaming input is explicitly a **not-final fragment**; final
+empty/falsy/string values, running output, error and missing output remain distinct. Response reads are bounded
+to 16 MiB, selected parts to 8 MiB UTF-8, and pretty-rendered input/output to 8 MiB combined. Oversize is refused,
+never silently cropped. Only one selected snapshot is retained; no pins, durable history or all-history polling.
+A pane reload can reread the server's current selection (scroll/collapse state is page-local); server restart
+loses the mailbox, and an already-open pane labels any last snapshot until another deliberate Inspect click.
+
+**Activate:** reload the unpacked extension in `chrome://extensions`, reload CodeNomad, then (when no
+Send/Refine is in flight):
+
+    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh stop
+    bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh
+
+Reload `http://127.0.0.1:9911`. No OpenCode/proxy restart is needed. These activation/live-browser steps have
+not been performed by the implementation job; isolated fixtures are not a live CodeNomad confirmation.
+
 ## CodeNomad thinking level on Send
 
 With watcher **0.1.7** and CodeNomad **0.20.1 English UI**, select the thinking level in CodeNomad, let it
@@ -179,3 +230,14 @@ text/target/queue/thinking regressions. Anthropic stream fixtures cover output b
 output tokens / over 420K characters), split Unicode/SSE framing, errors/EOF/malformed streams, cumulative usage,
 terminal completion, cancellation/pending reads/+30s, and no partial input or result-clipboard replacement.
 The extension's `tests/watcher.html` checks the installed-version selector structure in isolated headless Chrome.
+
+Inspector checks: `tests/tool-inspector.test.cjs` covers independent state, last-click/close/stale responses,
+streaming/terminal/error, full Unicode/falsy/empty/stub data, safe rendering, text selection/scroll/resize/copy,
+shortcuts and memory limits. `tests/test_tool_inspector.py` adds mailbox and ephemeral authenticated HTTP tests
+for origins/schema/CORS, fixed-backend association, ordering/close/heartbeat, missing/offline/oversize records
+and concurrent reads. `tests/tool-inspector.html` runs the real pane markup/CSS/inspector plus real shortcut
+wiring with mocked transport and inert Send/Refine spies: use isolated headless Chrome with
+`--allow-file-access-from-files --virtual-time-budget=16000 --dump-dom` on its file URL; require
+`data-test-passed="true"`. It checks narrow/wide layout, dividers, scrollers/text selection, focus, copy,
+shortcuts, collapse/close and terminal polling. Real pointer capture is VM-tested; physical drag ergonomics,
+real authenticated association and live remount/virtual-scroll/session-switch behavior still need Dan's check.

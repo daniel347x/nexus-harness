@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Isolated persistent inspector browser fixture — no live requests</title>
+<style>body { margin: 0; } iframe { width: 520px; height: 760px; border: 0; } pre { white-space: pre-wrap; }</style>
+<iframe id="pane" title="Mock pane"></iframe><pre id="results">running…</pre>
+<script>
+(async () => {
+  const results = [], frame = document.getElementById('pane');
+  const check = (name, ok) => { results.push({ name, passed: !!ok }); if (!ok) throw new Error(name); };
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    const base = new URL('../static/', location.href);
+    const read = async name => (await fetch(new URL(name, base))).text();
+    const [html, app, defaults, inspector] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'tool-inspector.js'].map(read));
+    const mock = `
+      window.fixture = { revision: 1, readCount: 0, sendCalls: 0, refineCalls: 0, copied: [],
+        selection: { origin: 'http://127.0.0.1:9899', instanceId: 'fixture', sessionId: 'ses_origin', messageId: 'msg_origin', partId: 'prt_origin', toolName: 'bash', sessionTitle: 'Original session' },
+        state: {status: 'running', input: {command: 'read <img src=x onerror=alert(1)>', long: 'input 😀\\n'.repeat(4000)}, output: 'line 🚀\\n'.repeat(4000)} };
+      fixture.errors = []; addEventListener('error', e => fixture.errors.push(e.message + ' line '+e.lineno+' column '+e.colno));
+      const store = new Map(); Object.defineProperty(window, 'localStorage', {value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.fetch = async (url, opts) => {
+        let data;
+        if (url === '/api/tool-selection') data = {epoch:'fixture', revision:fixture.revision, selection:fixture.selection};
+        else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},fetchedAt:Date.now()}; }
+        else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
+        else throw new Error('No real network permitted: '+url);
+        return new Response(JSON.stringify(data), {headers:{'Content-Type':'application/json'}});
+      };
+      Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => fixture.copied.push(text)}, configurable:true});
+    `;
+    const safe = text => text.replace(/<\/script/gi, '<\\/script');
+    const markup = html.replace('<head>', `<head><base href="${base.href}">`)
+      .replace(/  <script src="[^"]+"><\/script>/g, '')
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nsend = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(inspector)}<\/script></body>`);
+    frame.srcdoc = markup;
+    await new Promise(resolve => { frame.onload = resolve; }); await sleep(100);
+    const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id);
+    check('app and inspector initialize without errors: ' + w.fixture.errors.join('; '), w.fixture.errors.length === 0);
+    const box = el('transcript'); box.value = 'dictation\n\nkept'; box.focus();
+    check('full stored input and >10k Unicode output', JSON.parse(el('inspector-input').textContent).long.length > 10000 && el('inspector-output').textContent.endsWith('🚀\n'));
+    check('tool HTML-looking text stays literal', !el('inspector-input').querySelector('img') && el('inspector-input').textContent.includes('<img'));
+    check('input above output with independent scrolling', el('inspector-input').getBoundingClientRect().top < el('inspector-output').getBoundingClientRect().top && getComputedStyle(el('inspector-input')).overflow === 'auto' && getComputedStyle(el('inspector-output')).overflow === 'auto');
+    const input = el('inspector-input'), output = el('inspector-output'), panel = el('tool-inspector');
+    input.scrollTop = 75; output.scrollTop = 130;
+    const range = d.createRange(); range.setStart(output.firstChild, 6); range.setEnd(output.firstChild, 18); w.getSelection().addRange(range);
+    const selectedText = w.getSelection().toString();
+    w.fixture.state.output += 'new output tail'; await sleep(2300);
+    check('polling preserves text selection and both scroll positions', w.getSelection().toString() === selectedText && input.scrollTop === 75 && output.scrollTop === 130);
+    w.getSelection().removeAllRanges(); await sleep(100);
+    check('deferred output appears after reader releases selection', output.textContent.endsWith('new output tail'));
+    check('no automatic output following', output.scrollTop === 130);
+    const divider = el('inspector-divider'), before = input.getBoundingClientRect().height;
+    divider.dispatchEvent(new w.KeyboardEvent('keydown', {key:'ArrowDown',bubbles:true,cancelable:true}));
+    check('keyboard divider changes size', input.getBoundingClientRect().height > before);
+    // Pointer capture/move/cancel are tested in Node; synthetic DOM events cannot
+    // establish a real active browser pointer. Keyboard resize uses actual layout here.
+    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output')]) {
+      node.focus();
+      for (const params of [{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'F11',shiftKey:true},{key:'F4'},{key:'r',altKey:true}]) node.dispatchEvent(new w.KeyboardEvent('keydown', {...params,bubbles:true,cancelable:true}));
+    }
+    check('all Send/Refine shortcuts suppressed in inspector', w.fixture.sendCalls === 0 && w.fixture.refineCalls === 0);
+    box.focus(); box.dispatchEvent(new w.KeyboardEvent('keydown', {key:'Enter',ctrlKey:true,bubbles:true,cancelable:true})); box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));
+    check(`dictation shortcuts remain active (send ${w.fixture.sendCalls}, refine ${w.fixture.refineCalls})`, w.fixture.sendCalls === 1 && w.fixture.refineCalls === 1);
+    el('inspector-copy-output').click(); await sleep(10);
+    check('copy is full and preserves dictation', w.fixture.copied[0] === output.textContent && box.value === 'dictation\n\nkept');
+    box.focus(); w.fixture.revision++; w.fixture.selection = {...w.fixture.selection, partId:'prt_new'}; await sleep(800);
+    check('incoming deliberate click does not steal dictation focus or replace shell', d.activeElement === box && el('tool-inspector') === panel && !panel.hidden);
+    check('narrow split-view keeps both reading regions usable', input.clientHeight >= 20 && output.clientHeight >= 20 && box.clientHeight >= 100 && panel.getBoundingClientRect().right <= frame.clientWidth);
+    frame.style.width = '900px'; await sleep(30);
+    check('wide split-view keeps both reading regions usable', input.clientHeight >= 20 && output.clientHeight >= 20 && box.clientHeight >= 100);
+    el('inspector-collapse').click(); check('collapse keeps call but frees dictation space', !panel.hidden && panel.classList.contains('collapsed') && el('inspector-content').getClientRects().length === 0);
+    el('inspector-collapse').click();
+    w.fixture.state.status = 'completed'; await sleep(2300); const n = w.fixture.readCount; await sleep(2300);
+    check('terminal snapshot stops regular record fetches', w.fixture.readCount === n);
+    el('inspector-close').click(); await sleep(900);
+    check('explicit close clears display and heartbeat cannot reopen', panel.hidden && output.textContent === '');
+    document.body.dataset.testPassed = 'true';
+  } catch (error) {
+    results.push({error:String(error), stack:error.stack}); document.body.dataset.testPassed = 'false';
+  }
+  document.getElementById('results').textContent = JSON.stringify(results, null, 2);
+})();
+</script>

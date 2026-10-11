@@ -1,0 +1,28 @@
+/* Native toggle and actions remain siblings. No conversation/preview text styling. */
+.tool-call .tool-call-header > .opc-tool-inspect {
+  flex: 0 0 auto;
+  max-width: 9.5em;
+  margin-inline: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-color, #888);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary, inherit);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tool-call .tool-call-header > .opc-tool-inspect:focus-visible {
+  outline: 2px solid var(--text-primary, currentColor);
+  outline-offset: 2px;
+}
+.tool-call .tool-call-header > .opc-tool-inspect[data-inspect-state="selected"] {
+  color: var(--text-primary, inherit);
+}
+.tool-call .tool-call-header > .opc-tool-inspect[data-inspect-state="failed"],
+.tool-call .tool-call-header > .opc-tool-inspect[data-inspect-state="source-error"] {
+  color: var(--error-color, #c44);
+}
