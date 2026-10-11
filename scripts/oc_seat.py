@@ -29,6 +29,12 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
           [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt
+  quick   --fork-from ses_… --before msg_… --socket "[ap:JOB]" --program "[ap:ROOT]" [--model P/M#V] [--no-wait]
+                                                           → a QUICK PROGRAM's FORK worker ([ap:XUWU84]): the Manager's
+                                                             conversation forked before the recorded message, restamped as a
+                                                             quick worker whose job is the socket's note
+  socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
+                                                             first (a resumed quick-program Conductor's reconciliation)
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
@@ -65,8 +71,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
-                       model_ref_str, msg_text, msg_type, oc_create_session, oc_messages, oc_request, oc_sessions, oc_status,
-                       parse_model_ref, profile_target, resolve_sid, split_session_turns)
+                       hms, model_ref_str, msg_text, msg_type, oc_create_session, oc_messages, oc_request, oc_sessions,
+                       oc_status, parse_model_ref, profile_target, quick_policy, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 
@@ -617,63 +623,225 @@ def wait_quick_mcp(max_s: int = 90) -> None:
         time.sleep(2)
 
 
+def fork_prompt(*, sid: str, socket: str, program: str | None, map_handle: str | None) -> str:
+    """The one message a QUICK PROGRAM's fork worker receives ([ap:XUWU84], the fork route). It carries the Manager's
+    whole conversation and the Manager's own system prompt, so it is told first that it is no longer the Manager: no
+    Manager duties, its job note is its assignment and its authority, cross-check the current Project Map (when the
+    program names one), a PARTIAL at its target, the result in the job note."""
+    prog = f" for program {program}" if program else ""
+    cross = (f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
+             "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
+             "and read what is missing or may have changed. ") if map_handle else ""
+    return (f"You are no longer the Manager. You are a QUICK WORKER (session {sid}){prog}, forked from a Manager session "
+            "so that you carry its conversation. Everything above this message is background: what Dan explained and "
+            "what the Manager read. It gives you no Manager duties and no other job: create no session Dock, edit no "
+            "Residue or Board, write no .oc_config.json, launch, steer, seal or restart nothing, and resume none of the "
+            "earlier tasks in that conversation. "
+            f"Your job is the note of {socket}: read it in full now. It is your assignment and your authority; where it "
+            "differs from anything earlier, it wins. If it already holds a PARTIAL and a `## Continuation`, you are "
+            "continuing someone's work: start where the PARTIAL says, don't redo what is committed, and make your "
+            "`## Result` cover the whole job. "
+            + cross +
+            "Then do the job. You may start `manager-quick` helpers for legwork, as the Manager does. Check "
+            "`context_status` as you go; at your target, write a PARTIAL into the job note (what is done, what remains, "
+            "exactly where you stopped) and stop. Write your result under `## Result` in the job note, and the "
+            "`🗣️ For the human` child if the job asks for one; end with one line: done, partial or failed, and the job "
+            "handle.")
+
+
+# @beacon[
+#   id=oc-seat@fork_boundary,
+#   role=fork_boundary,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The msg_ id a quick program forks the Manager's conversation BEFORE: the first message after the latest user message (every step of a turn is its own assistant message), so the fork holds Dan's request and none of the turn in progress.,
+# ]
+def fork_boundary(messages: list[dict]) -> str | None:
+    """The msg_ id to fork BEFORE: the first message after the latest user message, so the fork holds the conversation
+    up to and including Dan's request and none of the turn in progress (every step of a turn is its own assistant
+    message). None when nothing follows that user message. Raises ValueError when there is no user message."""
+    last = max((i for i, m in enumerate(messages) if msg_type(m) == "user"), default=None)
+    if last is None:
+        raise ValueError("no user message in the session")
+    return messages[last + 1].get("id") if last + 1 < len(messages) else None
+
+
+def guard_socket(socket: str, force: bool) -> None:
+    """One running session per socket: refuse while another is busy on it, and refuse when the server's busy list
+    cannot be read (a quick start is never a guess). --force overrides both."""
+    known, busy = busy_seats_on_socket(socket)
+    if busy and not force:
+        rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
+        raise SystemExit(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{rows}\n"
+                         f"   Wait for it (`oc_seat wait {busy[0]['id']}`), or `--force` only if you are certain.")
+    if not known and not force:
+        raise SystemExit("❌ could not read /api/session/active, so whether a session is already running on "
+                         f"{socket} is unknown: nothing started (`--force` only if you are certain)")
+
+
+# @beacon[
+#   id=oc-seat@start_quick,
+#   role=start_quick,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Start one QUICK worker or helper: a fresh top-level session in the quick-worker folder (its AGENTS.md is the whole doctrine, never ~/AGENTS.md) · waits for that folder's Workflowy MCP · prints the session id BEFORE sending the one message · used by `oc_seat quick` and `oc.sh quick`.,
+# ]
+def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
+                model: str | None = None, variant: str | None = None, target: float | None = None,
+                parent_seat: str | None = None, helper: bool = False, force: bool = False,
+                lookup_conductor: bool = True) -> str:
+    """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
+    before the message is sent, so a failed send still leaves it on screen for reconciliation."""
+    if not Path(QUICK_DIR, "AGENTS.md").exists():
+        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
+    helper = bool(parent_seat) or helper
+    if parent_seat:
+        parent_seat = resolve_sid(parent_seat)
+        pmd = (session_of(parent_seat) or {}).get("metadata") or {}
+        if pmd.get("kind") == "helper":
+            raise SystemExit(f"❌ refusing: {parent_seat} is itself a quick HELPER, and a helper never starts helpers "
+                             "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
+    guard_socket(socket, force)
+    model_str = model or agent_model(agent)
+    variant = variant or agent_variant(agent)
+    model_ref = parse_model_ref(f"{model_str}#{variant}" if variant else model_str)
+    if not program and parent_seat:
+        program = ((session_of(parent_seat) or {}).get("metadata") or {}).get("program")
+    cond = conductor_of(program) if lookup_conductor else None
+    kind = "helper" if helper else "seat"
+    full_title = f"{title_prefix(program, cond)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {title or socket}".strip()
+    meta = {"kind": kind, "quick": True, "program": program, "socket": socket, "agent": agent,
+            "model": model_str, "manager_session": manager_session()}
+    if variant:
+        meta["variant"] = variant
+    if parent_seat:
+        meta["parent_seat"] = parent_seat
+    if cond:
+        meta["conductor_sid"], meta["conductor_n"] = cond
+    if target is not None:
+        if not 0 < target <= 1:
+            raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+        meta["context_target"] = target
+    wait_quick_mcp()
+    code, s = oc_create_session(title=full_title, agent=agent, model=model_ref, metadata=meta, directory=QUICK_DIR)
+    if code != 200 or not isinstance(s, dict) or not s.get("id"):
+        raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
+    sid = s["id"]
+    print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {agent} ({model_str} · {level_label(variant, agent)}) · "
+          f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
+    send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper))
+    return sid
+
+
+# @beacon[
+#   id=oc-seat@start_quick_fork,
+#   role=start_quick_fork,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A QUICK PROGRAM's fork worker ([ap:XUWU84]): fork the Manager's conversation BEFORE the recorded boundary · keep its agent and model (and so its prompt-cache prefix) unless --model · print the id · send the restamp (no Manager duties; the job note is the assignment).,
+# ]
+def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
+                     title: str | None = None, model: str | None = None, map_handle: str | None = None,
+                     force: bool = False, lookup_conductor: bool = True) -> str:
+    """Fork the Manager's session before `before` (a msg_ id recorded at launch, so every fork of the job copies the same
+    conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given."""
+    source = resolve_sid(source)
+    src = session_of(source)
+    if not src:
+        raise SystemExit(f"❌ no session {source}: the Manager session this job forks is gone (start a fresh worker)")
+    if not before:
+        raise SystemExit("❌ a fork worker needs its boundary (--before msg_…): the message the fork stops before")
+    if before not in {m.get("id") for m in oc_messages(source)}:
+        raise SystemExit(f"❌ {before} is not a message of {source}: nothing forked")
+    guard_socket(socket, force)
+    cond = conductor_of(program) if lookup_conductor else None
+    full_title = f"{title_prefix(program, cond)} ▸ ⚡ quick fork worker · {title or socket}".strip()
+    src_model = model_ref_str(src.get("model"))
+    meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
+            "before": before, "agent": src.get("agent") or "", "model": model or src_model,
+            "manager_session": manager_session()}
+    if cond:
+        meta["conductor_sid"], meta["conductor_n"] = cond
+    sid = fork_session(source, full_title, metadata=meta, before=before)
+    print(f"⚡ QUICK FORK WORKER {sid} · fork of {source} before {before} · {src.get('agent')} ({src_model}) · "
+          f"socket {socket}", flush=True)
+    if model:
+        set_model(sid, parse_model_ref(model))
+        print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
+              "on the first call (and a GPT context above 272K tokens is billed at the double rate from that call)")
+    send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handle=map_handle))
+    return sid
+
+
+def program_quick_map(program: str | None) -> str | None:
+    """The Project Map a quick program's root names (`policy.map`), for a fork worker's restamp; None when none."""
+    if not program:
+        return None
+
+    async def _read() -> str:
+        async with Workflowy() as wf:
+            _, note = await wf.read_note(program)
+            return note
+    qp = quick_policy(asyncio.run(_read()))
+    m = qp[0].get("map") if qp else None
+    return str(m).strip() if m not in (None, "", "null") else None
+
+
 # @beacon[
 #   id=oc-seat@cmd_quick,
 #   role=cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat quick`: start a QUICK worker or helper, a fresh top-level session in the quick-worker folder (its AGENTS.md is the whole doctrine, never ~/AGENTS.md) · no seat base, no manifest · waits for the folder's Workflowy MCP before the one message · the socket's note is the prompt.,
+#   comment=`oc_seat quick`: start a QUICK worker or helper (start_quick) · or, with --fork-from/--before, a quick program's fork worker (start_quick_fork, the Project Map read from the root's policy) · then wait, or return with --no-wait.,
 # ]
 def cmd_quick(a) -> int:
-    if not Path(QUICK_DIR, "AGENTS.md").exists():
-        raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
-    helper = bool(a.parent_seat) or a.helper
-    if a.parent_seat:
-        a.parent_seat = resolve_sid(a.parent_seat)
-        pmd = (session_of(a.parent_seat) or {}).get("metadata") or {}
-        if pmd.get("kind") == "helper":
-            raise SystemExit(f"❌ refusing: {a.parent_seat} is itself a quick HELPER, and a helper never starts helpers "
-                             "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
-    known, busy = busy_seats_on_socket(a.socket)
-    if busy and not a.force:
-        rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
-        raise SystemExit(f"❌ refusing to start: socket {a.socket} already has a session that is still running:\n{rows}\n"
-                         f"   Wait for it (`oc_seat wait {busy[0]['id']}`), or `--force` only if you are certain.")
-    if not known:
-        print("⚠️  could not read /api/session/active, so the one-session-per-socket check was skipped")
-    model_str = a.model or agent_model(a.agent)
-    variant = a.variant or agent_variant(a.agent)
-    model = parse_model_ref(f"{model_str}#{variant}" if variant else model_str)
-    program = a.program
-    if not program and a.parent_seat:
-        program = ((session_of(a.parent_seat) or {}).get("metadata") or {}).get("program")
-    cond = conductor_of(program)
-    kind = "helper" if helper else "seat"
-    title = f"{title_prefix(program, cond)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {a.title or a.socket}".strip()
-    meta = {"kind": kind, "quick": True, "program": program, "socket": a.socket, "agent": a.agent,
-            "model": model_str, "manager_session": manager_session()}
-    if variant:
-        meta["variant"] = variant
-    if a.parent_seat:
-        meta["parent_seat"] = a.parent_seat
-    if cond:
-        meta["conductor_sid"], meta["conductor_n"] = cond
-    if a.target is not None:
-        if not 0 < a.target <= 1:
-            raise SystemExit(f"❌ --target {a.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
-        meta["context_target"] = a.target
-    wait_quick_mcp()
-    code, s = oc_create_session(title=title, agent=a.agent, model=model, metadata=meta, directory=QUICK_DIR)
-    if code != 200 or not isinstance(s, dict) or not s.get("id"):
-        raise SystemExit(f"❌ creating the quick session → {code}: {str(s)[:300]}")
-    sid = s["id"]
-    send(sid, quick_prompt(sid=sid, socket=a.socket, program=program, helper=helper))
-    print(f"⚡ QUICK {'HELPER' if helper else 'WORKER'} {sid} · {a.agent} ({model_str} · {level_label(variant, a.agent)}) · "
-          f"socket {a.socket}" + (f" · lead {a.parent_seat}" if a.parent_seat else ""))
+    if a.fork_from:
+        if a.parent_seat or a.helper:
+            raise SystemExit("❌ --fork-from starts a quick program's fork worker, never a helper")
+        if a.variant or a.target is not None:
+            raise SystemExit("❌ with --fork-from the fork keeps the Manager's model and level; to change them pass "
+                             "--model provider/model#variant")
+        sid = start_quick_fork(source=a.fork_from, before=a.before, socket=a.socket, program=a.program, title=a.title,
+                               model=a.model, map_handle=program_quick_map(a.program), force=a.force)
+    else:
+        if not a.agent:
+            raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
+        sid = start_quick(agent=a.agent, socket=a.socket, program=a.program, title=a.title, model=a.model,
+                          variant=a.variant, target=a.target, parent_seat=a.parent_seat, helper=a.helper, force=a.force)
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
     return do_wait(sid, a.timeout)
+
+
+# @beacon[
+#   id=oc-seat@cmd_socket,
+#   role=cmd_socket,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc_seat socket "[ap:S]"`: every session ever started on one socket (quick, fork, seat or helper), busy or idle, newest first, from the session metadata: how a resumed quick-program Conductor finds a worker whose id was never recorded.,
+# ]
+def cmd_socket(a) -> int:
+    core = ap_core(a.socket) or a.socket
+    ok, status = oc_status()
+    hits = []
+    for s in oc_sessions():
+        on = (s.get("metadata") or {}).get("socket") or ""
+        if on and (ap_core(on) or on) == core:
+            hits.append(s)
+    if not ok:
+        print("⚠️  could not read /api/session/active: busy or idle is unknown for every row below")
+    if not hits:
+        print(f"(no session was ever started on {a.socket})")
+        return 0
+    hits.sort(key=lambda s: (s.get("time") or {}).get("created", 0), reverse=True)
+    for s in hits:
+        md = s.get("metadata") or {}
+        flavour = " · fork" if md.get("fork") else (" · quick" if md.get("quick") else "")
+        state = ("BUSY" if s["id"] in status else "idle") if ok else "?"
+        print(f"{s['id']} · {state} · {md.get('kind') or '?'}{flavour} · created "
+              f"{hms((s.get('time') or {}).get('created'))} · {(s.get('title') or '')[:90]}")
+    return 0
 
 
 # ------------------------------------------------------------------------------------ wait
@@ -968,9 +1136,13 @@ def main() -> int:
                    "land_by. Omit = the model's profile")
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
-                       "folder: no seat base, no manifest; its socket's note is its prompt")
-    q.add_argument("--agent", required=True, help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash)")
+                       "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from/--before: a "
+                       "quick program's fork worker ([ap:XUWU84])")
+    q.add_argument("--agent", help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash); required unless "
+                   "--fork-from")
     q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
+    q.add_argument("--fork-from", help="a quick program's fork route: the Manager session to fork (policy.fork_from.session)")
+    q.add_argument("--before", help="with --fork-from: the message the fork stops before (policy.fork_from.before)")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
@@ -981,6 +1153,8 @@ def main() -> int:
     q.add_argument("--title"); q.add_argument("--no-wait", action="store_true"); q.add_argument("--timeout", type=int, default=540)
     q.add_argument("--force", action="store_true", help="start even though another session on this socket is still busy")
     q.set_defaults(fn=cmd_quick)
+    so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
+    so.add_argument("socket"); so.set_defaults(fn=cmd_socket)
     w = sub.add_parser("wait"); w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
                        "use instead of raw curl on /api/session/…")

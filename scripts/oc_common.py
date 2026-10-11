@@ -78,7 +78,7 @@ __all__ = [
     "parse_model_ref", "model_ref_str",
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
-    "ap_core", "registry_rows", "registry_from_note", "newest_live_row", "pick_workers",
+    "ap_core", "registry_rows", "registry_from_note", "quick_policy", "QUICK_PAGE", "newest_live_row", "pick_workers",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
@@ -88,6 +88,9 @@ __all__ = [
 
 CONFIG_PATH = Path(__file__).resolve().parent / ".oc_config.json"   # decision 3: home of `manager_session`
 IGNITION_ROOT = "[ap:QE4RXD]"
+# ⚡ QUICK PROGRAM: the one page a quick program's Manager and Conductor read instead of INIT and the seeding reads.
+# A root whose `policy:` block says `profile: quick` is run from it; oc_launch composes the quick ignition for such a root.
+QUICK_PAGE = "[ap:XUWU84]"
 # The ONE worker clause code may name (Dan, Manager-Session-069): every worker's one-line prompt names it, and so does
 # every fork message. Every other clause reaches a worker through its dispatch, chosen by the conductor.
 PRIMARY_WORKER_CLAUSE = "[ap:6EKDRI]"
@@ -266,6 +269,23 @@ def registry_from_note(root_note: str) -> tuple[dict | None, list[dict]]:
 
 def registry_rows(root_note: str) -> list[dict]:
     return registry_from_note(root_note)[1]
+
+
+# @beacon[
+#   id=oc_common@quick_policy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A quick program's root: (policy, quick_state) when the root note's `policy:` block says `profile: quick` (QUICK PROGRAM [ap:XUWU84]), else None. Read by oc_launch (the quick ignition), oc_seat (a fork's Project Map) and the boom.,
+# ]
+def quick_policy(root_note: str) -> tuple[dict, dict] | None:
+    """(policy, quick_state) of a QUICK PROGRAM root, or None when the root is not one. Only `profile: quick` counts:
+    other programs may keep a root-note `policy:` block too."""
+    block = extract_yaml_block(root_note or "", "policy")
+    pol = (block or {}).get("policy")
+    if not isinstance(pol, dict) or str(pol.get("profile") or "").strip() != "quick":
+        return None
+    state = (block or {}).get("quick_state")
+    return pol, (state if isinstance(state, dict) else {})
 
 
 # @beacon[

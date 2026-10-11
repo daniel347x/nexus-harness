@@ -484,14 +484,30 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False) -> di
             info["state_lines"].append(
                 "interface: (no program_interface block in root note — legacy program or not seeded)"
             )
+        # A QUICK PROGRAM ([ap:XUWU84]) keeps its configuration and its one state in the root note: no ConductorState,
+        # no Ledger. Its policy and quick_state are the header.
+        qb = extract_yaml_block(root_note, "policy") or {}
+        qpol = qb.get("policy") if isinstance(qb.get("policy"), dict) else None
+        quick = bool(qpol) and str(qpol.get("profile") or "").strip() == "quick"
+        if quick:
+            qs = qb.get("quick_state") if isinstance(qb.get("quick_state"), dict) else {}
+            info["state_lines"].append(
+                f"QUICK PROGRAM: route={qpol.get('route')} · job={qpol.get('job')} · worker={qpol.get('worker')} · "
+                f"map={qpol.get('map')} · continuations={qpol.get('continuations')}"
+                + (f" · fork_from={qpol.get('fork_from')}" if qpol.get("fork_from") else ""))
+            width = 400 if compact else 200
+            for k in ("state", "worker_sessions", "result", "question", "record", "updated"):
+                v = qs.get(k)
+                if v not in (None, "", [], "null"):
+                    info["state_lines"].append(f"  {k}: {str(v)[:width]}")
         try:
-            kids = await wf.children(program)
+            kids = [] if quick else await wf.children(program)
             cs = next((k for k in kids if "conductorstate" in (k.get("name") or "").lower()), None)
             if cs:
                 _, cs_note = await wf.read_note(cs["uuid"])
                 info["state_lines"].append(f"ConductorState: {cs['name'][:100]}")
                 info["state_lines"].extend("  " + l for l in summarize_state(cs_note, 400 if compact else 160))
-            else:
+            elif not quick:
                 info["state_lines"].append("ConductorState: not found among direct children")
             if compact:
                 led = next((k for k in kids if "ledger" in (k.get("name") or "").lower()), None)

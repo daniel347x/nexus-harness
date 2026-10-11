@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap:XUWU84], the whole procedure).
+
+    oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
+                --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" \
+                [--map "[ap:MAP]"] [--fork-from ses_…] [--before msg_…] [--worker quick-sol61-high] \
+                [--model openai/gpt-6.1-sol] [--variant medium] [--continuations 2] [--board "[ap:QHUADA]"] \
+                [--session NNN] [--dry-run]
+
+Everything is checked before the first write:
+  checks   the job file is non-empty · the route · --fork-from on the fork route · the worker's agent file · the parent,
+           the Board and (when given) the Project Map resolve · on the fork route the Manager session exists and the fork
+           boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
+           request and none of the turn in progress. --map is optional: omitted, the policy records `map: null`.
+Then, in order:
+  1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
+     tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
+     curated--suppress · meta-meta--suppress);
+  2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
+  3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
+     (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor;
+  4. the root note: program_interface (seed accepted; registry row 001 reserved for oc_launch to adopt), policy (this
+     program's StageConfiguration instance, profile quick) and quick_state (running with its worker, or seeded);
+  5. the Board row;
+  6. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
+     verifies the session, ignites it and binds it.
+--dry-run prints the plan and the root note and writes nothing.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live there
+from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
+                       resolve_sid, today)
+
+BOARD = "[ap:QHUADA]"
+ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
+ROUTES = ("fork", "fresh", "scouted")
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "openai/gpt-6.1-sol", "medium", "quick-sol61-high"
+RULE = "=" * 96
+
+
+# ----------------------------------------------------------------------------- pure composition (tested)
+
+
+def yq(value) -> str:
+    """A YAML double-quoted scalar (JSON strings are valid YAML), or null."""
+    return "null" if value is None else json.dumps(str(value), ensure_ascii=False)
+
+
+# @beacon[
+#   id=oc-quick@root_note_text,
+#   role=root_note_text,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=A quick program's root note: one orienting line · the program_interface fence (seed accepted, registry row 001 reserved for oc_launch to adopt) · the policy + quick_state fence (the program's StageConfiguration instance and its one state).,
+# ]
+def root_note_text(*, root: str, job: str, parent: str, route: str, map_handle: str | None, worker: str,
+                   fork_from: str | None, before: str | None, continuations: int, authority: str, state: str,
+                   worker_sid: str | None, record: str | None, now: str, day: str) -> str:
+    """The root note oc_quick writes. program_interface and policy sit in separate fences: oc_launch edits the first
+    (registry), the Conductor the second (quick_state)."""
+    fork = f"{{session: {yq(fork_from)}, before: {yq(before)}}}" if fork_from else "null"
+    workers = f"[{yq(worker_sid)}]" if worker_sid else "[]"
+    return (
+        f"⚡ Quick program, run by ⚡ QUICK PROGRAM {QUICK_PAGE} (not INIT). Its job is {job}: that note is the worker's "
+        "prompt and holds the result.\n\n"
+        "```yaml\n"
+        "program_interface:\n"
+        "  schema_version: 1\n"
+        f"  seeded_by: {yq(parent)}\n"
+        "  seed:\n"
+        "    state: accepted\n"
+        "    kind: quick\n"
+        f"    stage_configuration: {{handle: {yq(root)}, revision: 1}}\n"
+        f"    authorization: {{by: \"Dan\", record: {yq(authority)}, first_step: \"start the job's worker\"}}\n"
+        "    acceptance_record: \"quick profile: accepted at launch on the authority above\"\n"
+        "  seal: null\n"
+        "  sessions:\n"
+        "    - number: 1\n"
+        f"      opencode_session_id: null   # reserved by oc_quick.py {day}; oc_launch binds it\n"
+        "      entry_action: seeded\n"
+        "      human_present: false\n"
+        f"      authority: {yq(authority)}\n"
+        "      state: registered\n"
+        "      report: null\n"
+        "      briefs: []\n"
+        "```\n\n"
+        "```yaml\n"
+        "policy:\n"
+        f"  profile: quick\n"
+        f"  job: {yq(job)}\n"
+        f"  route: {route}\n"
+        f"  map: {yq(map_handle)}\n"
+        f"  worker: {worker}\n"
+        f"  fork_from: {fork}\n"
+        f"  continuations: {int(continuations)}\n"
+        f"  authority: {yq(authority)}\n"
+        "\n"
+        "quick_state:\n"
+        f"  state: {state}\n"
+        f"  worker_sessions: {workers}\n"
+        "  result: null\n"
+        "  question: null\n"
+        f"  record: {yq(record)}\n"
+        f"  updated: {yq(now)}\n"
+        "```\n"
+    )
+
+
+def board_row(*, root: str, title: str, route: str, job: str, session: str, day: str) -> str:
+    """The Board row ([ap:QHUADA] row shape): name · current · seeded_by · last looked · what it's for · handles."""
+    return (f"- `{root}` ⚡ QUICK · {title} · current -001 · seeded_by Manager-Session-{session} · last looked: {day}, "
+            f"launched ({route}) · a quick program ({QUICK_PAGE}): job {job}; where it stands is the root's quick_state")
+
+
+PROGRAMS_HEADING = "## Programs\n\n"
+
+
+def leading_json(txt: str) -> dict | None:
+    """The JSON object a Workflowy reply opens with (node.edit's search/replace report puts a diff after it)."""
+    try:
+        obj, _ = json.JSONDecoder().raw_decode((txt or "").lstrip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def as_ap(value) -> str | None:
+    """An AP-ID from a Workflowy reply, bracketed: '[ap:K7M2QF]' or 'K7M2QF' → '[ap:K7M2QF]'; anything else → None."""
+    s = str(value or "").strip()
+    if ap_core(s):
+        return f"[ap:{ap_core(s)}]"
+    return f"[ap:{s}]" if re.fullmatch(r"[A-Za-z0-9]{4,12}", s) else None
+
+
+def reply_ap(j: dict) -> str | None:
+    return as_ap(j.get("ap_id") or (j.get("detail") or {}).get("ap_id"))
+
+
+# ----------------------------------------------------------------------------- Workflowy
+
+
+async def wf_call(wf: Workflowy, family: str, verb: str, params: dict) -> dict:
+    """One Workflowy call → its JSON reply; a refusal stops the command loudly."""
+    txt = await wf.call(family, verb, params)
+    j = leading_json(txt)
+    if j is None:
+        raise SystemExit(f"❌ {family}.{verb}: unexpected reply: {txt[:300]}")
+    if j.get("success") is False:
+        raise SystemExit(f"❌ {family}.{verb} failed: {json.dumps(j.get('error'), ensure_ascii=False)[:500]}")
+    return j
+
+
+async def resolve(wf: Workflowy, handle: str, what: str) -> dict:
+    j = await wf_call(wf, "node", "resolve", {"node_handle": handle})
+    if not j.get("match_count") or not j.get("uuid"):
+        raise SystemExit(f"❌ {what} {handle} does not resolve ({j.get('hint') or 'no node'}): nothing written")
+    return j
+
+
+async def check(a) -> dict:
+    """Every Workflowy-side check, before anything is written."""
+    async with Workflowy() as wf:
+        parent = await resolve(wf, a.parent, "--parent")
+        board = await resolve(wf, a.board, "--board") if a.board else None
+        mp = await resolve(wf, a.map, "--map") if a.map else None
+    return {"parent": parent, "board": board, "map": mp}
+
+
+async def create_home(a, job_text: str) -> tuple[str, str, str]:
+    """The root Dock (with its AP-ID) and the job AP → (root AP-ID, root uuid, job AP-ID)."""
+    async with Workflowy() as wf:
+        j = await wf_call(wf, "anchor", "dock.create", {"name": f"⚡ QUICK PROGRAM · {a.title}", "parent_handle": a.parent,
+                                                         "local": True, "extra_tags": ROOT_TAGS})
+        root_uuid = ((j.get("detail") or {}).get("root_node_ids") or [None])[0]
+        if not root_uuid:
+            raise SystemExit(f"❌ dock.create returned no node id: {json.dumps(j)[:300]}")
+        print(f"✅ root Dock created: {root_uuid}", flush=True)
+        j = await wf_call(wf, "anchor", "point.assign_id", {"node_handle": root_uuid, "ap_id": "auto"})
+        root = reply_ap(j)
+        if not root:
+            raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
+        print(f"✅ root AP-ID: {root}", flush=True)
+        j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid, "name": f"⚡ QUICK · {a.title}",
+                                                           "content": job_text, "ap_id": "auto", "tags": ["prog-result"]})
+        job = reply_ap(j)
+        if not job:
+            raise SystemExit(f"❌ capturing the job returned no AP-ID (root {root}): {json.dumps(j)[:300]}")
+        print(f"✅ job captured: {job}", flush=True)
+    return root, root_uuid, job
+
+
+async def write_root_and_board(root: str, note: str, board: str | None, row: str) -> bool:
+    """The root note (one whole-note write), then the Board row (one search/replace). → whether the Board row landed."""
+    async with Workflowy() as wf:
+        await wf_call(wf, "node", "edit", {"node_handle": root, "note": note, "return_diff": False})
+        print("✅ root note written: program_interface · policy · quick_state", flush=True)
+        if not board:
+            return False
+        _, bnote = await wf.read_note(board)
+        if PROGRAMS_HEADING not in bnote:
+            print(f"⚠️  the Board has no '## Programs' heading: add this row by hand:\n   {row}")
+            return False
+        j = leading_json(await wf.call("node", "edit", {"node_handle": board, "note_search": PROGRAMS_HEADING,
+                                                         "note_replace": PROGRAMS_HEADING + row + "\n"}))
+        if not j or j.get("success") is False or not j.get("edits_applied", 1):
+            print(f"⚠️  the Board row did not land: add it by hand:\n   {row}")
+            return False
+        print("✅ Board row added", flush=True)
+        return True
+
+
+# ----------------------------------------------------------------------------- main
+
+
+# @beacon[
+#   id=oc-quick@main,
+#   role=main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc.sh quick`: a QUICK PROGRAM in one command ([ap:XUWU84]) · checks first · root Dock + AP-ID + tags · job AP · fork/fresh worker started BEFORE the Conductor · root note (program_interface · policy · quick_state) · Board row · oc_launch --seeded (quick ignition).,
+# ]
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--parent", required=True, help="the Manager's session Dock: the program root is created under it")
+    ap.add_argument("--title", required=True, help="what the job is, in a few words")
+    ap.add_argument("--job", required=True, help="the job file (the QUICK PROGRAM template): its text becomes the job "
+                                                  "note, verbatim, which is the worker's prompt")
+    ap.add_argument("--route", required=True, choices=ROUTES)
+    ap.add_argument("--authority", required=True, help="Dan's words at launch: 'Dan, Manager-Session-NNN, ‹date› — …'")
+    ap.add_argument("--map", required=False, default=None,
+                    help="the job's Project Map, when it has one (omitted: policy.map is null)")
+    ap.add_argument("--fork-from", help="fork route: the Manager's own session id (the first line of context_status)")
+    ap.add_argument("--before", help="fork route: the message to fork before (default: the first message after the "
+                                     "session's latest user message)")
+    ap.add_argument("--worker", default=DEFAULT_WORKER, help=f"the fresh worker's agent (default {DEFAULT_WORKER}); on "
+                    "the fork route, the fallback for a continuation that cannot fork again")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"the Conductor's model (default {DEFAULT_MODEL})")
+    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("low", "medium", "high", "xhigh", "max"),
+                    help=f"the Conductor's thinking level (default {DEFAULT_VARIANT})")
+    ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
+    ap.add_argument("--board", default=BOARD, help=f"the Board to add the row to (default {BOARD}); '' for none")
+    ap.add_argument("--session", help="the Manager session number for the Board row and the workers' labels "
+                                      "(default scripts/.oc_config.json)")
+    ap.add_argument("--dry-run", action="store_true", help="check everything, print the plan and the root note, write nothing")
+    a = ap.parse_args()
+
+    # ---- local checks
+    jp = Path(a.job)
+    if not jp.is_file():
+        raise SystemExit(f"❌ --job {a.job}: not found")
+    job_text = jp.read_text(encoding="utf-8-sig").strip()
+    if not job_text:
+        raise SystemExit(f"❌ --job {a.job}: empty")
+    if a.route == "fork" and not a.fork_from:
+        raise SystemExit("❌ the fork route needs --fork-from ‹your session id› (the first line of context_status)")
+    if a.route != "fork" and (a.fork_from or a.before):
+        raise SystemExit(f"❌ --fork-from / --before belong to the fork route, not '{a.route}'")
+    if a.continuations < 0:
+        raise SystemExit("❌ --continuations must be 0 or more")
+    oc_seat.agent_model(a.worker)   # a stop, naming the file, when the worker's agent file is missing
+    if a.session:
+        try:
+            a.session = normalize_session_id(a.session)
+        except ValueError as e:
+            raise SystemExit(str(e))
+        oc_seat._SESSION_OVERRIDE = a.session
+    session = a.session or str(load_config().get("manager_session") or "?")
+    a.board = a.board or None
+
+    # ---- the fork boundary
+    fork_from, before = None, None
+    if a.route == "fork":
+        fork_from = resolve_sid(a.fork_from)
+        msgs = oc_messages(fork_from)
+        if a.before:
+            if a.before not in {m.get("id") for m in msgs}:
+                raise SystemExit(f"❌ --before {a.before} is not a message of {fork_from}: nothing written")
+            before = a.before
+        else:
+            try:
+                before = oc_seat.fork_boundary(msgs)
+            except ValueError as e:
+                raise SystemExit(f"❌ {fork_from}: {e}: nothing written")
+            if not before:
+                raise SystemExit(f"❌ nothing follows the latest user message of {fork_from}, so the fork has no stable "
+                                 "boundary: run this from inside the Manager's turn, or pass --before msg_…")
+
+    # ---- Workflowy checks
+    found = asyncio.run(check(a))
+    parent = found["parent"]["uuid"]
+    map_handle = (found["map"].get("ap_id") or found["map"]["uuid"]) if found["map"] else None
+    if map_handle == "no anchor point available":
+        map_handle = found["map"]["uuid"]
+
+    day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
+    print(RULE)
+    print(f"QUICK PROGRAM · {a.title}")
+    print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
+          f"map {map_handle or 'null'} · continuations {a.continuations}")
+    print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Board {a.board or '—'} · Manager-Session-{session}")
+    print(f"  authority: {a.authority}")
+    if a.dry_run:
+        print("-" * 96)
+        print(root_note_text(root="[ap:‹ROOT›]", job="[ap:‹JOB›]", parent=parent, route=a.route, map_handle=map_handle,
+                             worker=a.worker, fork_from=fork_from, before=before, continuations=a.continuations,
+                             authority=a.authority, state="running" if a.route != "scouted" else "seeded",
+                             worker_sid="ses_‹worker›" if a.route != "scouted" else None, record=None, now=now, day=day))
+        print("DRY RUN — nothing written, no session created.")
+        print(RULE)
+        return 0
+
+    # ---- 1–2. the home and the job
+    root, root_uuid, job = asyncio.run(create_home(a, job_text))
+
+    # ---- 3. the worker, before the Conductor (fork and fresh)
+    worker_sid, record, state = None, None, "seeded"
+    if a.route in ("fork", "fresh"):
+        try:
+            if a.route == "fork":
+                worker_sid = oc_seat.start_quick_fork(source=fork_from, before=before, socket=job, program=root,
+                                                      title=a.title, map_handle=map_handle, lookup_conductor=False)
+            else:
+                worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
+                                                 lookup_conductor=False)
+            state = "running"
+        except SystemExit as e:
+            record = f"worker start failed at launch: {str(e)[:300]}"
+            print(f"⚠️  {record}: the Conductor will start it (state seeded)")
+
+    # ---- 4–5. the root note and the Board row
+    note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handle=map_handle, worker=a.worker,
+                          fork_from=fork_from, before=before, continuations=a.continuations, authority=a.authority,
+                          state=state, worker_sid=worker_sid, record=record, now=now, day=day)
+    row = board_row(root=root, title=a.title, route=a.route, job=job, session=session, day=day)
+    asyncio.run(write_root_and_board(root, note, a.board, row))
+
+    # ---- 6. the Conductor
+    cmd = [sys.executable, "-X", "utf8", str(Path(__file__).resolve().parent / "oc_launch.py"), root, "--seeded", "--quick",
+           "--model", a.model, "--variant", a.variant, "--authority", a.authority, "--name", f"⚡ {a.title}"]
+    print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    print(out.rstrip())
+    m = re.search(r"^\s*sid:\s*(ses_\S+)", out, flags=re.M)
+    conductor = m.group(1) if m else None
+
+    print(RULE)
+    print(f"QUICK PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
+          f"QUICK PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · {a.title}")
+    print(f"  root {root} ({root_uuid}) · job {job} · route {a.route} · map {map_handle or 'null'}")
+    print(f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor {conductor or '— (see oc_launch above)'}")
+    print(f"  look: oc.sh view \"{root}\"")
+    if proc.returncode != 0 or not conductor:
+        print(f"  ⚠️  oc_launch exited {proc.returncode}: inspect before retrying (never blindly); a later "
+              f"`oc.sh launch \"{root}\" --seeded --authority … --model {a.model} --variant {a.variant}` adopts row 001")
+    print(RULE)
+    return 0 if (proc.returncode == 0 and conductor) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

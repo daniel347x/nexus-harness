@@ -17,6 +17,9 @@ The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
        Registry session number NNN. human_present: false. Brief: [ap:X].
+     A QUICK PROGRAM root (its `policy:` says `profile: quick`) gets the quick ignition instead, automatically:
+       You are the CONDUCTOR. Read [ap:XUWU84] and follow it. {Quick program at|Resuming quick program at} [ap:ROOT];
+       its job is [ap:JOB]. Read all three in full, in one parallel batch. Registry session number NNN. human_present: false.
   4. POST /api/session {title, agent: conductor, model} → GET verify the title, the agent AND the model (PATCH the title
      once if it differs, re-verify;
      no verify → no ignition) → prompt the ignition → confirm it by its msg_ id → bind the sid into the row with a
@@ -40,6 +43,7 @@ import sys
 
 from oc_common import (
     IGNITION_ROOT,
+    QUICK_PAGE,
     Workflowy,
     ap_core,
     confirm_prompt,
@@ -52,6 +56,7 @@ from oc_common import (
     oc_update_session,
     parse_model,
     program_short_name,
+    quick_policy,
     registry_from_note,
     sessions_by_id,
     today,
@@ -140,6 +145,22 @@ def compose_ignition(program: str, resume: bool, n: int, human_present: bool, br
     return s
 
 
+# @beacon[
+#   id=oc-launch@compose_quick_ignition,
+#   role=compose_quick_ignition,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The ignition for a QUICK PROGRAM root (policy.profile quick): names QUICK PROGRAM [ap:XUWU84] instead of INIT, the root AND the job, so the Conductor reads all three in one parallel batch.,
+# ]
+def compose_quick_ignition(program: str, job: str | None, resume: bool, n: int, human_present: bool) -> str:
+    """A quick program's Conductor follows QUICK PROGRAM, not INIT. The ignition names the page, the root and the job,
+    so the Conductor's whole load is one parallel batch of three reads."""
+    verb = "Resuming quick program at" if resume else "Quick program at"
+    job_part = (f"; its job is {job}. Read all three in full, in one parallel batch" if job else "")
+    return (f"You are the CONDUCTOR. Read {QUICK_PAGE} and follow it. {verb} {program}{job_part}. "
+            f"Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -179,6 +200,12 @@ async def run(args: argparse.Namespace) -> int:
         iface, rows = registry_from_note(root_note)
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
+        # A QUICK PROGRAM root ([ap:XUWU84]) gets the quick ignition whenever this script launches it: first session,
+        # resume or self-resume alike. --quick only asserts that the root is one.
+        qp = quick_policy(root_note)
+        if args.quick and not qp:
+            raise SystemExit(f"--quick: {program}'s root note has no `policy:` block with `profile: quick` — not a quick program")
+        quick_job = (str(qp[0].get("job") or "").strip() or None) if qp else None
         numbers = [int(r.get("number") or 0) for r in rows]
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
         # seating its own successor at the context threshold. "Me" = the newest row with a bound session id (one
@@ -292,7 +319,12 @@ async def run(args: argparse.Namespace) -> int:
             new_row = ""
             replacement = to_replace
 
-        ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
+        if qp:
+            if briefs:
+                print(f"⚠️  a quick program's Conductor follows {QUICK_PAGE} and reads no brief: --brief {briefs} is not sent")
+            ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present)
+        else:
+            ignition = compose_ignition(program, args.resume, n, args.human_present, briefs)
         model_ref: dict = {"providerID": provider, "id": model_id}
         if args.variant:
             model_ref["variant"] = args.variant
@@ -305,7 +337,10 @@ async def run(args: argparse.Namespace) -> int:
         print(f"  agent: {CONDUCTOR_AGENT}   model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
         if me is not None:
             print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me.get('opencode_session_id')}) is the caller; it will be marked stopped · handed off after the bind")
-        print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
+        if qp:
+            print(f"  authority: {args.authority}   QUICK PROGRAM: the Conductor follows {QUICK_PAGE}; job {quick_job or '(not named in policy.job)'}")
+        else:
+            print(f"  authority: {args.authority}   briefs: {briefs if briefs else '[] (⚠️ none — the conductor will read no brief)'}")
         print(THIN)
         if adopt is None:
             print("registry row to reserve (node.edit on the root note):")
@@ -313,7 +348,7 @@ async def run(args: argparse.Namespace) -> int:
         else:
             print(f"registry row -{n:03d} already reserved — no new row is written; the sid will be bound into it after the title is verified")
         print(THIN)
-        print("ignition (fixed sentence):")
+        print("ignition (fixed sentence" + (", quick program" if qp else "") + "):")
         print(f"  {ignition}")
         print(THIN)
         print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
@@ -457,6 +492,9 @@ def main() -> None:
                     help="the conductor's context target as a fraction of its window (e.g. 0.40), stamped on the session; its "
                          "context_status (called with no arguments) uses it instead of the model's handoff. Omitted: the "
                          "model's profile (--self-resume carries the predecessor's, if it had one)")
+    ap.add_argument("--quick", action="store_true",
+                    help="assert the root is a QUICK PROGRAM (policy.profile quick); such a root gets the quick ignition "
+                         f"(Read {QUICK_PAGE} …, root and job named) with or without this flag")
     ap.add_argument("--human-present", action="store_true", help="record human_present: true (default false)")
     ap.add_argument("--name", help="short program name for the title '[ap:PROG]-NNN · name' (default: derived from the root title)")
     ap.add_argument("--force", action="store_true", help="launch even though a registry row's session is still busy")

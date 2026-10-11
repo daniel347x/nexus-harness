@@ -325,12 +325,13 @@ def create_session(title: str, *, agent: str | None, model: dict, metadata: dict
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def fork_session(source_sid: str, title: str, metadata: dict | None = None) -> str:
+def fork_session(source_sid: str, title: str, metadata: dict | None = None, before: str | None = None) -> str:
     """Fork the parked session: the new session carries [package] + the warm's ACK verbatim, so its prefix is
     byte-identical to the cached one by construction. A fork is TOP-LEVEL with `fork: {sessionID: source}`, shares its
     source's prompt-cache key, and copies its agent, model (thinking level included) and metadata; we re-tag it.
-    Its own `cost` starts at 0, but the copied messages keep their costs (split_session_turns separates them)."""
-    code, f = oc_fork(source_sid)
+    Its own `cost` starts at 0, but the copied messages keep their costs (split_session_turns separates them).
+    `before` (a msg_ id) copies only the messages before it: a quick program's fork of the Manager's conversation."""
+    code, f = oc_fork(source_sid, before)
     if code != 200 or not isinstance(f, dict) or not f.get("id"):
         raise SystemExit(f"❌ fork of {source_sid[:12]} → {code}: {str(f)[:300]} — the warm session may be gone; create a new seat base")
     sid = f["id"]

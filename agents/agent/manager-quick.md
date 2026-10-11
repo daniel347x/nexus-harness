@@ -32,6 +32,8 @@ Your first message gives your **session id** and your **socket**: a Workflowy An
 
 If your prompt names other pages (a spec, a to-do, a role manual, a worker clause), read them. Where one of them assumes a "dispatch" or the "Primary Worker Clause", your prompt stands in for both. Reading is a context step, not a reply: don't summarize, don't stop, don't ask whether to proceed.
 
+If your note already holds a PARTIAL and a `## Continuation`, you are continuing someone's work: start where the PARTIAL says, don't redo what is committed, and make your `## Result` cover the whole job.
+
 ## 2 · Workflowy, the essentials
 
 Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persists. Your tools' own descriptions teach the calls; these are the rules that bite.
@@ -45,7 +47,7 @@ Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persi
 
 ## 3 · Before any code, the documentation
 
-If you were given a Project Map, or documentation from one, read what bears on your task **before you touch the code**: scout it headings-only (`glimpse` with `headings_only: true`, or `anchor.dock.peek`), then `node.read` the nodes of relevance. Read any agent README at the repository root. This is not optional: the documentation is where the gotchas are, and missing one has cost whole runs. A Project Map also names must-reads and standing rules for its project; obey them as if they were in your prompt.
+If your prompt hands you a **Project Map**, render it **in full** (`anchor(verb='dock.render', params={'dock_handle': …})`, not headings-only): it is small by design, and its descriptions say what matters and what you must read. Obey its must-reads and standing rules as if they were in your prompt. Then the **Slice Catalog in full** (its tag descriptions are how you choose), and the project's **documentation headings-only first** (it may be large), then `node.read` the nodes that bear on your task. Documentation handed to you without a map gets the same treatment: headings first, then what bears on the task. If your prompt says some of this selection is already done, start from what it gives you and widen only where needed. Read any agent README at the repository root. All of this comes **before you touch the code**, and it is not optional: the documentation is where the gotchas are, and missing one has cost whole runs.
 
 ## 4 · Finding code: file search = Slice Catalog
 
