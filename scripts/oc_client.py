@@ -108,15 +108,20 @@ def _query(params: dict[str, Any] | None) -> str:
     return ("?" + urllib.parse.urlencode(items)) if items else ""
 
 
-def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, max_items: int | None = None) -> list:
+def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, max_items: int | None = None,
+            deadline: float | None = None) -> list:
     """Every item of a paged list (following cursor.next), or the first max_items. A cursor already encodes the
-    order and the filters, so a follow-up page sends only the cursor and the page size."""
+    order and the filters, so a follow-up page sends only the cursor and the page size.
+    Optional monotonic deadline bounds paging; each request gets at most the remaining time."""
     items: list = []
     first = dict(params or {})
     first.setdefault("limit", PAGE)
     query = _query(first)
     while True:
-        status, parsed = oc_raw("GET", path + query, None, timeout)
+        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("OpenCode list deadline exceeded")
+        status, parsed = oc_raw("GET", path + query, None, remaining)
         if status >= 400:
             tag = parsed.get("_tag", "") if isinstance(parsed, dict) else ""
             raise OpenCodeError(status, tag, (parsed.get("message", "") if isinstance(parsed, dict) else str(parsed))[:500])

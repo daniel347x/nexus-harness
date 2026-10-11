@@ -21,6 +21,8 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
       - last N bytes of message TEXT only (no tool payloads) per session
 
 Usage:
+    oc.sh view                                  # server-wide running sessions, one line each; no histories or modal
+    oc.sh view --running                        # same; --verify-programs optionally verifies small program roots
     python oc_view.py "[ap:PROG]"                 # COMPACT (default, ~5-15 KB): state + pointers + recent message lines + modal
     python oc_view.py "[ap:PROG]" --full          # the old large boom: a 5000-byte tail for EVERY session, seats included
     python oc_view.py "[ap:PROG]" --lines 20      # compact, with the first line of each conductor's last 20 messages
@@ -36,7 +38,7 @@ Usage:
     python oc_view.py "[ap:PROG]" --workers current   # + one lean line for the Conductor's current worker (sid8 for oc_peek)
     python oc_view.py "[ap:PROG]" --workers all       # … for every worker · --workers 3 = the 3 most recent
 
-Compact mode (default since Manager-Session-133; Dan: the boom must be usable, not 100 KB+):
+Compact mode for explicit selectors (default since Manager-Session-133; Dan: the boom must be usable, not 100 KB+):
     ConductorState's key fields in full (stage, pending_halt, next_step, last_decision, cost_so_far), the
     registry, the Ledger's item count and how many are still open, POINTERS (handle + title, and the parent
     that says who wrote it) to the newest Conductor Report and the 6 newest-created 'For the human' accounts,
@@ -45,6 +47,8 @@ Compact mode (default since Manager-Session-133; Dan: the boom must be usable, n
     Read what the pointers name with node.read; read a session with oc_peek.py.
 
 Options:
+    --running        server-wide active sessions (also the bare-command default); no histories or modal
+    --verify-programs  running only: optional bounded small-root registry/name verification
     --full           the old output: a --bytes tail per session, every seat and helper included
     --lines N        compact: messages per conductor, first line each (default 10)
     --bytes N        --full: tail budget per session, message text only (default 5000)
@@ -658,8 +662,12 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=The boom: bare/--running routes to a lean server-wide inventory; explicit selectors retain program state, message lines and modal.,
 # ]
 async def run(args: argparse.Namespace) -> int:
+    if getattr(args, "running", False):
+        from oc_running import run_running
+        return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
     programs: list[str] = list(args.program or [])
     modal_note = ""
     workflowy_err = ""
@@ -909,12 +917,16 @@ async def run(args: argparse.Namespace) -> int:
     return 0
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="one boom: program state + session tails + modal push")
+def main(argv: list[str] | None = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = argparse.ArgumentParser(description="one boom: running sessions, or selected program state + session tails + modal push")
+    ap.add_argument("--running", action="store_true", help="server-wide one-line active-session inventory (also the bare-command default); no histories or modal")
+    ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
-    ap.add_argument("--recent", type=int, default=0, help="also select the N most recently updated top-level sessions")
+    # --r was the unambiguous abbreviation for --recent before --running existed.
+    ap.add_argument("--recent", "--r", type=int, default=0, help="also select the N most recently updated top-level sessions")
     ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
     ap.add_argument("--full", action="store_true",
                     help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "
@@ -930,11 +942,19 @@ def main() -> None:
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
-    if not (args.program or args.title or args.sid or args.recent):
-        ap.error("give a program handle, or --title / --sid / --recent")
+    selected = bool(args.program or args.title or args.sid or args.recent)
+    if args.running and selected:
+        ap.error("--running cannot be combined with program / --title / --sid / --recent selectors")
+    args.running = args.running or not selected
+    if args.verify_programs and (not args.running or args.no_workflowy):
+        ap.error("--verify-programs requires running mode and cannot be combined with --no-workflowy")
+    if args.running:
+        allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal"}
+        if any(arg not in allowed_flags for arg in argv):
+            ap.error("running mode has no detail/modal options; give an explicit program/title/sid/recent selector for those")
     sys.exit(asyncio.run(run(args)))
 
 

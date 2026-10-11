@@ -30,6 +30,17 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
 
+## The boom
+
+`oc.sh view` (or `oc.sh view --running`) lists every server-wide active session once, grouped by
+program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
+and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
+small-root registry/name verification (not with `--no-workflowy`).
+Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
+`oc.sh view "[ap:PROG]"`, `--title`, `--sid` and `--recent` retain their existing compact/detail views.
+Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
+without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
+
 ## Quick-run model selection
 
 `oc.sh quick` defaults to Sol Fast/high workers and a Sol Fast/medium Conductor. Independently select
