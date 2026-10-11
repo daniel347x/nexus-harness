@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CodeNomad Session Watcher (opencode-companion)",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Follows CodeNomad sessions, preserves paragraph spacing, previews tool arguments and selects calls for inspection. Never changes stored messages or sends prompts.",
   "content_scripts": [
     {

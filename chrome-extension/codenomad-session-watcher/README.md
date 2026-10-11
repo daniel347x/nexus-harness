@@ -26,25 +26,33 @@ Loaded unpacked in Chrome, this extension adds four small features to CodeNomad'
   getting stuck at `""`. Completed/aborted messages do not poll indefinitely for unfinished input.
   Offline/login failures retry after 15 seconds and show `arguments unavailable`; no credentials are
    stored and preview reads remain inside CodeNomad. Size reporting is not implemented.
-- `tool-inspect.js` / `tool-inspect.css` add a distinct **Inspect** button beside the native tool toggle
-  (0.1.8). A deliberate click selects that one call in the persistent Transcription Pane inspector. Native
-  expand, copy, status and other actions remain native; new calls, remounts and scrolling never select anything.
+- `tool-inspect.js` / `tool-inspect.css` make an ordinary tool-header click (including the argument preview)
+  inspect that call in the Transcription Pane (0.1.9). The small **Toggle** button invokes native expand/collapse;
+  its tooltip and accessible name are **Toggle expanded state**. The two buttons retain native keyboard
+  activation; copy, status and other actions stay independent. New calls, remounts and scrolling never select anything.
   The extension sends only full origin/instance/session/message/part identity, source labels and an immutable
   record-association witness to the existing pane server; never tool bodies or credentials. It reads the local
   workspace descriptor and authenticated same-origin session/message to prepare that witness. Source failures
-  open a visible error in the pane; relay failures show **Inspect failed**, with deliberate-click retry.
+  open a visible error in the pane; relay failures give the header an error outline and retry tooltip.
+  Only another deliberate header click retries. The selected header has a subtle theme-aware neutral background
+  and left-edge marker. Its ephemeral full call identity survives same-session row replacement or scrolling away
+  and back; no DOM node is the selection authority. Missing/ambiguous active panes hide the marker but retain
+  identity; a confirmed session/instance switch clears it (returning requires another click). The Pane's held
+  inspection is independent and is not cleared by session switching. Pending selection is marked immediately;
+  an accepted source error stays marked, but a failed relay cannot claim acceptance and removes the highlight.
   This is the current shared local OpenCode service / single-CodeNomad-tab workflow, not remote routing.
 
 ## Activate an update
 
 Reload the unpacked extension in `chrome://extensions`, then reload the CodeNomad tab.
 No OpenCode or transcription-pane server restart is needed. A display update also applies to existing messages.
-For the **thinking bridge or persistent inspector** update, also restart the pane server and reload its page
+When also updating **thinking bridge or persistent inspector pane-server code**, restart the pane server and reload its page
 (see its README); do not restart during Send/Refine. No OpenCode/proxy restart is needed.
 
-## Persistent tool inspector (0.1.8)
+## Persistent tool inspector
 
-Keep CodeNomad and `http://127.0.0.1:9911` side by side. Click **Inspect** on a native tool header. The pane
+Keep CodeNomad and `http://127.0.0.1:9911` side by side. Click the tool header or argument preview to inspect;
+click **Toggle** for native expansion without changing the Pane selection. The pane
 holds the latest deliberately clicked call, with stored input above output, separate scrolling, a draggable
 and keyboard-resizable divider, plus a dictation/inspector separator and collapse/close controls. Inspector
 selection is independent of Send/Refine target and session heartbeats. Close releases selected tool data;
@@ -93,9 +101,10 @@ and unchanged literal blank lines in code.
 Run `node --test tests/tool-previews.test.cjs` for record lookup/cache/lifecycle checks.
 Run `node --test tests/watcher.test.cjs` for session/thinking observation and ordered-report checks.
 Run `node --test tests/tool-inspect.test.cjs` for deliberate selection, stale work, bounded source reads,
-association validation, row replacement/reuse and native-control preservation. `tests/tool-inspect.html`
+association validation, whole-row replacement/new arrivals, selected identity rehydration, session/instance
+switching, Toggle isolation and native-control preservation. `tests/tool-inspect.html`
 is an isolated real-DOM fixture with mocked requests; headless Chrome with `--allow-file-access-from-files`
-and `--virtual-time-budget=10000 --dump-dom` must report `data-test-passed="true"`.
+and `--virtual-time-budget=15000 --dump-dom` must report `data-test-passed="true"`.
 `tests/watcher.html` is an isolated real-DOM fixture with mocked fetch (no live browser injection or prompts);
 headless Chrome `--virtual-time-budget=5000 --dump-dom` must report `data-test-passed="true"` (10 checks).
 Open `tests/tool-previews.html` for a narrow/wide header layout fixture; its `data-test-passed`

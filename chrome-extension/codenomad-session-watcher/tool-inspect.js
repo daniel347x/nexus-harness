@@ -6,8 +6,9 @@
   const ENDPOINT = 'http://127.0.0.1:9911/api/tool-selection';
   const MAX_BYTES = 16 * 1024 * 1024;
   const selectorId = crypto.randomUUID();
-  const ownedButtons = new WeakSet();
+  const ownedButtons = new WeakSet(), nativeClicks = new WeakSet(), nativeExpanded = new WeakMap();
   let sequence = 0, observedAt = 0, latest = null, draining = false, controller = null, timer = null;
+  let highlighted = null, activeScope = null;
 
   function identity(row) {
     const ids = ['instanceId', 'sessionId', 'messageId', 'partId'].map(key => row.dataset[key]);
@@ -17,6 +18,37 @@
 
   function sameIdentity(a, b) {
     return a && b && ['instanceId', 'sessionId', 'messageId', 'partId'].every(key => a[key] === b[key]);
+  }
+
+  // The pane survives empty/loading/virtualized streams; tool rows do not.
+  function currentScope() {
+    const panes = [...document.querySelectorAll('.session-cache-pane[data-session-active="true"][aria-hidden="false"]')]
+      .filter(pane => pane.getClientRects().length);
+    if (panes.length !== 1) return null;
+    const pane = panes[0], { instanceId, sessionId } = pane.dataset;
+    if (![instanceId, sessionId].every(id => typeof id === 'string' && id.length > 0 && id.length <= 512)) return null;
+    return { pane, instanceId, sessionId };
+  }
+
+  function reconcileScope() {
+    const scope = currentScope();
+    // Unknown/temporarily unmounted is not a session change. Hide, but retain identity.
+    if (scope) {
+      if (activeScope && (scope.instanceId !== activeScope.instanceId || scope.sessionId !== activeScope.sessionId)) {
+        highlighted = null; // No per-session history; returning requires a new deliberate click.
+      }
+      activeScope = { instanceId: scope.instanceId, sessionId: scope.sessionId };
+    }
+    return scope;
+  }
+
+  function inScope(row, ids, scope) {
+    return !!scope && !!ids && row.closest('.session-cache-pane') === scope.pane
+      && ids.instanceId === scope.instanceId && ids.sessionId === scope.sessionId;
+  }
+
+  function attribute(element, name, value) {
+    if (element.getAttribute(name) !== value) element.setAttribute(name, value);
   }
 
   function label(value) {
@@ -149,7 +181,7 @@
         } catch (error) {
           if (latest === selection) {
             selection.status = 'failed';
-            selection.detail = 'Inspector unavailable. Click Inspect to retry.';
+            selection.detail = 'Inspector unavailable. Click the header to retry.';
           }
         } finally {
           clearTimeout(timeout);
@@ -162,14 +194,40 @@
     }
   }
 
-  function clickInspect(event) {
-    event.stopPropagation();
-    const row = event.currentTarget.closest('.tool-call');
-    if (!row?.isConnected || !event.currentTarget.isConnected) return;
-    const ids = identity(row); // Virtual rows may have changed without a scan yet.
-    if (!ids) return;
+  // One capture listener also handles replacements before the next annotation scan.
+  // Solid delegates native clicks at document bubble; stop before either native path.
+  // @beacon[
+  //   id=opc@routeToolHeaderClick,
+  //   slice_labels=opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=Capture replacement-safe row inspection; independent Toggle invokes only the guarded native transition and other controls pass through.,
+  // ]
+  function routeToolHeaderClick(event) {
+    const target = event.target?.closest ? event.target : event.target?.parentElement;
+    const header = target?.closest('.tool-call-header'), row = header?.closest('.tool-call');
+    const toggle = header?.querySelector('.tool-call-header-toggle');
+    if (!row?.isConnected || !toggle || toggle.closest('.tool-call') !== row) return;
+    if (nativeClicks.has(toggle)) return;
+    const smallToggle = target.closest('.opc-tool-toggle');
+    if (smallToggle && ownedButtons.has(smallToggle) && smallToggle.parentElement === header) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      // Invoke the existing native state transition, never emulate its DOM/details.
+      nativeClicks.add(toggle);
+      try { toggle.click(); } finally { nativeClicks.delete(toggle); }
+      schedule();
+      return;
+    }
+    const control = target.closest('button, a, input, select, textarea, [role="button"], [contenteditable="true"]');
+    if (control && control !== toggle) return; // Copy, speech, menus and other native actions.
+    if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const ids = identity(row), scope = reconcileScope(); // Reused rows may have changed before a scan.
+    if (!inScope(row, ids, scope)) return;
     observedAt = Math.max(Date.now(), observedAt + 1);
     latest = { identity: ids, sequence: ++sequence, observedAt, status: 'pending', detail: 'Selecting in the tool inspector…' };
+    highlighted = latest;
     controller?.abort();
     scan();
     void relayToolSelection();
@@ -179,40 +237,48 @@
   //   id=opc@annotateToolInspect,
   //   slice_labels=opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Idempotent native-toggle sibling buttons survive remounts and reused rows without unsolicited selection.,
+  //   comment=Reconcile scoped identity onto replaceable headers; large inspection target and independent native Toggle without row listeners.,
   // ]
-  function annotateToolInspect(row) {
+  function annotateToolInspect(row, scope) {
     const toggle = row.querySelector('.tool-call-header-toggle');
     const header = toggle?.parentElement;
     if (!header || toggle.closest('.tool-call') !== row) return;
-    let button = [...header.children].find(child => child.classList.contains('opc-tool-inspect'));
+    let button = [...header.children].find(child => child.classList.contains('opc-tool-toggle'));
     if (!button) {
       button = document.createElement('button');
       button.type = 'button';
-      button.className = 'opc-tool-inspect';
+      button.className = 'opc-tool-toggle';
       header.insertBefore(button, toggle.nextSibling);
     }
-    if (!ownedButtons.has(button)) {
-      ownedButtons.add(button);
-      button.addEventListener('click', clickInspect);
-    }
-    const ids = identity(row), selection = sameIdentity(ids, latest?.identity) ? latest : null;
+    ownedButtons.add(button);
+    const ids = identity(row), scoped = inScope(row, ids, scope);
+    const selection = scoped && sameIdentity(ids, highlighted?.identity) ? highlighted : null;
     const status = selection?.status || 'idle';
-    const text = { idle: 'Inspect', pending: 'Inspect…', selected: 'Selected',
-      'source-error': 'Source unavailable', failed: 'Inspect failed' }[status];
-    const title = !ids ? 'Tool identity unavailable.' : selection?.detail || 'Inspect this tool call in the pane.';
-    button.disabled = !ids;
-    if (button.textContent !== text) button.textContent = text;
-    if (button.title !== title) button.title = title;
-    if (button.dataset.inspectState !== status) button.dataset.inspectState = status;
-    button.setAttribute('aria-label', `${text}: ${title}`);
+    const title = !scoped ? 'Tool identity or active session unavailable.' : selection?.detail || 'Inspect this tool call in the pane.';
+    if (button.textContent !== 'Toggle') button.textContent = 'Toggle';
+    attribute(button, 'title', 'Toggle expanded state');
+    attribute(button, 'aria-label', 'Toggle expanded state');
+    // Native reactive writes remain the expansion authority. Transfer the disclosure
+    // semantics to Toggle: the large button now inspects, it no longer expands.
+    const expanded = toggle.getAttribute('aria-expanded') ?? nativeExpanded.get(toggle) ?? 'false';
+    nativeExpanded.set(toggle, expanded);
+    attribute(button, 'aria-expanded', expanded);
+    attribute(header, 'data-native-expanded', expanded);
+    if (toggle.hasAttribute('aria-expanded')) toggle.removeAttribute('aria-expanded');
+    attribute(toggle, 'title', title);
+    attribute(toggle, 'aria-label', `Inspect ${label(row.dataset.toolName) || 'this tool call'} in the pane. ${title}`);
+    attribute(header, 'data-inspect-state', status);
+    // A failed relay cannot claim the Pane accepted it. Keep the error on the large target.
+    attribute(header, 'data-inspect-selected', String(!!selection && status !== 'failed'));
+    attribute(toggle, 'aria-current', String(!!selection && status !== 'failed'));
   }
 
   function scan() {
     if (timer !== null) clearTimeout(timer);
     timer = null;
     if (document.hidden) return;
-    for (const row of document.querySelectorAll('.tool-call')) annotateToolInspect(row);
+    const scope = reconcileScope();
+    for (const row of document.querySelectorAll('.tool-call')) annotateToolInspect(row, scope);
   }
 
   function schedule() {
@@ -220,7 +286,9 @@
   }
 
   new MutationObserver(schedule).observe(document.documentElement, { subtree: true, childList: true,
-    attributes: true, attributeFilter: ['data-instance-id', 'data-session-id', 'data-message-id', 'data-part-id', 'class'] });
+    attributes: true, attributeFilter: ['data-instance-id', 'data-session-id', 'data-message-id', 'data-part-id',
+      'data-session-active', 'data-stream-active', 'aria-hidden', 'aria-expanded', 'class', 'style'] });
+  document.addEventListener('click', routeToolHeaderClick, true);
   document.addEventListener('visibilitychange', schedule);
   schedule();
 })();
