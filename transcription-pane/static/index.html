@@ -55,12 +55,12 @@
     <div id="inspector-note" class="small" role="status"></div>
     <div id="inspector-content">
       <section id="inspector-input-region" class="inspector-region">
-        <div class="row small"><strong id="inspector-input-label">Input</strong><span class="spacer"></span><label class="inspector-pretty"><input id="inspector-pretty-input" type="checkbox" checked aria-label="Pretty JSON input" aria-controls="inspector-input"> Pretty JSON</label><button id="inspector-copy-input" class="mini" title="Copy original input text, without display formatting">copy raw input</button></div>
+        <div class="row small inspector-caption"><strong id="inspector-input-label">Input</strong><span class="spacer"></span><label class="inspector-pretty"><input id="inspector-pretty-input" type="checkbox" checked aria-label="Pretty JSON input" aria-controls="inspector-input"> Pretty JSON</label><label class="inspector-pretty"><input id="inspector-readable-input" type="checkbox" aria-label="Readable text input" aria-controls="inspector-input"> Readable text</label><button id="inspector-copy-input" class="mini" title="Copy original input text, without display formatting">copy raw input</button></div>
         <pre id="inspector-input" tabindex="0" aria-label="Full available tool input"></pre>
       </section>
       <div id="inspector-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize tool input and output" aria-orientation="horizontal"></div>
       <section class="inspector-region inspector-output-region">
-        <div class="row small"><strong id="inspector-output-label">Output</strong><span class="spacer"></span><label class="inspector-pretty"><input id="inspector-pretty-output" type="checkbox" checked aria-label="Pretty JSON output" aria-controls="inspector-output"> Pretty JSON</label><button id="inspector-copy-output" class="mini" title="Copy original output text, without display formatting">copy raw output</button></div>
+        <div class="row small inspector-caption"><strong id="inspector-output-label">Output</strong><span class="spacer"></span><label class="inspector-pretty"><input id="inspector-pretty-output" type="checkbox" checked aria-label="Pretty JSON output" aria-controls="inspector-output"> Pretty JSON</label><label class="inspector-pretty"><input id="inspector-readable-output" type="checkbox" aria-label="Readable text output" aria-controls="inspector-output"> Readable text</label><button id="inspector-copy-output" class="mini" title="Copy original output text, without display formatting">copy raw output</button></div>
         <pre id="inspector-output" tabindex="0" aria-label="Full available tool output"></pre>
       </section>
     </div>
@@ -133,6 +133,7 @@
 
   <script src="refine-defaults.js"></script>
   <script src="app.js"></script>
+  <script src="tool-record-text.js"></script>
   <script src="tool-inspector.js"></script>
 </body>
 </html>

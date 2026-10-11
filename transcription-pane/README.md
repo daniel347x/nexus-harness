@@ -19,7 +19,9 @@ asks first. A session whose agent isn't `manager` also asks first.
 
 ## Persistent selected-tool inspector
 
-With CodeNomad Session Watcher **0.1.8**, click the distinct **Inspect** control on a CodeNomad tool header.
+With CodeNomad Session Watcher **0.1.10**, click a CodeNomad tool header/argument preview to inspect it;
+the separate **Toggle** keeps native expand/collapse independent. Right-side **In / Out** labels also show
+raw stored snapshot sizes for unselected rows.
 The pane shows the latest deliberately selected call while CodeNomad's live history stays visible. Full
 available stored input is above output, with two independent scrollers and a movable internal divider.
 Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
@@ -41,6 +43,14 @@ after each page reload; preferences are page-local and survive new selections. O
 text. **copy raw input/output** always copies that original snapshot, not display formatting (even while a
 text selection defers repaint). Manual browser selection/copy uses the displayed text.
 
+Input/output also have independent **Readable text** checkboxes, default OFF after reload and enabled only
+while that region's **Pretty JSON** is ON. Clear multiline/tabbed JSON string **values** become bordered,
+lightly shaded, pre-wrapped plain-text document blocks at any nesting depth, with array indexes shown.
+All keys, structure, duplicate keys, ordinary scalars, numeric lexemes and exact trailing prose remain;
+keys/simple strings are not decoded. Exactly one string layer is decoded: an intentional literal `\\n` after
+decoding stays literal. The caption visibly says **reading view (not JSON)**. No Markdown/HTML execution;
+raw snapshots/Copy never change. Toggling either option restores pretty/raw without fetching or retargeting.
+
 Only complete valid JSON is formatted, preserving number/string/key tokens, escapes and duplicate keys:
 large integers, negative zero and exponents are never parse/stringify-rounded for display. A valid leading
 object/array followed by non-JSON prose can also be formatted, with its suffix unchanged. Invalid/truncated
@@ -50,11 +60,31 @@ wire lexemes retained before browser numeric coercion. This cannot recover synta
 upstream before the snapshot, or any saved guard stub.
 
 Formatting work is bounded to 1 Mi UTF-16 code units, 128 nested containers and 100,000 tokens per region,
-and the combined rendered input/output remains within 8 MiB UTF-8 in any ON/OFF combination. Above a
+and the combined rendered input/output remains within 8 MiB UTF-8 in any pretty/readable/raw combination. Above a
 format/expansion bound, the entire original text remains readable/copyable and the label says
 **raw (format limit)**; there is no cosmetic crop or failed raw read. Views are computed once per fetched
 snapshot, not on every toggle/poll repaint. Formatting is safe plain text only and changes no stored data,
-identity, selection/polling, Send/Refine target, draft, context or recovery behavior.
+identity, selection/polling, Send/Refine target, draft, context or recovery behavior. Readable text additionally
+limits document blocks to 2,000 per region; a reading limit leaves complete ordinary Pretty JSON with an
+explicit label. Invalid/unrecognised JSON stays raw. Unchanged views do not rebuild their DOM blocks.
+
+### Size definition shared with CodeNomad
+
+Loaded captions say **Input stored (X KiB)** / **Output stored (Y KiB)**; **KiB = 1024 UTF-8 bytes** of the
+exact raw Copy snapshot, before either display option. A known empty value is zero; missing/loading/oversize
+data never becomes a fabricated zero. String values use their decoded stored text. Structured input/non-text
+blocks retain original backend wire JSON tokens and whitespace before numeric coercion or Python float
+reserialization. V2 text blocks keep order with two-newline separators; non-text blocks count their complete
+wire JSON, including encoded image data. Error headings/separators count as raw Copy sees them. These are
+stored snapshot sizes, not tokens, original binary/file sizes, or proof of provider context consumption.
+Saved guard stubs count only their retained stub, not a lost pre-guard original; the caption tooltip explains.
+
+One shared `../chrome-extension/codenomad-session-watcher/tool-record-text.js` defines snapshots/counting
+for both surfaces and is served by the Pane at `/tool-record-text.js`. CodeNomad row reads reuse the bounded
+preview message cache (three concurrent, at most one per live visible message every two seconds), never
+per-row/session-history requests. Terminal reads stop; rows remount/reuse with scoped identity and stale
+responses cannot relabel another record. Cache limits and unavailable counts are documented in the extension
+README; message/part over-limit records show **—** rather than inferred DOM-preview sizes.
 
 The independent `/api/tool-selection` mailbox is memory-only and epoch/revision ordered, separate from
 `/api/active-session`. Compare-and-clear and stale-response checks prevent old clicks/reads or unrelated
@@ -91,8 +121,10 @@ Send/Refine is in flight):
 Reload `http://127.0.0.1:9911`. No OpenCode/proxy restart is needed. These activation/live-browser steps have
 not been performed by the implementation job; isolated fixtures are not a live CodeNomad confirmation.
 
-For the Pretty JSON controls alone, **reload the pane page**. Only browser assets changed; no pane-server,
-OpenCode/proxy restart or extension/CodeNomad reload is needed.
+For **Readable text and raw snapshot sizes**, activate extension **0.1.10** with extension + CodeNomad reload,
+then **stop/start the Pane server when no Send/Refine is in flight**, and reload the Pane page. Server code now
+preserves the validated backend wire part once (without duplicating its body) and serves the shared helper.
+No OpenCode/proxy restart. The older Pretty JSON-only update needed only a Pane page reload.
 
 ## CodeNomad thinking level on Send
 
@@ -272,3 +304,7 @@ fidelity including structured wire values, mixed-prefix suffix preservation, inv
 format/expansion bounds, selected-text repaint deferral and a deterministic nested JSON corpus. Browser
 fixtures exercise the actual labeled controls and narrow/wide layout with mocked requests; physical keyboard
 activation and real tool formatting/copy remain live checks.
+Readable/size regressions additionally cover nested documents/tabs, one-layer backslash literals, keys vs values,
+array indexes, duplicate keys/numeric/suffix fidelity, exact raw Copy and UTF-8 byte captions across toggles,
+safe document DOM, selected-text repaint deferral, reading limits and narrow split-view controls. Python HTTP
+fixtures prove exact backend part-wire forwarding and the fixed shared-script route without real credentials.

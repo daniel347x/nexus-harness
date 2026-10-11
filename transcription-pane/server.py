@@ -75,11 +75,78 @@ def safe_segment(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
 
 
+def wire_value_end(text, start):
+    """Span scan over validated JSON; no numeric reserialization or guessed prefixes."""
+    quoted, depth, i = False, 0, start
+    while i < len(text):
+        c = text[i]
+        if quoted:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quoted = False
+                if not depth:
+                    return i + 1
+        elif c == '"':
+            quoted = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth <= 0:
+                return i + 1
+        elif not depth and (c == "," or c in " \t\r\n"):
+            return i
+        i += 1
+    return i
+
+
+def wire_members(text):
+    """Direct member spans, only after strict_json has validated the entire response."""
+    i, index, fields = 0, 0, {}
+    while text[i] in " \t\r\n":
+        i += 1
+    is_object = text[i] == "{"
+    i += 1
+    while i < len(text):
+        while text[i] in " \t\r\n":
+            i += 1
+        if text[i] in "}]":
+            break
+        key = index
+        index += 1
+        if is_object:
+            end = wire_value_end(text, i)
+            key = json.loads(text[i:end])
+            i = end
+            while text[i] in " \t\r\n":
+                i += 1
+            i += 1  # colon
+            while text[i] in " \t\r\n":
+                i += 1
+        end = wire_value_end(text, i)
+        fields[key] = text[i:end]
+        i = end
+        while text[i] in " \t\r\n":
+            i += 1
+        if text[i] != ",":
+            break
+        i += 1
+    return fields
+
+
+class WireRecord(dict):
+    """Request-local wire spans; never placed in the mailbox/association cache."""
+    def __init__(self, data, wire):
+        super().__init__(data)
+        self.wire = wire
+
+
 # @beacon[
 #   id=opc-pane@tool_backend_json,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Inspector-only fixed-service authenticated GET with 10s timeout and bounded response; no redirects or browser-supplied URLs.,
+#   comment=Inspector-only fixed-service bounded GET; retain validated message wire spans for exact snapshots and sizes without redirects or browser URLs.,
 # ]
 def tool_backend_json(path):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -105,6 +172,9 @@ def tool_backend_json(path):
                 raise ToolError(409, "unsupported OpenCode record JSON") from e
             if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict):
                 raise ToolError(409, "unsupported OpenCode record envelope (expected data object)")
+            if "/message/" in path:
+                text = raw.decode("utf-8-sig")
+                return WireRecord(envelope["data"], wire_members(text)["data"])
             return envelope["data"]
     except ToolError:
         raise
@@ -121,7 +191,7 @@ def tool_backend_json(path):
 #   id=opc-pane@ToolMailbox,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Independent memory-only deliberate-click inspector mailbox; compare-and-clear ordering and revision-bound local association before one selected message read.,
+#   comment=Independent revision-bound inspector mailbox; validate full local witnesses and forward one exact bounded part wire span without body caching or reserialization.,
 # ]
 class ToolMailbox:
     def __init__(self):
@@ -264,7 +334,12 @@ class ToolMailbox:
                         (selected.get("toolName") is not None and part.get("name") != selected["toolName"])):
                     raise ToolError(409, "local backend tool association mismatch")
                 try:
-                    serialized = json.dumps(part, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                    # Keep the original validated part span. Python float/string
+                    # reserialization would make row sizes disagree with raw Copy.
+                    part_wire = (wire_members(wire_members(message.wire)["content"])[message["content"].index(part)]
+                                 if isinstance(message, WireRecord) else
+                                 json.dumps(part, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+                    serialized = part_wire.encode("utf-8")
                 except (ValueError, UnicodeError, RecursionError) as e:
                     raise ToolError(409, "unsupported selected tool part JSON") from e
                 if len(serialized) > TOOL_PART_LIMIT:
@@ -273,7 +348,7 @@ class ToolMailbox:
                           "messageCompleted": bool(message["time"].get("completed")),
                           "fetchedAt": int(time.time() * 1000)}
                 current()
-                return result
+                return WireRecord(result, part_wire)
             except ToolError:
                 current()  # stale takes precedence even over an in-flight error
                 raise
@@ -451,7 +526,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane server: authenticated proxy, ordered session/thinking relay, guarded Send and independent revision-bound tool inspector; credentials and tool bodies never reach the watcher.,
+#   comment=Pane server with guarded Send and revision-bound tool inspector; exact part-wire snapshots and one fixed shared text/size script, never browser credentials or watcher bodies.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -474,7 +549,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, code: int, obj, cors: bool | str = False):
-        self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), cors=cors)
+        if isinstance(obj, WireRecord):
+            # One part, not a duplicate escaped copy of its potentially large body.
+            text = json.dumps({k: v for k, v in obj.items() if k != "part"}, ensure_ascii=False, separators=(",", ":"))
+            text = text[:-1] + ',"part":' + obj.wire + '}'
+        else:
+            text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        self._send(code, text.encode("utf-8"), cors=cors)
 
     def _body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
@@ -587,6 +668,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
+        if rel == "tool-record-text.js":
+            # One maintained browser snapshot/counting implementation, also packaged
+            # with the extension. Fixed path only; no general outside-static access.
+            shared = STATIC.parent.parent / "chrome-extension" / "codenomad-session-watcher" / rel
+            return self._send(200, shared.read_bytes(), "text/javascript; charset=utf-8")
         f = (STATIC / rel).resolve()
         if STATIC not in f.parents or not f.is_file():
             return self._json(404, {"error": "not found"})

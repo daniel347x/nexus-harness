@@ -7,6 +7,9 @@
   // Formatting is optional: large/deep/token-dense text stays complete and raw.
   const FORMAT_LIMIT = 1024 * 1024, FORMAT_DEPTH = 128, FORMAT_TOKENS = 100000;
   const pretty = { input: true, output: true };
+  const readable = { input: false, output: false };
+  const { rawMembers, toolSnapshotText, bytes, SIZE_NOTE } = opcToolText;
+  const painted = new WeakMap();
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
   let recordController = null, collapsed = false;
@@ -47,50 +50,11 @@
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
   }
-  // These span readers accept ONLY a complete JSON.parse-validated response.
-  // They skip nested values without building another AST or coercing numbers.
-  function valueEnd(text, start) {
-    let quoted = false, depth = 0;
-    for (let i = start; i < text.length; i++) {
-      const c = text[i];
-      if (quoted) {
-        if (c === '\\') i++;
-        else if (c === '"') { quoted = false; if (!depth) return i + 1; }
-      } else if (c === '"') quoted = true;
-      else if (c === '{' || c === '[') depth++;
-      else if (c === '}' || c === ']') { if (!depth) return i; if (!--depth) return i + 1; }
-      else if (!depth && (c === ',' || /[\x20\t\r\n]/.test(c))) return i;
-    }
-    return text.length;
-  }
-  function rawMembers(text) {
-    const fields = new Map();
-    let i = 0;
-    const whitespace = () => { while (/[\x20\t\r\n]/.test(text[i] || '\0')) i++; };
-    whitespace(); const object = text[i] === '{';
-    if (!object && text[i] !== '[') return fields;
-    i++; let index = 0;
-    while (i < text.length) {
-      whitespace(); if (text[i] === '}' || text[i] === ']') break;
-      let key = index++;
-      if (object) {
-        const end = valueEnd(text, i); key = JSON.parse(text.slice(i, end));
-        i = end; whitespace(); i++; whitespace(); // validated colon
-      }
-      const end = valueEnd(text, i); fields.set(key, text.slice(i, end)); i = end;
-      whitespace(); if (text[i] !== ',') break; i++;
-    }
-    return fields;
-  }
-  function storedText(raw) {
-    return raw?.startsWith('"') ? JSON.parse(raw) : raw;
-  }
-
   // @beacon[
   //   id=opc-pane@prettyJSON,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Bounded lossless JSON display: preserve literal tokens; validate one whole value or one leading container and leave its suffix exact. Never changes raw copy.,
+  //   comment=Bounded lossless JSON plus opt-in document-value blocks: one-layer string decoding only; preserve keys/numbers/duplicates/order/suffix and immutable raw Copy.,
   // ]
   function prettyJSON(raw, budget) {
     const unchanged = reason => ({ text: raw, reason });
@@ -136,37 +100,74 @@
       try { JSON.parse(suffix); return unchanged('non-JSON'); }
       catch { /* Non-JSON prose, not a second concatenated JSON value. */ }
     }
-    let text = raw.slice(0, start), level = 0;
-    const append = chunk => { text += chunk; return text.length <= budget; };
+    const chunks = [raw.slice(0, start)], pieces = [], stack = [];
+    let level = 0, length = chunks[0].length, documents = 0, plain = [chunks[0]];
+    const append = chunk => { chunks.push(chunk); length += chunk.length; return length <= budget; };
+    const flush = () => { const text = plain.join(''); if (text) pieces.push({ text }); plain = []; };
     const newline = () => '\n' + '  '.repeat(level);
     for (let n = 0; n < tokens.length; n++) {
       const token = tokens[n]; let chunk = token;
-      if (token === '{' || token === '[') { level++; if (tokens[n + 1] !== '}' && tokens[n + 1] !== ']') chunk += newline(); }
-      else if (token === '}' || token === ']') { level--; if (tokens[n - 1] !== '{' && tokens[n - 1] !== '[') chunk = newline() + token; }
-      else if (token === ',') chunk += newline();
+      if (token === '{' || token === '[') { stack.push({ type: token, index: 0 }); level++; if (tokens[n + 1] !== '}' && tokens[n + 1] !== ']') chunk += newline(); }
+      else if (token === '}' || token === ']') { stack.pop(); level--; if (tokens[n - 1] !== '{' && tokens[n - 1] !== '[') chunk = newline() + token; }
+      else if (token === ',') { if (stack.at(-1)?.type === '[') stack.at(-1).index++; chunk += newline(); }
       else if (token === ':') chunk += ' ';
       if (!append(chunk)) return unchanged('format limit');
+      // Keys remain their original JSON tokens. Decode exactly ONE value layer;
+      // a decoded literal backslash+n is not another invitation to unescape.
+      const decoded = token.startsWith('"') && tokens[n + 1] !== ':' ? JSON.parse(token) : null;
+      if (decoded !== null && /[\r\n\t]/.test(decoded)) {
+        flush(); documents++;
+        pieces.push({ text: decoded, document: true, index: stack.at(-1)?.type === '[' ? stack.at(-1).index : null });
+      } else plain.push(chunk);
     }
-    if (!append(suffix) || new TextEncoder().encode(text).length > budget) return unchanged('format limit');
-    return { text, reason: mixed ? 'JSON + text' : 'JSON' };
+    if (!append(suffix)) return unchanged('format limit');
+    plain.push(suffix); flush();
+    const text = chunks.join('');
+    if (bytes(text) > budget) return unchanged('format limit');
+    // Limit DOM work as well as text bytes. Keep ordinary Pretty JSON intact if
+    // the optional document view is too costly; never drop an individual value.
+    const readingBytes = pieces.reduce((total, piece) => total + bytes(piece.text) + (piece.index != null ? bytes(`[${piece.index}]\n`) : 0), 0);
+    const readingLimit = documents > 2000 || readingBytes > budget;
+    return { text, reason: mixed ? 'JSON + text' : 'JSON', pieces: readingLimit ? null : pieces,
+      documents, readingLimit, displayBytes: Math.max(bytes(text), readingLimit ? 0 : readingBytes) };
   }
   function readerSelecting(element) {
     const range = document.getSelection();
     return range && !range.isCollapsed && (element.contains(range.anchorNode) || element.contains(range.focusNode));
   }
-  function paint(element, text) {
-    if (element.textContent === text || readerSelecting(element)) return;
+  function paint(element, text, pieces = null) {
+    const previous = painted.get(element);
+    if ((previous?.text === text && !!previous?.pieces === !!pieces) || readerSelecting(element)) return;
     const top = element.scrollTop, left = element.scrollLeft;
-    element.textContent = text; // Tool text is untrusted. Never HTML or the native rich renderer.
+    if (pieces) {
+      const fragment = document.createDocumentFragment();
+      for (const piece of pieces) {
+        if (!piece.document) fragment.append(document.createTextNode(piece.text));
+        else {
+          const block = document.createElement('span'); block.className = 'inspector-document';
+          if (piece.index != null) {
+            const index = document.createElement('span'); index.className = 'inspector-document-index';
+            index.textContent = `[${piece.index}]\n`; block.append(index);
+            block.setAttribute('aria-label', `Document text at array index ${piece.index}`);
+          }
+          block.append(document.createTextNode(piece.text)); fragment.append(block);
+        }
+      }
+      element.replaceChildren(fragment);
+    } else element.textContent = text; // Untrusted plain text only, never HTML.
+    painted.set(element, { text, pieces });
     element.scrollTop = top; element.scrollLeft = left;
   }
   function render() {
     if (!snapshot) return;
     for (const kind of ['input', 'output']) {
-      paint(kind === 'input' ? input : output, pretty[kind] ? snapshot.views[kind].text : snapshot[kind]);
-      const reason = snapshot.views[kind].reason;
+      const view = snapshot.views[kind], reading = pretty[kind] && readable[kind];
+      paint(kind === 'input' ? input : output, pretty[kind] ? view.text : snapshot[kind], reading && view.documents && view.pieces || null);
+      const reason = view.reason;
       $('inspector-' + kind + '-label').textContent = snapshot[kind + 'Label'] +
-        (pretty[kind] && reason === 'format limit' ? ' · raw (format limit)' : '');
+        (pretty[kind] && reason === 'format limit' ? ' · raw (format limit)' : '') +
+        (reading ? view.readingLimit ? ' · Pretty JSON (reading limit)' : view.documents ? ' · reading view (not JSON)' : reason === 'non-JSON' ? ' · raw (not JSON)' : reason === 'format limit' ? ' · reading unavailable' : ' · no document strings' : '');
+      $('inspector-' + kind + '-label').title = SIZE_NOTE;
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
   }
@@ -191,6 +192,7 @@
     generation++; recordController?.abort();
     selected = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
     snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
+    painted.delete(input); painted.delete(output);
     panel.hidden = false;
     $('inspector-outer-divider').hidden = collapsed;
     $('inspector-title').textContent = selected.toolName || selected.association?.toolName || 'Tool inspector';
@@ -205,7 +207,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read raw V2 content with lossless wire lexemes and bounded cached JSON views; one in-flight read, stale rejection, live backoff and terminal stop.,
+  //   comment=Read immutable raw snapshots/shared UTF-8 sizes with bounded cached pretty/document views; one in-flight read, stale rejection, live backoff and terminal stop.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -217,34 +219,16 @@
       if (version !== generation || selected !== held) return;
       if (data.epoch !== held.epoch || data.revision !== held.revision ||
           data.part?.id !== held.partId || data.part?.type !== 'tool') throw new Error('Selected tool association changed');
-      const state = data.part.state || {}, status = state.status || 'unknown';
-      const pending = status === 'streaming' || status === 'pending';
-      const hasInput = Object.hasOwn(state, 'input'), hasContent = Object.hasOwn(state, 'content');
-      const hasOutput = hasContent || Object.hasOwn(state, 'output');
-      const hasError = Object.hasOwn(state, 'error');
-      const raw = data.rawState;
-      const inputText = hasInput ? storedText(raw.get('input')) : '(input not available)';
-      // OpenCode V2 stores tool results as content blocks. CodeNomad's normalized
-      // display model (and legacy records) may instead expose an output field.
-      const storedOutput = hasContent ? (Array.isArray(state.content)
-        ? [...rawMembers(raw.get('content')).values()].map((block, index) =>
-          state.content[index]?.type === 'text' && typeof state.content[index].text === 'string'
-            ? state.content[index].text : block).join('\n\n')
-        : storedText(raw.get('content'))) : storedText(raw.get('output'));
-      let outputText = hasOutput ? storedOutput : '(output not available)';
-      if (hasError) outputText = `Error:\n${storedText(raw.get('error'))}` + (hasOutput ? `\n\nAvailable output:\n${outputText}` : '');
+      const rawSnapshot = toolSnapshotText(data.part.state || {}, data.rawState), status = rawSnapshot.status;
+      const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Budget for the largest combination of independent ON/OFF states. Optional
       // expansion never makes an otherwise-readable raw snapshot unavailable.
       const rawInputBytes = new TextEncoder().encode(inputText).length;
       const rawOutputBytes = new TextEncoder().encode(outputText).length;
       const inputView = prettyJSON(inputText, SNAPSHOT_LIMIT - rawOutputBytes);
-      const outputView = prettyJSON(outputText, SNAPSHOT_LIMIT - Math.max(rawInputBytes, new TextEncoder().encode(inputView.text).length));
-      snapshot = { input: inputText, output: outputText,
-        views: { input: inputView, output: outputView },
-        inputLabel: pending ? `Input · ${status} fragment (not final)` : hasInput ? 'Input · stored' : 'Input · missing',
-        outputLabel: hasError ? 'Output · error' : !hasOutput ? `Output · ${pending || status === 'running' ? 'pending' : 'missing'}`
-          : storedOutput === '' ? (hasContent ? 'Output · empty content' : 'Output · empty string') : 'Output · stored' };
+      const outputView = prettyJSON(outputText, SNAPSHOT_LIMIT - Math.max(rawInputBytes, inputView.displayBytes || bytes(inputView.text)));
+      snapshot = { ...rawSnapshot, views: { input: inputView, output: outputView } };
       terminal = ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
       failures = 0; nextRead = Date.now() + 2000;
       render();
@@ -278,6 +262,7 @@
     generation++; recordController?.abort(); selected = null; snapshot = null;
     panel.hidden = true; $('inspector-outer-divider').hidden = true;
     input.textContent = ''; output.textContent = '';
+    painted.delete(input); painted.delete(output);
     if (!held) return;
     // Compare-and-clear cannot erase a click that arrived after this one.
     try {
@@ -329,8 +314,12 @@
   };
   for (const kind of ['input', 'output']) {
     const toggle = $('inspector-pretty-' + kind);
+    const readingToggle = $('inspector-readable-' + kind);
+    readingToggle.checked = false;
+    readingToggle.title = 'Reading view, not valid JSON: decode multiline/tabbed string values once. Keys and ordinary values stay JSON; raw Copy is unchanged.';
+    readingToggle.onchange = () => { readable[kind] = readingToggle.checked; render(); };
     toggle.checked = true; // Page-local defaults, not persistent settings.
-    toggle.onchange = () => { pretty[kind] = toggle.checked; render(); };
+    toggle.onchange = () => { pretty[kind] = toggle.checked; readingToggle.disabled = !toggle.checked; render(); };
     $('inspector-copy-' + kind).onclick = async () => {
       if (!snapshot) return;
       const version = generation;

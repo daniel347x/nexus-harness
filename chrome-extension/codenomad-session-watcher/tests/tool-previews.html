@@ -28,7 +28,7 @@
     const wrapper = document.createElement('div');
     wrapper.className = `fixture ${width}`;
     wrapper.innerHTML = `<div class="tool-call" data-instance-id="instance" data-session-id="session"
-      data-message-id="message" data-part-id="${part}" data-tool-name="${tool}">
+      data-message-id="message" data-part-id="${part}" data-tool-name="${tool === 'node' ? 'workflowy_node' : tool}">
       <div class="tool-call-header"><button class="tool-call-header-toggle" aria-expanded="false">
       <span aria-hidden="true">▸</span><span class="tool-call-summary"><span class="tool-call-summary-type">${tool}</span>
       <span class="tool-call-summary-title">Native title stays here</span>
@@ -41,13 +41,14 @@
   }
   window.fetch = async () => {
     requests++;
-    return { ok: true, json: async () => ({ data: { id: 'message', type: 'assistant', time: { completed: 1 }, content: [
+    return new Response(JSON.stringify({ data: { id: 'message', type: 'assistant', time: { created: 1, completed: 1 }, content: [
       { id: 'part1', type: 'tool', name: 'workflowy_node', state: { input: { verb: 'edit', params: { node_handle: '[ap:1WJOL8]',
         name: 'A safely rendered title', note: '<img src=x onerror=alert(1)>\n' + 'long arguments '.repeat(1000) } } } },
       { id: 'part2', type: 'tool', name: 'bash', state: { input: { command: 'git status --short', description: 'Inspect changes' } } },
-    ] } }) };
+    ] } }));
   };
 </script>
+<script src="../tool-record-text.js"></script>
 <script src="../tool-previews.js"></script>
 <script>
   setTimeout(() => {
@@ -68,7 +69,7 @@
       check(`${wrapper.className}: at most three lines`, style.whiteSpace === 'normal' && p.height <= lineHeight * 3 + 1);
       check(`${wrapper.className}: exactly 1pt smaller`, Math.abs(parseFloat(getComputedStyle(preview.parentElement).fontSize)
         - parseFloat(style.fontSize) - 4 / 3) < 0.02);
-      check(`${wrapper.className}: preview has space`, p.width > 40);
+      check(`${wrapper.className}: preview has space (${p.width}px; sizes ${wrapper.querySelector('.opc-tool-sizes').getBoundingClientRect().width}px)`, p.width > 40);
       check(`${wrapper.className}: status/actions stay in row`, status.getBoundingClientRect().right <= box.right && action.getBoundingClientRect().right <= box.right);
       check(`${wrapper.className}: status follows preview`, p.right <= status.getBoundingClientRect().left);
       preview.click();

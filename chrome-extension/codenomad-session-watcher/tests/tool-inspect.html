@@ -96,6 +96,7 @@
     .reduce((sum, c, i) => sum + c * [.2126, .7152, .0722][i], 0); }
   function contrast(a, b) { const x = luminance(a), y = luminance(b); return (Math.max(x, y) + .05) / (Math.min(x, y) + .05); }
 </script>
+<script src="../tool-record-text.js"></script>
 <script src="../tool-previews.js"></script>
 <script>
   (async () => {
@@ -114,6 +115,7 @@
       check(document.activeElement.id === 'focus-target', 'relay does not steal unrelated draft focus');
       check(row.querySelector('.native-output').textContent === output && output.length > 10000 && !row.querySelector('img'), 'native >10k output unchanged and unsafe text remains literal');
       check(getComputedStyle(row.querySelector('.opc-tool-argument-preview')).webkitLineClamp === '3', 'three-line preview preserved');
+      check(row.querySelector('.opc-tool-sizes').textContent.includes('KiB') && next.querySelector('.opc-tool-sizes').textContent.includes('KiB'), 'independent input/output sizes on selected and unselected rows');
       toggle(row).click(); await wait();
       check(nativeToggles === 1 && directHits === 1 && posts.length === 1, 'Toggle invokes native direct and delegated handlers exactly once, never inspects');
       check(toggle(row).getAttribute('aria-expanded') === 'true' && header(row).dataset.nativeExpanded === 'true', 'Toggle expansion state mirrors native state');
@@ -162,8 +164,13 @@
         check(contrast(bg, foreground) >= 4.5, `${name} preview text contrast remains at least 4.5:1`);
         check(getComputedStyle(header(themed)).boxShadow !== 'none', `${name} persistent edge marker present`);
         check(themed.querySelector('.other-action').getBoundingClientRect().right <= themed.getBoundingClientRect().right, `${name} narrow header keeps native actions visible`);
+        const sizeBox = themed.querySelector('.opc-tool-sizes').getBoundingClientRect();
+        check(sizeBox.right <= themed.getBoundingClientRect().right && sizeBox.top >= themed.querySelector('.other-action').getBoundingClientRect().bottom, `${name} sizes sit lower-right without colliding with controls`);
         themed.remove();
       }
+      const beforeSizeClick = posts.length, beforeSizeToggle = nativeToggles;
+      row.querySelector('.opc-tool-sizes').dispatchEvent(new MouseEvent('click', {bubbles:true})); await wait();
+      check(posts.length === beforeSizeClick + 1 && nativeToggles === beforeSizeToggle && selected(row), 'size label region remains a header inspection target');
       check(requests.every(r => r.method === 'GET' || r.url === 'http://127.0.0.1:9911/api/tool-selection'), 'no source writes or arbitrary relay destinations');
       document.body.dataset.testPassed = 'true';
     } catch (error) { document.body.dataset.testPassed = 'false'; checks.push({ error: String(error) }); }

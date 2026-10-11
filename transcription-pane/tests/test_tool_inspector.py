@@ -474,6 +474,31 @@ class InspectorHTTPTests(unittest.TestCase):
             self.assertNotIn("content", result)
         self.assertEqual([p for p, _ in self.received].count(SESSION_PATH), 1)
 
+    def test_http_preserves_exact_selected_part_wire_once_for_shared_row_and_copy_sizes(self):
+        self.select()
+        part_wire = (r'{ "id":"part_fixture","type":"tool","name":"workflowy_node","callID":"call_fixture",'
+                     r'"state": {"status":"completed","input":{"n":900719925474099312345,"exp":1.23456789e+300,"z":-0,"s":"\u0061\n汉😀"},'
+                     r'"content":[{"type":"text","text":"doc\n😀"},{"type":"image","n":900719925474099312345}]}}')
+        message_wire = ('{"data":{"id":"msg_fixture","sessionID":"ses_fixture","time":{"created":200,"completed":300},'
+                        '"content":[{"id":"other_part","type":"text","text":"unrelated"},' + part_wire + ']}}')
+        self.respond(MESSAGE_PATH, None, raw=message_wire.encode("utf-8"))
+        snap = pane._tools.snapshot()
+        with urllib.request.urlopen(self.base + "/api/tool-record?epoch=" + snap["epoch"] + "&revision=1", timeout=5) as response:
+            wire = response.read().decode("utf-8")
+        self.assertEqual(pane.wire_members(wire)["part"], part_wire)
+        self.assertEqual(wire.count('900719925474099312345'), 2)  # each occurrence once, no escaped duplicate body
+        self.assertNotIn("unrelated", wire)
+        self.assertNotIn("offline-inspector-fixture-only", wire)
+        self.assertEqual(json.loads(wire)["selection"]["association"], selection()["association"])
+
+    def test_shared_browser_snapshot_script_is_one_fixed_file_and_no_general_escape(self):
+        with urllib.request.urlopen(self.base + "/tool-record-text.js", timeout=5) as response:
+            actual = response.read()
+            self.assertIn("javascript", response.headers["Content-Type"])
+        expected = pathlib.Path(pane.__file__).resolve().parent.parent / "chrome-extension/codenomad-session-watcher/tool-record-text.js"
+        self.assertEqual(actual, expected.read_bytes())
+        self.assertEqual(self.call("/../server.py")[0], 404)
+
     def test_http_message_envelope_missing_and_backend_failures_visible(self):
         self.select()
         cases = [(200, b"{}", 409), (200, b'{"data":[]}', 409), (200, b"", 409),

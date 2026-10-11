@@ -23,3 +23,18 @@
 .tool-call-summary > .opc-tool-argument-preview[hidden] {
   display: none;
 }
+.tool-call-header:has(> .opc-tool-sizes) {
+  position: relative;
+  padding-block-end: 16px; /* A quiet lower-right line, without stealing argument/control width. */
+}
+.tool-call-header > .opc-tool-sizes {
+  position: absolute;
+  inset-inline-end: 6px;
+  inset-block-end: 2px;
+  max-width: calc(100% - 12px);
+  color: var(--text-secondary, inherit);
+  font: 10px/1.3 var(--font-family-mono, monospace);
+  text-align: end;
+  white-space: nowrap;
+  cursor: pointer; /* Ordinary header inspection owns this text; its size tooltip remains hoverable. */
+}

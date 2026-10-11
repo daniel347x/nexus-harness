@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/tool-inspector.js'), 'utf8');
+const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
 const selection = (partId = 'prt_a') => ({ origin: 'http://127.0.0.1:9899', instanceId: 'workspace',
   sessionId: 'ses_original', messageId: 'msg_original', partId, toolName: 'bash', sessionTitle: 'Original' });
 const mail = (revision = 1, partId = 'prt_a', epoch = 'epoch') => ({ epoch, revision, selection: selection(partId) });
@@ -14,20 +15,28 @@ function fixture() {
   let now = 10000, range = null, mailbox = mail(), reads = [], nextResponse = record({ status: 'running', input: { command: 'pwd' } });
   let hook = null, failClipboard = false, wire = null;
   const elements = new Map(), listeners = new Map(), copies = [], requests = [], timers = new Map(); let timerId = 0;
+  function textNode(text = '') {
+    const node = { children: [], attributes: {}, append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(fragment) { this.children = fragment.children; }, setAttribute(k, v) { this.attributes[k] = v; } };
+    let content = text;
+    Object.defineProperty(node, 'textContent', { get() { return this.children.length ? this.children.map(n => n.textContent).join('') : content; }, set(value) { content = value; this.children = []; } });
+    return node;
+  }
   const el = id => {
     if (!elements.has(id)) {
       const classes = new Set(), events = new Map();
-      elements.set(id, { id, hidden: false, textContent: '', scrollTop: 0, scrollLeft: 0,
+      elements.set(id, Object.assign(textNode(), { id, hidden: false, scrollTop: 0, scrollLeft: 0,
         attributes: {}, events, focusCount: 0, style: { values: {}, setProperty(k, v) { this.values[k] = v; } },
         classList: { toggle(k, v) { v ? classes.add(k) : classes.delete(k); }, contains: k => classes.has(k) },
         addEventListener: (k, f) => events.set(k, f), setAttribute(k, v) { this.attributes[k] = v; },
         contains: node => node?.owner === id, getBoundingClientRect: () => ({ height: 400 }),
         setPointerCapture() {}, focus() { this.focusCount++; },
-      });
+      }));
     }
     return elements.get(id);
   };
   const ctx = { document: { hidden: false, getElementById: el, getSelection: () => range,
+    createDocumentFragment: () => textNode(), createElement: () => textNode(), createTextNode: textNode,
     addEventListener: (k, f) => listeners.set(k, f) },
     AbortSignal, AbortController, TextEncoder, TextDecoder,
     Date: class extends Date { static now() { return now; } },
@@ -52,7 +61,8 @@ function fixture() {
   const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
      prettyJSON, rawMembers,
      state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
-  vm.runInNewContext(code, ctx);
+   vm.runInNewContext(shared, ctx);
+   vm.runInNewContext(code, ctx);
   return { api: ctx.api, ctx, el, listeners, copies, requests, reads, timers,
     wire: value => { wire = value; },
     mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; wire = null; }, hook: value => { hook = value; },
@@ -429,4 +439,88 @@ test('toggle and streaming refresh defer repaint while text selected; copy uses 
   assert.equal(f.el('inspector-output').textContent, before);
   await f.el('inspector-copy-output').onclick(); assert.equal(f.copies[0], next);
   f.range(null); f.listeners.get('selectionchange')(); assert.equal(f.el('inspector-output').textContent, next);
+});
+
+function reading(f, kind, checked) {
+  const node = f.el('inspector-readable-' + kind); node.checked = checked; node.onchange();
+}
+
+test('readable values at any depth preserve structure, duplicate keys, numeric lexemes, suffix and one decoding layer', () => {
+  const f = fixture();
+  const raw = String.raw`{"a":{"doc":"# Heading\n\tline \"quoted\" 😀\\n literal","a":"simple"},"arr":[1,{"deep":["one\ntwo","literal\\nonly"]},"tab\ttext"],"a":"duplicate\nkept","n":900719925474099312345,"exp":1.234e+999,"\nkey":"ordinary"}` + '\r\n\r\nExact suffix.  \t';
+  const view = f.api.prettyJSON(raw, 8 * 1024 * 1024);
+  assert.equal(view.reason, 'JSON + text'); assert.equal(view.documents, 4);
+  const documents = view.pieces.filter(piece => piece.document);
+  assert.equal(documents[0].text, '# Heading\n\tline "quoted" 😀\\n literal');
+  assert.equal(documents[1].text, 'one\ntwo'); assert.equal(documents[1].index, 0);
+  assert.equal(documents[2].text, 'tab\ttext'); assert.equal(documents[2].index, 2);
+  const shown = view.pieces.map(piece => piece.text).join('');
+  for (const token of [String.raw`"literal\\nonly"`, '900719925474099312345', '1.234e+999', String.raw`"\nkey"`, '"ordinary"', '"simple"']) assert.ok(shown.includes(token), token);
+  assert.equal((shown.match(/"a"/g) || []).length, 3);
+  assert.ok(shown.endsWith('\r\n\r\nExact suffix.  \t'));
+  assert.equal(view.text, f.api.prettyJSON(raw, 8 * 1024 * 1024).text); // Opt-in never changes ordinary pretty.
+  assert.equal(view.pieces.some(piece => piece.document && piece.text === '\nkey'), false);
+});
+
+test('readable controls default OFF, are per-pane/gated by Pretty, restore raw/pretty, keep raw Copy/bytes/identity', async () => {
+  const f = fixture(), raw = ' \r\n' + String.raw`{"doc":"a\n\tb😀","n":900719925474099312345}` + '\nTAIL  ';
+  f.response(record({ status: 'completed', input: raw, output: raw })); await f.api.pollInspection();
+  assert.equal(f.el('inspector-readable-input').checked, false); assert.equal(f.el('inspector-readable-output').checked, false);
+  const selected = f.api.state().selected, count = f.reads.length, label = f.api.state().snapshot.inputLabel;
+  const pretty = f.el('inspector-input').textContent;
+  reading(f, 'input', true);
+  assert.ok(f.el('inspector-input').textContent.includes('a\n\tb😀'));
+  assert.equal(f.el('inspector-output').textContent, pretty);
+  assert.ok(f.el('inspector-input').children.some(node => node.className === 'inspector-document'));
+  assert.match(f.el('inspector-input-label').textContent, /reading view \(not JSON\)/);
+  await f.el('inspector-copy-input').onclick(); await f.el('inspector-copy-output').onclick();
+  assert.deepEqual(f.copies, [raw, raw]);
+  toggle(f, 'input', false); assert.equal(f.el('inspector-readable-input').disabled, true);
+  assert.equal(f.el('inspector-input').textContent, raw);
+  toggle(f, 'input', true); assert.equal(f.el('inspector-readable-input').disabled, false);
+  assert.ok(f.el('inspector-input').textContent.includes('a\n\tb😀'));
+  reading(f, 'input', false); assert.equal(f.el('inspector-input').textContent, pretty);
+  assert.equal(f.api.state().snapshot.inputLabel, label); assert.equal(f.api.state().selected, selected); assert.equal(f.reads.length, count);
+  assert.equal(fixture().el('inspector-readable-input').checked, false);
+  reading(f, 'output', true);
+  f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: '{}', output: raw }, 2)); await f.api.readInspection();
+  assert.ok(f.el('inspector-output').textContent.includes('a\n\tb😀'));
+});
+
+test('readable rendering defers selected text updates, rejects HTML, and leaves invalid/no-document/limited payloads honest', async () => {
+  const f = fixture(), old = String.raw`{"doc":"old\n<img src=x onerror=alert(1)>"}`;
+  f.response(record({ status: 'running', input: {}, output: old })); await f.api.pollInspection(); reading(f, 'output', true);
+  const element = f.el('inspector-output'), before = element.textContent;
+  f.range({ isCollapsed: false, anchorNode: { owner: 'inspector-output' }, focusNode: { owner: 'inspector-output' } });
+  const next = String.raw`{"doc":"new\n<script>still text</script>"}`;
+  f.response(record({ status: 'running', input: {}, output: next })); f.advance(); await f.api.pollInspection();
+  assert.equal(element.textContent, before); await f.el('inspector-copy-output').onclick(); assert.equal(f.copies[0], next);
+  f.range(null); f.listeners.get('selectionchange')(); assert.ok(element.textContent.includes('new\n<script>still text</script>'));
+  assert.equal(element.innerHTML, undefined);
+  for (const [revision, raw, expected] of [[2, '{"bad":', /raw \(not JSON\)/], [3, '{"simple":"ordinary"}', /no document strings/],
+    [4, '[' + Array.from({length:2001}, () => '"a\\nb"').join(',') + ']', /reading limit/]]) {
+    f.api.selectInspection(mail(revision)); f.response(record({ status: 'completed', input: {}, output: raw }, revision)); await f.api.readInspection();
+    assert.match(f.el('inspector-output-label').textContent, expected);
+    assert.equal(element.textContent, f.api.prettyJSON(raw, 8 * 1024 * 1024).text);
+    await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1), raw);
+  }
+});
+
+test('captions measure UTF-8 raw snapshots, with known empties vs missing and V2/nontext/error/stub definitions', async () => {
+  const f = fixture(), text = '汉😀\n', block = { type: 'image', data: '🚀' };
+  f.response(record({ status: 'completed', input: { doc: text }, content: [{ type: 'text', text }, block] })); await f.api.pollInspection();
+  const snapshot = f.api.state().snapshot;
+  assert.equal(snapshot.inputBytes, Buffer.byteLength(JSON.stringify({ doc: text })));
+  assert.equal(snapshot.outputBytes, Buffer.byteLength(text + '\n\n' + JSON.stringify(block)));
+  assert.match(f.el('inspector-input-label').textContent, /^Input stored \([0-9.]+ KiB\)/);
+  assert.match(f.el('inspector-output-label').textContent, /^Output stored \([0-9.]+ KiB\)/);
+  const before = snapshot.outputBytes; reading(f, 'input', true); toggle(f, 'output', false); assert.equal(snapshot.outputBytes, before);
+  const cases = [ [{ status: 'completed', input: '', content: [] }, 0, 0], [{ status: 'completed' }, null, null],
+    [{ status: 'error', input: false, error: '汉😀' }, 5, Buffer.byteLength('Error:\n汉😀')],
+    [{ status: 'completed', input: 0, output: '[output guard stub: original not retained]' }, 1, Buffer.byteLength('[output guard stub: original not retained]')] ];
+  for (let n = 0; n < cases.length; n++) {
+    f.api.selectInspection(mail(n + 2)); f.response(record(cases[n][0], n + 2)); await f.api.readInspection();
+    assert.equal(f.api.state().snapshot.inputBytes, cases[n][1]); assert.equal(f.api.state().snapshot.outputBytes, cases[n][2]);
+  }
+  assert.match(f.el('inspector-output-label').title, /Saved stubs count only the stored stub/);
 });

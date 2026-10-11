@@ -11,10 +11,13 @@ Loaded unpacked in Chrome, this extension adds four small features to CodeNomad'
 - `tool-previews.js` / `tool-previews.css` put compact JSON input previews in every tool header,
   not just Workflowy calls. Native titles, status, actions and expand/collapse remain intact.
   Inputs come from CodeNomad's authenticated, same-origin message GET, not its cropped inline panel.
-  Reads are shared by rows in each message (at most three concurrent). Pending inputs/new parts
-  refresh at most every two seconds; available inputs are cached even while the message is live,
-  avoiding repeated downloads of its completed outputs. Full original inputs are retained unmodified
-   alongside bounded preview text; outputs are not retained by the preview cache.
+  Reads and independent **In / Out** size labels are shared by rows in each message (at most three concurrent).
+  Visible live calls refresh at most every two seconds for output growth; terminal snapshots stop polling.
+  The cache retains bounded previews, byte counts and optional original inputs up to 64 KiB each, never output bodies.
+  Limits: 16 MiB per response, 8 MiB per part/raw snapshot, 120 messages and an 8 MiB serialized cache-data budget;
+  at most 5,000 tool parts per message. Inputs are released first under cache pressure, without losing counts.
+  Missing/offline/oversize/cache-limited data shows **—**, not a fabricated zero; a failed/oversized part does not
+  block other parts within a readable message. A whole message over the read bound cannot supply its rows' counts.
   Previews use a font exactly 1pt smaller than the native header and wrap to at most three lines.
   String values keep the first/last 64 Unicode code points (128 original characters plus a middle `…`);
   short strings are unchanged. Workflowy tool families keep `verb` first and sort only immediate
@@ -25,9 +28,10 @@ Loaded unpacked in Chrome, this extension adds four small features to CodeNomad'
   string inputs are still shown as strings, without speculative JSON parsing. This fixes previews
   getting stuck at `""`. Completed/aborted messages do not poll indefinitely for unfinished input.
   Offline/login failures retry after 15 seconds and show `arguments unavailable`; no credentials are
-   stored and preview reads remain inside CodeNomad. Size reporting is not implemented.
+   stored and preview reads remain inside CodeNomad. No session-history inventory is fetched.
 - `tool-inspect.js` / `tool-inspect.css` make an ordinary tool-header click (including the argument preview)
-  inspect that call in the Transcription Pane (0.1.9). The small **Toggle** button invokes native expand/collapse;
+  inspect that call in the Transcription Pane. Extension **0.1.10** adds right-side input/output sizes; the
+  small **Toggle** button invokes native expand/collapse;
   its tooltip and accessible name are **Toggle expanded state**. The two buttons retain native keyboard
   activation; copy, status and other actions stay independent. New calls, remounts and scrolling never select anything.
   The extension sends only full origin/instance/session/message/part identity, source labels and an immutable
@@ -60,13 +64,35 @@ only another deliberate click reopens it. A page reload may reread the current m
 there is no durable tool history, pinned list or remote-instance router. A server restart loses the mailbox;
 an already-open pane labels its retained snapshot instead of silently choosing a different tool.
 
-Previews stop when final inputs arrive; the pane's **separate reader** refreshes the selected running call
+Previews retain final inputs; shared row-size reads and the pane's **separate reader** refresh running calls
 every two seconds until terminal state/message completion, then stops. Stored results bypass the native
 10,000-character inline crop, but upstream guard stubs remain stubs. Plain text/pretty JSON only. Source reads
 are bounded to 16 MiB; the selected part and rendered input/output are bounded to 8 MiB, with a visible refusal,
 never a silently cropped "full" result. Missing, mismatched, oversized and unsupported sources fail visibly.
 Witness validation compares session creation time/location, message creation time and tool identity/call ID
 against the pane's fixed authenticated backend; there is no arbitrary destination or browser service password.
+
+### Raw snapshot sizes and readable documents
+
+**KiB = 1024 UTF-8 bytes**, measured before Pretty JSON or Readable text. Rows show `In: X KiB · Out: Y KiB`;
+loaded inspector captions say `Input stored (X KiB)` / `Output stored (Y KiB)`. `tool-record-text.js` is the
+single browser snapshot/counting definition, packaged here and served by the Pane at `/tool-record-text.js`.
+String input/legacy output is its decoded stored string, not a JSON-quoted wrapper. Structured values keep
+their original backend wire JSON. V2 `state.content` takes precedence: text blocks are joined in order with
+two newlines; non-text blocks use their complete wire JSON (including encoded image data). Error headings
+and separators are included exactly as raw Copy sees them. Counts are **stored snapshot bytes**, not token
+counts, original file/binary sizes, or proof of what a provider received. Saved stubs count only their retained
+stub, not the unrecoverable pre-guard output. Tooltips explain this; only a known empty snapshot is zero.
+Live snapshots can grow; unavailable data stays unknown. Reused/remounted rows are reconciled by scoped
+origin/instance/session/message/part and validated record witnesses, never by rendered argument text.
+
+The Pane's independent **Readable text** options default OFF and are enabled only with **Pretty JSON** ON.
+They decode multiline/tabbed JSON string values once into inset safe plain-text blocks, keeping all surrounding
+keys, nesting, array positions, other values and trailing prose. This is visibly a **reading view, not valid JSON**;
+keys/simple strings remain escaped JSON. Literal backslash+n after decoding is not recursively unescaped.
+Raw Copy stays exact. This change needs the updated Pane server (wire-preserving snapshots/shared script),
+so activate **0.1.10** with extension reload + CodeNomad reload, Pane stop/start when no Send/Refine, then Pane reload.
+No OpenCode/proxy restart; no activation is performed by tests.
 
 ## Thinking selector → pane Send (0.1.7)
 

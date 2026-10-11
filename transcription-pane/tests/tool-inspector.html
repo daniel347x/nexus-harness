@@ -12,6 +12,7 @@
     const base = new URL('../static/', location.href);
     const read = async name => (await fetch(new URL(name, base))).text();
     const [html, app, defaults, inspector] = await Promise.all(['index.html', 'app.js', 'refine-defaults.js', 'tool-inspector.js'].map(read));
+    const shared = await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js', base))).text();
     const mock = `
       window.fixture = { revision: 1, readCount: 0, sendCalls: 0, refineCalls: 0, copied: [],
         selection: { origin: 'http://127.0.0.1:9899', instanceId: 'fixture', sessionId: 'ses_origin', messageId: 'msg_origin', partId: 'prt_origin', toolName: 'bash', sessionTitle: 'Original session' },
@@ -33,7 +34,7 @@
     const safe = text => text.replace(/<\/script/gi, '<\\/script');
     const markup = html.replace('<head>', `<head><base href="${base.href}">`)
       .replace(/  <script src="[^"]+"><\/script>/g, '')
-      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nsend = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>', () => `<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/, '') + '\nsend = () => fixture.sendCalls++; refine = () => fixture.refineCalls++; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     frame.srcdoc = markup;
     await new Promise(resolve => { frame.onload = resolve; }); await sleep(100);
     const w = frame.contentWindow, d = w.document, el = id => d.getElementById(id);
@@ -56,7 +57,7 @@
     check('keyboard divider changes size', input.getBoundingClientRect().height > before);
     // Pointer capture/move/cancel are tested in Node; synthetic DOM events cannot
     // establish a real active browser pointer. Keyboard resize uses actual layout here.
-    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output'), el('inspector-pretty-input'), el('inspector-pretty-output')]) {
+    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output'), el('inspector-pretty-input'), el('inspector-pretty-output'), el('inspector-readable-input'), el('inspector-readable-output')]) {
       node.focus();
       for (const params of [{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'F11',shiftKey:true},{key:'F4'},{key:'r',altKey:true}]) node.dispatchEvent(new w.KeyboardEvent('keydown', {...params,bubbles:true,cancelable:true}));
     }
@@ -103,6 +104,31 @@
     w.fixture.state = {status:'completed',input:'{"unfinished":',content:[{type:'text',text:'prefix {"json":true}'}]};
     toggle('output', true); el('inspector-retry').click(); await sleep(100);
     check('invalid fragments and middle JSON remain literal', input.textContent === '{"unfinished":' && output.textContent === 'prefix {"json":true}');
+    const readable = (kind, checked) => { const node = el('inspector-readable-' + kind); node.checked = checked; node.dispatchEvent(new w.Event('change', {bubbles:true})); };
+    check('readable text native labels default OFF', ['input','output'].every(kind => {
+      const node = el('inspector-readable-' + kind); return node.type === 'checkbox' && !node.checked && node.labels.length === 1 && node.getAttribute('aria-label') === 'Readable text ' + kind;
+    }));
+    const documentRaw = ' \r\n' + String.raw`{"doc":"# Heading\n\tline \"quoted\" 😀\\n literal <img src=x onerror=alert(1)>","array":["first\nsecond",{"nested":"tab\tvalue"}],"n":900719925474099312345,"n":-0,"\nkey":"simple"}` + '\r\nTAIL exactly.  \t';
+    w.fixture.state = {status:'completed',input:documentRaw,content:[{type:'text',text:documentRaw}]}; el('inspector-retry').click(); await sleep(100);
+    const inputCaption = el('inspector-input-label').textContent, outputCaption = el('inspector-output-label').textContent;
+    const ordinaryPretty = input.textContent, sizeReads = w.fixture.readCount;
+    readable('input', true);
+    check('decoded document blocks retain nested structure/numbers/duplicates/suffix safely', input.querySelectorAll('.inspector-document').length === 3 && input.textContent.includes('# Heading\n\tline "quoted" 😀\\n literal <img') && input.textContent.includes('900719925474099312345') && input.textContent.includes('"n": -0') && input.textContent.endsWith('\r\nTAIL exactly.  \t') && !input.querySelector('img'));
+    check('document array index visible and key escapes unchanged', input.querySelector('.inspector-document-index').textContent === '[0]\n' && input.textContent.includes(String.raw`"\nkey": "simple"`));
+    check('reading view visibly says not JSON and output stays ordinary pretty', el('inspector-input-label').textContent.includes('reading view (not JSON)') && output.textContent === ordinaryPretty);
+    el('inspector-copy-input').click(); await sleep(10); check('readable view still copies exact escaped raw snapshot', w.fixture.copied.at(-1) === documentRaw);
+    toggle('input', false); check('Pretty OFF disables readable and restores raw exactly', el('inspector-readable-input').disabled && input.textContent === documentRaw);
+    toggle('input', true); readable('input', false); check('turning readable OFF restores unchanged Pretty JSON', input.textContent === ordinaryPretty && !el('inspector-readable-input').disabled);
+    check('size captions remain raw-byte stable across both toggles without record reads', el('inspector-input-label').textContent === inputCaption && el('inspector-output-label').textContent === outputCaption && /stored \([0-9.]+ KiB\)/.test(inputCaption) && w.fixture.readCount === sizeReads);
+    readable('input', true); readable('output', true); frame.style.width = '360px'; await sleep(30);
+    check('narrow readable view wraps controls and stays inside its scroller', input.clientHeight >= 20 && output.clientHeight >= 20 && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right && getComputedStyle(input.querySelector('.inspector-document')).whiteSpace === 'pre-wrap');
+    const heldRange = d.createRange(), docText = output.querySelector('.inspector-document').lastChild;
+    output.focus(); w.getSelection().removeAllRanges();
+    heldRange.setStart(docText, 0); heldRange.setEnd(docText, 9); w.getSelection().addRange(heldRange);
+    const heldText = w.getSelection().toString(); readable('output', false);
+    check(`document text selection defers mode repaint safely (before ${JSON.stringify(heldText)}, after ${JSON.stringify(w.getSelection().toString())}, blocks ${output.querySelectorAll('.inspector-document').length})`, w.getSelection().toString() === heldText && output.querySelector('.inspector-document'));
+    w.getSelection().removeAllRanges(); await sleep(30);
+    check('selection release applies pending Pretty JSON view', output.textContent === ordinaryPretty && !output.querySelector('.inspector-document'));
     el('inspector-close').click(); await sleep(900);
     check('explicit close clears display and heartbeat cannot reopen', panel.hidden && output.textContent === '');
     document.body.dataset.testPassed = 'true';
