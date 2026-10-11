@@ -35,7 +35,11 @@ function harness(rows, fetcher) {
   const document = {
     hidden: false, documentElement: {},
     querySelectorAll: () => rows,
-    createElement: () => ({ textContent: '', attributes: {}, setAttribute(k, v) { this.attributes[k] = v; }, getAttribute(k) { return this.attributes[k] ?? null; } }),
+    createTextNode: text => ({textContent: text}),
+    createElement: () => ({ content: '', childNodes: [], attributes: {}, append(node) { this.childNodes.push(node); },
+      get textContent() { return this.childNodes.length ? this.childNodes.map(n => n.textContent).join('') : this.content; },
+      set textContent(value) { this.content = value; this.childNodes = []; },
+      setAttribute(k, v) { this.attributes[k] = v; }, getAttribute(k) { return this.attributes[k] ?? null; } }),
     addEventListener() {},
   };
   const context = {
@@ -65,6 +69,29 @@ function harness(rows, fetcher) {
     },
   };
 }
+
+test('row emphasis is independent per raw count and clears on growth/empty/unknown/reused identities', async () => {
+  const rows = [row('part')]; let mode = 'heavy';
+  const h = harness(rows, () => {
+    if (mode === 'offline') throw new Error('offline');
+    const data = record([['part', 'A😀é']], false);
+    data.data.content[0].state.content = [{type:'text',text:mode === 'heavy' ? 'x'.repeat(1024*1024) : ''}];
+    return data;
+  });
+  await h.tick();
+  const labels = rows[0].header.label.childNodes;
+  assert.match(labels[0].textContent, /0.007 KiB/);
+  assert.match(labels[2].textContent, /1024.0 KiB/);
+  assert.match(labels[2].attributes.style, /warmth:100.000%;--tool-size-lift:4.000px/);
+  assert.notEqual(labels[0].attributes.style,labels[2].attributes.style);
+  mode = 'empty'; await h.tick(2000);
+  assert.equal(rows[0].header.label.childNodes[2],labels[2]);
+  assert.equal(labels[2].textContent,'Out: 0 KiB'); assert.match(labels[2].attributes.style,/warmth:0.000%/);
+  rows[0].dataset.partId = 'other'; h.mutate(); await h.tick();
+  assert.equal(rows[0].header.label.textContent,'In: — · Out: —'); assert.match(labels[0].attributes.style,/warmth:0.000%/);
+  rows[0].dataset.partId = 'part'; mode = 'offline'; await h.tick(2000);
+  assert.equal(rows[0].header.label.textContent,'In: — · Out: —'); assert.match(labels[2].attributes.style,/warmth:0.000%/);
+});
 
 test('all tool rows in one message share one GET and preserve native controls', async () => {
   const rows = Array.from({ length: 25 }, (_, i) => row(`part-${i}`));

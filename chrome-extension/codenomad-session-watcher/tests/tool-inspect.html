@@ -156,7 +156,7 @@
       check(posts.length === beforeQuiet + 1 && posts.at(-1).partId === 'last' && selected(row), 'stale preparation discarded, intermediate clicks coalesced, latest wins');
       check(posts.every((p, i) => !i || p.sequence > posts[i - 1].sequence), 'relay sequence remains strictly ordered');
       for (const [name, primary, secondary, surface] of [['light', '#111827', '#334155', '#ffffff'], ['dark', '#cfd4dc', '#999999', '#1a1a1a']]) {
-        const themed = mount(name); themed.style.cssText = `--text-primary:${primary};--text-secondary:${secondary};background:${surface};color:${primary}`;
+        const themed = mount(name); themed.style.cssText = `color-scheme:${name};--text-primary:${primary};--text-secondary:${secondary};background:${surface};color:${primary}`;
         await wait(); inspect(themed).click(); await wait();
         const tint = getComputedStyle(header(themed)).backgroundColor, bg = pixel(surface, tint);
         const foreground = pixel(surface, getComputedStyle(themed.querySelector('.opc-tool-argument-preview')).color);
@@ -166,6 +166,14 @@
         check(themed.querySelector('.other-action').getBoundingClientRect().right <= themed.getBoundingClientRect().right, `${name} narrow header keeps native actions visible`);
         const sizeBox = themed.querySelector('.opc-tool-sizes').getBoundingClientRect();
         check(sizeBox.right <= themed.getBoundingClientRect().right && sizeBox.top >= themed.querySelector('.other-action').getBoundingClientRect().bottom, `${name} sizes sit lower-right without colliding with controls`);
+        const labels = [...themed.querySelectorAll('.opc-tool-size')];
+        for (const count of [null, 0, 16*1024, 64*1024, 256*1024, 1024*1024, 8*1024*1024]) {
+          for (const [i, label] of labels.entries()) { label.textContent = `${i ? 'Out' : 'In'}: ${opcToolText.size(count)}`; opcToolText.emphasizeToolSize(label, count); }
+          const colors = labels.map(label => getComputedStyle(label).color);
+          check(labels.every((label, i) => parseFloat(getComputedStyle(label).fontSize) >= 15 && parseFloat(getComputedStyle(label).fontSize) <= 19 && contrast(bg, pixel(surface, colors[i])) >= 4.5), `${name} ${count} size contrast >=4.5:1 with 15–19px readable font`);
+          const box = themed.querySelector('.opc-tool-sizes').getBoundingClientRect();
+          check(box.left >= themed.getBoundingClientRect().left && box.right <= themed.getBoundingClientRect().right && box.top >= themed.querySelector('.other-action').getBoundingClientRect().bottom, `${name} ${count} exact sizes fit narrow row below controls`);
+        }
         themed.remove();
       }
       const beforeSizeClick = posts.length, beforeSizeToggle = nativeToggles;

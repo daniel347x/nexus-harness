@@ -25,7 +25,7 @@
 }
 .tool-call-header:has(> .opc-tool-sizes) {
   position: relative;
-  padding-block-end: 16px; /* A quiet lower-right line, without stealing argument/control width. */
+  padding-block-end: 30px; /* Reserve the maximum label height, so live growth does not move controls. */
 }
 .tool-call-header > .opc-tool-sizes {
   position: absolute;
@@ -33,8 +33,17 @@
   inset-block-end: 2px;
   max-width: calc(100% - 12px);
   color: var(--text-secondary, inherit);
-  font: 10px/1.3 var(--font-family-mono, monospace);
+  font: 15px/1.3 var(--font-family-mono, monospace);
   text-align: end;
   white-space: nowrap;
   cursor: pointer; /* Ordinary header inspection owns this text; its size tooltip remains hoverable. */
+}
+.opc-tool-size {
+  color: color-mix(in srgb, light-dark(#b91c2c, #ff8080) var(--tool-size-warmth, 0%), light-dark(#59616e, #a6adb9));
+  font-size: calc(15px + var(--tool-size-lift, 0px));
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+@media (forced-colors: active) {
+  .opc-tool-size { color: CanvasText; }
 }

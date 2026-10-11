@@ -17,7 +17,7 @@ function fixture() {
   const elements = new Map(), listeners = new Map(), copies = [], requests = [], timers = new Map(); let timerId = 0;
   function textNode(text = '') {
     const node = { children: [], attributes: {}, append(...nodes) { this.children.push(...nodes); },
-      replaceChildren(fragment) { this.children = fragment.children; }, setAttribute(k, v) { this.attributes[k] = v; } };
+      replaceChildren(...nodes) { this.children = nodes.length === 1 && nodes[0].fragment ? nodes[0].children : nodes; }, getAttribute(k) { return this.attributes[k] ?? null; }, setAttribute(k, v) { this.attributes[k] = v; } };
     let content = text;
     Object.defineProperty(node, 'textContent', { get() { return this.children.length ? this.children.map(n => n.textContent).join('') : content; }, set(value) { content = value; this.children = []; } });
     return node;
@@ -36,7 +36,7 @@ function fixture() {
     return elements.get(id);
   };
   const ctx = { document: { hidden: false, getElementById: el, getSelection: () => range,
-    createDocumentFragment: () => textNode(), createElement: () => textNode(), createTextNode: textNode,
+    createDocumentFragment: () => Object.assign(textNode(), {fragment: true}), createElement: () => textNode(), createTextNode: textNode,
     addEventListener: (k, f) => listeners.set(k, f) },
     AbortSignal, AbortController, TextEncoder, TextDecoder,
     Date: class extends Date { static now() { return now; } },
@@ -68,6 +68,41 @@ function fixture() {
     mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; wire = null; }, hook: value => { hook = value; },
     advance: (ms = 2100) => { now += ms; }, range: value => { range = value; }, denyClipboard: () => { failClipboard = true; } };
 }
+
+test('Word wrap is independent, CSS-only with active selections, page-local and retained across calls/close', async () => {
+  const f = fixture(); f.response(record({status:'completed',input:'{"doc":"first\\nsecond"}',output:'line1\nline2'}));
+  await f.api.pollInspection();
+  const input = f.el('inspector-input'), output = f.el('inspector-output');
+  assert.equal(f.el('inspector-wrap-input').checked,true); assert.equal(f.el('inspector-wrap-output').checked,true);
+  const text = input.textContent, node = input.children, reads = f.reads.length;
+  input.scrollTop = 31; output.scrollTop = 72;
+  f.range({isCollapsed:false,anchorNode:{owner:input.id}});
+  f.el('inspector-wrap-input').checked = false; f.el('inspector-wrap-input').onchange();
+  assert.ok(input.classList.contains('inspector-nowrap')); assert.ok(!output.classList.contains('inspector-nowrap'));
+  assert.equal(input.children,node); assert.equal(input.textContent,text);
+  assert.equal(input.scrollTop,31); assert.equal(output.scrollTop,72); assert.equal(f.reads.length,reads);
+  for (const mode of ['raw','pretty','readable']) {
+    f.range(null); f.el('inspector-pretty-input').checked = mode !== 'raw'; f.el('inspector-pretty-input').onchange();
+    f.el('inspector-readable-input').checked = mode === 'readable'; f.el('inspector-readable-input').onchange();
+    assert.ok(input.classList.contains('inspector-nowrap'));
+    await f.el('inspector-copy-input').onclick(); assert.equal(f.copies.at(-1),'{"doc":"first\\nsecond"}');
+  }
+  f.api.selectInspection(mail(2,'prt_b')); assert.ok(input.classList.contains('inspector-nowrap'));
+  await f.api.closeInspection(); f.api.selectInspection(mail(3,'prt_c')); assert.equal(f.el('inspector-wrap-input').checked,false);
+  assert.equal(fixture().el('inspector-wrap-input').checked,true);
+});
+
+test('Pane size emphasis resets with selection/unknown and updates within unchanged rounded KiB labels', async () => {
+  const f = fixture();
+  f.response(record({status:'running',input:'x'.repeat(300*1024),output:''})); await f.api.pollInspection();
+  const caption = f.el('inspector-input-label'), label = caption.children[1];
+  const first = label.attributes.style;
+  f.response(record({status:'running',input:'x'.repeat(300*1024+20),output:''})); f.advance(); await f.api.pollInspection();
+  assert.equal(caption.children[1],label); assert.notEqual(label.attributes.style,first);
+  f.api.selectInspection(mail(2,'prt_b')); assert.equal(caption.textContent,'Input'); assert.equal(caption.children.length,0);
+  f.response(record({status:'completed'},2,'prt_b')); await f.api.readInspection();
+  assert.equal(caption.textContent,'Input · missing'); assert.equal(caption.children.length,0);
+});
 
 test('selected call is independent of Send target, heartbeats, new calls and row lifetime; shell stays mounted', async () => {
   const f = fixture(); await f.api.pollInspection();

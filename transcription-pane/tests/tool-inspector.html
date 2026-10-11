@@ -57,7 +57,7 @@
     check('keyboard divider changes size', input.getBoundingClientRect().height > before);
     // Pointer capture/move/cancel are tested in Node; synthetic DOM events cannot
     // establish a real active browser pointer. Keyboard resize uses actual layout here.
-    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output'), el('inspector-pretty-input'), el('inspector-pretty-output'), el('inspector-readable-input'), el('inspector-readable-output')]) {
+    for (const node of [input, output, divider, el('inspector-outer-divider'), el('inspector-copy-output'), el('inspector-pretty-input'), el('inspector-pretty-output'), el('inspector-readable-input'), el('inspector-readable-output'), el('inspector-wrap-input'), el('inspector-wrap-output')]) {
       node.focus();
       for (const params of [{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'F11',shiftKey:true},{key:'F4'},{key:'r',altKey:true}]) node.dispatchEvent(new w.KeyboardEvent('keydown', {...params,bubbles:true,cancelable:true}));
     }
@@ -121,7 +121,7 @@
     toggle('input', true); readable('input', false); check('turning readable OFF restores unchanged Pretty JSON', input.textContent === ordinaryPretty && !el('inspector-readable-input').disabled);
     check('size captions remain raw-byte stable across both toggles without record reads', el('inspector-input-label').textContent === inputCaption && el('inspector-output-label').textContent === outputCaption && /stored \([0-9.]+ KiB\)/.test(inputCaption) && w.fixture.readCount === sizeReads);
     readable('input', true); readable('output', true); frame.style.width = '360px'; await sleep(30);
-    check('narrow readable view wraps controls and stays inside its scroller', input.clientHeight >= 20 && output.clientHeight >= 20 && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right && getComputedStyle(input.querySelector('.inspector-document')).whiteSpace === 'pre-wrap');
+    check(`narrow readable view wraps controls and stays inside its scroller (input ${input.clientHeight}, output ${output.clientHeight}, panel ${panel.clientHeight}, captions ${el('inspector-input-label').parentElement.clientHeight}/${el('inspector-output-label').parentElement.clientHeight})`, input.clientHeight >= 20 && output.clientHeight >= 20 && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right && getComputedStyle(input.querySelector('.inspector-document')).whiteSpace === 'pre-wrap');
     const heldRange = d.createRange(), docText = output.querySelector('.inspector-document').lastChild;
     output.focus(); w.getSelection().removeAllRanges();
     heldRange.setStart(docText, 0); heldRange.setEnd(docText, 9); w.getSelection().addRange(heldRange);
@@ -129,6 +129,50 @@
     check(`document text selection defers mode repaint safely (before ${JSON.stringify(heldText)}, after ${JSON.stringify(w.getSelection().toString())}, blocks ${output.querySelectorAll('.inspector-document').length})`, w.getSelection().toString() === heldText && output.querySelector('.inspector-document'));
     w.getSelection().removeAllRanges(); await sleep(30);
     check('selection release applies pending Pretty JSON view', output.textContent === ordinaryPretty && !output.querySelector('.inspector-document'));
+    const wrapping = (kind, checked) => { const node = el('inspector-wrap-' + kind); node.checked = checked; node.dispatchEvent(new w.Event('change', {bubbles:true})); };
+    divider.dispatchEvent(new w.KeyboardEvent('keydown', {key:'ArrowUp',bubbles:true,cancelable:true})); // Restore the default 45% input share.
+    check('independent native wrap checkboxes default ON and are labeled', ['input','output'].every(kind => {
+      const node = el('inspector-wrap-' + kind); return node.checked && node.type === 'checkbox' && node.labels.length === 1 && node.getAttribute('aria-label') === 'Word wrap ' + kind && node.getAttribute('aria-controls') === 'inspector-' + kind;
+    }));
+    const longRaw = JSON.stringify({doc:'long ' + '🚀x'.repeat(1800) + '\n\tphysical second line', other:1}) + '\nTrailing physical line';
+    w.fixture.state = {status:'completed',input:longRaw,content:[{type:'text',text:longRaw}]}; el('inspector-retry').click(); await sleep(100);
+    const wrapReads = w.fixture.readCount, origin = el('inspector-origin').textContent;
+    for (const mode of ['raw','pretty','readable']) {
+      toggle('input', mode !== 'raw'); toggle('output', mode !== 'raw'); readable('input', mode === 'readable'); readable('output', mode === 'readable');
+      wrapping('input', true); wrapping('output', true); await sleep(30);
+      check(mode + ' wrapped text stays inside both regions', input.scrollWidth <= input.clientWidth + 1 && output.scrollWidth <= output.clientWidth + 1);
+      const originalNode = input.firstChild, range = d.createRange();
+      range.setStart(originalNode, 0); range.setEnd(originalNode, Math.min(2, originalNode.textContent.length)); w.getSelection().addRange(range);
+      const selection = w.getSelection().toString(), view = input.textContent;
+      wrapping('input', false); await sleep(30);
+      check(mode + ' CSS-only wrap change preserves text/selection and does not repaint', input.firstChild === originalNode && input.textContent === view && w.getSelection().toString() === selection);
+      check(mode + ' input horizontally overflows independently; output remains wrapped', input.scrollWidth > input.clientWidth * 2 && output.scrollWidth <= output.clientWidth + 1 && getComputedStyle(input).whiteSpace === 'pre' && getComputedStyle(input).overflowX === 'auto');
+      input.scrollLeft = 100; check(mode + ' horizontal scrollbar is usable within focused reader', input.scrollLeft === 100 && output.scrollLeft === 0 && input.tabIndex === 0);
+      w.getSelection().removeAllRanges(); wrapping('output', false); await sleep(30);
+      check(mode + ` both unwrapped regions stay within fixed narrow page layout (overflow ${output.scrollWidth}/${output.clientWidth}, panel ${panel.getBoundingClientRect().right}, page ${d.documentElement.scrollWidth}/${frame.clientWidth}, heights ${input.clientHeight}/${output.clientHeight})`, output.scrollWidth > output.clientWidth * 2 && panel.getBoundingClientRect().right <= frame.clientWidth && d.documentElement.scrollWidth <= frame.clientWidth && input.clientHeight >= 20 && output.clientHeight >= 20);
+      if (mode === 'readable') check('unwrapped document blocks retain physical newlines and tabs', getComputedStyle(input.querySelector('.inspector-document')).whiteSpace === 'pre' && input.querySelector('.inspector-document').textContent.includes('\n\tphysical second line'));
+      el('inspector-copy-input').click(); el('inspector-copy-output').click(); await sleep(10);
+      check(mode + ' unwrapped Copy remains exact raw', w.fixture.copied.slice(-2).every(text => text === longRaw));
+    }
+    check('wrap/options do not fetch or retarget', w.fixture.readCount === wrapReads && el('inspector-origin').textContent === origin);
+    for (const width of [450,520,640,900,360]) {
+      frame.style.width = width + 'px'; await sleep(30);
+      check(width + `px keeps readable unwrapped panes usable without widening page (${input.clientHeight}/${output.clientHeight})`, input.clientHeight >= 20 && output.clientHeight >= 20 && d.documentElement.scrollWidth <= frame.clientWidth && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right);
+    }
+    w.fixture.revision++; w.fixture.selection = {...w.fixture.selection,partId:'prt_wrap'}; await sleep(800);
+    check('independent wrap preferences survive new selection', !el('inspector-wrap-input').checked && !el('inspector-wrap-output').checked && input.classList.contains('inspector-nowrap') && output.classList.contains('inspector-nowrap'));
+    for (const count of [0, 16*1024, 64*1024, 256*1024, 1024*1024, 2*1024*1024]) {
+      w.fixture.state = {status:'completed',input:'x'.repeat(count),content:[]}; el('inspector-retry').click(); await sleep(100);
+      const label = el('inspector-input-label').querySelector('.inspector-size'), style = getComputedStyle(label);
+      const ctx = d.createElement('canvas').getContext('2d');
+      const rgb = color => { ctx.fillStyle = color; ctx.fillRect(0,0,1,1); return [...ctx.getImageData(0,0,1,1).data].slice(0,3); };
+      const luminance = c => c.map(x => x/255).map(x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4).reduce((sum,x,i)=>sum+x*[.2126,.7152,.0722][i],0);
+      const a = luminance(rgb(style.color)), b = luminance(rgb(getComputedStyle(input).backgroundColor));
+      check(count + ' Pane size is readable and has 4.5:1 contrast', parseFloat(style.fontSize) >= 15 && parseFloat(style.fontSize) <= 19 && (Math.max(a,b)+.05)/(Math.min(a,b)+.05) >= 4.5 && label.textContent === w.opcToolText.size(count));
+      check(count + ' Pane captions/options leave usable reading regions', input.clientHeight >= 20 && output.clientHeight >= 20 && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right);
+    }
+    w.fixture.state = {status:'completed'}; el('inspector-retry').click(); await sleep(100);
+    check('missing size never retains previous hefty emphasis or becomes zero', !el('inspector-input-label').querySelector('.inspector-size') && el('inspector-input-label').textContent.startsWith('Input · missing') && !el('inspector-input-label').textContent.includes('0 KiB'));
     el('inspector-close').click(); await sleep(900);
     check('explicit close clears display and heartbeat cannot reopen', panel.hidden && output.textContent === '');
     document.body.dataset.testPassed = 'true';

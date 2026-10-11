@@ -8,8 +8,10 @@
   const FORMAT_LIMIT = 1024 * 1024, FORMAT_DEPTH = 128, FORMAT_TOKENS = 100000;
   const pretty = { input: true, output: true };
   const readable = { input: false, output: false };
-  const { rawMembers, toolSnapshotText, bytes, SIZE_NOTE } = opcToolText;
+  const wrap = { input: true, output: true };
+  const { rawMembers, toolSnapshotText, bytes, size, SIZE_NOTE, emphasizeToolSize } = opcToolText;
   const painted = new WeakMap();
+  const sizeLabels = new WeakMap();
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
   let recordController = null, collapsed = false;
@@ -164,10 +166,21 @@
       const view = snapshot.views[kind], reading = pretty[kind] && readable[kind];
       paint(kind === 'input' ? input : output, pretty[kind] ? view.text : snapshot[kind], reading && view.documents && view.pieces || null);
       const reason = view.reason;
-      $('inspector-' + kind + '-label').textContent = snapshot[kind + 'Label'] +
+      const caption = $('inspector-' + kind + '-label');
+      const text = snapshot[kind + 'Label'] +
         (pretty[kind] && reason === 'format limit' ? ' · raw (format limit)' : '') +
         (reading ? view.readingLimit ? ' · Pretty JSON (reading limit)' : view.documents ? ' · reading view (not JSON)' : reason === 'non-JSON' ? ' · raw (not JSON)' : reason === 'format limit' ? ' · reading unavailable' : ' · no document strings' : '');
-      $('inspector-' + kind + '-label').title = SIZE_NOTE;
+      if (caption.textContent !== text) {
+        const count = snapshot[kind + 'Bytes'], formatted = size(count), start = count == null ? -1 : text.indexOf(formatted);
+        if (start < 0) { caption.textContent = text; sizeLabels.delete(caption); }
+        else {
+          const label = document.createElement('span'); label.className = 'inspector-size';
+          label.textContent = formatted; sizeLabels.set(caption, label);
+          caption.replaceChildren(document.createTextNode(text.slice(0, start)), label, document.createTextNode(text.slice(start + formatted.length)));
+        }
+      }
+      if (sizeLabels.has(caption)) emphasizeToolSize(sizeLabels.get(caption), snapshot[kind + 'Bytes']);
+      caption.title = SIZE_NOTE;
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
   }
@@ -200,6 +213,7 @@
     input.textContent = ''; output.textContent = ''; input.scrollTop = output.scrollTop = 0;
     input.scrollLeft = output.scrollLeft = 0;
     $('inspector-input-label').textContent = 'Input'; $('inspector-output-label').textContent = 'Output';
+    sizeLabels.delete($('inspector-input-label')); sizeLabels.delete($('inspector-output-label'));
     note('Reading selected stored call…'); // Incoming selections never focus an element.
   }
 
@@ -313,6 +327,14 @@
     $('inspector-collapse').setAttribute('aria-expanded', String(!collapsed));
   };
   for (const kind of ['input', 'output']) {
+    const wrapToggle = $('inspector-wrap-' + kind), region = kind === 'input' ? input : output;
+    wrapToggle.checked = true;
+    wrapToggle.title = 'Wrap long lines within this region. Off preserves line breaks and scrolls horizontally; raw Copy is unchanged.';
+    wrapToggle.onchange = () => {
+      wrap[kind] = wrapToggle.checked;
+      // CSS only: no repaint/parser work, even with an active text selection.
+      region.classList.toggle('inspector-nowrap', !wrap[kind]);
+    };
     const toggle = $('inspector-pretty-' + kind);
     const readingToggle = $('inspector-readable-' + kind);
     readingToggle.checked = false;

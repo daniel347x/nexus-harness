@@ -42,6 +42,21 @@
   const SIZE_NOTE = 'UTF-8 bytes of the raw copy snapshot (1 KiB = 1024 bytes), not tokens or pretty text. Text blocks joined with two newlines; non-text blocks use wire JSON. Error headings/separators count. Saved stubs count only the stored stub, never its lost original.';
 
   // @beacon[
+  //   id=opc@emphasizeToolSize,
+  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=Presentation only: shared gray-to-red log curve and capped three-point size lift; idempotent writes keep native-row observers quiet.,
+  // ]
+  function emphasizeToolSize(element, value) {
+    const known = Number.isFinite(value) && value >= 0;
+    const capped = known ? Math.min(value, 1024 * 1024) : 0;
+    const warmth = Math.log1p(capped / 16384) / Math.log1p(64);
+    const lift = Math.max(0, Math.min(1, (capped - 256 * 1024) / (768 * 1024))) * 4;
+    const style = `--tool-size-warmth:${(warmth * 100).toFixed(3)}%;--tool-size-lift:${lift.toFixed(3)}px`;
+    if (element.getAttribute('style') !== style) element.setAttribute('style', style);
+  }
+
+  // @beacon[
   //   id=opc@toolSnapshotText,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
@@ -66,5 +81,5 @@
       outputLabel: hasError ? `Output stored (${size(outputBytes)}) · error` : !hasOutput ? `Output · ${pending || status === 'running' ? 'pending' : 'missing'}`
         : `Output stored (${size(outputBytes)})${storedOutput === '' ? (hasContent ? ' · empty content' : ' · empty string') : ''}` };
   }
-  globalThis.opcToolText = Object.freeze({ valueEnd, rawMembers, storedText, bytes, size, SIZE_NOTE, toolSnapshotText });
+  globalThis.opcToolText = Object.freeze({ valueEnd, rawMembers, storedText, bytes, size, SIZE_NOTE, toolSnapshotText, emphasizeToolSize });
 })();

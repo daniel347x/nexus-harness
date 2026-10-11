@@ -19,7 +19,7 @@ asks first. A session whose agent isn't `manager` also asks first.
 
 ## Persistent selected-tool inspector
 
-With CodeNomad Session Watcher **0.1.10**, click a CodeNomad tool header/argument preview to inspect it;
+With CodeNomad Session Watcher **0.1.11**, click a CodeNomad tool header/argument preview to inspect it;
 the separate **Toggle** keeps native expand/collapse independent. Right-side **In / Out** labels also show
 raw stored snapshot sizes for unselected rows.
 The pane shows the latest deliberately selected call while CodeNomad's live history stays visible. Full
@@ -51,6 +51,15 @@ keys/simple strings are not decoded. Exactly one string layer is decoded: an int
 decoding stays literal. The caption visibly says **reading view (not JSON)**. No Markdown/HTML execution;
 raw snapshots/Copy never change. Toggling either option restores pretty/raw without fetching or retargeting.
 
+Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections,
+collapse/close and refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
+and provides a horizontal scrollbar **inside that input/output reader**, for raw, Pretty JSON and Readable
+text blocks alike. The other reader's wrapping/scrolling/divider is untouched. Native labeled checkboxes work
+with Tab/Space; focused readers support keyboard scrolling. Wrap changes are CSS-only, without reparsing,
+repainting or disturbing selected text/raw Copy. At split-view widths ≤440px, the inspector has a 450px
+minimum height so wrapped controls leave reading space; the page may scroll vertically, never horizontally
+because of unwrapped payloads. Preferences are page-local, not saved to browser storage.
+
 Only complete valid JSON is formatted, preserving number/string/key tokens, escapes and duplicate keys:
 large integers, negative zero and exponents are never parse/stringify-rounded for display. A valid leading
 object/array followed by non-JSON prose can also be formatted, with its suffix unchanged. Invalid/truncated
@@ -78,6 +87,14 @@ reserialization. V2 text blocks keep order with two-newline separators; non-text
 wire JSON, including encoded image data. Error headings/separators count as raw Copy sees them. These are
 stored snapshot sizes, not tokens, original binary/file sizes, or proof of provider context consumption.
 Saved guard stubs count only their retained stub, not a lost pre-guard original; the caption tooltip explains.
+
+Row and heading size labels use a readable **15px baseline** and a continuous log-ish gray-to-red foreground:
+`log1p(bytes / 16384) / log1p(64)`, capped at **1 MiB / 1024 KiB**. Known zero is neutral gray; missing/loading
+remains distinct, not zero. From **256 KiB to 1 MiB**, numeric labels increase smoothly to **19px** (3pt extra),
+then stop growing. Pane dark gray/red endpoints are `#a6adb9`/`#ff8080`, with ≥4.5:1 contrast on its panel;
+CodeNomad also has a contrast-tested light palette. No animation; forced-colors uses system text. Exact KiB
+numbers stay visible and color is supplementary. The same browser helper applies emphasis to existing byte
+counts without changing snapshot serialization, association, request/cache bounds or backend machinery.
 
 One shared `../chrome-extension/codenomad-session-watcher/tool-record-text.js` defines snapshots/counting
 for both surfaces and is served by the Pane at `/tool-record-text.js`. CodeNomad row reads reuse the bounded
@@ -125,6 +142,10 @@ For **Readable text and raw snapshot sizes**, activate extension **0.1.10** with
 then **stop/start the Pane server when no Send/Refine is in flight**, and reload the Pane page. Server code now
 preserves the validated backend wire part once (without duplicating its body) and serves the shared helper.
 No OpenCode/proxy restart. The older Pretty JSON-only update needed only a Pane page reload.
+
+For **Word wrap and size emphasis (0.1.11)**, reload the unpacked extension, CodeNomad and the Pane page.
+The 0.1.10 inspector server/shared-helper route must already be installed; if active, **no Pane server restart
+is required**. Only browser assets changed in this follow-up. Save any unsaved dictation externally before reload.
 
 ## CodeNomad thinking level on Send
 

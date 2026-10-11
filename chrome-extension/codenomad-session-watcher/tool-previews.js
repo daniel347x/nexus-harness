@@ -179,10 +179,22 @@
     const header = row.querySelector('.tool-call-header');
     if (!header) return;
     let sizes = header.querySelector('.opc-tool-sizes');
-    if (!sizes) { sizes = document.createElement('span'); sizes.className = 'opc-tool-sizes'; header.append(sizes); }
+    if (!sizes) {
+      sizes = document.createElement('span'); sizes.className = 'opc-tool-sizes';
+      for (const kind of ['input', 'output']) {
+        if (kind === 'output') sizes.append(document.createTextNode(' · '));
+        const label = document.createElement('span'); label.className = 'opc-tool-size'; sizes.append(label);
+      }
+      header.append(sizes);
+    }
     const unavailable = entry.failed ? entry.error || 'unavailable' : mismatch ? 'tool identity mismatch' : part?.error || (entry.limited && !part ? 'cache limit' : part ? '' : entry.complete ? 'missing' : 'loading');
     const value = entry.failed ? 'In: — · Out: —' : `In: ${size(part?.inputBytes)} · Out: ${size(part?.outputBytes)}`;
-    if (sizes.textContent !== value) sizes.textContent = value;
+    for (const [index, kind, prefix] of [[0, 'input', 'In'], [2, 'output', 'Out']]) {
+      const count = entry.failed ? null : part?.[kind + 'Bytes'];
+      const label = sizes.childNodes[index], text = `${prefix}: ${size(count)}`;
+      if (label.textContent !== text) label.textContent = text;
+      opcToolText.emphasizeToolSize(label, count);
+    }
     const detail = SIZE_NOTE + (unavailable ? ` ${unavailable}.` : part?.pending ? ' Input is a not-final fragment.' : part?.live ? ' Live stored snapshot; may grow.' : '');
     if (sizes.getAttribute('title') !== detail) sizes.setAttribute('title', detail);
     if (sizes.getAttribute('aria-label') !== value + '. ' + detail) sizes.setAttribute('aria-label', value + '. ' + detail);

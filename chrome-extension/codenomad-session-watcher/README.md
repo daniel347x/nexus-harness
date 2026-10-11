@@ -30,7 +30,7 @@ Loaded unpacked in Chrome, this extension adds four small features to CodeNomad'
   Offline/login failures retry after 15 seconds and show `arguments unavailable`; no credentials are
    stored and preview reads remain inside CodeNomad. No session-history inventory is fetched.
 - `tool-inspect.js` / `tool-inspect.css` make an ordinary tool-header click (including the argument preview)
-  inspect that call in the Transcription Pane. Extension **0.1.10** adds right-side input/output sizes; the
+   inspect that call in the Transcription Pane. Extension **0.1.11** emphasizes right-side input/output sizes; the
   small **Toggle** button invokes native expand/collapse;
   its tooltip and accessible name are **Toggle expanded state**. The two buttons retain native keyboard
   activation; copy, status and other actions stay independent. New calls, remounts and scrolling never select anything.
@@ -86,13 +86,25 @@ stub, not the unrecoverable pre-guard output. Tooltips explain this; only a know
 Live snapshots can grow; unavailable data stays unknown. Reused/remounted rows are reconciled by scoped
 origin/instance/session/message/part and validated record witnesses, never by rendered argument text.
 
+Size labels have a **15px baseline**, up from 10px in rows and 12px in Pane captions. A continuous
+gray-to-red foreground curve uses `log1p(bytes / 16384) / log1p(64)`, capped at **1 MiB (1024 KiB)**.
+Thus tens/hundreds of KiB are visibly warmer; known zero is gray, unknown stays gray with **—**/missing/loading,
+never zero. From **256 KiB to 1 MiB**, the font smoothly increases to **19px** (a capped 3pt lift), with no
+animation. Each In/Out value is independent. Light-theme gray/red are `#59616e`/`#b91c2c`, dark-theme
+`#a6adb9`/`#ff8080`; the gradient maintains ≥4.5:1 contrast on the pinned native surfaces, including selected
+headers. Exact numeric KiB remains visible; color is supplementary and forced-colors uses system text.
+The reserved 30px row strip keeps controls from shifting as counts grow. No measurement/fetch/cache changes.
+
 The Pane's independent **Readable text** options default OFF and are enabled only with **Pretty JSON** ON.
 They decode multiline/tabbed JSON string values once into inset safe plain-text blocks, keeping all surrounding
 keys, nesting, array positions, other values and trailing prose. This is visibly a **reading view, not valid JSON**;
 keys/simple strings remain escaped JSON. Literal backslash+n after decoding is not recursively unescaped.
-Raw Copy stays exact. This change needs the updated Pane server (wire-preserving snapshots/shared script),
-so activate **0.1.10** with extension reload + CodeNomad reload, Pane stop/start when no Send/Refine, then Pane reload.
-No OpenCode/proxy restart; no activation is performed by tests.
+Raw Copy stays exact. Independent Pane **Word wrap** checkboxes default ON and survive selections within
+the page; OFF preserves physical newlines/tabs and scrolls horizontally inside that reader in raw, Pretty JSON
+and Readable text modes. Wrap changes are CSS-only, retaining selected text and mounted document blocks.
+Activate **0.1.11** with extension reload + CodeNomad reload + Pane page reload. If the 0.1.10
+wire-preserving/shared-script server is already active, **no server restart** is needed. A first-time inspector
+installation still needs the updated Pane server. No OpenCode/proxy restart; tests never activate production.
 
 ## Thinking selector → pane Send (0.1.7)
 
