@@ -192,7 +192,7 @@ class RunningOwners:
         if owner.kind == "program":
             facts = self.roots.get(owner.identity, {})
             name = facts.get("name") or self.program_names.get(owner.identity)
-            prefix = "Quick program" if facts.get("quick") else "Program"
+            prefix = "Quick program" if facts.get("quick") else ("Group" if owner.evidence == "title" and not facts.get("validated") else "Program")
             return f"{prefix} {owner.identity}" + (f" · {brief(name, 70)}" if name else "") + ("" if facts.get("validated") else " (unverified)")
         if owner.kind == "manager":
             s = self.by_id.get(owner.identity, {})
@@ -243,6 +243,7 @@ async def read_running_roots(handles):
                     facts[handle] = {"validated": True, "name": name,
                                      "canonical": program_handle(ap[0]) if ap else handle,
                                      "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
+                                     "registry_rows": iface["sessions"],
                                      "registry": [r["opencode_session_id"] for r in iface["sessions"]
                                                   if isinstance(r, dict) and isinstance(r.get("opencode_session_id"), str)]}
                 except Exception:

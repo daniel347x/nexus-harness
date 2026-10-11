@@ -105,6 +105,11 @@ class Ownership(unittest.TestCase):
                     session("irrelevant", "[ap:OLD001]-001")]
         self.assertEqual(R.RunningOwners(sessions).candidates(["c"]), ["[ap:PROG01]"])
 
+    def test_title_only_heading_is_group_not_certified_program(self):
+        owners = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name")])
+        self.assertTrue(owners.label(owners.owner("c")).startswith("Group [ap:PROG01]"))
+        self.assertIn("unverified", owners.label(owners.owner("c")))
+
     def test_verified_uuid_and_ap_alias_are_one_program_not_a_registry_conflict(self):
         uuid = "12345678-1234-1234-1234-123456789012"
         root = {**facts("c"), "canonical": "[ap:PROG01]"}

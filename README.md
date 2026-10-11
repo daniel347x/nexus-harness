@@ -37,7 +37,24 @@ program/Manager ownership with task, agent and model/thinking. It reads no conve
 and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
 small-root registry/name verification (not with `--no-workflowy`).
 Unverified/unknown ownership stays visible; unavailable live status is an error, never “zero running”.
-`oc.sh view "[ap:PROG]"`, `--title`, `--sid` and `--recent` retain their existing compact/detail views.
+`oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
+not creation**: all observed conductors and owned workers/helpers of one program count once; each
+independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
+The Manager conversation is a separate entry, not the jobs' summary. Grouping/deduplication happens
+before limiting, across the complete session inventory. Title-only identity says **Group (unverified)**;
+registry/explicit metadata establishes program ownership. Unclassified/conflicting ownership remains visible.
+Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
+even those. It does not load reports, program state or push a modal unless program roots are explicitly named.
+
+Compact program groups show numbered conductors ascending: current/newest gets up to 10 first-line messages,
+older ones 3 (5 with just two conductors), including the first purpose/ignition line within that budget.
+At most the first and latest five conductors get summaries, plus any active conductors; omitted counts are explicit.
+Worker/helper lists show active rows plus up to six recent rows, with links and omitted counts, not their histories.
+`--lines N` explicitly uses N recent messages for each displayed conductor/job (no purpose insertion);
+`--full` lifts the conductor summary cap and requests `--bytes` tails for every owned session, excluding parked bases.
+`--workers current|all|N` controls the slim roster. `--sid` still selects exactly the requested session, children included.
+`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger/report pointers and the modal;
+`--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 
