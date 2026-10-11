@@ -5,10 +5,12 @@
 
 Covers the bytes oc_quick, oc_launch and oc_seat decide without I/O: the root note (its program_interface row adoptable
 by oc_launch and bindable by its regex; its policy read back by quick_policy; map null when no map is given), the quick
-ignition, the fork boundary, the fork worker's restamp, the Board row and the leading-JSON reader.
+ignition, the fork boundary (recorded, or derived when the Manager forks itself), the fork worker's restamp, the Board
+row and the leading-JSON reader.
 """
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 import unittest
@@ -120,6 +122,43 @@ class Fork(unittest.TestCase):
         self.assertIn("PARTIAL", with_map)
         without = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handle=None)
         self.assertNotIn("Project Map", without)
+
+
+class ManagerFork(unittest.TestCase):
+    """The Manager forking itself: `oc_seat quick --fork-from ‹own sid›` with no --before, no --program."""
+    MSGS = [{"type": "user", "id": "u1"}, {"type": "assistant", "id": "a1"}, {"type": "idle", "id": "i1"},
+            {"type": "user", "id": "u2"}, {"type": "assistant", "id": "a2"}, {"type": "assistant", "id": "a3"}]
+
+    def test_boundary_derived_from_inside_the_running_turn(self):
+        self.assertEqual(oc_seat.fork_before(self.MSGS, None, True), "a2")
+
+    def test_no_derivation_when_the_source_is_idle_or_unknown(self):
+        for busy in (False, None):
+            with self.assertRaises(ValueError):
+                oc_seat.fork_before(self.MSGS, None, busy)
+
+    def test_a_given_boundary_is_kept_when_it_is_the_sources(self):
+        self.assertEqual(oc_seat.fork_before(self.MSGS, "a1", False), "a1")   # a recorded boundary needs no running turn
+        with self.assertRaises(ValueError):
+            oc_seat.fork_before(self.MSGS, "msg_elsewhere", True)
+
+    def test_no_stable_boundary_when_nothing_follows_the_request(self):
+        with self.assertRaises(ValueError):
+            oc_seat.fork_before(self.MSGS[:4], None, True)
+
+    def test_restamp_without_a_program_still_carries_the_map(self):
+        p = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program=None, map_handle="[ap:K8FSEV]")
+        self.assertIn("You are no longer the Manager. You are a QUICK WORKER (session ses_f), forked", p)
+        self.assertNotIn("for program", p)
+        self.assertIn("render the current Project Map [ap:K8FSEV] in full", p)
+
+    def test_before_and_map_belong_to_the_fork_route(self):
+        for over in ({"before": "a2"}, {"map": "[ap:K8FSEV]"}):
+            a = argparse.Namespace(fork_from=None, before=None, map=None, agent="quick-sol61-high", socket="[ap:S]")
+            for k, v in over.items():
+                setattr(a, k, v)
+            with self.assertRaises(SystemExit):
+                oc_seat.cmd_quick(a)          # refused before any server or Workflowy call
 
 
 class Small(unittest.TestCase):

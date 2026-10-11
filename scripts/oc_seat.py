@@ -29,10 +29,14 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
           [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt
-  quick   --fork-from ses_… --before msg_… --socket "[ap:JOB]" --program "[ap:ROOT]" [--model P/M#V] [--no-wait]
-                                                           → a QUICK PROGRAM's FORK worker ([ap:XUWU84]): the Manager's
-                                                             conversation forked before the recorded message, restamped as a
-                                                             quick worker whose job is the socket's note
+  quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]"]
+          [--model P/M#V] [--title T] [--no-wait]          → a FORK worker: the Manager's conversation forked before a
+                                                             message, restamped as a quick worker whose job is the socket's
+                                                             note. A QUICK PROGRAM's fork route ([ap:XUWU84]) passes the
+                                                             recorded --before and --program; the MANAGER forking itself
+                                                             omits both: --before is then derived (the first message after
+                                                             its latest user message, only while it is running that turn),
+                                                             and --map names the Project Map the fork cross-checks
   socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
                                                              first (a resumed quick-program Conductor's reconciliation)
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again)
@@ -755,7 +759,8 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
         raise SystemExit(f"❌ {before} is not a message of {source}: nothing forked")
     guard_socket(socket, force)
     cond = conductor_of(program) if lookup_conductor else None
-    full_title = f"{title_prefix(program, cond)} ▸ ⚡ quick fork worker · {title or socket}".strip()
+    prefix = title_prefix(program, cond) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
+    full_title = f"{prefix} ▸ ⚡ quick fork worker · {title or socket}"
     src_model = model_ref_str(src.get("model"))
     meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
             "before": before, "agent": src.get("agent") or "", "model": model or src_model,
@@ -771,6 +776,41 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
               "on the first call (and a GPT context above 272K tokens is billed at the double rate from that call)")
     send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handle=map_handle))
     return sid
+
+
+def fork_before(messages: list[dict], before: str | None, source_busy: bool | None) -> str:
+    """The msg_ id a fork stops before. Given: it must be one of the source's messages. Omitted: derived with
+    fork_boundary, which is right only from inside the source's own turn (the Manager forking itself, Dan's request its
+    latest user message), so the source must be running now. Raises ValueError naming the reason."""
+    if before:
+        if before not in {m.get("id") for m in messages}:
+            raise ValueError(f"{before} is not a message of the source session")
+        return before
+    if not source_busy:
+        raise ValueError("--before omitted, but the source session is not running a turn (or whether it is is unknown); "
+                         "the boundary is derived only from inside the source's own turn: pass --before msg_…")
+    derived = fork_boundary(messages)
+    if not derived:
+        raise ValueError("nothing follows the source's latest user message, so the fork has no stable boundary: "
+                         "run this from inside its turn, or pass --before msg_…")
+    return derived
+
+
+def resolve_map(handle: str) -> str:
+    """--map: the Project Map, checked before anything starts → its AP-ID, else its UUID. A stop when it does not
+    resolve."""
+    async def _resolve() -> str:
+        async with Workflowy() as wf:
+            return await wf.call("node", "resolve", {"node_handle": handle})
+    txt = asyncio.run(_resolve())
+    try:
+        j, _ = json.JSONDecoder().raw_decode((txt or "").lstrip())
+    except (json.JSONDecodeError, ValueError):
+        j = None
+    if not isinstance(j, dict) or not j.get("match_count") or not j.get("uuid"):
+        raise SystemExit(f"❌ --map {handle} does not resolve: nothing started")
+    ap = str(j.get("ap_id") or "")
+    return ap if ap_core(ap) else str(j["uuid"])
 
 
 def program_quick_map(program: str | None) -> str | None:
@@ -792,17 +832,29 @@ def program_quick_map(program: str | None) -> str | None:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat quick`: start a QUICK worker or helper (start_quick) · or, with --fork-from/--before, a quick program's fork worker (start_quick_fork, the Project Map read from the root's policy) · then wait, or return with --no-wait.,
+#   comment=`oc_seat quick`: start a QUICK worker or helper (start_quick) · or, with --fork-from, a fork worker (start_quick_fork): a quick program's fork route (recorded --before, --program) or the Manager forking itself (--before derived from inside its own turn, --map for the Project Map cross-check) · then wait, or return with --no-wait.,
 # ]
 def cmd_quick(a) -> int:
+    if not a.fork_from and (a.before or a.map):
+        raise SystemExit("❌ --before and --map belong to the fork route (--fork-from); a fresh quick worker's Project Map "
+                         "goes in its socket's note")
     if a.fork_from:
         if a.parent_seat or a.helper:
-            raise SystemExit("❌ --fork-from starts a quick program's fork worker, never a helper")
+            raise SystemExit("❌ --fork-from starts a fork worker, never a helper")
         if a.variant or a.target is not None:
             raise SystemExit("❌ with --fork-from the fork keeps the Manager's model and level; to change them pass "
                              "--model provider/model#variant")
-        sid = start_quick_fork(source=a.fork_from, before=a.before, socket=a.socket, program=a.program, title=a.title,
-                               model=a.model, map_handle=program_quick_map(a.program), force=a.force)
+        source = resolve_sid(a.fork_from)
+        ok, status = oc_status()
+        try:
+            before = fork_before(oc_messages(source), a.before, (source in status) if ok else None)
+        except ValueError as e:
+            raise SystemExit(f"❌ {source}: {e}: nothing started")
+        if not a.before:
+            print(f"   fork boundary: before {before} (the first message after the latest user message)", flush=True)
+        map_handle = resolve_map(a.map) if a.map else program_quick_map(a.program)
+        sid = start_quick_fork(source=source, before=before, socket=a.socket, program=a.program, title=a.title,
+                               model=a.model, map_handle=map_handle, force=a.force)
     else:
         if not a.agent:
             raise SystemExit("❌ --agent is required (a quick-* agent), unless --fork-from starts a fork worker")
@@ -1136,13 +1188,18 @@ def main() -> int:
                    "land_by. Omit = the model's profile")
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
-                       "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from/--before: a "
-                       "quick program's fork worker ([ap:XUWU84])")
+                       "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
+                       "worker (a quick program's fork route [ap:XUWU84], or the Manager forking itself)")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash); required unless "
                    "--fork-from")
     q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
-    q.add_argument("--fork-from", help="a quick program's fork route: the Manager session to fork (policy.fork_from.session)")
-    q.add_argument("--before", help="with --fork-from: the message the fork stops before (policy.fork_from.before)")
+    q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
+                   "Manager's own session id (the first line of its context_status)")
+    q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "
+                   "policy.fork_from.before). Omitted: derived as the first message after the source's latest user "
+                   "message, which requires the source to be running that turn (the Manager forking itself)")
+    q.add_argument("--map", help="with --fork-from: the Project Map the fork cross-checks before acting (default: the "
+                   "quick root's policy.map, when --program names one)")
     q.add_argument("--program", help="the program root (stamped on the session; a helper inherits its lead's)")
     q.add_argument("--parent-seat", help="a quick worker starting a helper: its own session id")
     q.add_argument("--helper", action="store_true", help="start a quick HELPER without naming its parent (the Manager's "
