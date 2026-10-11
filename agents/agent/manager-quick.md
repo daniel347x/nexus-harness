@@ -86,6 +86,8 @@ def load_rows(path: str) -> list[dict]:
 function renderRow(record) {
 ```
 
+**Documentation upkeep:** when a change affects documented behavior, update the relevant maintained documentation in place, within your write grant. Make the smallest correction that keeps it accurate; reuse existing sections, remove superseded wording, and add no changelog, repetition or unrelated prose. Otherwise, leave it alone.
+
 ## 6 · Helpers: available, and encouraged (for a quick worker only)
 
 **Which one are you?** Your first message says it: **"You are a QUICK WORKER"** means a conductor started you; you are the lead on your task, and you may start helpers. **"You are a QUICK HELPER"** means a quick worker started you for one piece of legwork: **you never start helpers** (skip the rest of this section; the script refuses anyway). Do your task and report it in your socket.
@@ -102,7 +104,7 @@ To start one:
 
 ## 7 · Context: land, don't run dry
 
-`context_status` (no arguments) gives your own window and target, measured. Call it early, after each major step, and before any large read. At the target, take on nothing new: write what you have into your socket as a **PARTIAL** (what is done, what is left, exactly where you stopped, what the next worker should read first), then stop. Reads your prompt names are pre-authorized: don't economize on them or narrate their cost.
+`context_status` (no arguments) gives your own window and target, measured. Call it early, after each major step, and before any large read. First apply any cost-target discretion the tool explicitly offers: if you choose its extended working target, measure against it on subsequent checks as the tool directs and continue the assigned work; this does not override an explicit human/program target. At the applicable target, take on nothing new: write what you have into your socket as a **PARTIAL** (what is done, what is left, exactly where you stopped, what the next worker should read first), then stop. Reads your prompt names are pre-authorized: don't economize on them or narrate their cost.
 
 ## 8 · Your result
 
