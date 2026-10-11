@@ -109,6 +109,61 @@ test('full >10k Unicode/object/string/falsy/empty/stub data is safe and not prev
   await f.api.readInspection(); assert.match(f.el('inspector-output').textContent, /original not retained/);
 });
 
+test('raw V2 completed content renders full text blocks without a legacy output field', async () => {
+  const f = fixture();
+  const text = 'node.read result\n<img src=x onerror=alert(1)>\n' + '😀\n'.repeat(6000) + 'END';
+  f.response({ ...record({ status: 'completed', input: { verb: 'read', params: {} },
+    metadata: {}, content: [{ type: 'text', text }] }), messageCompleted: true });
+  await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent, text);
+  assert.equal(f.el('inspector-output').innerHTML, undefined);
+  assert.match(f.el('inspector-output-label').textContent, /stored/);
+  assert.equal(f.api.state().terminal, true);
+});
+
+test('raw V2 content keeps block order, literal text and non-text block data', async () => {
+  const f = fixture();
+  const image = { type: 'image', mediaType: 'image/png', data: 'mock-data' };
+  f.response(record({ status: 'completed', input: {}, content: [
+    { type: 'text', text: 'First' }, { type: 'text', text: '{"literal":"not parsed"}' }, image,
+  ] }));
+  await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent,
+    'First\n\n{"literal":"not parsed"}\n\n' + JSON.stringify(image, null, 2));
+});
+
+test('canonical V2 empty content is available and takes precedence over legacy output', async () => {
+  const f = fixture();
+  for (const [revision, content] of [[1, []], [2, [{ type: 'text', text: '' }]]]) {
+    f.api.selectInspection(mail(revision));
+    f.response(record({ status: 'completed', input: {}, content, output: 'stale legacy value' }, revision));
+    await f.api.readInspection();
+    assert.equal(f.el('inspector-output').textContent, '');
+    assert.match(f.el('inspector-output-label').textContent, /empty content/);
+  }
+});
+
+test('raw V2 running content refreshes through completion and then stops', async () => {
+  const f = fixture();
+  f.response(record({ status: 'running', input: {}, content: [{ type: 'text', text: 'partial' }] }));
+  await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent, 'partial');
+  f.response(record({ status: 'completed', input: {}, content: [{ type: 'text', text: 'finished' }] }));
+  f.advance(); await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent, 'finished');
+  assert.equal(f.api.state().terminal, true);
+  f.advance(); await f.api.pollInspection();
+  assert.equal(f.reads.length, 2);
+});
+
+test('a call without canonical content or legacy output still reports unavailable output', async () => {
+  const f = fixture();
+  f.response(record({ status: 'completed', input: {} }));
+  await f.api.pollInspection();
+  assert.equal(f.el('inspector-output').textContent, '(output not available)');
+  assert.match(f.el('inspector-output-label').textContent, /missing/);
+});
+
 test('delayed old response cannot overwrite a later deliberate click, including same-identity clicks', async () => {
   const f = fixture(); let release;
   f.hook(() => new Promise(resolve => { release = resolve; }));

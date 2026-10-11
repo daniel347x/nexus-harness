@@ -26,6 +26,11 @@ Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The oute
 dictation; **collapse** frees space without losing the call, **close** clears it. On small windows the page can
 scroll rather than squash dictation or the reading regions to nothing. No incoming selection steals focus.
 
+Raw OpenCode V2 results are stored in `state.content`, not CodeNomad's normalized `state.output` field.
+The reader preserves text blocks in order as plain text, retains non-text blocks as readable JSON,
+distinguishes empty content from unavailable output, and uses legacy `output` only when `content` is absent.
+Browser-reader updates activate with a pane page reload; they do not require a server or extension restart.
+
 New calls, native row remounts, virtual scrolling, completion, heartbeats and followed/manual session changes
 do **not** close or retarget it. Only another deliberate Inspect click replaces the held identity. It retains
 origin, workspace/instance, session, message and part IDs separately from Send's target. Inspection never

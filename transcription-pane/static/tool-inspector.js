@@ -91,7 +91,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Fetch only the deliberately selected call; one in-flight read, stale-generation rejection, bounded snapshots, live backoff and terminal stop.,
+  //   comment=Read the selected call's raw V2 content blocks; one in-flight read, stale rejection, bounded snapshots, live backoff and terminal stop.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -105,16 +105,23 @@
           data.part?.id !== held.partId || data.part?.type !== 'tool') throw new Error('Selected tool association changed');
       const state = data.part.state || {}, status = state.status || 'unknown';
       const pending = status === 'streaming' || status === 'pending';
-      const hasInput = Object.hasOwn(state, 'input'), hasOutput = Object.hasOwn(state, 'output');
+      const hasInput = Object.hasOwn(state, 'input'), hasContent = Object.hasOwn(state, 'content');
+      const hasOutput = hasContent || Object.hasOwn(state, 'output');
       const hasError = Object.hasOwn(state, 'error');
       const inputText = hasInput ? format(state.input) : '(input not available)';
-      let outputText = hasOutput ? format(state.output, true) : '(output not available)';
+      // OpenCode V2 stores tool results as content blocks. CodeNomad's normalized
+      // display model (and legacy records) may instead expose an output field.
+      const storedOutput = hasContent ? (Array.isArray(state.content)
+        ? state.content.map(block => block?.type === 'text' && typeof block.text === 'string'
+          ? block.text : format(block)).join('\n\n')
+        : state.content) : state.output;
+      let outputText = hasOutput ? format(storedOutput, true) : '(output not available)';
       if (hasError) outputText = `Error:\n${format(state.error, true)}` + (hasOutput ? `\n\nAvailable output:\n${outputText}` : '');
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       snapshot = { input: inputText, output: outputText,
         inputLabel: pending ? `Input · ${status} fragment (not final)` : hasInput ? 'Input · stored' : 'Input · missing',
         outputLabel: hasError ? 'Output · error' : !hasOutput ? `Output · ${pending || status === 'running' ? 'pending' : 'missing'}`
-          : state.output === '' ? 'Output · empty string' : 'Output · stored' };
+          : storedOutput === '' ? (hasContent ? 'Output · empty content' : 'Output · empty string') : 'Output · stored' };
       terminal = ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
       failures = 0; nextRead = Date.now() + 2000;
       render();

@@ -15,7 +15,7 @@
     const mock = `
       window.fixture = { revision: 1, readCount: 0, sendCalls: 0, refineCalls: 0, copied: [],
         selection: { origin: 'http://127.0.0.1:9899', instanceId: 'fixture', sessionId: 'ses_origin', messageId: 'msg_origin', partId: 'prt_origin', toolName: 'bash', sessionTitle: 'Original session' },
-        state: {status: 'running', input: {command: 'read <img src=x onerror=alert(1)>', long: 'input 😀\\n'.repeat(4000)}, output: 'line 🚀\\n'.repeat(4000)} };
+        state: {status: 'running', input: {command: 'read <img src=x onerror=alert(1)>', long: 'input 😀\\n'.repeat(4000)}, content: [{type: 'text', text: 'line 🚀\\n'.repeat(4000)}]} };
       fixture.errors = []; addEventListener('error', e => fixture.errors.push(e.message + ' line '+e.lineno+' column '+e.colno));
       const store = new Map(); Object.defineProperty(window, 'localStorage', {value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       window.fetch = async (url, opts) => {
@@ -44,7 +44,7 @@
     input.scrollTop = 75; output.scrollTop = 130;
     const range = d.createRange(); range.setStart(output.firstChild, 6); range.setEnd(output.firstChild, 18); w.getSelection().addRange(range);
     const selectedText = w.getSelection().toString();
-    w.fixture.state.output += 'new output tail'; await sleep(2300);
+    w.fixture.state.content[0].text += 'new output tail'; await sleep(2300);
     check('polling preserves text selection and both scroll positions', w.getSelection().toString() === selectedText && input.scrollTop === 75 && output.scrollTop === 130);
     w.getSelection().removeAllRanges(); await sleep(100);
     check('deferred output appears after reader releases selection', output.textContent.endsWith('new output tail'));
