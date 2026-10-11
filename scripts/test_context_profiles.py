@@ -7,6 +7,7 @@ number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads t
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -29,6 +30,14 @@ def cast_model_ids() -> set[str]:
 
 
 class ContextProfiles(unittest.TestCase):
+    def test_mocked_plugin_behavior(self):
+        """Execute the actual TypeScript plugin with Node's built-in type stripping and test runner."""
+        result = subprocess.run(
+            ["node", "--test", str(HERE / "test_context_status.mjs")],
+            cwd=HERE.parent, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_block_parses_and_ends_with_the_fallback(self):
         rows = context_profiles()
         self.assertGreater(len(rows), 5)

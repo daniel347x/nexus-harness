@@ -4,9 +4,11 @@
  * Gives agents MEASURED context-window self-knowledge (the D2 item, [ap:IA0TO3] / [ap:EZ6JGQ]):
  * tokens used, the true window, percent occupied, remaining headroom, and a verdict against a
  * TARGET that depends on the MODEL and on the ROLE. Called with NO arguments by everyone:
- *   - conductor / primary session → the model's `handoff` fraction (HANDOFF verdict)
+ *   - conductor / primary session → the model's `handoff` fraction (normally HANDOFF verdict)
  *   - worker (a child session, or a session whose metadata.kind is seat | helper — oc_seat.py)
- *                                 → the model's `land_by` fraction (LAND verdict)
+ *                                 → the model's `land_by` fraction (normally LAND verdict)
+ * GPT default cost targets below 50% instead prompt judgment: save cost after useful work, or
+ * choose ~50% to get useful work done after heavy initialization (even a FIRST/new dispatch).
  * Target precedence: the `threshold` argument (an override, normally never passed) › the session's
  * metadata.context_target (stamped at launch: `oc_seat fork --target`, `oc_launch --target`) › the profile.
  * The per-model profiles live in the JSON block below, the ONE machine-readable home of them
@@ -47,7 +49,7 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
   { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna): the 272K price line", "match": "gpt-(6|5\\.6)", "price_line": 272000, "handoff_tokens": 270000, "land_by_tokens": 305000,
-    "note": "Why this target is low: above 272K tokens of context, OpenAI bills the whole call at double the rate (every token of it, cache reads included), and on the ChatGPT plan it drains the allowance twice as fast, so the target sits just around that line (as a share of the window it depends on the window: about 31-35% of the plan's 872K). It is a target, not a wall: if finishing the task in hand matters and a handoff now would risk more, going well over is fine, up to about 50-60% of the window; otherwise keep to it." },
+    "note": "GPT's default 270K handoff / 305K landing targets save cost around the 272K full-call price step: above it, OpenAI doubles the whole call's rate (cache reads included), and the ChatGPT plan allowance drains twice as fast. These are cost-saving goals, not hard stops." },
   { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "handoff": 0.9, "land_by": 0.9 },
   { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.55, "land_by": 0.65 },
   { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.55, "land_by": 0.65 },
@@ -118,6 +120,7 @@ const n = (value: number) => value.toLocaleString("en-US")
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
+//   comment=Reports measured occupancy and role targets; default GPT cost crossings below 50% ask for judgment.,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",
@@ -127,14 +130,14 @@ const ContextStatusPlugin = {
         name: "context_status",
         options: { codemode: false },
         description:
-          "Call it with NO arguments: it knows who you are (session → model → role) and reports THIS session's live context-window occupancy from the server's own accounting (measured, not estimated): tokens used, the true window, percent used, headroom, cost so far, and a verdict against YOUR target, which comes from your model and role (a conductor/primary session aims to hand off at its handoff target, a worker or seat to land at its land_by target) or from a target set for your session when it was started. Targets, not walls: you may go over to finish the thing in hand, then land or hand off. Call it before large loads, at handoff decision points, and whenever your instructions ask how full you are. A human-directed full load that stays under the target is pre-authorized; do not refuse it.",
+          "Call it with NO arguments: it knows your session, model and role and reports measured context occupancy, true window, headroom, cost and a verdict against your handoff/landing target (or launch override). Targets, not walls: finish the thing in hand before landing or handing off. For default GPT cost targets below 50%, use judgment: consider savings after useful work; if initialization used most of the budget with little/no useful work, you may choose roughly 50% and proceed, including a FIRST/new dispatch. Keep a chosen extension by passing threshold:0.50 on subsequent calls; this does not change session metadata. Explicit/stamped targets retain ordinary advice. Call before large loads, at handoff decisions and whenever instructed. A human-directed full load under the target is pre-authorized; do not refuse it.",
         input: {
           type: "object",
           properties: {
             threshold: {
               type: "number",
               description:
-                "Override only; normally never passed. A target as a fraction of the true window, replacing the one this tool works out for you.",
+                "Override only; normally never passed. A target as a fraction of the true window, replacing the default or stamped target. Pass 0.50 on subsequent calls to retain a chosen GPT cost-target extension; no metadata is changed.",
             },
             window_override: {
               type: "number",
@@ -254,10 +257,15 @@ const ContextStatusPlugin = {
           const headroomToThreshold = Math.max(0, thresholdTokens - usedTokens)
           const overThreshold = pct >= threshold
           const overBy = `${(pct * 100).toFixed(1)}% ≥ ${(threshold * 100).toFixed(0)}% target (${n(thresholdTokens)} tokens), over by ${n(usedTokens - thresholdTokens)} tokens`
+          // Only GPT's default price-line profile is discretionary, never explicit/stamped targets.
+          // This is advice, not a progress detector or an automatic target/metadata change.
+          const gptCostReview = Boolean(profile.price_line) && !explicit && !hasStamp && pct < 0.50
           const verdict = overThreshold
-            ? isWorker
-              ? `LAND: at ${overBy}. Take on no new work (no new file, finding, section or search). Finish the thing you are on (going over to do that is fine), then write your output, or a PARTIAL (what is done · what remains · where you stopped) where your dispatch says.`
-              : `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
+            ? gptCostReview
+              ? `REVIEW/JUDGMENT: at ${overBy}, a GPT cost-saving goal, not a hard stop. If reasonable useful work is already done, consider ${isWorker ? "landing" : "handoff"} for savings. If initialization used most of the budget with little/no useful work done, you may choose roughly 50% of the true window and proceed, including a FIRST/new dispatch. Retain that choice with context_status(threshold:0.50) on subsequent calls; no session metadata is changed.`
+              : isWorker
+                ? `LAND: at ${overBy}. Take on no new work (no new file, finding, section or search). Finish the thing you are on (going over to do that is fine), then write your output, or a PARTIAL (what is done · what remains · where you stopped) where your dispatch says.`
+                : `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
             : `OK: ${(pct * 100).toFixed(1)}% of the true window, ${n(headroomToThreshold)} tokens of headroom to your ${(threshold * 100).toFixed(0)}% target (${n(thresholdTokens)} tokens); ${n(remaining)} to window end (${n(effectiveWindow)}).`
 
           const cum: TokenUsage | undefined = session?.tokens
