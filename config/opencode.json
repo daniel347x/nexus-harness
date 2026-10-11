@@ -63,6 +63,7 @@
       },
       "models": {
         "gpt-6.1-sol": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
+        "gpt-6.1-sol-fast": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
         "gpt-6-astra": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
         "gpt-6-sol": { "limit": { "context": 872000, "input": 872000, "output": 128000 } },
         "gpt-6-luna": { "limit": { "context": 872000, "input": 872000, "output": 128000 } }

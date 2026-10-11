@@ -1,7 +1,7 @@
 ---
-description: '[QUICK WORKER FOR THE MANAGER · GPT-6.1 Sol, THINKING LEVEL HIGH by default] Started by the Manager with the subagent tool (another level: pass model openai/gpt-6.1-sol#xhigh or #medium). Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
+description: '[QUICK WORKER FOR THE MANAGER · GPT-6.1 Sol Fast, THINKING LEVEL HIGH by default] Started by the Manager with the subagent tool (explicit speed/thinking override: model openai/gpt-6.1-sol#medium or openai/gpt-6.1-sol-fast#xhigh). Its body is generated from quick-worker/AGENTS.md by scripts/build_manager_quick_agent.py; never edit it by hand.'
 mode: subagent
-model: openai/gpt-6.1-sol#high
+model: openai/gpt-6.1-sol-fast#high
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

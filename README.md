@@ -30,6 +30,19 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
 
+## Quick-run model selection
+
+`oc.sh quick` defaults to Sol Fast/high workers and a Sol Fast/medium Conductor. Independently select
+`--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
+`--conductor-speed fast|standard`, and `--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
+Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
+Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
+Manager-direct `subagent` uses `agent: manager-quick` (Fast/high) and its native `model` override, e.g.
+`openai/gpt-6.1-sol#medium` or `openai/gpt-6.1-sol-fast#xhigh`; always specify the level when overriding.
+New agents/defaults and Fast's 872K ceiling need the normal idle-only restart. Real quick launches refuse
+missing agents or unsupported live models/levels before writes; dry-run reports pending agent activation.
+Canonical procedure and examples: Workflowy [ap:XUWU84] and [ap:XLJKT1].
+
 ## What does NOT live here
 
 - **TypingMind extensions** (payload interceptor `prompt-caching-header-fix.js` + Transcription

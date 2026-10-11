@@ -79,6 +79,7 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window
                        oc_status, parse_model_ref, profile_target, quick_policy, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
+from oc_client import oc_get, oc_models  # noqa: E402
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -688,7 +689,7 @@ def guard_socket(socket: str, force: bool) -> None:
 #   role=start_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start one QUICK worker or helper: a fresh top-level session in the quick-worker folder (its AGENTS.md is the whole doctrine, never ~/AGENTS.md) · waits for that folder's Workflowy MCP · prints the session id BEFORE sending the one message · used by `oc_seat quick` and `oc.sh quick`.,
+#   comment=Start one QUICK worker or helper: validate the installed quick agent and live model/level, then a fresh session in the quick-worker folder · waits for Workflowy MCP · prints its id before sending.,
 # ]
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -706,9 +707,15 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
             raise SystemExit(f"❌ refusing: {parent_seat} is itself a quick HELPER, and a helper never starts helpers "
                              "(one level only: quick worker → helper). Do the work yourself, or report it in your socket.")
     guard_socket(socket, force)
-    model_str = model or agent_model(agent)
-    variant = variant or agent_variant(agent)
-    model_ref = parse_model_ref(f"{model_str}#{variant}" if variant else model_str)
+    model_ref = parse_model_ref(model or agent_model(agent))
+    embedded = model_ref.get("variant")
+    if embedded and variant and embedded != variant:
+        raise SystemExit("❌ --model #thinking conflicts with --variant; choose one thinking level")
+    variant = variant or embedded or agent_variant(agent)
+    if variant:
+        model_ref["variant"] = variant
+    model_str = f"{model_ref['providerID']}/{model_ref['id']}"
+    validate_quick_runtime(model_ref, agent=agent)
     if not program and parent_seat:
         program = ((session_of(parent_seat) or {}).get("metadata") or {}).get("program")
     cond = conductor_of(program) if lookup_conductor else None
@@ -735,6 +742,36 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
           f"socket {socket}" + (f" · lead {parent_seat}" if parent_seat else ""), flush=True)
     send(sid, quick_prompt(sid=sid, socket=socket, program=program, helper=helper))
     return sid
+
+
+# @beacon[
+#   id=oc-seat@validate_quick_runtime,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Quick launch preflight: require an enabled catalog model and supported thinking; Fast must be the priority alias, and missing quick agents refuse writes until restart (dry-run reports pending activation).,
+# ]
+def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run: bool = False) -> None:
+    """Read-only checks, shared by quick-program admission and every fresh worker start."""
+    model = next((m for m in oc_models() if m.get("providerID") == model_ref["providerID"]
+                  and m.get("id") == model_ref["id"]), None)
+    if model is None or model.get("enabled") is not True:
+        raise SystemExit(f"❌ model {model_ref_str(model_ref)} is not enabled in the live catalog; nothing started")
+    level = model_ref.get("variant")
+    if level and level not in {v.get("id") for v in model.get("variants") or []}:
+        raise SystemExit(f"❌ {model_ref_str(model_ref)}: thinking level is not supported by the live model; nothing started")
+    if model_ref["providerID"] == "openai" and model_ref["id"] == "gpt-6.1-sol-fast":
+        if model.get("modelID") != "gpt-6.1-sol" or (model.get("body") or {}).get("service_tier") != "priority":
+            raise SystemExit("❌ Sol Fast is not the live priority-tier alias; refusing to fall back to ordinary Sol")
+    if agent is not None:
+        if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent):
+            raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
+        installed = next((a for a in oc_get("/api/agent") if (a.get("id") or a.get("name")) == agent), None)
+        if installed is None:
+            message = f"{agent} is not installed; restart OpenCode through restart_oc_server.sh when all sessions are idle"
+            if dry_run:
+                print(f"⚠️  pending activation: {message} (dry-run only; a real launch refuses before writes)")
+            else:
+                raise SystemExit(f"❌ {message}; nothing started")
 
 
 # @beacon[

@@ -3,8 +3,10 @@ r"""oc_quick.py — launch a QUICK PROGRAM in one command (⚡ QUICK PROGRAM [ap
 
     oc.sh quick --parent "‹session Dock›" --title "‹what›" --job FILE --route fork|fresh|scouted \
                 --authority "Dan, Manager-Session-NNN, ‹date› — '‹his words›'" \
-                [--map "[ap:MAP]"] [--fork-from ses_…] [--before msg_…] [--worker quick-sol61-high] \
-                [--model openai/gpt-6.1-sol] [--variant medium] [--continuations 2] [--board "[ap:QHUADA]"] \
+                [--map "[ap:MAP]"] [--fork-from ses_…] [--before msg_…] \
+                [--worker-speed fast|standard] [--worker-thinking high] [--worker quick-…] \
+                [--conductor-speed fast|standard | --model provider/model] [--variant medium] \
+                [--continuations 2] [--board "[ap:QHUADA]"] \
                 [--session NNN] [--dry-run]
 
 Everything is checked before the first write:
@@ -39,17 +41,49 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live there
+from oc_client import parse_model_ref  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
                        resolve_sid, today)
 
 BOARD = "[ap:QHUADA]"
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "openai/gpt-6.1-sol", "medium", "quick-sol61-high"
+SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = SOL_MODELS["fast"], "medium", "quick-sol61-fast-high"
 RULE = "=" * 96
 
 
 # ----------------------------------------------------------------------------- pure composition (tested)
+
+
+# @beacon[
+#   id=oc-quick@select_models,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; reject competing selectors, never alter fork inheritance.,
+# ]
+def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
+                  conductor_speed=None, variant=None) -> tuple[str, str, str]:
+    """Resolve before I/O. Named agents persist both worker dimensions for scouted starts and continuations."""
+    if worker and (worker_speed or worker_thinking):
+        raise ValueError("--worker cannot be combined with --worker-speed / --worker-thinking; choose one form")
+    if model and conductor_speed:
+        raise ValueError("--model cannot be combined with --conductor-speed; choose one form")
+    if worker_speed is not None and worker_speed not in SOL_MODELS:
+        raise ValueError("--worker-speed must be fast or standard")
+    if conductor_speed is not None and conductor_speed not in SOL_MODELS:
+        raise ValueError("--conductor-speed must be fast or standard")
+    for level in (worker_thinking, variant):
+        if level is not None and level not in oc_seat.VARIANTS:
+            raise ValueError(f"unsupported thinking level: {level}")
+    worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'high'}"
+    if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", worker):
+        raise ValueError("--worker must name a quick-* agent, never a dispatched cast agent")
+    model = model or SOL_MODELS[conductor_speed or "fast"]
+    if "#" in model:
+        raise ValueError("--model is provider/model without #thinking; use --variant / --conductor-thinking separately")
+    parse_model_ref(model)  # rejects malformed provider/model
+    return worker, model, variant or DEFAULT_VARIANT
 
 
 def yq(value) -> str:
@@ -228,7 +262,7 @@ async def write_root_and_board(root: str, note: str, board: str | None, row: str
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: a QUICK PROGRAM in one command ([ap:XUWU84]) · checks first · root Dock + AP-ID + tags · job AP · fork/fresh worker started BEFORE the Conductor · root note (program_interface · policy · quick_state) · Board row · oc_launch --seeded (quick ignition).,
+#   comment=`oc.sh quick`: Sol Fast defaults with independent speed/thinking selectors · validates live models and installed agents before writes · root + job + worker + Board + Conductor; fork inherits the Manager.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -243,11 +277,18 @@ def main() -> int:
     ap.add_argument("--fork-from", help="fork route: the Manager's own session id (the first line of context_status)")
     ap.add_argument("--before", help="fork route: the message to fork before (default: the first message after the "
                                      "session's latest user message)")
-    ap.add_argument("--worker", default=DEFAULT_WORKER, help=f"the fresh worker's agent (default {DEFAULT_WORKER}); on "
+    ap.add_argument("--worker", help=f"the fresh worker's agent (default {DEFAULT_WORKER}); on "
                     "the fork route, the fallback for a continuation that cannot fork again")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"the Conductor's model (default {DEFAULT_MODEL})")
-    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("low", "medium", "high", "xhigh", "max"),
+    ap.add_argument("--worker-speed", choices=tuple(SOL_MODELS), help="fresh/scouted/fallback worker speed (default fast); "
+                    "forks still inherit the Manager's model and thinking")
+    ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default high)")
+    conductor = ap.add_mutually_exclusive_group()
+    conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
+    conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS), help="Conductor Sol speed (default fast)")
+    thinking = ap.add_mutually_exclusive_group()
+    thinking.add_argument("--variant", choices=oc_seat.VARIANTS,
                     help=f"the Conductor's thinking level (default {DEFAULT_VARIANT})")
+    thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
     ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
     ap.add_argument("--board", default=BOARD, help=f"the Board to add the row to (default {BOARD}); '' for none")
     ap.add_argument("--session", help="the Manager session number for the Board row and the workers' labels "
@@ -256,6 +297,11 @@ def main() -> int:
     a = ap.parse_args()
 
     # ---- local checks
+    try:
+        a.worker, a.model, a.variant = select_models(worker=a.worker, worker_speed=a.worker_speed,
+                worker_thinking=a.worker_thinking, model=a.model, conductor_speed=a.conductor_speed, variant=a.variant)
+    except ValueError as e:
+        ap.error(str(e))
     jp = Path(a.job)
     if not jp.is_file():
         raise SystemExit(f"❌ --job {a.job}: not found")
@@ -268,7 +314,12 @@ def main() -> int:
         raise SystemExit(f"❌ --fork-from / --before belong to the fork route, not '{a.route}'")
     if a.continuations < 0:
         raise SystemExit("❌ --continuations must be 0 or more")
-    oc_seat.agent_model(a.worker)   # a stop, naming the file, when the worker's agent file is missing
+    # No home, Board row or session may be written for an unavailable model / unknown agent.
+    worker_ref = parse_model_ref(oc_seat.agent_model(a.worker))
+    if worker_level := oc_seat.agent_variant(a.worker):
+        worker_ref["variant"] = worker_level
+    oc_seat.validate_quick_runtime(worker_ref, agent=a.worker, dry_run=a.dry_run)
+    oc_seat.validate_quick_runtime(parse_model_ref(f"{a.model}#{a.variant}"))
     if a.session:
         try:
             a.session = normalize_session_id(a.session)
@@ -308,6 +359,8 @@ def main() -> int:
     print(f"QUICK PROGRAM · {a.title}")
     print(f"  route {a.route} · worker {a.worker if a.route != 'fork' else f'fork of {fork_from} before {before}'} · "
           f"map {map_handle or 'null'} · continuations {a.continuations}")
+    if a.route == "fork":
+        print(f"  fork inherits the Manager's model/thinking; fresh fallback only: {a.worker}")
     print(f"  Conductor {a.model}#{a.variant} · parent {parent} · Board {a.board or '—'} · Manager-Session-{session}")
     print(f"  authority: {a.authority}")
     if a.dry_run:

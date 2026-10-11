@@ -11,10 +11,14 @@ row and the leading-JSON reader.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import json
 import re
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -22,6 +26,8 @@ import oc_common  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
+import build_manager_quick_agent as manager_quick  # noqa: E402
+from oc_client import parse_model_ref  # noqa: E402
 
 AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild it'"
 
@@ -178,6 +184,104 @@ class Small(unittest.TestCase):
         self.assertEqual(oc_quick.as_ap("[ap:K7M2QF]"), "[ap:K7M2QF]")
         self.assertEqual(oc_quick.as_ap("K7M2QF"), "[ap:K7M2QF]")
         self.assertIsNone(oc_quick.as_ap("no anchor point available"))
+
+
+class ModelSelection(unittest.TestCase):
+    def test_defaults_and_independent_dimensions(self):
+        self.assertEqual(oc_quick.select_models(),
+                         ("quick-sol61-fast-high", "openai/gpt-6.1-sol-fast", "medium"))
+        for speed, model in oc_quick.SOL_MODELS.items():
+            for level in oc_seat.VARIANTS:
+                worker, conductor, thinking = oc_quick.select_models(worker_speed=speed, worker_thinking=level)
+                self.assertEqual(oc_seat.agent_model(worker), model)
+                self.assertEqual(oc_seat.agent_variant(worker), level)
+                self.assertEqual((conductor, thinking), (oc_quick.DEFAULT_MODEL, "medium"))
+                self.assertEqual(oc_quick.select_models(conductor_speed=speed, variant=level),
+                                 (oc_quick.DEFAULT_WORKER, model, level))
+
+    def test_legacy_explicit_selectors_are_unchanged(self):
+        self.assertEqual(oc_quick.select_models(worker="quick-sol61-high", model="openai/gpt-6.1-sol", variant="xhigh"),
+                         ("quick-sol61-high", "openai/gpt-6.1-sol", "xhigh"))
+        self.assertEqual(oc_quick.select_models(worker="quick-ds41-flash")[0], "quick-ds41-flash")
+
+    def test_conflicting_or_invalid_selectors_refuse(self):
+        for kw in ({"worker": "quick-sol61-high", "worker_speed": "fast"},
+                   {"worker": "quick-sol61-high", "worker_thinking": "high"},
+                   {"model": "openai/gpt-6.1-sol", "conductor_speed": "fast"},
+                   {"model": "openai/gpt-6.1-sol#high"}, {"model": "sol"}, {"worker": "sol61"},
+                   {"worker_speed": "turbo"}, {"conductor_speed": "turbo"}, {"worker_thinking": "extreme"}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                oc_quick.select_models(**kw)
+
+    def test_worker_selection_persists_for_scouted_and_continuation(self):
+        worker, _, _ = oc_quick.select_models(worker_speed="standard", worker_thinking="max")
+        for route in oc_quick.ROUTES:
+            pol, _ = oc_common.quick_policy(note(route=route, worker=worker))
+            self.assertEqual(pol["worker"], "quick-sol61-max")
+
+    def test_manager_direct_generator_pins_fast_high_and_keeps_override_syntax(self):
+        self.assertIn("model: openai/gpt-6.1-sol-fast#high\n", manager_quick.HEADER)
+        self.assertIn("model openai/gpt-6.1-sol#medium", manager_quick.HEADER)
+        for spec in ("openai/gpt-6.1-sol#medium", "openai/gpt-6.1-sol-fast#xhigh"):
+            ref = parse_model_ref(spec)
+            self.assertEqual(ref["providerID"], "openai")
+            self.assertIn(ref["variant"], oc_seat.VARIANTS)
+        generated = (oc_seat.REPO / "agents/agent/manager-quick.md").read_text(encoding="utf-8")
+        self.assertEqual(generated, manager_quick.HEADER + manager_quick.PREAMBLE +
+                         manager_quick.SOURCE.read_text(encoding="utf-8"))
+
+    def test_fast_ceiling_and_profile_do_not_fall_back(self):
+        cfg = json.loads((oc_seat.REPO / "config/opencode.json").read_text())
+        self.assertEqual(cfg["providers"]["openai"]["models"]["gpt-6.1-sol-fast"]["limit"],
+                         {"context": 872000, "input": 872000, "output": 128000})
+        self.assertEqual(cfg["model"], "openrouter/deepseek/deepseek-v4.1-flash")
+        self.assertEqual(oc_common.context_profile("gpt-6.1-sol-fast"), oc_common.context_profile("gpt-6.1-sol"))
+
+
+class RuntimeAdmission(unittest.TestCase):
+    def setUp(self):
+        self.model = {"providerID": "openai", "id": "gpt-6.1-sol-fast", "modelID": "gpt-6.1-sol", "enabled": True,
+                      "body": {"service_tier": "priority"}, "variants": [{"id": v} for v in oc_seat.VARIANTS]}
+        self.ref = parse_model_ref("openai/gpt-6.1-sol-fast#high")
+
+    def test_model_variant_and_priority_alias_are_required(self):
+        for over in ({"enabled": False}, {"id": "gpt-other"}, {"variants": []},
+                     {"body": {}}, {"modelID": "gpt-other"}):
+            with self.subTest(over=over), patch.object(oc_seat, "oc_models", return_value=[self.model | over]), \
+                 self.assertRaises(SystemExit):
+                oc_seat.validate_quick_runtime(self.ref)
+        with patch.object(oc_seat, "oc_models", return_value=[self.model]):
+            oc_seat.validate_quick_runtime(self.ref)
+
+    def test_missing_agent_refuses_but_dry_run_reports_pending_activation(self):
+        with patch.object(oc_seat, "oc_models", return_value=[self.model]), \
+             patch.object(oc_seat, "oc_get", return_value=[]):
+            with self.assertRaisesRegex(SystemExit, "not installed"):
+                oc_seat.validate_quick_runtime(self.ref, agent=oc_quick.DEFAULT_WORKER)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                oc_seat.validate_quick_runtime(self.ref, agent=oc_quick.DEFAULT_WORKER, dry_run=True)
+            self.assertIn("pending activation", out.getvalue())
+
+    def test_fresh_start_refuses_before_session_creation_for_unavailable_agent(self):
+        with patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "oc_models", return_value=[self.model]), \
+             patch.object(oc_seat, "oc_get", return_value=[]), patch.object(oc_seat, "oc_create_session") as create:
+            with self.assertRaisesRegex(SystemExit, "not installed"):
+                oc_seat.start_quick(agent=oc_quick.DEFAULT_WORKER, socket="[ap:S]")
+            create.assert_not_called()
+
+    def test_fork_does_not_apply_fresh_default_model_or_thinking(self):
+        src = {"agent": "manager", "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}}
+        with patch.object(oc_seat, "resolve_sid", return_value="ses_mgr"), \
+             patch.object(oc_seat, "session_of", return_value=src), \
+             patch.object(oc_seat, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
+             patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "title_prefix", return_value="test"), \
+             patch.object(oc_seat, "manager_session", return_value="169"), \
+             patch.object(oc_seat, "fork_session", return_value="ses_fork") as fork, \
+             patch.object(oc_seat, "set_model") as switch, patch.object(oc_seat, "send"):
+            oc_seat.start_quick_fork(source="ses_mgr", before="msg_boundary", socket="[ap:S]", lookup_conductor=False)
+            switch.assert_not_called()
+            self.assertEqual(fork.call_args.kwargs["metadata"]["model"], "openai/gpt-6.1-sol#xhigh")
 
 
 if __name__ == "__main__":
