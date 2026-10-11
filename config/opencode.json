@@ -31,6 +31,7 @@
     }
   },
   "plugins": [],
+  "warming": false,
   "compaction": {
     "auto": false
   },
