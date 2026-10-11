@@ -166,6 +166,10 @@ class RunningOwners:
         self.cache[sid] = result
         return result
 
+    def is_manager_conversation(self, sid):
+        owner = self.owner(sid)
+        return owner.kind == "manager" and owner.identity == sid and not owner.problem
+
     def candidates(self, active):
         involved = set()
         pending = list(active)
@@ -306,6 +310,8 @@ def short_ids(sids):
 
 def render_running(active, sessions, roots=None, proxy=None, notes=()):
     owners = RunningOwners(sessions, roots)
+    omitted = sum(owners.is_manager_conversation(sid) for sid in active)
+    active = {sid: state for sid, state in active.items() if not owners.is_manager_conversation(sid)}
     groups = {}
     unknown = 0
     for sid in active:
@@ -313,6 +319,8 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
         unknown += owner.kind == "unknown"
         groups.setdefault((owner.kind, owner.identity), []).append((sid, owner))
     lines = [f"RUNNING · {len(active)} active sessions · {len(groups)} groups · {unknown} unknown ownership"]
+    if omitted:
+        lines.append(f"{omitted} active Manager conversation(s) omitted; their jobs remain eligible.")
     lines.extend(f"note: {brief(note, 200)}" for note in notes)
     ids = short_ids(active)
     children = {}
@@ -347,7 +355,7 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
                 parts.append("! " + brief(owner.problem, 100))
             lines.append("  " + " · ".join(parts))
     if not active:
-        lines.append("No sessions running.")
+        lines.append("No jobs running (Manager conversations omitted)." if omitted else "No sessions running.")
     else:
         lines.append("Peek a session: oc.sh peek --sid <sid> --turns 3")
     return "\n".join(lines)
@@ -357,7 +365,7 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Server-wide one-line running-session boom: all active SIDs once, bounded optional ownership verification, no histories or modal push.,
+#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; bounded optional ownership verification, no histories or modal push.,
 # ]
 async def run_running(no_workflowy=False, verify_programs=False):
     try:

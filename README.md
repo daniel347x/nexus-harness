@@ -32,7 +32,8 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 
 ## The boom
 
-`oc.sh view` (or `oc.sh view --running`) lists every server-wide active session once, grouped by
+`oc.sh view` (or `oc.sh view --running`) lists server-wide active jobs/sessions once, omitting only
+positively identified Manager conversations, grouped by
 program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
 and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
 small-root registry/name verification (not with `--no-workflowy`).
@@ -40,7 +41,9 @@ Unverified/unknown ownership stays visible; unavailable live status is an error,
 `oc.sh view --recent 10` (or `--r 10`) selects **ten logical entries by latest observed update/activity,
 not creation**: all observed conductors and owned workers/helpers of one program count once; each
 independent Manager-direct job counts separately, with its lead worker's messages and its own helpers.
-The Manager conversation is a separate entry, not the jobs' summary. Grouping/deduplication happens
+Manager conversations are excluded **before selecting N**, so they consume no recent slots; Manager labels
+remain job provenance, not conversation summaries. Explicit `--title` / `--sid` still select Managers,
+including alongside `--recent N` without consuming its slots. Grouping/deduplication happens
 before limiting, across the complete session inventory. Title-only identity says **Group (unverified)**;
 registry/explicit metadata establishes program ownership. Unclassified/conflicting ownership remains visible.
 Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
@@ -48,6 +51,8 @@ even those. It does not load reports, program state or push a modal unless progr
 
 Compact program groups show numbered conductors ascending: current/newest gets up to 10 first-line messages,
 older ones 3 (5 with just two conductors), including the first purpose/ignition line within that budget.
+Each entire conductor subsection (divider included) is indented beneath its group, with no header-to-first-session
+blank line; remaining workers/helpers and Manager-direct job leads are nested beneath their headings too.
 At most the first and latest five conductors get summaries, plus any active conductors; omitted counts are explicit.
 Worker/helper lists show active rows plus up to six recent rows, with links and omitted counts, not their histories.
 `--lines N` explicitly uses N recent messages for each displayed conductor/job (no purpose insertion);

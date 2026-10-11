@@ -61,6 +61,7 @@ class Grouping(unittest.TestCase):
         nested = session("nested", updated=98, parent="helper")
         view = ViewEntries([m, *leads, helper, nested])
         self.assertEqual(len(view.recent), 6)
+        self.assertEqual(len(view.job_recent), 5)
         e = view.recent[0]
         self.assertTrue(e.label.startswith("Quick job · Job 1"))
         self.assertEqual([s["id"] for s in e.leads], ["job1"])
@@ -144,6 +145,22 @@ class Grouping(unittest.TestCase):
         self.assertEqual(view.keys["helper"], ("session", "helper"))
         self.assertIn("conflicting job/family", view.groups[view.keys["helper"]].label)
 
+    def test_default_recent_only_filters_positive_conversations_not_unknown_helpers_or_programs(self):
+        sessions = [session("m", "Manager-Session-169", updated=100, agent="manager"),
+                    session("helper", updated=90, md={"kind": "helper", "parent_seat": "m"}),
+                    session("bad", "Manager-Session-170", updated=80, md=[1]),
+                    session("plain", updated=70), session("orphan", updated=60, parent="missing"),
+                    session("fork", "Manager-Session-169 ▸ quick fork", updated=50,
+                            md={"quick": True, "kind": "seat", "forked_from": "m"}),
+                    session("c", "Manager-Session-171", updated=40, md={"program": "PROG01"}, agent="conductor")]
+        view = ViewEntries(sessions)
+        self.assertEqual(len(view.job_recent), 6)
+        self.assertNotIn(("manager", "m"), [e.key for e in view.job_recent])
+        self.assertEqual(view.keys["helper"], ("session", "helper"))
+        self.assertIn("helper, not an independent program", view.job_recent[0].label)
+        self.assertEqual({s["id"] for e in view.job_recent for s in e.members},
+                         {"helper", "bad", "plain", "orphan", "fork", "c"})
+
 
 class Rendering(unittest.TestCase):
     def render(self, sessions, **kwargs):
@@ -187,9 +204,71 @@ class Rendering(unittest.TestCase):
         self.assertIn("Quick job · Independent task", out)
         self.assertIn("helper", out)
         _, out, h, _, _ = self.render(sessions, recent=2)
-        self.assertEqual([c.args[0] for c in h.call_args_list], ["lead", "m"])
+        self.assertEqual([c.args[0] for c in h.call_args_list], ["lead"])
+        self.assertNotIn(" · conversation", out)
+        _, out, h, _, _ = self.render(sessions, recent=2, title=["Manager-Session-169"])
+        self.assertEqual([c.args[0] for c in h.call_args_list], ["m", "lead"])
         manager_block = out.split("Manager-Session-169 · conversation")[1]
-        self.assertNotIn("workers/helpers:", manager_block)
+        self.assertNotIn("workers/helpers:", manager_block.split(V.RULE)[0])
+
+    def test_recent_filters_before_n_and_combined_manager_selectors_do_not_consume_slots(self):
+        sessions = [session(f"m{i}", f"Manager-Session-{i}", updated=100 + i, agent="manager") for i in range(3)]
+        sessions += [session("lead", "Job", updated=10, parent="m0"),
+                     session("plain", "Ordinary", updated=9), conductor(1, updated=8)]
+        _, out, h, _, _ = self.render(sessions, recent=2)
+        self.assertIn("2 of 3 logical entries", out)
+        self.assertEqual([x.args[0] for x in h.call_args_list], ["lead", "plain"])
+        self.assertNotIn(" · conversation", out)
+        _, out, h, _, _ = self.render(sessions, recent=2, title=["Manager-Session-1"], sid=["m1", "m2"])
+        self.assertEqual([x.args[0] for x in h.call_args_list], ["m1", "lead", "plain", "m2"])
+        self.assertIn("explicit --sid m1: already shown above", out)
+        self.assertIn("2 of 3 logical entries", out)
+        _, _, _, _, roots = self.render(sessions, recent=3, no_workflowy=False)
+        roots.assert_awaited_once_with(["[ap:PROG01]"])
+
+    def test_entire_conductor_subsections_nested_no_header_gap_and_outer_group_rules(self):
+        cs = [conductor(i, updated=i) for i in range(1, 5)]
+        sessions = cs + [session("worker", updated=100, parent=cs[0]["id"]), conductor(1, "OTHER1", updated=99)]
+        _, out, _, _, _ = self.render(sessions, recent=2)
+        self.assertIn("ascending registry/metadata/title number\n  ▶", out)
+        self.assertNotIn("ascending registry/metadata/title number\n\n", out)
+        blocks = out.split("  ▶ ")[1:]
+        self.assertEqual(len(blocks), 5)
+        for block in blocks:
+            body = block.split(V.RULE)[0]
+            for line in body.splitlines()[1:]:
+                if line:
+                    self.assertTrue(line.startswith("  "), repr(line))
+            self.assertIn("    sid=", body)
+            self.assertIn("    ⇒", body)
+            self.assertIn("  " + V.THIN, body)
+            self.assertIn("    first-line message summary:", body)
+            self.assertIn("      [", body)
+        self.assertIn("    workers/helpers: 1", out)
+        self.assertIn("      · worker", out)
+        self.assertIn(V.RULE + "\nGroup [ap:OTHER1]", out)
+        self.assertFalse(any(line.startswith("  " + V.RULE) for line in out.splitlines()))
+
+    def test_remaining_workers_and_job_lead_nested_full_multiline_tail_also_nested(self):
+        sessions = [conductor(i, updated=i) for i in range(1, 9)]
+        sessions += [session("worker", updated=100, parent=sessions[1]["id"])]
+        _, out, _, _, _ = self.render(sessions, recent=1)
+        self.assertIn("  Other program workers/helpers", out)
+        self.assertIn("    workers/helpers: 1", out)
+        self.assertIn("      · worker", out)
+        jobs = [session("m", "Manager-Session-169", agent="manager"), session("lead", "Job", parent="m")]
+        _, out, _, _, _ = self.render(jobs, recent=1)
+        self.assertIn("[recent activity]\n  ▶ Job\n    sid=lead", out)
+        with patch.object(V, "tail_text", return_value=(["[user]\nfirst\nsecond"], 1)):
+            _, out, _, _, _ = self.render(jobs, recent=1, full=True)
+        self.assertIn("  [user]\n  first\n  second", out)
+
+    def test_manager_only_recent_unknown_status_still_exits_unknown(self):
+        code, out, h, _, _ = self.render([session("m", "Manager-Session-169", agent="manager")], status_ok=False)
+        self.assertEqual(code, 2)
+        self.assertIn("status UNKNOWN", out)
+        self.assertIn("0 of 0 logical entries", out)
+        h.assert_not_called()
 
     def test_many_conductors_bounded_explicit_lines_and_full_expands(self):
         cs = [conductor(i, updated=i) for i in range(1, 15)]

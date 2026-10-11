@@ -126,10 +126,37 @@ class Output(unittest.TestCase):
         self.assertIn("1 active sessions", one)
         self.assertEqual(sum(line.startswith("  ") for line in one.splitlines()), 1)
         both = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions)
-        self.assertIn("+1 active child/helper", both)
+        self.assertIn("1 active sessions", both)
+        self.assertIn("1 active Manager conversation(s) omitted", both)
+        self.assertEqual(sum(line.startswith("  ") for line in both.splitlines()), 1)
+        self.assertIn("Manager-Session-169", both)  # provenance, not a conversation row
         self.assertNotIn("waiting", both)
         self.assertNotIn("generating", both)
         self.assertIn("openai/sol#high", both)
+
+    def test_only_positive_manager_rows_filtered_jobs_programs_unknowns_retained(self):
+        sessions = [session("m", "Manager-Session-169", agent="manager"),
+                    session("lead", "Job", parent="m"),
+                    session("helper", md={"kind": "helper", "parent_seat": "lead"}),
+                    session("fork", "Manager-Session-169 ▸ quick fork", agent="manager",
+                            md={"quick": True, "kind": "seat", "forked_from": "m"}),
+                    session("bad", "Manager-Session-170", md=[1]),
+                    session("orphan", parent="missing"), session("plain"),
+                    session("c", "Manager-Session-171", agent="conductor", md={"program": "PROG01"})]
+        out = R.render_running({s["id"]: {} for s in sessions}, sessions)
+        self.assertIn("7 active sessions", out)
+        self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 7)
+        self.assertIn("+1 active child/helper", out)
+        self.assertIn("malformed metadata", out)
+        self.assertIn("Program [ap:PROG01]", out)
+        for sid in ("lead", "helper", "fork", "bad", "orphan", "plain", "c"):
+            self.assertTrue(any(line.startswith("  " + sid + " ·") for line in out.splitlines()), sid)
+
+    def test_only_active_manager_does_not_claim_server_is_empty(self):
+        out = R.render_running({"m": {}}, [session("m", "Manager-Session-169", agent="manager")])
+        self.assertIn("No jobs running", out)
+        self.assertIn("1 active Manager conversation(s) omitted", out)
+        self.assertNotIn("No sessions running", out)
 
     def test_unique_prefixes_raw_status_backoff_and_stale_proxy(self):
         a, b = "ses_12345678aaaa", "ses_12345678bbbb"
@@ -190,6 +217,14 @@ class Reads(unittest.TestCase):
         roots.assert_not_called()
         _, _, _, _, roots = self.run_mode(active, sessions, verify_programs=True)
         roots.assert_awaited_once_with(["[ap:PROG01]"])
+
+    def test_active_manager_with_jobs_stays_lean_and_retains_job(self):
+        sessions = [session("m", "Manager-Session-169", agent="manager"), session("job", parent="m")]
+        code, out, _, _, roots = self.run_mode({"m": {}, "job": {}}, sessions)
+        self.assertEqual(code, 0)
+        self.assertIn("1 active sessions", out)
+        self.assertIn("  job ·", out)
+        roots.assert_not_called()
 
     def test_verification_process_hard_deadline_covers_mcp_cleanup(self):
         with patch.object(R.subprocess, "run", side_effect=R.subprocess.TimeoutExpired("probe", 3.5)) as run:

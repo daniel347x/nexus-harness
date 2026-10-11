@@ -662,7 +662,7 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The boom: lean active-only inventory or grouped recent jobs; explicit program state/pointers/modal and exact SID history remain available.,
+#   comment=The boom: job-only running/recent defaults and nested grouped summaries; explicit program state/pointers/modal and Manager/SID history remain available.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
@@ -711,7 +711,7 @@ async def run(args: argparse.Namespace) -> int:
     verification_notes = []
     if args.recent and not args.no_workflowy:
         # Only small identity/registry reads for recent candidates, never a global snapshot.
-        candidates = [e.key[1] for e in inventory.recent[:args.recent] if e.key[0] == "program" and e.key[1] not in roots]
+        candidates = [e.key[1] for e in inventory.job_recent[:args.recent] if e.key[0] == "program" and e.key[1] not in roots]
         facts, verification_notes = await verify_running_roots(candidates)
         roots.update(facts)
         inventory = ViewEntries(sessions, roots)
@@ -730,12 +730,14 @@ async def run(args: argparse.Namespace) -> int:
 
     emitted_histories = set()
 
-    def emit_workers(workers):
+    def emit_workers(workers, indent=""):
         if not workers:
             return
+        def emit(text):
+            print(indent + text)
         workers = sorted(workers, key=lambda w: (-activity(w), w["id"]))
         live = [w for w in workers if status_ok and st_of(w["id"], {}) != "idle"]
-        print(f"  workers/helpers: {len(workers)} total, {len(live) if status_ok else 'UNKNOWN'} live")
+        emit(f"  workers/helpers: {len(workers)} total, {len(live) if status_ok else 'UNKNOWN'} live")
         if args.workers == "all" or args.full:
             chosen = workers
         elif args.workers == "current":
@@ -745,63 +747,68 @@ async def run(args: argparse.Namespace) -> int:
                 chosen = workers[:max(0, int(args.workers))]
             except ValueError:
                 chosen = workers[:6]
-                print("    note: --workers expects current | all | N; showing up to 6")
+                emit("    note: --workers expects current | all | N; showing up to 6")
         else:
             chosen = live + [w for w in workers if w not in live][:max(0, 6 - len(live))]
         for w in chosen:
             owner = inventory.owners.owner(w["id"])
             md = metadata(w)
             parent = next(iter(links(w)), None)
-            print(f"    · {w['id']} · {st_of(w['id'], {}):7} · {ago((w.get('time') or {}).get('updated')):>8} · "
+            emit(f"    · {w['id']} · {st_of(w['id'], {}):7} · {ago((w.get('time') or {}).get('updated')):>8} · "
                   f"{brief(md.get('kind') or 'worker', 20)}/{brief(w.get('agent') or md.get('agent') or '?', 35)} · {brief(w.get('title'), 70)}"
                   + (f" ← {brief(parent, 36)}" if parent else "")
                   + (f" · ! {brief(owner.problem, 100)}" if owner.problem else ""))
         if len(chosen) < len(workers):
-            print(f"    … {len(workers) - len(chosen)} older worker/helper rows omitted (--workers all; peek --sid to read one)")
+            emit(f"    … {len(workers) - len(chosen)} older worker/helper rows omitted (--workers all; peek --sid to read one)")
 
-    def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None, workers=None, purpose=False) -> None:
+    def emit_session(sid: str, s: dict, why: str, n_lines: int | None = None, workers=None, purpose=False,
+                     indent="", gap=True) -> None:
+        def emit(text=""):
+            for line in text.split("\n"):
+                print(indent + line if line else "")
         t = s.get("time") or {}
         st = st_of(sid, t)
         if workers is None:
             entry = inventory.groups.get(inventory.keys.get(sid))
             workers = inventory.workers(entry, sid) if entry else kids_of.get(sid, [])
         live_workers = [w for w in workers if st_of(w["id"], w.get("time") or {}) not in ("idle", "idle?")]
-        print()
-        print(f"▶ {brief(s.get('title') or '(untitled)', 180)}")
-        print(f"  sid={sid}  status={st}  updated={ago(t.get('updated'))}  created={ago(t.get('created'))}  [{why}]")
+        if gap:
+            emit()
+        emit(f"▶ {brief(s.get('title') or '(untitled)', 180)}")
+        emit(f"  sid={sid}  status={st}  updated={ago(t.get('updated'))}  created={ago(t.get('created'))}  [{why}]")
         owner = inventory.owners.owner(sid)
         if owner.kind == "unknown":
-            print("  ownership: UNKNOWN/unclassified")
+            emit("  ownership: UNKNOWN/unclassified")
         if owner.problem:
-            print(f"  ownership: ! {brief(owner.problem, 180)}")
+            emit(f"  ownership: ! {brief(owner.problem, 180)}")
         if inventory.problems.get(sid):
-            print(f"  ownership: ! {inventory.problems[sid]}")
-        emit_workers(workers)
+            emit(f"  ownership: ! {inventory.problems[sid]}")
+        emit_workers(workers, indent)
         if status_ok and live_workers:
-            print("  ⇒ active child/helper observed; this does not establish the parent's exact wait state.")
+            emit("  ⇒ active child/helper observed; this does not establish the parent's exact wait state.")
         elif st == "idle":
-            print("  ⇒ idle; read the tail — a question means it's waiting on you, a resume sentence means open the next session.")
-        print(THIN)
+            emit("  ⇒ idle; read the tail — a question means it's waiting on you, a resume sentence means open the next session.")
+        emit(THIN)
         if not args.full:
             try:
                 emitted_histories.add(sid)
                 lines, total = recent_lines(sid, args.lines if n_lines is None else n_lines, 220, purpose=purpose)
-                print(f"  first-line message summary: up to {len(lines)} messages (of {total}" + ("; includes first purpose/ignition line" if purpose else "") + f"; --full for the {args.bytes}-byte tail):")
+                emit(f"  first-line message summary: up to {len(lines)} messages (of {total}" + ("; includes first purpose/ignition line" if purpose else "") + f"; --full for the {args.bytes}-byte tail):")
                 for l in lines:
-                    print(f"    {l}")
+                    emit(f"    {l}")
             except Exception as e:  # noqa: BLE001
-                print(f"  messages unavailable: {e}")
+                emit(f"  messages unavailable: {e}")
             return
         try:
             emitted_histories.add(sid)
             chunks, total = tail_text(sid, args.bytes, args.show_tools)
-            print(f"  tail: last ≤{args.bytes} bytes of text parts (of {total} messages)")
-            print()
+            emit(f"  tail: last ≤{args.bytes} bytes of text parts (of {total} messages)")
+            emit()
             for c in chunks:
-                print(c)
-                print()
+                emit(c)
+                emit()
         except Exception as e:  # noqa: BLE001
-            print(f"  tail unavailable: {e}")
+            emit(f"  tail unavailable: {e}")
 
     def emit_registry(registry: list[dict]) -> None:
         if not registry:
@@ -837,7 +844,7 @@ async def run(args: argparse.Namespace) -> int:
         except SystemExit as e:
             print(f"  (note: --sid {sid}: {str(e).strip()})")
     if args.recent:
-        for e in inventory.recent[:args.recent]:
+        for e in inventory.job_recent[:args.recent]:
             selected.setdefault(e.key, "recent activity")
 
     n_top = len([s for s in sessions if not s.get("parentID")])
@@ -849,7 +856,7 @@ async def run(args: argparse.Namespace) -> int:
     print(f"OpenCode {OPENCODE_BASE}: {len(sessions)} sessions total, {n_top} top-level"
           + ("" if status_ok else "  (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
     if args.recent:
-        print(f"Recent: {min(args.recent, len(inventory.recent))} of {len(inventory.recent)} logical entries, grouped BEFORE limiting; newest update/activity first, not creation.")
+        print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries, grouped BEFORE limiting; Manager conversations excluded BEFORE selecting N; newest update/activity first, not creation.")
     for note in verification_notes:
         print(f"note: {note}")
     if workflowy_err:
@@ -888,27 +895,29 @@ async def run(args: argparse.Namespace) -> int:
                 if len(omitted) > 6:
                     print(f"    … {len(omitted) - 6} additional older conductors counted, not listed")
             assigned = set()
-            for s in shown:
+            for index, s in enumerate(shown):
                 workers = inventory.workers(e, s["id"])
                 assigned.update(w["id"] for w in workers)
                 n = args.lines if getattr(args, "lines_explicit", False) or s == rows[-1] else (5 if len(rows) == 2 else 3)
                 number = e.numbers[s["id"]]
                 emit_session(s["id"], s, f"conductor #{number:03d}" if number is not None else "conductor; registry number unknown",
-                             n, workers=workers, purpose=s != rows[-1] and not getattr(args, "lines_explicit", False))
+                             n, workers=workers, purpose=s != rows[-1] and not getattr(args, "lines_explicit", False),
+                             indent="  ", gap=index > 0)
             remaining = [w for w in inventory.workers(e) if w["id"] not in assigned]
             if remaining:
                 print("  Other program workers/helpers (including those beneath omitted conductors):")
-                emit_workers(remaining)
+                emit_workers(remaining, indent="  ")
         elif e.key[0] == "program":
             print("  No conductor session observed; ownership group retained. No worker histories requested in compact mode.")
-            emit_workers(inventory.workers(e))
+            emit_workers(inventory.workers(e), indent="  ")
         else:
             lead = (e.leads or e.members)[0]
-            emit_session(lead["id"], lead, why, workers=[s for s in e.members if s != lead and metadata(s).get("kind") != "warm"])
+            emit_session(lead["id"], lead, why, workers=[s for s in e.members if s != lead and metadata(s).get("kind") != "warm"],
+                         indent="  ", gap=False)
         if args.full:
             for s in e.members:
                 if s["id"] not in emitted_histories and metadata(s).get("kind") != "warm":
-                    emit_session(s["id"], s, "owned worker/helper history", workers=[])
+                    emit_session(s["id"], s, "owned worker/helper history", workers=[], indent="  ")
         print(RULE)
 
     for sid in dict.fromkeys(explicit_sids):
@@ -918,20 +927,20 @@ async def run(args: argparse.Namespace) -> int:
             print(f"explicit --sid {sid}: already shown above")
     if not selected and not explicit_sids:
         print("No sessions selected. Give a program handle, or --title / --sid / --recent.")
-        return 0
+        return 0 if status_ok else 2
     return 0 if status_ok else 2
 
 
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: running sessions, or selected program state + session tails + modal push")
-    ap.add_argument("--running", action="store_true", help="server-wide one-line active-session inventory (also the bare-command default); no histories or modal")
+    ap.add_argument("--running", action="store_true", help="server-wide one-line active-job inventory (also the bare-command default); identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
-    ap.add_argument("--recent", "--r", type=int, default=0, help="select N logical jobs/groups by latest observed update/activity, NOT creation; group all conductors/owned workers before limiting; Manager-direct jobs count separately")
+    ap.add_argument("--recent", "--r", type=int, default=0, help="select N logical jobs/groups by latest observed update/activity, NOT creation; group all conductors/owned workers and exclude Manager conversations before limiting; Manager-direct jobs count separately; --title/--sid can explicitly select Managers")
     ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
     ap.add_argument("--full", action="store_true",
                     help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "

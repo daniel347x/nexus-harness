@@ -31,7 +31,7 @@ class Entry:
 #   id=oc-view@ViewEntries,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Group all observed sessions before recent limiting; promote Manager-direct jobs without promoting their helpers or certifying title-only programs.,
+#   comment=Group all observed sessions before recent limiting; omit identified Manager conversations from default recent jobs but retain explicit selection.,
 # ]
 class ViewEntries:
     def __init__(self, sessions, roots=None):
@@ -62,6 +62,8 @@ class ViewEntries:
         for e in self.groups.values():
             self.finish(e)
         self.recent = sorted(self.groups.values(), key=lambda e: (-e.updated, e.key))
+        self.job_recent = [e for e in self.recent if not (
+            e.key[0] == "manager" and self.owners.is_manager_conversation(e.key[1]))]
 
     def key(self, sid, path=()):
         if sid in path or len(path) >= 64:
@@ -90,7 +92,10 @@ class ViewEntries:
                 # A metadata stamp is not proof it denotes a particular native Manager SID.
                 key = ("job", owner.kind, owner.identity, socket or sid)
             elif len(inherited) == 1 and not owner.problem:
-                key = next(iter(inherited))
+                inherited_key = next(iter(inherited))
+                # A helper linked only to the conversation has no identified job lead.
+                # Keep it visible rather than hiding it with that conversation.
+                key = ("session", sid) if inherited_key[0] == "manager" else inherited_key
             elif owner.kind == "manager" and sid == owner.identity:
                 key = ("manager", sid)
             else:
