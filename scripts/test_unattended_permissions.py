@@ -48,7 +48,7 @@ def test_every_role_restriction_survives_global_allow():
             workers += 1
             for action in ("subagent", "execute", "question", "skill", "websearch", "webfetch"):
                 assert effect(action, CONFIG["permissions"], rules) == "deny", path.name
-        if path.stem == "manager":
+        if path.stem in ("manager", "manager-gpt"):
             assert effect("websearch", CONFIG["permissions"], rules) == "allow"
         if path.stem == "conductor":
             assert effect("subagent", CONFIG["permissions"], rules) == "allow"

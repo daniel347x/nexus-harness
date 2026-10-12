@@ -44,6 +44,12 @@ class Ownership(unittest.TestCase):
         self.assertEqual(o.label(o.owner("helper")), "Manager-Session-169")
         self.assertEqual(o.candidates(["helper"]), [])
 
+    def test_gpt_manager_agent_is_a_manager_conversation_without_a_manager_title(self):
+        sessions = [session("g", "Untitled conversation", agent="manager-gpt"), session("lead", parent="g")]
+        o = R.RunningOwners(sessions)
+        self.assertTrue(o.is_manager_conversation("g"))
+        self.assertEqual(o.owner("lead").identity, "g")
+
     def test_manager_direct_fresh_and_fork_and_program_fork_precedence(self):
         sessions = [session("m", "Manager-Session-169", agent="manager"),
                     session("fresh", "▸ quick worker", md={"quick": True, "socket": "[ap:JOB123]", "manager_session": "169"}),

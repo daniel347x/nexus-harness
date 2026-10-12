@@ -315,6 +315,10 @@ def main() -> int:
     import build_manager_quick_agent
     if build_manager_quick_agent.build():
         print('Regenerated agents/agent/manager-quick.md from quick-worker/AGENTS.md (commit it).', flush=True)
+    # manager-gpt.md (the GPT Manager) is generated from manager.md plus the GPT overlay in agents/manager-gpt/.
+    import build_manager_gpt_agent
+    if build_manager_gpt_agent.build():
+        print('Regenerated agents/agent/manager-gpt.md from manager.md + agents/manager-gpt/ (commit it).', flush=True)
     gate = None if check_only else workflowy_gate(cfg)
     problem = probe_candidate_config()
     if problem:

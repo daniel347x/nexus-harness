@@ -27,6 +27,7 @@ VERIFY_PROCESS_SECONDS = 3.5
 CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
 SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
 MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+)\b", re.I)
+MANAGER_AGENTS = ("manager", "manager-gpt")  # the primary agents a Manager conversation runs as
 
 
 def brief(value, width=90):
@@ -149,7 +150,7 @@ class RunningOwners:
                 manager = MANAGER_RE.match(str(s.get("title") or ""))
                 # A Manager title on a quick fork is just a label; its explicit source
                 # is considered below. Native Manager sessions are keyed by their SID.
-                if not md.get("quick") and not md.get("kind") and (s.get("agent") == "manager" or manager):
+                if not md.get("quick") and not md.get("kind") and (s.get("agent") in MANAGER_AGENTS or manager):
                     result = Owner("manager", sid, "parent")
                 elif hint:
                     result = Owner("program", hint, "title")

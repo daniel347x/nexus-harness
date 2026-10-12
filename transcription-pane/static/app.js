@@ -156,7 +156,7 @@ async function loadSessions() {
     const r = await oc('GET', '/api/session?limit=100');
     const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
     const recent = (r.data || []).filter((s) => ((s.time && (s.time.updated || s.time.created)) || 0) >= cutoff);
-    recent.sort((a, b) => (b.agent === 'manager') - (a.agent === 'manager')
+    recent.sort((a, b) => ['manager', 'manager-gpt'].includes(b.agent) - ['manager', 'manager-gpt'].includes(a.agent)
       || ((b.time.updated || 0) - (a.time.updated || 0)));
     state.sessions = recent;
     renderSelect();
@@ -172,7 +172,7 @@ function renderSelect() {
   const follow = new Option('↔ follow CodeNomad', 'follow');
   sel.add(follow);
   for (const s of state.sessions) {
-    const tag = s.agent === 'manager' ? '🛰️ ' : '';
+    const tag = ['manager', 'manager-gpt'].includes(s.agent) ? '🛰️ ' : '';
     sel.add(new Option(tag + (s.title || s.id) + '  · ' + short(s.id), s.id));
   }
   sel.value = [...sel.options].some((o) => o.value === mode) ? mode : 'follow';
@@ -235,7 +235,7 @@ function renderTarget() {
   const cls = { codenomad: 'pill-live', manual: 'pill-manual', stale: 'pill-stale' }[state.targetSource] || 'pill-none';
   const how = { codenomad: 'following CodeNomad', manual: 'picked by hand', stale: 'CodeNomad watcher silent: last known' }[state.targetSource] || '';
   pill.className = 'pill ' + cls;
-  pill.textContent = (t.agent === 'manager' ? '🛰️ ' : (t.agent ? '⚠ ' + t.agent + ' · ' : '')) + t.title;
+  pill.textContent = (['manager', 'manager-gpt'].includes(t.agent) ? '🛰️ ' : (t.agent ? '⚠ ' + t.agent + ' · ' : '')) + t.title;
   pill.title = t.id + '\n' + how + (t.model ? '\n' + t.model.providerID + '/' + t.model.id + (t.model.variant ? ' · ' + t.model.variant : '') : '');
 }
 
@@ -736,7 +736,8 @@ async function send() {
   const t = state.target && { ...state.target }; // immutable target snapshot across awaits
   if (!t) return status('no session to send to: open one in CodeNomad, or pick one', 'err');
   if (state.targetSource === 'stale' && !confirm('The CodeNomad watcher has gone quiet. Send to the last known session anyway?\n\n' + t.title)) return;
-  if (t.agent && t.agent !== 'manager' && !confirm('This session is not a Manager Session (agent: ' + t.agent + '). Send anyway?\n\n' + t.title)) return;
+  // A Manager Session runs as manager or manager-gpt (inlined: the tests lift each function out on its own).
+  if (t.agent && !['manager', 'manager-gpt'].includes(t.agent) && !confirm('This session is not a Manager Session (agent: ' + t.agent + '). Send anyway?\n\n' + t.title)) return;
   const mode = ls.get(K.targetMode, 'follow');
   const revision = state.watcher?.revision;
   const body = { text, sessionId: t.id, targetMode: mode === 'follow' ? 'follow' : 'manual', watcherRevision: revision };
