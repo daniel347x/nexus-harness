@@ -253,7 +253,7 @@ class FileIndex:
 #   id=opc-pane@ClaudeReader,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Single configured-root native history authority: incremental offset index, explicit paths/epochs, lexical selected snapshots and prose-only context.,
+#   comment=Single configured-root native history authority: incremental offset index, type-valid structural paths/epochs, lexical opaque snapshots and independently classified prose context.,
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
@@ -510,6 +510,8 @@ class ClaudeReader:
                 if len(index.cwds) < 2:
                     index.cwds.add(cwd if len(cwd) <= 4096 else "unknown")
             uuid = scalar(fields, "uuid", "string")
+            if "parentUuid" in fields and fields["parentUuid"].kind not in ("string", "null"):
+                raise ValueError("invalid parent UUID type")
             parent = scalar(fields, "parentUuid")
             if parent is not None and (not isinstance(parent, str) or not UUID.fullmatch(parent)):
                 raise ValueError("invalid parent UUID")
@@ -550,13 +552,23 @@ class ClaudeReader:
                 message = fields["message"].members()
                 if scalar(message, "role", "string") != kind:
                     raise ValueError("message role mismatch")
+                if "origin" in fields:
+                    scalar(fields["origin"].members(), "kind", "string")
+                if "sourceToolAssistantUUID" in fields:
+                    source_uuid = scalar(fields, "sourceToolAssistantUUID", "string")
+                    if not source_uuid or not UUID.fullmatch(source_uuid):
+                        raise ValueError("invalid source assistant UUID")
                 blocks = self._blocks(message)
                 prose = self._prose(fields, message, record, main_only=False)
                 record.prose_bytes = len(prose.encode("utf-8"))
                 for number, block in blocks:
                     b = block.members()
                     typ = scalar(b, "type", "string")
-                    if typ == "tool_use":
+                    if typ == "text":
+                        if "text" not in b:
+                            raise ValueError("missing text block body")
+                        scalar(b, "text", "string")
+                    elif typ == "tool_use":
                         callid = scalar(b, "id", "string")
                         name = scalar(b, "name", "string")
                         if kind != "assistant" or not callid or not name or len(callid) > 256 or len(name) > 256:
@@ -571,6 +583,11 @@ class ClaudeReader:
                         if kind != "user" or not callid or len(callid) > 256 or type(error) is not bool:
                             raise ValueError("invalid tool result")
                         out = result_projection(text, b.get("content"))
+                        if "savedArtifact" in b and version == "synthetic-v1":
+                            metadata = b["savedArtifact"].members()
+                            if (not scalar(metadata, "relativePath", "string") or
+                                    scalar(metadata, "completeness", "string") not in ("full", "limited")):
+                                raise ValueError("unsupported saved artifact metadata")
                         if "savedArtifact" in b and version != "synthetic-v1":
                             record.reason = "unsupported-artifact-reference"
                         record.results.append({"block": number, "id": callid, "error": error,

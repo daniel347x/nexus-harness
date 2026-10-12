@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 from claude_reader import ClaudeReader
-from test_claude_reader import SESSION, record
+from test_claude_reader import SESSION, record, uid
 
 
 class ApiTests(unittest.TestCase):
@@ -138,6 +138,49 @@ class ApiTests(unittest.TestCase):
                     self.assertEqual(body["text"], "x" * length)
                 else:
                     self.assertNotIn("text", body)
+
+    def test_http_artifact_exact_witness_and_context_schema(self):
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        rows = [record(1, kind="assistant", content=[{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]),
+                record(2, 1, content=[{"type": "tool_result", "tool_use_id": "call", "content": "stub",
+                                       "savedArtifact": {"relativePath": "out.txt", "completeness": "limited"}}], sourceToolAssistantUUID=uid(1))]
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        saved = path.parent / "tool-results" / "out.txt"
+        saved.parent.mkdir()
+        saved.write_text("saved 🌈\nfull text")
+        row = self.request("/api/claude/sessions")[2]["sessions"][0]
+        page = self.request("/api/claude/events?" + urlencode({"sessionRef": row["sessionRef"], "scopeRef": row["scopes"][0]["scopeRef"]}))[2]
+        snap = self.httpd.claude_reader.snapshot(page["events"][0]["calls"][0]["callRef"], page["fileEpoch"])
+        args = {k: snap[k] for k in ("artifactRef", "callRef", "fileEpoch")}
+        status, headers, body = self.request("/api/claude/artifact?" + urlencode(args))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(body["text"], saved.read_text())
+        self.assertEqual(body["completeness"], "limited")
+        for key in ("callRef", "fileEpoch"):
+            self.assertEqual(self.request("/api/claude/artifact?" + urlencode({**args, key: "wrong"}))[0], 409)
+        for key in args:
+            self.assertEqual(self.request("/api/claude/artifact?" + urlencode({k: v for k, v in args.items() if k != key}))[0], 400)
+        saved.unlink()
+        self.assertEqual(self.request("/api/claude/artifact?" + urlencode(args))[0], 404)
+        self.assertEqual(self.httpd.claude_reader.snapshot(args["callRef"], args["fileEpoch"])["output"], "stub")
+        for bad in (-1, 0, 5119, 409601, "1.5", "true"):
+            self.assertEqual(self.request("/api/claude/context?" + urlencode({"targetRef": page["targetRef"], "targetRevision": 1, "budgetBytes": bad}))[0], 400)
+        path.write_text(json.dumps(record(3)) + "\n")
+        self.assertEqual(self.request("/api/claude/artifact?" + urlencode(args))[0], 409)
+
+    def test_http_scope_and_cursor_from_another_session_never_retargets(self):
+        other = "00000000-0000-4000-8000-000000000002"
+        (Path(self.temp.name) / (other + ".jsonl")).write_text(json.dumps(record(2, sessionId=other)) + "\n")
+        rows = self.request("/api/claude/sessions")[2]["sessions"]
+        self.assertEqual(len(rows), 2)
+        address = {"sessionRef": rows[0]["sessionRef"], "scopeRef": rows[0]["scopes"][0]["scopeRef"]}
+        page = self.request("/api/claude/events?" + urlencode(address))[2]
+        wrong = {"sessionRef": rows[1]["sessionRef"], "scopeRef": rows[0]["scopes"][0]["scopeRef"]}
+        self.assertEqual(self.request("/api/claude/events?" + urlencode(wrong))[0], 409)
+        wrong = {"sessionRef": rows[1]["sessionRef"], "scopeRef": rows[1]["scopes"][0]["scopeRef"], "cursor": page["deltaCursor"]}
+        self.assertEqual(self.request("/api/claude/events?" + urlencode(wrong))[0], 409)
+        self.assertEqual(self.request("/api/claude/events?" + urlencode(address))[2]["sessionRef"], rows[0]["sessionRef"])
 
     def test_http_branch_choice_scope_mismatch_and_index_eviction(self):
         path = Path(self.temp.name) / (SESSION + ".jsonl")

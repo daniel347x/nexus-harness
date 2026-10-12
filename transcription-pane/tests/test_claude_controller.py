@@ -494,6 +494,89 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(before["effective"], original)
         self.assertEqual(self.controller.state()["effective"]["effort"], "high")
 
+    def test_status_effective_missing_or_malformed_cannot_acknowledge_prior_value(self):
+        self.controller.observe(self.event(3, "statusLine", model="claude-opus-5-5", effort="high"))
+        before = self.controller.state()["effective"]
+        self.controller.observe(self.event(4, "statusLine", model="claude-opus-5-5"))
+        self.assertIsNone(self.controller.state()["effective"]["effort"])
+        self.assertEqual(before["effort"], "high")
+        self.assertFalse(self.controller.observe(self.event(5, "statusLine", effort={"level": "high"})))
+        self.assertEqual(self.controller.binding, "invalid")
+        with self.assertRaises(cc.ControllerError):
+            self.armed("must not type")
+
+    def test_stream_exact_32kib_and_overflow_never_restores(self):
+        event = self.event(3, "statusLine", model="claude-opus-5-5", effort="high")
+        raw = json.dumps({**event, "padding": ""}, separators=(",", ":")).encode() + b"\n"
+        exact = raw.replace(b'"padding":""', b'"padding":"' + b"x" * (cc.HOOK_EVENT - len(raw)) + b'"')
+        self.assertEqual(len(exact), cc.HOOK_EVENT)
+        path = self.directory / "telemetry.jsonl"
+        path.write_bytes(exact)
+        self.assertEqual(self.controller.state()["effective"]["effort"], "high")
+        with path.open("ab") as out:
+            overflow = json.dumps({**self.event(4, "statusLine"), "padding": "x" * cc.HOOK_EVENT}).encode() + b"\n"
+            out.write(overflow)
+        self.assertEqual(self.controller.state()["binding"], "invalid")
+        # Fresh authority is needed: a later complete event cannot resurrect invalidity.
+        path.write_bytes(exact)
+        self.assertEqual(self.controller.state()["binding"], "invalid")
+        self.assertFalse(any("paste-buffer" in a for a, _ in self.commands))
+
+    def test_stream_100_event_work_bound_blocks_until_continuation(self):
+        (self.directory / "authority.json").unlink(missing_ok=True)
+        path = self.directory / "telemetry.jsonl"
+        path.write_text("".join(json.dumps(self.event(n, "SessionStart" if n == 1 else "statusLine")) + "\n" for n in range(1, 102)))
+        fresh = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        state = fresh.state()
+        self.assertEqual(state["evidenceSequence"], 100)
+        self.assertEqual(state["activity"], "unknown")
+        self.assertEqual(state["arm"], "none")
+        state = fresh.state()
+        self.assertEqual(state["evidenceSequence"], 101)
+        self.assertEqual(state["activity"], "unknown")
+        self.assertIsNone(state["effective"]["effort"])
+        self.assertFalse(any("paste-buffer" in a for a, _ in self.commands))
+
+    def test_launch_metadata_overflow_cleans_private_token_before_tmux(self):
+        args = Namespace(attended=True, allow_inference=True, effort="xhigh", permission="default",
+                         model="claude-opus-5-5", run_name="metadata-test", resume=None,
+                         state_dir=str(self.directory / "metadata-launch"), cwd=str(self.directory), root=self.meta["root"])
+        def run(argv, **kwargs):
+            if "auth" in argv:
+                out = b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+            elif "--help" in argv:
+                out = b'--append-system-prompt <prompt>'
+            elif "--version" in argv:
+                out = b'2.1.296 (Claude Code)'
+            else:
+                self.fail("oversize launch metadata must refuse before tmux")
+            return subprocess.CompletedProcess(argv, 0, out, b'')
+        with patch.object(cc, "fixed_run", side_effect=run), patch.object(cc, "TOKEN_FILE") as token, \
+                patch.object(cc.urllib.request, "urlopen"), patch.object(cc, "manager_prompt", return_value="x" * cc.LAUNCH_METADATA_LIMIT):
+            token.read_text.return_value = "FAKE_TEST_TOKEN"
+            with self.assertRaises(cc.ControllerError):
+                cc.launch_managed(args)
+        self.assertFalse((Path(args.state_dir) / "mcp.json").exists())
+        self.assertFalse((Path(args.state_dir) / "launch.json").exists())
+
+    def test_native_exec_cwd_failure_never_invokes_fallback_or_exec(self):
+        with patch.object(cc.os, "chdir", side_effect=OSError("test cwd unavailable")), \
+                patch.object(cc.os, "execve") as execute, patch.object(cc, "fixed_run") as fallback:
+            with self.assertRaises(OSError):
+                cc.native_exec(self.directory)
+        execute.assert_not_called()
+        fallback.assert_not_called()
+
+    def test_hook_malformed_effective_fields_emit_unknown_metadata(self):
+        for model, effort in (({"id": 3}, {"level": "high"}), ({"id": "ok"}, {"level": []}), ("ok", "invented")):
+            with self.subTest(model=model, effort=effort):
+                raw = json.dumps({"session_id": SESSION, "transcript_path": self.cp["transcript"],
+                                  "cwd": self.meta["cwd"], "model": model, "effort": effort}).encode()
+                cc.emit_telemetry(self.directory, "statusLine", raw)
+                event = json.loads((self.directory / "telemetry.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(event.get("status"), "unknown")
+                self.assertLessEqual(len(json.dumps(event).encode()) + 1, cc.HOOK_EVENT)
+
     def test_session_only_picker_requires_newer_effective_observation(self):
         ticks = iter(range(1000))
         p = cc.PreflightCoordinator(self.controller, clock=lambda: next(ticks), sleep=lambda t: None)

@@ -1,9 +1,11 @@
 # transcription-pane: Transcription Control for OpenCode
 
-## Claude local history / U1 implementation in progress
+## Claude local history / U1 offline delivery
 
-The first U1 reader/controller code is **partial, tested offline, not activated**.
-Do not enable native Send/control or treat this scaffold as accepted U1. **Linux
+The U1 reader/controller offline deliverables are **submitted for Conductor
+acceptance, tested offline, not activated**. This is not independently audited or
+accepted, and does not deliver the U2 history UI or U3 voice integration.
+Do not enable native Send/control. **Linux
 login is resolved; do not log in again.** Dan's 2026-10-12 exact-executable receipt
 [ap:9SU5A4] reports `/home/daniel347x/.local/bin/claude` 2.1.296,
 `loggedIn:true`, `authMethod:claude.ai`, `apiProvider:firstParty`, Max. Earlier
@@ -68,7 +70,7 @@ and stable file signature rather than rereading all ancestors on every operation
 Oversize lines are drained to their unambiguous newline in bounded continuations;
 later framed records remain reachable. Incomplete final UTF-8/JSONL waits for newline.
 
-**Reader continuation (still PARTIAL):** inventory cursors carry a scan generation
+**Reader paging:** inventory cursors carry a scan generation
 and ordinal; starting a new initial listing explicitly invalidates old scan cursors.
 Returned summaries may be evicted without losing the still-authorized exact source
 handle. Session paging has no age/first-N exclusion. Event `nextCursor` freezes the
@@ -80,7 +82,7 @@ call refresh can follow only its uniquely extending path, including an eventual
 result; other branches cannot supply that result. Separate subagent traces show
 supported prose but still cannot supply main context/native targets.
 
-**Continuation 2 (still PARTIAL):** malformed/unknown boundaries now page to
+Malformed/unknown boundaries page to
 exhaustion, including diagnostic-only files. Event cursors freeze both the prose
 leaf and diagnostic snapshot revision; deltas expose only newly appended boundaries.
 The HTTP funnel enforces the complete 8 MiB envelope, not just prose bodies.
@@ -118,12 +120,26 @@ only in this opt-in seam. That does not change fixture-supported history/context
 versions or qualify production input. Acquired fixtures are sanitized projections,
 not original bytes or giant/branch/offload proof.
 
-**Remaining before U1 is complete:** finish exact/over-limit, outage, trace/fork/ID/
-provenance and real HTTP boundary/reset matrices; reconcile every acceptance row and
-negative control. Review remaining native telemetry/input boundary robustness and
-the coordinator against actual permitted native format when auth/attendance exists.
-No actual N1/N2 inference/fixture was obtained. Requested model/effort and prompt
-flag help are not native success evidence. No persistent direct-control consent.
+**Offline reconciliation:** required reader/raw/index/branch/artifact, read API and
+native scaffold rows are mapped to source and assertions in RESULT [ap:ZY8FZL].
+Continuation 5 adds routing-level type/duplicate matrices, orphan/missing/unsupported
+trace and source-outage/special-file cases, a transcript symlink swap inside open,
+real HTTP artifact/call/epoch/cursor witnesses, exact 32 KiB stream consumption,
+100-event continuation and launch-metadata/helper failures. Wrong parent types can
+no longer become root ancestry; invalid text is diagnosed even when its origin
+excludes context. A statusLine without effort now reports **unknown**, not a stale
+prior value; malformed effective settings invalidate input authority. Opaque tool
+payload duplicates remain lexical. Executable predecessor and restored-defect tests
+verify these guards. Existing real 16/8/4 MiB tests are retained, not reinvented.
+
+**Remaining native qualification:** actual client tool discovery/Workflowy pair,
+Manager/UUID/path/process/generation, full accepted multiline input, effective
+startup/picker controls, approval/rearm, spontaneous-modal and no-shell exit are
+N1/N2 **NOT RUN** without an actual attendee and original opt-in conditions.
+Unknown real hook/status/prompt/picker/offload shapes remain qualification
+dependencies, not facts established by mocks. Requested flags/help are not native
+success evidence. Persistent direct-control consent remains separate. A synthetic
+coordinator run does not qualify native input; U3/N3 must still gate production.
 
 Continuation 4 now tests actual (unscaled) 16 MiB source records and 8 MiB combined
 snapshots, prose/page/envelope/artifact boundaries and one-byte overflow; artifact
@@ -132,7 +148,8 @@ IDs; source framing; supported provenance exclusions; and real HTTP branch/epoch
 eviction. Hook input/transport acceptance is tested at 4 MiB and overflow. Invalid
 nonobject/duplicate telemetry fails closed; raw JSONL opaque duplicates remain
 preserved. These tests substantially reduce that remaining matrix, but are not a
-claim that every required row, native source shape or live gate is reconciled.
+claim that every native source shape or live gate was qualified. Continuation 5
+reconciles the required offline rows; native source-format qualification stays open.
 
 `claude_controller.py` owns native launch/helper/telemetry/tmux transport, using
 fixed argv, stdin/named buffers, explicit Enter and no fallback shell. Secondary
@@ -198,7 +215,7 @@ The ordinary fast/full preservation commands below remain unchanged. Test double
 are not actual native evidence. Future Manager/Dan-only activation: save unsaved
 draft externally, wait for no Send/Refine/control/pending delivery, stop/start pane
 server via `start.sh`, reload the same `http://127.0.0.1:9911` profile/origin. No
-OpenCode/proxy/Workflowy restart; do not activate this partial as a usable cockpit.
+OpenCode/proxy/Workflowy restart; do not treat offline U1 as a usable native cockpit.
 
 Dan's dictation pane, beside CodeNomad in a Chrome **split view** (right-click the CodeNomad tab → New split
 view → open `http://127.0.0.1:9911` on the other side). He works only in this pane:

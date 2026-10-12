@@ -329,6 +329,12 @@ class ClaudeController:
                 self.identity, self.binding = str(canonical), "valid"
                 self.reason = "attended qualification still required"
             kind = event["kind"]
+            for key in ("model", "effort"):
+                value = event.get(key)
+                if value is not None and (not isinstance(value, str) or not value or len(value) > 256 or
+                                          (key == "effort" and value not in EFFORTS)):
+                    self._invalidate("invalid observed effective settings")
+                    return False
             if kind in ("PermissionRequest", "Notification", "StopFailure"):
                 try:
                     self.blocked_position = self.checkpoint()["count"]
@@ -367,8 +373,8 @@ class ClaudeController:
                               "PostToolUse": "busy", "PermissionRequest": "permission",
                               "Notification": "unknown", "StopFailure": "error"}.get(kind, self.activity)
             for key in ("model", "effort"):
-                if isinstance(event.get(key), str):
-                    self.effective[key] = event[key]
+                if kind == "statusLine" or isinstance(event.get(key), str):
+                    self.effective[key] = event.get(key)
             return True
 
     def _correlate_stop(self):
@@ -614,7 +620,7 @@ def telemetry_json(raw):
 #   id=opc-pane@emit_telemetry,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Native hook/statusLine helper: bounded unique-field input becomes generation/identity/sequence metadata and prompt hash only; ambiguous data fails closed, never full prompts or credentials.,
+#   comment=Native hook/statusLine helper: bounded unique-field identity/effective metadata and prompt hashes; malformed settings fail closed and absent status effort remains unknown, never credentials or full prompts.,
 # ]
 def emit_telemetry(directory, kind, raw, *, entry_at=None):
     directory = private_directory(directory)
@@ -649,7 +655,10 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
         if isinstance(effort, dict):
             effort = effort.get("level")
         for key, scalar in (("model", model), ("effort", effort)):
-            if isinstance(scalar, str) and len(scalar) <= 256:
+            if key in value and (not isinstance(scalar, str) or not scalar or len(scalar) > 256 or
+                                 (key == "effort" and scalar not in EFFORTS)):
+                raise ValueError("invalid observed effective settings")
+            if isinstance(scalar, str):
                 event[key] = scalar
     except (ValueError, TypeError, UnicodeError):
         event["status"] = "unknown"

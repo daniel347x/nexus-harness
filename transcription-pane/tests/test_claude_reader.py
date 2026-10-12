@@ -750,6 +750,116 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(context["text"], "[USER]\ngenuine")
         self.assertEqual(len(context["exclusions"]), 10)
 
+    def test_structural_routing_type_and_duplicate_matrix(self):
+        cases = []
+        for field, value in (("parentUuid", {}), ("parentUuid", 1), ("parentUuid", False),
+                             ("uuid", 3), ("sessionId", []), ("isSidechain", 0),
+                             ("origin", []), ("origin", {"kind": 1}), ("sourceToolAssistantUUID", "not-uuid")):
+            cases.append(record(1, **{field: value}))
+        cases += [record(1, message={"role": "assistant", "content": "wrong"}),
+                  record(1, origin={"kind": "unknown"}, content=[{"type": "text", "text": 1}]),
+                  record(1, origin={"kind": "unknown"}, content=[{"type": "text"}]),
+                  record(1, content=[{"type": "tool_result", "tool_use_id": "tool", "is_error": 0}]),
+                  record(1, content=[{"type": "tool_result", "tool_use_id": "tool", "content": [{"type": "text", "text": 1}]}]),
+                  record(1, content=[{"type": "tool_result", "tool_use_id": "tool", "savedArtifact": {"relativePath": 1, "completeness": "full"}}])]
+        for row in cases:
+            with self.subTest(row=row):
+                index = cr.FileIndex(self.path, self.root, SESSION, "test")
+                summary = self.reader._summarize(index, json.dumps(row).encode(), 0)
+                self.assertEqual(summary.kind, "diagnostic")
+                self.assertTrue(summary.reason.startswith("malformed:"))
+        # Duplicate routing keys at every traversed structural level, never payload keys.
+        raw = json.dumps(record(1))
+        for old, new in [('"type": "user"', '"type": "user", "type": "assistant"'),
+                         ('"role": "user"', '"role": "user", "role": "assistant"'),
+                         ('"kind": "human"', '"kind": "human", "kind": "unknown"')]:
+            summary = self.reader._summarize(cr.FileIndex(self.path, self.root, SESSION, "test"), raw.replace(old, new).encode(), 0)
+            self.assertEqual(summary.kind, "diagnostic")
+        for content in ('[{"type":"text","type":"thinking","text":"x"}]',
+                        '[{"type":"tool_result","tool_use_id":"tool","content":[{"type":"text","type":"image","text":"x"}]}]'):
+            wire = raw.replace('"content": "hello"', '"content":' + content)
+            summary = self.reader._summarize(cr.FileIndex(self.path, self.root, SESSION, "test"), wire.encode(), 0)
+            self.assertEqual(summary.kind, "diagnostic")
+
+    def test_orphan_missing_unknown_trace_and_missing_root_are_visible(self):
+        self.write([record(1, content=[{"type": "tool_result", "tool_use_id": "orphan", "content": "stored orphan"}]),
+                    record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "pending", "name": "same", "input": {}}])])
+        page = self.events()
+        self.assertEqual(page["events"][0]["orphanResults"], ["orphan"])
+        call = page["events"][1]["calls"][0]
+        snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
+        self.assertEqual(snap["status"], "pending-or-missing")
+        self.assertIsNone(snap["outputBytes"])
+        bad = self.root / "project" / "unknown-owner" / "subagents" / "agent-x.jsonl"
+        bad.parent.mkdir(parents=True)
+        bad.write_text(json.dumps(record(3)) + "\n")
+        diagnostics, cursor = [], None
+        while True:
+            result = self.reader.sessions(cursor=cursor)
+            diagnostics += result["diagnostics"]
+            if not result["hasMore"]:
+                break
+            cursor = result["nextCursor"]
+        self.assertTrue(any(d["status"] == "unsupported-trace" for d in diagnostics))
+        absent = cr.ClaudeReader([{"id": "absent", "root": str(self.root / "absent")}]).sessions()
+        self.assertEqual(absent["sessions"], [])
+        self.assertEqual(absent["diagnostics"][0]["status"], "no-history")
+
+    def test_selected_source_outage_and_special_replacement_never_serves_cached_body(self):
+        self.write(self.pair("input", "output"))
+        page = self.events()
+        call = page["events"][0]["calls"][0]["callRef"]
+        self.path.unlink()
+        with self.assertRaises(cr.ReaderError) as missing:
+            self.reader.snapshot(call, page["fileEpoch"])
+        self.assertEqual(missing.exception.code, 404)
+        os.mkfifo(self.path)
+        with self.assertRaises(cr.ReaderError) as special:
+            self.reader.snapshot(call, page["fileEpoch"])
+        self.assertEqual(special.exception.code, 403)
+
+    def test_source_symlink_swap_inside_actual_record_open_is_refused(self):
+        self.write(self.pair("input", "output"))
+        page = self.events()
+        call = page["events"][0]["calls"][0]["callRef"]
+        outside = self.root / "other.jsonl"
+        outside.write_bytes(self.path.read_bytes())
+        original = cr.os.open
+        swapped = False
+        def replace_at_open(path, flags, *args, **kwargs):
+            nonlocal swapped
+            if str(path) == self.path.name and not swapped:
+                swapped = True
+                self.path.unlink()
+                self.path.symlink_to(outside)
+            return original(path, flags, *args, **kwargs)
+        with patch.object(cr.os, "open", side_effect=replace_at_open), self.assertRaises(cr.ReaderError) as blocked:
+            self.reader.snapshot(call, page["fileEpoch"])
+        self.assertTrue(swapped)
+        self.assertEqual(blocked.exception.code, 403)
+
+    def test_artifact_witness_missing_invalid_utf8_and_special_file(self):
+        snap = self.snapshot(self.pair("input", "stub", savedArtifact={"relativePath": "out.txt", "completeness": "full"}))
+        args = {k: snap[k] for k in ("artifactRef", "callRef", "fileEpoch")}
+        for field in ("callRef", "fileEpoch"):
+            with self.subTest(field=field), self.assertRaises(cr.ReaderError) as error:
+                self.reader.artifact(**{**args, field: "wrong"})
+            self.assertEqual(error.exception.code, 409)
+        with self.assertRaises(cr.ReaderError) as error:
+            self.reader.artifact(**args)
+        self.assertEqual(error.exception.code, 404)
+        path = self.path.parent / "tool-results" / "out.txt"
+        path.parent.mkdir()
+        path.write_bytes(b"\xff")
+        with self.assertRaises(cr.ReaderError) as error:
+            self.reader.artifact(**args)
+        self.assertEqual(error.exception.status, "unsupported")
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(cr.ReaderError) as error:
+            self.reader.artifact(**args)
+        self.assertEqual(error.exception.code, 403)
+
     def test_native_artifact_reference_or_prose_path_never_opens_arbitrary_file(self):
         rows = self.pair("input", "cat /etc/passwd", savedArtifact={"relativePath": "out.txt", "completeness": "full"})
         rows = [{**r, "version": "2.1.185"} for r in rows]
