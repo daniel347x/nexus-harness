@@ -4,7 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
@@ -114,6 +114,18 @@ class ApiTests(unittest.TestCase):
             status, _, body = self.request("/api/claude/sessions")
             self.assertEqual(status, 502)
             self.assertEqual(body["status"], "read-failure")
+
+    def test_binding_authority_conflict_is_explicit_http_failure(self):
+        self.httpd.claude_controller = Mock()
+        self.httpd.claude_controller.state.side_effect = server.ControllerError("managed operation owns authority")
+        try:
+            status, headers, body = self.request("/api/claude/binding")
+        except http.client.RemoteDisconnected:
+            self.fail("native authority refusal must not close the HTTP connection without a bounded error")
+        self.assertEqual(status, 502)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(body["status"], "read-failure")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
 
 if __name__ == "__main__":

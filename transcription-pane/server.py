@@ -37,7 +37,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
-from claude_controller import ClaudeController  # noqa: E402
+from claude_controller import ClaudeController, ControllerError  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 
@@ -690,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body)
         except ReaderError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
-        except (OSError, UnicodeError, ValueError) as e:
+        except (OSError, UnicodeError, ValueError, ControllerError) as e:
             return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
 
     # ---- OpenCode proxy
