@@ -109,6 +109,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(context["backend"], "claude")
         self.assertEqual(context["schemaVersion"], 1)
 
+    def test_target_revalidation_echoes_reader_owned_full_identity_and_labels_without_binding(self):
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        scope = next(s for s in row['scopes'] if s['label'] == 'main')
+        page = self.request('/api/claude/events?' + urlencode({'sessionRef':row['sessionRef'], 'scopeRef':scope['scopeRef']}))[2]
+        code, headers, validated = self.request('/api/claude/events?' + urlencode({'targetRef':page['targetRef']}))
+        self.assertEqual(code, 200); self.assertEqual(headers['Cache-Control'], 'no-store')
+        labels = validated['targetInfo']
+        for key in ('sessionRef','scopeRef','leafRef','fileEpoch','targetRef'):
+            self.assertEqual(labels[key], validated[key])
+        self.assertEqual(labels['uuid'], row['uuid']); self.assertEqual(labels['title'], row['title'])
+        self.assertEqual(labels['source'], row['source']); self.assertEqual(labels['scope'], 'main')
+        self.assertIsNone(labels['bindingRef']); self.assertNotIn('path', labels)
+        self.assertNotIn('events', labels); self.assertNotIn('text', labels)
+        source = Path(self.temp.name) / (SESSION + '.jsonl')
+        source.write_text(json.dumps(record(9, content='replacement')) + '\n')
+        self.assertEqual(self.request('/api/claude/events?' + urlencode({'targetRef':page['targetRef']}))[0],409)
+
     def test_origin_host_site_and_no_cors(self):
         for headers in ({"Host": "evil:9911"}, {"Host": "127.0.0.1:9911"},
                         {"Origin": "http://127.0.0.1:9899"}, {"Sec-Fetch-Site": "cross-site"},

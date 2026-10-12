@@ -29,6 +29,8 @@ const K = {
   draft: 'pane_draft',
   recovery: 'pane_originals_v1',
   outputTokens: 'pane_refine_output_tokens',
+  backend: 'pane_backend_v1',
+  claudeTarget: 'pane_claude_target_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -149,7 +151,136 @@ const state = {
   targetSource: 'none',  // 'codenomad' | 'manual' | 'stale' | 'none'
   ctx: null,             // { sid, text, bytes, turns, at }
   refineAbort: null, refineTimeoutEnd: null,
+  backend: 'opencode', targetRevision: 0,
+  claudeTarget: null, bindingRef: null, nativeArm: null,
+  nativeTargetStatus: 'no target', targetValidation: 0, targetValidationAbort: null,
+  targetChannel: null, editorId: null, targetActions: new Map(),
 };
+
+// @beacon[
+//   id=opc-pane@invalidateTarget,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Monotonic target cancellation seam: explicit backend/path/target changes invalidate context and Refine without touching draft or held inspection.,
+// ]
+function invalidateTarget() {
+  state.targetRevision++;
+  state.targetValidation++;
+  state.targetValidationAbort?.abort(); state.targetValidationAbort = null;
+  state.ctx = null; state.bindingRef = null; state.nativeArm = null;
+  if (state.refineAbort) { state.refineAbort.reason_ = 'target'; state.refineAbort.abort(); }
+  $('ctx-info').textContent = '—'; $('cache-info').textContent = '—';
+}
+function setBackend(backend) {
+  if (!['opencode', 'claude'].includes(backend)) return;
+  // Persist before changing authority: a quota failure cannot silently apply it.
+  try { ls.set(K.backend, backend); }
+  catch (e) { renderTarget(); return status('backend not applied: storage unavailable', 'err'); }
+  invalidateTarget(); state.backend = backend; state.target = null;
+  resolveTarget();
+}
+function targetRefValid(ref) { return typeof ref === 'string' && /^[A-Za-z0-9_-]{24,64}$/.test(ref); }
+function validatedClaudeTarget(data, ref) {
+  const t = data?.targetInfo;
+  const refs = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch'];
+  if (data?.schemaVersion !== 1 || data.backend !== 'claude' || data.targetRef !== ref ||
+      !['complete', 'incomplete-tail'].includes(data.status) || !t || t.schemaVersion !== 1 || t.backend !== 'claude' ||
+      t.targetRef !== ref || refs.some(k => typeof t[k] !== 'string' || !t[k] || t[k].length > 256) ||
+      ['sessionRef','scopeRef','leafRef','fileEpoch'].some(k => t[k] !== data[k]) ||
+      !/^[0-9a-f-]{36}$/i.test(t.uuid) || !/^[0-9a-f-]{36}$/i.test(t.leafUuid) ||
+      t.scope !== 'main' || !['native', 'windows-history'].includes(t.source) || typeof t.title !== 'string' || t.title.length > 4096) {
+    throw new Error('native target identity is unavailable/mismatched; reselect');
+  }
+  return {schemaVersion:1, backend:'claude', targetRef:ref, ...Object.fromEntries(refs.map(k => [k,t[k]])),
+    uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null};
+}
+async function fetchClaudeTarget(ref, signal) {
+  const resp = await fetch('/api/claude/events?targetRef=' + encodeURIComponent(ref), {signal, cache:'no-store'});
+  const text = await resp.text();
+  if (utf8len(text) > 8 * 1024 * 1024) throw new Error('native target response exceeds limit');
+  const data = JSON.parse(text);
+  if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+  return validatedClaudeTarget(data, ref); // Do not retain event/prose/tool bodies.
+}
+
+// @beacon[
+//   id=opc-pane@acceptClaudeTarget,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Validate one opaque history target then ACK only if action order and local TargetRevision still match; late validation cannot defeat another explicit action.,
+// ]
+async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false) {
+  if (!targetRefValid(ref) || expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
+  state.targetValidationAbort?.abort();
+  const generation = ++state.targetValidation, ctrl = new AbortController();
+  state.targetValidationAbort = ctrl;
+  const timeout = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const target = await fetchClaudeTarget(ref, ctrl.signal);
+    if (ctrl.signal.aborted || generation !== state.targetValidation || expectedRevision !== state.targetRevision || !currentAction()) {
+      throw new Error('newer target action won; not applied');
+    }
+    if (!revalidate) {
+      // Write both keys before publishing authority. No saved binding or arm.
+      const previous = ls.get(K.claudeTarget), oldBackend = ls.get(K.backend);
+      try { ls.set(K.claudeTarget, JSON.stringify(target)); ls.set(K.backend, 'claude'); }
+      catch (e) {
+        try { previous === null ? ls.del(K.claudeTarget) : ls.set(K.claudeTarget, previous);
+          oldBackend === null ? ls.del(K.backend) : ls.set(K.backend, oldBackend); } catch (_) {}
+        throw new Error('target not applied: storage unavailable; reload revalidates');
+      }
+      invalidateTarget(); state.backend = 'claude'; state.target = null;
+    }
+    state.claudeTarget = target; state.nativeTargetStatus = 'read-only · live-unqualified';
+    renderTarget(); return target;
+  } finally {
+    clearTimeout(timeout);
+    if (state.targetValidationAbort === ctrl) state.targetValidationAbort = null;
+  }
+}
+function targetMessage(message) { try { state.targetChannel?.postMessage(message); } catch (_) {} }
+async function handleTargetMessage(event) {
+  const m = event.data;
+  if (!m || m.schemaVersion !== 1 || typeof m.clientId !== 'string' || m.clientId.length > 128) return;
+  if (m.type === 'hello') {
+    if (Object.keys(m).some(k => !['schemaVersion','type','clientId','requestId'].includes(k)) || typeof m.requestId !== 'string' || m.requestId.length > 128) return;
+    return targetMessage({schemaVersion:1,type:'presence',clientId:m.clientId,requestId:m.requestId,
+      editorId:state.editorId,targetRevision:state.targetRevision});
+  }
+  if (m.type !== 'target' || Object.keys(m).some(k => !['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].includes(k)) ||
+      m.editorId !== state.editorId || typeof m.actionId !== 'string' || !m.actionId || m.actionId.length > 128 ||
+      !Number.isSafeInteger(m.actionRevision) || m.actionRevision < 1 || !Number.isSafeInteger(m.targetRevision) ||
+      !targetRefValid(m.targetRef)) return;
+  const ack = (applied, reason) => targetMessage({schemaVersion:1,type:'ack',clientId:m.clientId,editorId:state.editorId,
+    actionId:m.actionId,actionRevision:m.actionRevision,applied,reason,targetRevision:state.targetRevision});
+  const last = state.targetActions.get(m.clientId) || 0;
+  if (m.actionRevision <= last) return ack(false, 'old action; not applied');
+  if (!state.targetActions.has(m.clientId) && state.targetActions.size >= 32) return ack(false, 'editor client limit; reload history');
+  state.targetActions.set(m.clientId, m.actionRevision);
+  try {
+    await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
+    ack(true, 'read-only target applied; native Refine/Send unavailable until U3');
+  } catch (e) { ack(false, e.message); }
+}
+async function initializeTargetState() {
+  state.editorId = globalThis.crypto?.randomUUID?.() || ('pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  try {
+    state.backend = ls.get(K.backend, 'opencode') === 'claude' ? 'claude' : 'opencode';
+    const raw = ls.get(K.claudeTarget);
+    if (raw) {
+      const stored = JSON.parse(raw);
+      if (stored.schemaVersion !== 1 || !targetRefValid(stored.targetRef)) throw new Error('invalid saved target');
+      state.nativeTargetStatus = 'revalidating saved target';
+      // Stored labels/binding never become live authority, even before the await.
+      await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
+    }
+  } catch (e) { state.nativeTargetStatus = 'blocked: ' + e.message; renderTarget(); }
+  if (typeof BroadcastChannel === 'function') {
+    try { state.targetChannel = new BroadcastChannel('pane-target-v1'); state.targetChannel.onmessage = handleTargetMessage; }
+    catch (_) { state.nativeTargetStatus += ' · target channel unavailable'; }
+  }
+  renderTarget();
+}
 
 async function loadSessions() {
   try {
@@ -186,7 +317,7 @@ async function pollWatcher() {
       const r = await fetch('/api/active-session');
       state.watcher = await r.json();
     } catch (e) { state.watcher = null; }
-    await resolveTarget();
+    if (state.backend !== 'claude') await resolveTarget(); // cache for returning to OpenCode, never native authority
   } finally { state.polling = false; }
 }
 
@@ -194,9 +325,10 @@ async function pollWatcher() {
 //   id=opc-pane@resolveTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Which session Send and Refine use: the one the CodeNomad watcher reports (green), a hand pick (amber), or the last known when the watcher goes quiet (red).,
+//   comment=Discriminated target owner: preserve OpenCode follow/manual/stale while native read-only target ignores watcher and old asynchronous target resolutions.,
 // ]
 async function resolveTarget() {
+  if (state.backend === 'claude') { renderTarget(); return; }
   const mode = ls.get(K.targetMode, 'follow');
   let sid = null, source = 'none';
   if (mode !== 'follow') { sid = mode; source = 'manual'; }
@@ -207,13 +339,15 @@ async function resolveTarget() {
   const changed = !state.target || state.target.id !== sid;
   state.targetSource = source;
   if (changed) {
+    invalidateTarget();
     state.target = sid ? { id: sid, title: (state.watcher && state.watcher.sessionId === sid && state.watcher.title) || sid } : null;
     state.ctx = null;
     if (sid) {
+      const targetRevision = state.targetRevision;
       try {
         const s = (await oc('GET', '/api/session/' + encodeURIComponent(sid))).data;
         // A manual pick or watcher update may have won while this GET was pending.
-        if (ls.get(K.targetMode, 'follow') !== mode || state.target?.id !== sid) return;
+        if (state.backend === 'claude' || state.targetRevision !== targetRevision || ls.get(K.targetMode, 'follow') !== mode || state.target?.id !== sid) return;
         state.target = { id: sid, title: s.title || sid, agent: s.agent, model: s.model };
       } catch (e) { /* keep the watcher's title */ }
       refreshContext(false);
@@ -225,17 +359,31 @@ async function resolveTarget() {
 }
 
 function renderTarget() {
+  const native = state.backend === 'claude';
+  $('backend-select').value = native ? 'claude' : 'opencode';
+  $('target-select').disabled = native;
+  $('send-btn').disabled = native || !!state.sending || !!state.refineAbort;
+  if (!state.refineAbort) $('refine-btn').disabled = native;
+  $('backend-status').textContent = native ? 'Claude Refine / Send unavailable until U3 · N1/N2 NOT RUN' : 'OpenCode / CodeNomad';
   const pill = $('target-pill');
+  if (native) {
+    const t = state.claudeTarget;
+    pill.className = 'pill pill-manual';
+    pill.textContent = 'Claude · ' + (t ? t.title + ' · ' + t.uuid + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
+    pill.title = t ? [t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
+    $('ctx-info').textContent = '— · native context unavailable until U3'; $('cache-info').textContent = '— · native metric unavailable';
+    return;
+  }
   const t = state.target;
   if (!t) {
     pill.className = 'pill pill-none';
-    pill.textContent = ls.get(K.targetMode, 'follow') === 'follow' ? 'no session (CodeNomad watcher silent)' : 'no session';
+    pill.textContent = ls.get(K.targetMode, 'follow') === 'follow' ? 'OpenCode · no session (CodeNomad watcher silent)' : 'OpenCode · no session';
     return;
   }
   const cls = { codenomad: 'pill-live', manual: 'pill-manual', stale: 'pill-stale' }[state.targetSource] || 'pill-none';
   const how = { codenomad: 'following CodeNomad', manual: 'picked by hand', stale: 'CodeNomad watcher silent: last known' }[state.targetSource] || '';
   pill.className = 'pill ' + cls;
-  pill.textContent = (['manager', 'manager-gpt'].includes(t.agent) ? '🛰️ ' : (t.agent ? '⚠ ' + t.agent + ' · ' : '')) + t.title;
+  pill.textContent = 'OpenCode · ' + (['manager', 'manager-gpt'].includes(t.agent) ? '🛰️ ' : (t.agent ? '⚠ ' + t.agent + ' · ' : '')) + t.title + ' · ' + t.id + ' · ' + how;
   pill.title = t.id + '\n' + how + (t.model ? '\n' + t.model.providerID + '/' + t.model.id + (t.model.variant ? ' · ' + t.model.variant : '') : '');
 }
 
@@ -296,17 +444,20 @@ function renderCache(msgs) {
 }
 
 async function refreshContext(announce = true) {
+  if (state.backend === 'claude') { renderTarget(); return null; }
+  const revision = state.targetRevision;
   const t = state.target;
   if (!t) return null;
   try {
     const ctx = await buildContext(t.id);
-    if (!state.target || state.target.id !== ctx.sid) return null;
+    if (state.backend === 'claude' || state.targetRevision !== revision || !state.target || state.target.id !== ctx.sid) return null;
     state.ctx = ctx;
     $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' turns (' + ctx.users + ' yours) · read ' + ctx.at.toLocaleTimeString();
     renderCache(ctx.lastTokens);
     if (announce) status('context refreshed', 'ok');
     return ctx;
   } catch (e) {
+    if (state.backend === 'claude' || state.targetRevision !== revision) return null;
     $('ctx-info').textContent = 'context failed: ' + e.message;
     return null;
   }
@@ -640,7 +791,7 @@ function restoreRefineButton(label) {
   $('refine-slot').innerHTML = '<button id="refine-btn" class="btn btn-refine">' + (label || '✨ Refine') + '</button>';
   const b = $('refine-btn');
   b.onclick = refine;
-  if (label) { b.disabled = true; setTimeout(() => { b.innerHTML = '✨ Refine'; b.disabled = false; }, 2000); }
+  if (label) { b.disabled = true; setTimeout(() => { b.innerHTML = '✨ Refine'; b.disabled = state.backend === 'claude'; }, 2000); }
 }
 
 // @beacon[
@@ -652,6 +803,8 @@ function restoreRefineButton(label) {
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
   if (state.sending) return status('a Send is running', 'err');
+  if (state.backend === 'claude') return status('Claude Refine unavailable until U3; text retained', 'err');
+  const targetRevision = state.targetRevision;
   const box = $('transcript');
   const full = box.value;
   if (!full.trim()) return status('nothing to refine', 'err');
@@ -675,6 +828,7 @@ async function refine() {
     await copyText(target);
     status('reading context…', 'info');
     const ctx = state.target ? (await refreshContext(false)) : null;
+    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const context = ctx ? ctx.text : '';
     const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
@@ -684,10 +838,12 @@ async function refine() {
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (ctx ? ' · context ' + kb(ctx.bytes) : ' · no context'), 'info');
     const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
+    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const copied = await copyText(cleaned);
+    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0);
     if (box.value !== full) {
@@ -708,8 +864,9 @@ async function refine() {
     else { status('refine failed: ' + err.message, 'err'); doneLabel = '✗ Failed'; }
   } finally {
     state.refineAbort = null; state.refineTimeoutEnd = null;
-    box.readOnly = false; $('send-btn').disabled = false;
+    box.readOnly = false; $('send-btn').disabled = state.backend === 'claude';
     restoreRefineButton(doneLabel);
+    renderTarget();
   }
 }
 
@@ -729,6 +886,8 @@ function showCost(cost, estimated, ms) {
 // ]
 async function send() {
   if (state.sending) return;
+  if (state.backend === 'claude') return status('Claude Send unavailable until U3/native gates; text retained', 'err');
+  const targetRevision = state.targetRevision;
   const box = $('transcript');
   const full = box.value, text = full.trim();
   if (!text) return status('nothing to send', 'err');
@@ -751,7 +910,7 @@ async function send() {
         body.delivery = 'queue';
       }
     } catch (e) { /* server rechecks busy status before any thinking switch */ }
-    if (state.target?.id !== t.id || ls.get(K.targetMode, 'follow') !== mode ||
+    if (state.backend === 'claude' || state.targetRevision !== targetRevision || state.target?.id !== t.id || ls.get(K.targetMode, 'follow') !== mode ||
         (mode === 'follow' && state.watcher?.revision !== revision)) throw new Error('target/selection changed; check it and Send again');
     if (!retainOriginal(full, 'Send')) return;
     const resp = await fetch('/api/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -762,14 +921,15 @@ async function send() {
     try { ls.set(K.lastSent, text); } catch (e) { lastSaved = false; }
     const copied = await copyText(text);
     let draftSaved = true;
-    if (box.value.trim() === text) { box.value = ''; draftSaved = saveDraft(); } // retain edits made during Send
+    if (state.backend !== 'claude' && state.targetRevision === targetRevision && box.value.trim() === text) { box.value = ''; draftSaved = saveDraft(); } // retain edits/retarget made during Send
     status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking
+      + (state.backend === 'claude' || state.targetRevision !== targetRevision ? ' · target changed; current draft retained' : '')
       + ' · original in recovery' + (copied ? '' : ' · clipboard unavailable') + (lastSaved ? '' : ' · last-sent shortcut not saved')
       + (draftSaved ? '' : ' · cleared draft NOT saved (reload may restore already-sent text)'), draftSaved ? 'ok' : 'err');
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = false; box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; box.focus(); }
 }
 
 // ---------------------------------------------------------------- settings UI
@@ -899,9 +1059,14 @@ function wire() {
   };
   $('recovery-btn').onclick = showRecovery;
   $('recovery-close').onclick = () => $('recovery-dialog').close();
-  $('target-select').onchange = (e) => { ls.set(K.targetMode, e.target.value); state.target = null; resolveTarget(); };
+  $('backend-select').onchange = (e) => setBackend(e.target.value);
+  $('target-select').onchange = (e) => {
+    if (state.backend === 'claude') return;
+    ls.set(K.targetMode, e.target.value); invalidateTarget(); state.target = null; resolveTarget();
+  };
   $('ctx-refresh').onclick = () => refreshContext(true);
   $('ctx-view').onclick = async () => {
+    if (state.backend === 'claude') { $('ctx-pre').textContent = 'Native context unavailable until U3'; $('ctx-dialog').showModal(); return; }
     const ctx = state.ctx || (await refreshContext(false));
     $('ctx-pre').textContent = ctx ? ctx.text : '(no session)';
     $('ctx-dialog').showModal();
@@ -924,6 +1089,7 @@ function wire() {
 
 async function main() {
   wire();
+  await initializeTargetState();
   await loadSessions();
   await pollWatcher();
   status('ready', 'ok');

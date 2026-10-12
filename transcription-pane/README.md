@@ -2,10 +2,36 @@
 
 ## U2 in progress: shared previews and bounded input descriptors
 
-The U2 prerequisite increment is **partial, tested offline, not activated**;
-the `/sessions` UI and backend/target handshake remain to be implemented.
+The U2 increments are **partial, tested offline, not activated**;
+the `/sessions` UI and its history-side target sender remain to be implemented.
 The one existing mailbox/inspector now also accepts deliberate Claude calls; this
 is still not an accepted/completed U2 or native input proof.
+
+The existing editor now owns explicit `pane_backend_v1` (OpenCode default) and
+`pane_claude_target_v1` (schema1 opaque target + revalidated identity/labels).
+No draft/provider/recovery key is migrated. Saved native targets are revalidated
+on reload; saved binding/arm is never trusted. Claude Refine and Send are visibly
+disabled until U3, including direct hotkey/function calls; native UUIDs never go
+through OpenCode Send or provider context. Native cache is `—`, not OpenCode tokens.
+Watcher reports are cached for returning to OpenCode but cannot replace native
+target/context. All four Manager/manager-gpt decisions remain inlined.
+
+TargetRevision is page-local monotonic; every explicit backend/manual/main-path
+target action invalidates context, native binding/arm and in-flight target-bound
+Refine before application. Draft/original/held inspector remain independent.
+The existing app exposes the cancellation seam for U3; it does not implement U3
+native context/arm/control. The receiver on same-origin `pane-target-v1` accepts
+only version1 metadata: hello(clientId,requestId) -> presence(editorId,targetRevision),
+then target(clientId,editorId,actionId,positive actionRevision,targetRevision,targetRef).
+It validates with `/api/claude/events?targetRef=...` and sends explicit applied/rejected
+ACK matching actionId/revision. Newer validation or explicit pane action wins,
+including A→B→A. A request must carry the presence revision, not assume zero.
+At most32 history-client watermarks/page; validation deadline12s; no automatic POST
+or target retry. The history-side absent-editor/ACK timeout UI is STILL PENDING.
+Only an applied ACK may claim targeting. Multiple editors remain unsupported.
+The events envelope now adds server/reader-owned `targetInfo`: store/session/main
+scope/leaf/FileEpoch, UUID/title/source and null binding; the channel never supplies
+labels/paths/bodies. Returned event bodies are discarded after validation.
 
 `POST /api/claude/inspect` takes exactly schemaVersion1, backend:"claude", callRef,
 fileEpoch, selectorId, positive sequence and observedAt. It accepts bounded same-

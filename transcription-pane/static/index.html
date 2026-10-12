@@ -7,15 +7,18 @@
 </head>
 <body>
   <header>
-    <div class="title">🎙️ Transcription Control <span class="dim">· OpenCode</span></div>
+    <div class="title">🎙️ Transcription Control</div>
     <div id="status" class="status">starting…</div>
   </header>
 
   <section id="target-row" class="row">
+    <label for="backend-select">backend</label>
+    <select id="backend-select" aria-label="Conversation backend"><option value="opencode">OpenCode / CodeNomad</option><option value="claude">Claude / local history</option></select>
     <span class="label">→</span>
     <span id="target-pill" class="pill pill-none">no session</span>
     <select id="target-select" title="Which session Send and Refine use"></select>
   </section>
+  <div id="backend-status" class="small dim" role="status">OpenCode / CodeNomad</div>
 
   <section class="row small">
     <span class="label">context</span>

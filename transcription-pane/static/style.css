@@ -26,11 +26,14 @@ header { display: flex; align-items: baseline; gap: 12px; }
 select, input, button, textarea { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 select, input { padding: 2px 6px; }
 #target-select { max-width: 40%; }
+#target-row .pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#backend-select, #target-select { min-width: 0; }
+#backend-status { overflow-wrap: anywhere; }
 textarea { padding: 8px 10px; resize: vertical; width: 100%; }
 #transcript { flex: 1; min-height: 220px; font-size: 15px; line-height: 1.5; }
 #work-area { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 400px; gap: 6px; }
 #dictation-area { display: flex; flex-direction: column; flex: 1; min-height: 120px; gap: 6px; }
-#dictation-area #transcript { min-height: 100px; resize: none; }
+#dictation-area #transcript { min-height: 102px; resize: none; } /* 100px reading space plus borders */
 #tool-inspector { flex: 0 0 var(--inspector-height, 55%); min-height: 240px; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; overflow: hidden; }
 #tool-inspector[hidden], #inspector-outer-divider[hidden] { display: none; }
 #tool-inspector.collapsed { flex: 0 0 auto; min-height: 0; }
@@ -59,7 +62,7 @@ textarea { padding: 8px 10px; resize: vertical; width: 100%; }
 .inspector-nowrap .inspector-document { white-space: pre; overflow-wrap: normal; word-break: normal; width: max-content; min-width: calc(100% - 12px); }
 /* At narrow split-view widths, wrap the options instead of squeezing readers away.
    The existing page may scroll vertically; long documents never widen it. */
-@media (max-width: 440px) { #tool-inspector:not(.collapsed) { min-height: 450px; } }
+@media (max-width: 640px) { #tool-inspector:not(.collapsed) { min-height: 450px; } }
 @media (forced-colors: active) { .inspector-size { color: CanvasText; } }
 .inspector-divider { height: 8px; flex: 0 0 8px; cursor: row-resize; touch-action: none; border-block: 1px solid var(--line); background: var(--panel); }
 .inspector-divider:focus-visible { outline: 2px solid var(--blue); }

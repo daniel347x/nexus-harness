@@ -790,6 +790,25 @@ class Handler(BaseHTTPRequestHandler):
                           "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
                 try:
                     result = method(**args)
+                    if path == "/api/claude/events" and result.get("targetRef"):
+                        # Labels are reader-owned metadata, never supplied by the
+                        # history channel. Recheck the target under the reader lock
+                        # after paging; a replaced source must not yield an ACK.
+                        with reader.lock:
+                            index, scope, selected, _ = reader._target(result["targetRef"])
+                            if index.epoch != result["fileEpoch"]:
+                                raise ReaderError(409, "stale-epoch", "target changed during read")
+                            summary = reader.inventory.get((index.store, index.path), {})
+                            result["targetInfo"] = {
+                                "schemaVersion": 1, "backend": "claude", "targetRef": result["targetRef"],
+                                "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
+                                "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
+                                "scope": scope,
+                                "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid,
+                                "title": summary.get("title") or reader._session_uuid(index.store, index.path),
+                                "source": "native" if reader.stores[index.store].get("native") else "windows-history",
+                                "status": "read-only · live-unqualified", "bindingRef": None,
+                            }
                 except TypeError as e:
                     raise ReaderError(400, "schema", "required Claude query fields missing") from e
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
