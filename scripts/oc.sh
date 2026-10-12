@@ -23,6 +23,11 @@ _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 [ -f "$_OC_SCRIPT" ] || { echo "oc.sh: no script oc_${_OC_NAME}.py in $_OC_HERE (run oc.sh with no arguments for the list)" >&2; exit 2; }
 
+# DB submission is stdlib-only and needs neither the OpenCode server nor Workflowy credentials.
+if [ "$_OC_NAME" = "qrun" ]; then
+  exec "${OC_PY:-python3}" -X utf8 "$_OC_SCRIPT" "$@"
+fi
+
 _OC_CALLER_PWD="$PWD"
 source "$_OC_HERE/_oc_wsl_env.sh"   # sets PY and the Workflowy variables; it also cds to the repo root
 cd "$_OC_CALLER_PWD"

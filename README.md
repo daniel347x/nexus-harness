@@ -30,6 +30,46 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
 
+## One-call Query Runner
+
+From WSL, submit SQL in **one local shell call** (the quoted delimiter prevents shell expansion):
+
+```bash
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh qrun <<'SQL'
+SELECT 1 AS probe;
+SQL
+```
+
+Or submit an existing local file: `bash scripts/oc.sh qrun --file '/absolute/path/query.sql'`.
+Use either input source, not both. Nonempty UTF-8 is required; bytes, including CRLF and a missing
+final newline, are preserved. This stdlib-only command needs no server restart or MCP connection.
+
+It retains a unique `qrun-<uuid>/` directory under the existing Obsidian `TODO/temp/queries`
+directory (override with `--local-dir`), containing the exact `.sql` snapshot, `audit.json`,
+`scp.log` and `output.log`. It writes/closes the SQL first, then SCPs it to
+`gpu-host-01:/home/ubuntu/query-runner/tmp/qrun-<uuid>.sql`, then invokes the existing remote
+`qrun_run.py`. No cleanup or retries. Both local and remote SQL copies remain; the watcher retains
+its normal staged SQL, output and receipts. Logs intentionally contain submitted SQL/results;
+do not embed credentials. Local files use private POSIX modes where supported; Windows ACLs still apply.
+
+SSH/SCP use the existing alias/key/known-host configuration, BatchMode and strict host-key checking.
+Connection timeout is 10 seconds; transfer/run limits default to 60/300 seconds
+(`--transfer-timeout SECONDS`, `--run-timeout SECONDS`). The existing tmux psql/watch windows must
+already be running. Output is retained and printed after each subprocess finishes, including partial
+output on timeout. Failed writes/transfers never execute SQL. Exit 1/2 means local/transport/input
+failure, 124 timeout, 130 interruption. After SSH starts, failure/timeout may leave a submitted or
+running job: inspect output/remote receipts before retrying; killing local SSH does not cancel SQL.
+
+**Exit 0 means only that the remote trampoline exited 0, NOT SQL success.** The existing watcher
+can write `.ok` even after PostgreSQL errors. Inspect the complete output; audit records
+`sql_status: unverified`. There is no purported complete SQL-error heuristic or new remote deployment.
+The wrapper does not enforce read-only SQL or change task/database authority. Sequential manual
+write → SCP → SSH MCP remains a fallback; never dispatch that dependent chain in parallel.
+Already deployed cached/permanent SQL shortcuts remain unchanged; do not recopy those files to
+work around missing deployment. Canonical workflow: Query Runner instructions in Workflowy.
+
+Offline tests: `python3 -m pytest scripts/test_oc_qrun.py -q` (transport stubs; no host/DB access).
+
 ## The boom
 
 `oc.sh view` (or `oc.sh view --running`) lists server-wide active jobs/sessions once, omitting only
