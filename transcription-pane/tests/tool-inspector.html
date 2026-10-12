@@ -22,7 +22,8 @@
       window.fetch = async (url, opts) => {
         let data;
         if (url === '/api/tool-selection') data = {epoch:'fixture', revision:fixture.revision, selection:fixture.selection};
-        else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},fetchedAt:Date.now()}; }
+        else if (url.startsWith('/api/tool-record')) { fixture.readCount++; data = fixture.nativeRecord || {epoch:'fixture', revision:fixture.revision, part:{id:fixture.selection.partId,type:'tool',state:fixture.state},fetchedAt:Date.now()}; }
+        else if (url.startsWith('/api/claude/artifact?')) { fixture.artifactReads=(fixture.artifactReads||0)+1; data=fixture.artifact; }
         else if (url === '/api/tool-selection/clear') { fixture.revision++; fixture.selection=null; data={ok:true}; }
         else throw new Error('No real network permitted: '+url);
          let wire = JSON.stringify(data);
@@ -173,8 +174,28 @@
     }
     w.fixture.state = {status:'completed'}; el('inspector-retry').click(); await sleep(100);
     check('missing size never retains previous hefty emphasis or becomes zero', !el('inspector-input-label').querySelector('.inspector-size') && el('inspector-input-label').textContent.startsWith('Input · missing') && !el('inspector-input-label').textContent.includes('0 KiB'));
+    const identity = {storeRef:'store',sessionRef:'session',scopeRef:'scope',leafRef:'leaf',recordRef:'record',sessionUuid:'native-uuid',scope:'main',leafUuid:'leaf-uuid',recordUuid:'record-uuid',recordHash:'hash',blockIndex:0,callId:'native-call',callRef:'native-call-ref',fileEpoch:'native-epoch'};
+    const nativeRaw = '{"n":900719925474099312345,"n":-0,"doc":"first\\n\\tsecond 😀"}';
+    w.fixture.revision++;
+    w.fixture.selection = {schemaVersion:1,backend:'claude',identity,callRef:identity.callRef,fileEpoch:identity.fileEpoch,toolName:'mcp__workflowy__anchor',sessionTitle:'Native',workspaceName:'fixture',source:'windows-history'};
+    w.fixture.nativeRecord = {schemaVersion:1,backend:'claude',epoch:'fixture',revision:w.fixture.revision,selection:w.fixture.selection,identity,provenance:'recorded-jsonl',fetchedAt:Date.now(),snapshot:{schemaVersion:1,backend:'claude',callRef:identity.callRef,fileEpoch:identity.fileEpoch,input:nativeRaw,output:'recorded stub',inputBytes:new TextEncoder().encode(nativeRaw).length,outputBytes:13,inputAvailability:'stored',outputAvailability:'stored',status:'stored',artifactRef:'artifact-ref',provenance:'recorded-jsonl'}};
+    box.focus(); await sleep(800);
+    check('native selection uses same inspector shell with complete labels and no focus theft', el('tool-inspector') === panel && el('inspector-origin').textContent.includes('native-uuid') && !el('inspector-origin').textContent.includes('undefined') && d.activeElement === box);
+    toggle('input',false); check('native lexical raw keeps duplicate keys and huge number', input.textContent === nativeRaw);
+    toggle('input',true); readable('input',true); el('inspector-copy-input').click(); await sleep(10);
+    check('native readable/wrap options preserve exact raw Copy/count', w.fixture.copied.at(-1) === nativeRaw && el('inspector-input-label').textContent.includes('stored') && input.querySelector('.inspector-document'));
+    check('saved artifact is not automatically fetched', !w.fixture.artifactReads);
+    w.fixture.artifact = {schemaVersion:1,backend:'claude',artifactRef:'artifact-ref',callRef:identity.callRef,fileEpoch:identity.fileEpoch,text:'saved 🌈',bytes:10,availability:'stored',completeness:'limited'};
+    el('inspector-artifact-read').click(); await sleep(50);
+    check('separate explicit saved artifact is labeled limited; recorded output unchanged', el('inspector-artifact-text').textContent === 'saved 🌈' && el('inspector-artifact-label').textContent.includes('limited') && output.textContent === 'recorded stub');
+    el('inspector-artifact-copy').click(); el('inspector-copy-output').click(); await sleep(10);
+    check('artifact Copy and recorded raw Copy remain distinct', w.fixture.copied.slice(-2).join('|') === 'saved 🌈|recorded stub');
+    w.fixture.nativeRecord.snapshot.output=null; w.fixture.nativeRecord.snapshot.outputBytes=null; w.fixture.nativeRecord.snapshot.outputAvailability='pending-or-missing'; w.fixture.nativeRecord.snapshot.status='pending-or-missing';
+    el('inspector-retry').click(); await sleep(100);
+    check('native missing output shows unknown, disables Copy and invents no zero', el('inspector-copy-output').disabled && el('inspector-output-label').textContent.includes('—') && !el('inspector-output-label').textContent.includes('0 KiB'));
     el('inspector-close').click(); await sleep(900);
     check('explicit close clears display and heartbeat cannot reopen', panel.hidden && output.textContent === '');
+    check('close clears separate saved view too', el('inspector-artifact').hidden && el('inspector-artifact-text').textContent === '');
     document.body.dataset.testPassed = 'true';
   } catch (error) {
     results.push({error:String(error), stack:error.stack}); document.body.dataset.testPassed = 'false';

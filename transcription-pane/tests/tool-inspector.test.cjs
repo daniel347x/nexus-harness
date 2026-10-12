@@ -13,7 +13,7 @@ const record = (state, revision = 1, partId = 'prt_a') => ({ epoch: 'epoch', rev
 
 function fixture() {
   let now = 10000, range = null, mailbox = mail(), reads = [], nextResponse = record({ status: 'running', input: { command: 'pwd' } });
-  let hook = null, failClipboard = false, wire = null;
+  let hook = null, failClipboard = false, wire = null, artifactResponse = null, artifactHook = null;
   const elements = new Map(), listeners = new Map(), copies = [], requests = [], timers = new Map(); let timerId = 0;
   function textNode(text = '') {
     const node = { children: [], attributes: {}, append(...nodes) { this.children.push(...nodes); },
@@ -38,7 +38,7 @@ function fixture() {
   const ctx = { document: { hidden: false, getElementById: el, getSelection: () => range,
     createDocumentFragment: () => Object.assign(textNode(), {fragment: true}), createElement: () => textNode(), createTextNode: textNode,
     addEventListener: (k, f) => listeners.set(k, f) },
-    AbortSignal, AbortController, TextEncoder, TextDecoder,
+    AbortSignal, AbortController, TextEncoder, TextDecoder, URLSearchParams,
     Date: class extends Date { static now() { return now; } },
     setTimeout: f => { timers.set(++timerId, f); return timerId; }, clearTimeout: id => timers.delete(id), setInterval() {},
     navigator: { clipboard: { writeText: async text => { if (failClipboard) throw new Error('denied'); copies.push(text); } } },
@@ -51,7 +51,8 @@ function fixture() {
         const { epoch, revision } = JSON.parse(opts.body);
         if (mailbox.epoch === epoch && mailbox.revision === revision) mailbox = { epoch, revision: revision + 1, selection: null };
         data = { ok: true };
-      } else throw new Error('Unexpected route: ' + url);
+      } else if (url.startsWith('/api/claude/artifact?')) data = artifactHook ? await artifactHook(url, opts) : artifactResponse;
+      else throw new Error('Unexpected route: ' + url);
       const bytes = new TextEncoder().encode(wire && url.startsWith('/api/tool-record') ? wire : JSON.stringify(data));
       const body = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
       return { ok: !data?.error, status: data?.error ? data.status || 502 : 200, body };
@@ -59,15 +60,123 @@ function fixture() {
   };
   // No production page globals: expose closure state only in this isolated fixture.
   const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
-     prettyJSON, rawMembers,
+      prettyJSON, rawMembers, readArtifact,
      state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
    vm.runInNewContext(shared, ctx);
    vm.runInNewContext(code, ctx);
   return { api: ctx.api, ctx, el, listeners, copies, requests, reads, timers,
     wire: value => { wire = value; },
+    artifact: value => { artifactResponse = value; }, artifactHook: value => { artifactHook = value; },
     mailbox: value => { mailbox = value; }, response: value => { nextResponse = value; wire = null; }, hook: value => { hook = value; },
     advance: (ms = 2100) => { now += ms; }, range: value => { range = value; }, denyClipboard: () => { failClipboard = true; } };
 }
+
+function nativeMail(revision = 1) {
+  const identity = {storeRef:'store',sessionRef:'session',scopeRef:'scope',leafRef:'leaf',recordRef:'record',
+    sessionUuid:'native-uuid',scope:'main',leafUuid:'leaf-uuid',recordUuid:'record-uuid',recordHash:'hash',
+    blockIndex:0,callId:'native-call',callRef:'call-ref',fileEpoch:'file-epoch'};
+  return {epoch:'epoch',revision,selection:{schemaVersion:1,backend:'claude',identity,
+    callRef:identity.callRef,fileEpoch:identity.fileEpoch,toolName:'mcp__workflowy__anchor',
+    sessionTitle:'Native',workspaceName:'Unknown',source:'windows-history'}};
+}
+function nativeRecord(input, output, revision = 1) {
+  const m = nativeMail(revision), count = text => text === null ? null : new TextEncoder().encode(text).length;
+  return {schemaVersion:1,backend:'claude',epoch:m.epoch,revision,selection:m.selection,identity:m.selection.identity,
+    fetchedAt:123,provenance:'recorded-jsonl',snapshot:{schemaVersion:1,backend:'claude',callRef:'call-ref',fileEpoch:'file-epoch',
+      provenance:'recorded-jsonl',input,output,inputBytes:count(input),outputBytes:count(output),
+      inputAvailability:input === null ? 'missing' : 'stored',outputAvailability:output === null ? 'pending-or-missing' : 'stored',
+      status:output === null ? 'pending-or-missing' : 'stored',artifactRef:null}};
+}
+
+test('native uses ONE mounted inspector with exact lexical raw under every pretty/readable/wrap combination', async () => {
+  const f = fixture(), raw = '{"n":900719925474099312345,"n":-0,"e":1e+09,"doc":"line\\n\\tsecond 😀"}\nTAIL';
+  f.mailbox(nativeMail()); f.response(nativeRecord(raw, '<img src=x>\n' + '🌈'.repeat(200000)));
+  await f.api.pollInspection();
+  assert.match(f.el('inspector-origin').textContent,/Claude.*native-uuid/);
+  assert.ok(!f.el('inspector-origin').textContent.includes('undefined'));
+  assert.equal(f.api.state().terminal,true); assert.equal(f.api.state().snapshot.input,raw);
+  assert.ok(f.el('inspector-output').textContent.endsWith('🌈'.repeat(200000)));
+  assert.equal(f.el('inspector-input').focusCount,0);
+  const count = f.api.state().snapshot.inputBytes, reads = f.reads.length;
+  for (const pretty of [false,true]) for (const readable of [false,true]) for (const wrap of [false,true]) {
+    for (const kind of ['input','output']) {
+      f.el('inspector-pretty-'+kind).checked=pretty; f.el('inspector-pretty-'+kind).onchange();
+      f.el('inspector-readable-'+kind).checked=readable; f.el('inspector-readable-'+kind).onchange();
+      f.el('inspector-wrap-'+kind).checked=wrap; f.el('inspector-wrap-'+kind).onchange();
+      await f.el('inspector-copy-'+kind).onclick();
+    }
+    assert.equal(f.copies.at(-2),raw); assert.equal(f.copies.at(-1),f.api.state().snapshot.output);
+    assert.equal(f.api.state().snapshot.inputBytes,count);
+  }
+  f.advance(100000); await f.api.pollInspection(); assert.equal(f.reads.length,reads);
+});
+
+test('native missing is unknown, not zero/copyable placeholders or evidence of running; empty is stored zero', async () => {
+  const f = fixture(); f.mailbox(nativeMail()); f.response(nativeRecord('',null)); await f.api.pollInspection();
+  assert.equal(f.api.state().snapshot.inputBytes,0); assert.equal(f.api.state().snapshot.outputBytes,null);
+  assert.match(f.el('inspector-output-label').textContent,/pending-or-missing.*—/);
+  assert.equal(f.el('inspector-copy-output').disabled,true);
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.length,0);
+  await f.el('inspector-copy-input').onclick(); assert.deepEqual(f.copies,['']);
+  assert.equal(f.api.state().terminal,true);
+});
+
+test('native complete backend/record/block/call/FileEpoch/source/count discriminators reject wrong-adapter responses', async () => {
+  for (const mutate of [d=>d.backend='opencode', d=>d.identity={...d.identity,recordHash:'changed'},
+    d=>d.identity={...d.identity,blockIndex:2}, d=>d.snapshot.fileEpoch='new-epoch',
+    d=>d.snapshot.callRef='other', d=>d.snapshot.inputBytes=0, d=>d.snapshot.provenance='preview']) {
+    const f = fixture(), data = nativeRecord('stored','output'); mutate(data);
+    f.mailbox(nativeMail()); f.response(data); await f.api.pollInspection();
+    assert.equal(f.api.state().snapshot,null); assert.equal(f.api.state().terminal,true);
+    assert.match(f.el('inspector-note').textContent,/changed|Invalid/);
+  }
+  const f = fixture(); f.response(nativeRecord('wrong backend','out')); await f.api.pollInspection();
+  assert.equal(f.api.state().snapshot,null); assert.equal(f.api.state().terminal,true);
+});
+
+test('native delayed read cannot repaint after Close or another-backend selection; both orderings', async () => {
+  for (const action of ['close','opencode']) {
+    const f = fixture(); let resolve;
+    f.mailbox(nativeMail()); f.hook(()=>new Promise(r=>resolve=r));
+    const pending = f.api.pollInspection(); await new Promise(setImmediate);
+    if (action==='close') await f.api.closeInspection(); else f.api.selectInspection(mail(2));
+    resolve(nativeRecord('late native','late output')); await pending;
+    assert.equal(f.api.state().snapshot,null); assert.ok(!f.el('inspector-input').textContent.includes('late native'));
+    assert.equal(f.el('tool-inspector').hidden,action==='close');
+  }
+  const f = fixture(); f.mailbox(nativeMail()); f.response(nativeRecord('first','output')); await f.api.pollInspection();
+  f.api.selectInspection(mail(2)); assert.equal(f.api.state().snapshot,null);
+  f.response(record({status:'completed',input:'OpenCode kept',output:'OC'},2)); await f.api.readInspection();
+  assert.equal(f.api.state().snapshot.input,'OpenCode kept');
+});
+
+test('native snapshot updates defer active selections while Copy uses NEW exact held raw and scrollers remain mounted', async () => {
+  const f=fixture(); f.mailbox(nativeMail()); f.response(nativeRecord('first','old output')); await f.api.pollInspection();
+  const input=f.el('inspector-input'), output=f.el('inspector-output'); input.scrollTop=35; output.scrollTop=66;
+  f.range({isCollapsed:false,anchorNode:{owner:output.id}});
+  f.response(nativeRecord('first','new output')); f.el('inspector-retry').onclick(); await new Promise(setImmediate);
+  assert.equal(output.textContent,'old output'); assert.equal(output.scrollTop,66); assert.equal(input.scrollTop,35);
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1),'new output');
+  f.range(null); f.api.render(); assert.equal(output.textContent,'new output');
+});
+
+test('saved artifact is explicit separate raw/count/view with stale-generation guards and never substitutes recorded Copy', async () => {
+  const f=fixture(), data=nativeRecord('input','recorded stub'); data.snapshot.artifactRef='artifact-ref';
+  f.mailbox(nativeMail()); f.response(data); await f.api.pollInspection();
+  assert.equal(f.requests.some(([url])=>url.startsWith('/api/claude/artifact')),false);
+  f.artifact({schemaVersion:1,backend:'claude',artifactRef:'artifact-ref',callRef:'call-ref',fileEpoch:'file-epoch',
+    text:'saved 🌈',bytes:10,availability:'stored',completeness:'limited'});
+  await f.api.readArtifact();
+  assert.equal(f.el('inspector-artifact-text').textContent,'saved 🌈');
+  assert.match(f.el('inspector-artifact-label').textContent,/limited.*recorded result unchanged/);
+  await f.el('inspector-artifact-copy').onclick(); assert.equal(f.copies.at(-1),'saved 🌈');
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1),'recorded stub');
+  let resolve; f.artifactHook(()=>new Promise(r=>resolve=r));
+  const pending=f.api.readArtifact(); await new Promise(setImmediate); await f.api.closeInspection();
+  resolve({schemaVersion:1,backend:'claude',artifactRef:'artifact-ref',callRef:'call-ref',fileEpoch:'file-epoch',
+    text:'late',bytes:4,availability:'stored',completeness:'full'}); await pending;
+  assert.equal(f.el('inspector-artifact').hidden,true); assert.equal(f.el('inspector-artifact-text').textContent,'');
+});
 
 test('Word wrap is independent, CSS-only with active selections, page-local and retained across calls/close', async () => {
   const f = fixture(); f.response(record({status:'completed',input:'{"doc":"first\\nsecond"}',output:'line1\nline2'}));

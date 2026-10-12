@@ -207,7 +207,7 @@ def tool_backend_json(path):
 #   id=opc-pane@ToolMailbox,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Independent revision-bound inspector mailbox; validate full local witnesses and forward one exact bounded part wire span without body caching or reserialization.,
+#   comment=One source-discriminated held-call mailbox: native reader witnesses and unchanged OpenCode association, shared click/close revisions and bounded selected reads without body caching.,
 # ]
 class ToolMailbox:
     def __init__(self):
@@ -275,6 +275,74 @@ class ToolMailbox:
         if epoch != self.epoch or type(revision) is not int or revision != self.revision:
             raise ToolError(409, "stale inspector epoch/revision")
 
+    def _claude_witness(self, reader, call_ref, file_epoch):
+        """Reader-owned opens/hash/path validation; metadata only survives this call.
+
+        Caller holds reader.lock. Do not reconstruct native records or retain bodies
+        here: callRef is the reader's originating page/path/record/block witness.
+        """
+        identity, uid, number, callid = reader._get(call_ref, "call")
+        sid, path, scope, leaf, epoch = identity
+        index = reader._index(sid, path)
+        if epoch != file_epoch or epoch != index.epoch:
+            raise ReaderError(409, "stale-epoch", "call witness changed; reselect")
+        selected, _ = reader._path(index, scope, reader._ref("leaf", identity))
+        if index.status not in ("complete", "incomplete-tail"):
+            raise ReaderError(409, "indexing", "call validation requires complete index")
+        matches = [(r, c) for r in selected for c in r.calls
+                   if (r.uuid, c["block"], c["id"]) == (uid, number, callid)]
+        if len(matches) != 1:
+            raise ReaderError(409, "ambiguous", "call witness unavailable")
+        record, call = matches[0]
+        reader._read(index, record)  # exact source record/hash revalidated by ONE reader
+        reader._stable(index)
+        config = reader.stores[sid]
+        witness = {"storeRef": config["ref"], "sessionRef": reader._ref("session", (sid, path)),
+                   "scopeRef": reader._scope_ref(index, scope), "leafRef": reader._ref("leaf", identity),
+                   "recordRef": reader._ref("record", (sid, path, scope, epoch, uid, record.offset)),
+                   "sessionUuid": index.session, "scope": scope, "leafUuid": leaf,
+                   "recordUuid": uid, "recordHash": record.hash, "blockIndex": number,
+                   "callId": callid, "callRef": call_ref, "fileEpoch": epoch}
+        return {"schemaVersion": 1, "backend": "claude", "identity": witness,
+                "callRef": call_ref, "fileEpoch": epoch, "toolName": call["name"],
+                "sessionTitle": index.title or index.session,
+                "workspaceName": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown/mixed",
+                "source": "native" if config.get("native") else "windows-history"}
+
+    # @beacon[
+    #   id=opc-pane@accept_claude,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Deliberate native Inspect validates the originating reader witness before committing into the shared mailbox; Close or replacement during validation wins.,
+    # ]
+    def accept_claude(self, d, reader):
+        fields = {"schemaVersion", "backend", "callRef", "fileEpoch", "selectorId", "sequence", "observedAt"}
+        if (not isinstance(d, dict) or set(d) != fields or type(d.get("schemaVersion")) is not int or
+                d["schemaVersion"] != 1 or d.get("backend") != "claude" or
+                any(not safe_segment(d.get(k)) for k in ("callRef", "fileEpoch", "selectorId"))):
+            raise ReaderError(400, "schema", "invalid native Inspect object or fields")
+        seq, observed, selector = d["sequence"], d["observedAt"], d["selectorId"]
+        if (type(seq) is not int or not 1 <= seq <= 2**53 - 1 or type(observed) is not int or
+                not 0 < observed <= (time.time() + 5) * 1000):
+            raise ReaderError(400, "schema", "invalid native Inspect observation")
+        with self.lock:
+            epoch, revision = self.epoch, self.revision
+        # Never hold the mailbox lock over reader work. Close/new clicks remain
+        # responsive; the captured revision prevents an old validation reopening it.
+        with reader.lock:
+            selected = self._claude_witness(reader, d["callRef"], d["fileEpoch"])
+            selected.update(selectorId=selector, sequence=seq, observedAt=observed)
+            with self.lock:
+                self._check(epoch, revision)
+                old_time, old_selector, old_seq = self.watermark
+                if observed < old_time or (observed == old_time and (selector != old_selector or seq <= old_seq)):
+                    raise ReaderError(409, "stale", "stale native Inspect observation")
+                self.watermark = (observed, selector, seq)
+                self.selection = selected
+                self.revision += 1
+                self.association_cache = None
+                return {"epoch": self.epoch, "revision": self.revision, "selection": copy.deepcopy(selected)}
+
     def clear(self, epoch, revision):
         with self.lock:
             self._check(epoch, revision)
@@ -284,7 +352,7 @@ class ToolMailbox:
             # Keep the ordering watermark: an old delayed click cannot reopen.
             return {"epoch": self.epoch, "revision": self.revision, "selection": None}
 
-    def read_record(self, epoch, revision, request=None):
+    def read_record(self, epoch, revision, request=None, claude_reader=None):
         request = request or tool_backend_json
 
         def current():
@@ -300,6 +368,18 @@ class ToolMailbox:
             if selected is None:
                 raise ToolError(404, "no selected tool call")
             try:
+                if selected.get("backend") == "claude":
+                    reader = claude_reader if claude_reader is not None else _claude_reader
+                    with reader.lock:
+                        native = reader.snapshot(selected["callRef"], selected["fileEpoch"])
+                        current()
+                        witness = self._claude_witness(reader, selected["callRef"], selected["fileEpoch"])
+                        if witness["identity"] != selected["identity"]:
+                            raise ReaderError(409, "stale", "selected native call identity changed")
+                        current()
+                        return envelope(epoch=epoch, revision=revision, selection=selected,
+                                        identity=selected["identity"], snapshot=native, status=native["status"],
+                                        provenance="recorded-jsonl", fetchedAt=int(time.time() * 1000))
                 if selected.get("sourceError"):
                     raise ToolError(409, "CodeNomad source association failed: " + selected["sourceError"])
                 witness = selected.get("association")
@@ -365,9 +445,14 @@ class ToolMailbox:
                           "fetchedAt": int(time.time() * 1000)}
                 current()
                 return WireRecord(result, part_wire)
-            except ToolError:
+            except (ToolError, ReaderError):
                 current()  # stale takes precedence even over an in-flight error
                 raise
+            except (OSError, UnicodeError):
+                current()
+                if selected.get("backend") == "claude":
+                    raise ReaderError(502, "read-failure", "transient native snapshot read failure")
+                raise ToolError(502, "local backend read failure")
             except Exception as e:
                 current()
                 raise ToolError(409, "unsupported local backend record") from e
@@ -608,7 +693,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ToolError(400, "selection origin does not match request origin")
                 _tools.accept(d)
                 return self._json(200, {"ok": True}, cors=cors)
-            if origin not in (None, *PANE_ORIGINS) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            if (_tools.snapshot().get("selection") or {}).get("backend") == "claude":
+                self._claude_origin()
+            elif origin not in (None, *PANE_ORIGINS) or self.headers.get("Sec-Fetch-Site") == "cross-site":
                 raise ToolError(403, "pane-only inspector route")
             if path == "/api/tool-selection" and self.command == "GET":
                 if query:
@@ -630,22 +717,43 @@ class Handler(BaseHTTPRequestHandler):
                     revision = int(q["revision"][0])
                 except ValueError as e:
                     raise ToolError(400, "tool-record requires one epoch and revision") from e
-                return self._json(200, _tools.read_record(q["epoch"][0], revision))
+                result = _tools.read_record(q["epoch"][0], revision,
+                                           claude_reader=getattr(self.server, "claude_reader", _claude_reader))
+                if result.get("backend") == "claude":
+                    self._claude_origin()
+                    body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    if len(body) > TOOL_UPSTREAM_LIMIT:
+                        raise ReaderError(413, "response-limit", "native selected response exceeds 16 MiB; not cropped")
+                    return self._send(200, body)
+                return self._json(200, result)
             raise ToolError(405, "method not allowed")
         except ToolError as e:
             return self._json(e.code, {"error": str(e)}, cors=cors)
+        except ReaderError as e:
+            return self._json(e.code, envelope(status=e.status, error=str(e)))
+
+    def _claude_origin(self):
+        port = self.server.server_address[1]
+        hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        if (host not in hosts or len(self.headers.get_all("Host", [])) != 1 or
+                origin not in (None, "http://" + host) or
+                len(self.headers.get_all("Origin", [])) > 1 or
+                self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+            raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
 
     def _claude_route(self, path, query):
         try:
-            port = self.server.server_address[1]
-            hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
-            host = self.headers.get("Host")
-            origin = self.headers.get("Origin")
-            if (host not in hosts or len(self.headers.get_all("Host", [])) != 1 or
-                    origin not in (None, "http://" + host) or
-                    len(self.headers.get_all("Origin", [])) > 1 or
-                    self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
-                raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
+            self._claude_origin()
+            if path == "/api/claude/inspect":
+                if self.command != "POST":
+                    raise ReaderError(405, "method", "native Inspect requires POST")
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ReaderError(403, "origin", "pane same-origin JSON Inspect only")
+                d = self._bounded_json(TOOL_SELECTION_LIMIT)
+                reader = getattr(self.server, "claude_reader", _claude_reader)
+                return self._json(200, {**envelope(), "ok": True, **_tools.accept_claude(d, reader)})
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only U1 route; native input unqualified")
             schemas = {
@@ -690,6 +798,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, body)
         except ReaderError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
+        except ToolError as e:
+            return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
         except (OSError, UnicodeError, ValueError, ControllerError) as e:
             return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
 

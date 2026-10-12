@@ -48,6 +48,7 @@
     <div class="row inspector-toolbar">
       <strong id="inspector-title">Tool inspector</strong><span class="spacer"></span>
       <button id="inspector-retry" class="mini">refresh</button>
+      <button id="inspector-artifact-read" class="mini" hidden>Read saved artifact</button>
       <button id="inspector-collapse" class="mini" aria-expanded="true">collapse</button>
       <button id="inspector-close" class="mini">close</button>
     </div>
@@ -64,6 +65,11 @@
         <pre id="inspector-output" tabindex="0" aria-label="Full available tool output"></pre>
       </section>
     </div>
+    <details id="inspector-artifact" hidden>
+      <summary id="inspector-artifact-label">Saved artifact · recorded result unchanged</summary>
+      <button id="inspector-artifact-copy" class="mini" disabled>copy saved artifact</button>
+      <pre id="inspector-artifact-text" tabindex="0" aria-label="Separate saved artifact"></pre>
+    </details>
   </section>
   </main>
 

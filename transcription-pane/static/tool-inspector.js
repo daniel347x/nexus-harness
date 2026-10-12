@@ -14,7 +14,7 @@
   const sizeLabels = new WeakMap();
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
-  let recordController = null, collapsed = false;
+  let recordController = null, collapsed = false, artifactController = null, artifactSnapshot = null;
 
   async function json(url, options = {}) {
     const response = await fetch(url, { cache: 'no-store', ...options,
@@ -38,7 +38,7 @@
       const error = new Error(data.error || `HTTP ${response.status}`);
       error.status = response.status; throw error;
     }
-    if (url.startsWith('/api/tool-record')) {
+    if (url.startsWith('/api/tool-record') && data.backend !== 'claude') {
       // JSON.parse is for envelope/provenance only. Never stringify its rounded
       // numeric tool values: retain the validated wire lexemes for presentation.
       const part = rawMembers(text).get('part');
@@ -180,8 +180,78 @@
         }
       }
       if (sizeLabels.has(caption)) emphasizeToolSize(sizeLabels.get(caption), snapshot[kind + 'Bytes']);
+      $('inspector-copy-' + kind).disabled = snapshot.backend === 'claude' && !snapshot[kind + 'Available'];
       caption.title = SIZE_NOTE;
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
+    }
+    $('inspector-artifact-read').hidden = snapshot.backend !== 'claude' || !snapshot.artifactRef;
+  }
+
+  function sameNativeIdentity(a, b) {
+    const keys = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'recordRef', 'sessionUuid', 'scope',
+      'leafUuid', 'recordUuid', 'recordHash', 'blockIndex', 'callId', 'callRef', 'fileEpoch'];
+    return !!a && !!b && Object.keys(a).length === keys.length && Object.keys(b).length === keys.length &&
+      keys.every(key => Object.hasOwn(a, key) && Object.hasOwn(b, key) && a[key] === b[key]);
+  }
+
+  function nativeSnapshot(data, held) {
+    const raw = data.snapshot;
+    if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.selection?.backend !== 'claude' ||
+        !sameNativeIdentity(data.identity, held.identity) || !sameNativeIdentity(data.selection.identity, held.identity) ||
+        !raw || raw.schemaVersion !== 1 || raw.backend !== 'claude' || raw.callRef !== held.callRef ||
+        raw.fileEpoch !== held.fileEpoch || data.provenance !== 'recorded-jsonl' || raw.provenance !== 'recorded-jsonl') {
+      throw Object.assign(new Error('Selected native source/identity changed'), { status: 409 });
+    }
+    const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef };
+    for (const kind of ['input', 'output']) {
+      const available = raw[kind + 'Availability'] === 'stored', count = raw[kind + 'Bytes'];
+      if (available ? typeof raw[kind] !== 'string' || !Number.isSafeInteger(count) || count < 0 || bytes(raw[kind]) !== count :
+          raw[kind] !== null || count !== null) {
+        throw Object.assign(new Error('Invalid native raw snapshot availability/count'), { status: 409 });
+      }
+      result[kind] = available ? raw[kind] : '';
+      result[kind + 'Available'] = available;
+      result[kind + 'Bytes'] = count;
+      result[kind + 'Label'] = available ? `${kind === 'input' ? 'Input' : 'Output'} stored (${size(count)})` :
+        `${kind === 'input' ? 'Input' : 'Output'} · ${raw[kind + 'Availability'] || 'unavailable'} · —`;
+    }
+    return result;
+  }
+
+  function resetArtifact() {
+    artifactController?.abort(); artifactSnapshot = null;
+    $('inspector-artifact').hidden = true; $('inspector-artifact-read').hidden = true;
+    $('inspector-artifact-text').textContent = ''; $('inspector-artifact-copy').disabled = true;
+  }
+
+  // @beacon[
+  //   id=opc-pane@readArtifact,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Explicit contained saved-artifact view with held call/epoch/generation guards; separate raw Copy/count never replaces the recorded result.,
+  // ]
+  async function readArtifact() {
+    if (!selected || snapshot?.backend !== 'claude' || !snapshot.artifactRef || artifactController) return;
+    const held = selected, version = generation, ref = snapshot.artifactRef;
+    const controller = new AbortController(); artifactController = controller;
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const query = new URLSearchParams({ artifactRef: ref, callRef: held.callRef, fileEpoch: held.fileEpoch });
+      const data = await json('/api/claude/artifact?' + query, { signal: controller.signal });
+      if (version !== generation || selected !== held) return;
+      if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.artifactRef !== ref ||
+          data.callRef !== held.callRef || data.fileEpoch !== held.fileEpoch || data.availability !== 'stored' ||
+          !['full', 'limited'].includes(data.completeness) || typeof data.text !== 'string' ||
+          data.bytes !== bytes(data.text) || data.bytes > SNAPSHOT_LIMIT) throw new Error('Saved artifact witness/count changed');
+      artifactSnapshot = { text: data.text, bytes: data.bytes };
+      $('inspector-artifact-label').textContent = `Saved ${data.completeness} artifact (${size(data.bytes)}) · recorded result unchanged`;
+      paint($('inspector-artifact-text'), data.text);
+      $('inspector-artifact').hidden = false; $('inspector-artifact').open = true;
+      $('inspector-artifact-copy').disabled = false;
+    } catch (error) {
+      if (version === generation && selected === held) note(`Saved artifact unavailable: ${error.message} · recorded result retained`, true);
+    } finally {
+      clearTimeout(timeout); if (artifactController === controller) artifactController = null;
     }
   }
 
@@ -202,14 +272,16 @@
       }
       return;
     }
-    generation++; recordController?.abort();
+    generation++; recordController?.abort(); resetArtifact();
     selected = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
     snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
     painted.delete(input); painted.delete(output);
     panel.hidden = false;
     $('inspector-outer-divider').hidden = collapsed;
     $('inspector-title').textContent = selected.toolName || selected.association?.toolName || 'Tool inspector';
-    $('inspector-origin').textContent = `${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
+    $('inspector-origin').textContent = selected.backend === 'claude' ?
+      `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only/unqualified\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
+      `OpenCode · ${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
     input.textContent = ''; output.textContent = ''; input.scrollTop = output.scrollTop = 0;
     input.scrollLeft = output.scrollLeft = 0;
     $('inspector-input-label').textContent = 'Input'; $('inspector-output-label').textContent = 'Output';
@@ -231,9 +303,11 @@
     try {
       const data = await json(`/api/tool-record?epoch=${encodeURIComponent(held.epoch)}&revision=${held.revision}`, { signal: controller.signal });
       if (version !== generation || selected !== held) return;
-      if (data.epoch !== held.epoch || data.revision !== held.revision ||
-          data.part?.id !== held.partId || data.part?.type !== 'tool') throw new Error('Selected tool association changed');
-      const rawSnapshot = toolSnapshotText(data.part.state || {}, data.rawState), status = rawSnapshot.status;
+      if (data.epoch !== held.epoch || data.revision !== held.revision) throw Object.assign(new Error('Selected tool epoch/revision changed'), {status:409});
+      const native = held.backend === 'claude';
+      if (!native && (data.backend === 'claude' || data.part?.id !== held.partId || data.part?.type !== 'tool'))
+        throw Object.assign(new Error('Selected tool association changed'), {status:409});
+      const rawSnapshot = native ? nativeSnapshot(data, held) : toolSnapshotText(data.part.state || {}, data.rawState), status = rawSnapshot.status;
       const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Budget for the largest combination of independent ON/OFF states. Optional
@@ -243,14 +317,16 @@
       const inputView = prettyJSON(inputText, SNAPSHOT_LIMIT - rawOutputBytes);
       const outputView = prettyJSON(outputText, SNAPSHOT_LIMIT - Math.max(rawInputBytes, inputView.displayBytes || bytes(inputView.text)));
       snapshot = { ...rawSnapshot, views: { input: inputView, output: outputView } };
-      terminal = ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
+      // Native absence of a result/end_turn is not evidence of live activity.
+      // Read-only snapshots stop routine reads; an explicit Refresh may reread.
+      terminal = native || ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
       failures = 0; nextRead = Date.now() + 2000;
       render();
       note(`${status}${data.messageCompleted && !['completed', 'error'].includes(status) ? ' · message ended' : ''} · stored snapshot ${new Date(data.fetchedAt || Date.now()).toLocaleTimeString()}${terminal ? ' · automatic refresh stopped' : ''}`);
     } catch (error) {
       if (version !== generation || selected !== held) return;
       failures++; nextRead = Date.now() + Math.min(15000, 3000 * 2 ** Math.min(failures - 1, 3));
-      terminal = [404, 409, 413].includes(error.status);
+      terminal = [400, 403, 404, 409, 413].includes(error.status);
       note(`${error.message || 'Read timed out'}${snapshot ? ' · last successful snapshot retained' : ''} · ${held.sourceError ? 'click Inspect again to recheck the source' : 'refresh to retry'}${terminal ? ' · automatic refresh stopped' : ''}`, true);
     } finally {
       clearTimeout(timeout);
@@ -273,7 +349,7 @@
   }
   async function closeInspection() {
     const held = selected;
-    generation++; recordController?.abort(); selected = null; snapshot = null;
+    generation++; recordController?.abort(); resetArtifact(); selected = null; snapshot = null;
     panel.hidden = true; $('inspector-outer-divider').hidden = true;
     input.textContent = ''; output.textContent = '';
     painted.delete(input); painted.delete(output);
@@ -319,6 +395,13 @@
   resize($('inspector-divider'), $('inspector-content'), '--inspector-input-height', 45, 15, 85);
   resize($('inspector-outer-divider'), $('work-area'), '--inspector-height', 55, 25, 70);
   $('inspector-close').onclick = closeInspection;
+  $('inspector-artifact-read').onclick = readArtifact;
+  $('inspector-artifact-copy').onclick = async () => {
+    if (!artifactSnapshot) return;
+    const version = generation;
+    try { await navigator.clipboard.writeText(artifactSnapshot.text); }
+    catch { if (version === generation) note('Saved-artifact clipboard unavailable; select the separate saved text manually.', true); }
+  };
   $('inspector-retry').onclick = () => { terminal = false; nextRead = 0; failures = 0; void pollInspection(); };
   $('inspector-collapse').onclick = () => {
     collapsed = !collapsed; panel.classList.toggle('collapsed', collapsed);
@@ -343,7 +426,7 @@
     toggle.checked = true; // Page-local defaults, not persistent settings.
     toggle.onchange = () => { pretty[kind] = toggle.checked; readingToggle.disabled = !toggle.checked; render(); };
     $('inspector-copy-' + kind).onclick = async () => {
-      if (!snapshot) return;
+      if (!snapshot || snapshot.backend === 'claude' && !snapshot[kind + 'Available']) return;
       const version = generation;
       // Always the held raw snapshot, even when presentation is pretty or repaint
       // is deferred by a text selection. Manual browser selection copies the view.

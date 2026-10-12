@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -46,6 +47,144 @@ def records():
     message = {"id": "msg_fixture", "sessionID": "ses_fixture", "time": {"created": 200, "completed": 300},
                "content": [{"id": "other_part", "type": "text", "text": "not returned"}, part]}
     return session, message
+
+
+class ClaudeMailboxTests(unittest.TestCase):
+    """Native calls use the real reader, not fake OpenCode parts or a second mailbox."""
+    def setUp(self):
+        from claude_reader import ClaudeReader
+        from test_claude_reader import SESSION, record, uid
+        scratch = pathlib.Path(__file__).resolve().parents[2] / "tmp/u2-sol61"
+        self.temp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.temp.cleanup)
+        self.path = pathlib.Path(self.temp.name) / (SESSION + ".jsonl")
+        self.rows = [record(1, kind="assistant", content=[{"type":"tool_use", "id":"call", "name":"mcp__workflowy__node", "input":{"verb":"read", "params":{}}}]),
+                     record(2, 1, content=[{"type":"tool_result", "tool_use_id":"call", "content":"result"}], sourceToolAssistantUUID=uid(1))]
+        self.path.write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        self.reader = ClaudeReader([{"id":"test", "root":self.temp.name}])
+        row = self.reader.sessions()["sessions"][0]
+        self.page = self.reader.events(sessionRef=row["sessionRef"], scopeRef=row["scopes"][0]["scopeRef"])
+        self.box = pane.ToolMailbox()
+        self.click = {"schemaVersion":1, "backend":"claude", "callRef":self.page["events"][0]["calls"][0]["callRef"],
+                      "fileEpoch":self.page["fileEpoch"], "selectorId":"native-page", "sequence":1, "observedAt":1000000}
+        clock = patch.object(pane.time, "time", return_value=1000)
+        clock.start(); self.addCleanup(clock.stop)
+
+    def read(self):
+        mail = self.box.snapshot()
+        return self.box.read_record(mail["epoch"], mail["revision"], claude_reader=self.reader)
+
+    def test_native_click_and_legacy_opencode_share_one_revision_and_watermark(self):
+        ack = self.box.accept_claude(self.click, self.reader)
+        self.assertEqual(ack["revision"], 1)
+        native = self.read()
+        self.assertEqual(native["backend"], "claude")
+        self.assertNotIn("part", native)
+        self.assertEqual(native["snapshot"]["output"], "result")
+        self.assertEqual(native["identity"], ack["selection"]["identity"])
+        self.assertEqual(native["identity"]["blockIndex"], 0)
+        self.assertNotIn("sessionId", native["selection"])
+        self.assertNotIn("input", json.dumps(self.box.snapshot()))
+        self.box.accept(selection(observedAt=1000001))
+        self.assertEqual(self.box.revision, 2)
+        with self.assertRaises(pane.ReaderError):
+            self.box.accept_claude(self.click, self.reader)
+        self.box.accept_claude({**self.click, "observedAt":1000002, "sequence":2}, self.reader)
+        self.assertEqual(self.box.revision, 3)
+        self.box.accept_claude({**self.click, "observedAt":1000002, "sequence":3}, self.reader)
+        self.assertEqual(self.box.revision, 4)  # same deliberate call is still a new click
+
+    def test_native_schema_refs_and_stale_page_never_commit(self):
+        for changes in ({"schemaVersion":True}, {"backend":"opencode"}, {"input":"not allowed"},
+                        {"fileEpoch":"wrong"}, {"callRef":self.page["targetRef"]},
+                        {"sequence":True}, {"observedAt":1006000}, {"selectorId":"bad/page"}):
+            with self.subTest(changes=changes), self.assertRaises(pane.ReaderError):
+                self.box.accept_claude({**self.click, **changes}, self.reader)
+        self.assertEqual(self.box.revision, 0)
+        self.path.write_text(json.dumps(self.rows[0]).replace('"read"', '"edit"') + "\n")
+        with self.assertRaises(pane.ReaderError):
+            self.box.accept_claude(self.click, self.reader)
+        self.assertIsNone(self.box.selection)
+
+    def test_close_or_another_backend_inside_validation_prevents_late_commit(self):
+        for replacement in ("close", "opencode"):
+            with self.subTest(replacement=replacement):
+                self.box = pane.ToolMailbox(); self.box.accept_claude(self.click, self.reader)
+                original = self.reader._read
+                def during(index, record):
+                    value = original(index, record)
+                    if replacement == "close": self.box.clear(self.box.epoch, self.box.revision)
+                    else: self.box.accept(selection(observedAt=1000002))
+                    return value
+                with patch.object(self.reader, "_read", side_effect=during), self.assertRaises(pane.ToolError):
+                    self.box.accept_claude({**self.click, "sequence":2, "observedAt":1000001}, self.reader)
+                self.assertEqual(self.box.revision, 2)
+                self.assertEqual(self.box.selection is None, replacement == "close")
+                if self.box.selection: self.assertEqual(self.box.selection["sessionId"], "ses_fixture")
+
+    def test_newer_native_validation_wins_and_close_cannot_be_replayed(self):
+        original = self.reader._read
+        def during(index, record):
+            value = original(index, record)
+            with patch.object(self.reader, "_read", side_effect=original):
+                self.box.accept_claude({**self.click, "observedAt":1000001, "sequence":2}, self.reader)
+            return value
+        with patch.object(self.reader, "_read", side_effect=during), self.assertRaises(pane.ToolError):
+            self.box.accept_claude(self.click, self.reader)
+        self.assertEqual(self.box.selection["sequence"], 2)
+        self.box.clear(self.box.epoch, self.box.revision)
+        with self.assertRaises(pane.ReaderError):
+            self.box.accept_claude({**self.click, "observedAt":1000001, "sequence":2}, self.reader)
+        self.assertIsNone(self.box.selection)
+
+    def test_delayed_snapshot_close_replacement_and_source_rewrite_are_rejected(self):
+        for action in ("close", "opencode", "rewrite"):
+            self.box = pane.ToolMailbox(); self.box.accept_claude(self.click, self.reader)
+            original = self.reader.snapshot
+            def during(*args):
+                value = original(*args)
+                if action == "close": self.box.clear(self.box.epoch, self.box.revision)
+                elif action == "opencode": self.box.accept(selection(observedAt=1000001))
+                else: self.path.write_text(json.dumps(self.rows[0]).replace('"read"', '"edit"') + "\n")
+                return value
+            with self.subTest(action=action), patch.object(self.reader, "snapshot", side_effect=during), self.assertRaises((pane.ToolError, pane.ReaderError)):
+                self.read()
+            if action == "close": self.assertIsNone(self.box.selection)
+            if action == "opencode": self.assertEqual(self.box.selection["sessionId"], "ses_fixture")
+
+    def test_pending_is_unknown_not_live_empty_or_fake_raw(self):
+        self.path.write_text(json.dumps(self.rows[0]) + "\n")
+        from claude_reader import ClaudeReader
+        self.reader = ClaudeReader([{"id":"test", "root":self.temp.name}])
+        row = self.reader.sessions()["sessions"][0]
+        page = self.reader.events(sessionRef=row["sessionRef"], scopeRef=row["scopes"][0]["scopeRef"])
+        self.click.update(callRef=page["events"][0]["calls"][0]["callRef"], fileEpoch=page["fileEpoch"])
+        self.box.accept_claude(self.click, self.reader)
+        raw = self.read()["snapshot"]
+        self.assertEqual(raw["status"], "pending-or-missing")
+        self.assertIsNone(raw["output"]); self.assertIsNone(raw["outputBytes"])
+        self.assertNotIn("live", raw)
+
+    def test_real_read_lock_serializes_native_reads_but_not_close(self):
+        self.box.accept_claude(self.click, self.reader)
+        entered, release, second = threading.Event(), threading.Event(), threading.Event()
+        original = self.reader.snapshot
+        def blocked(*args):
+            entered.set(); release.wait(timeout=3); return original(*args)
+        errors = []
+        def read(mark=None):
+            try:
+                mail = self.box.snapshot()
+                if mark: mark.set()
+                self.box.read_record(mail["epoch"], mail["revision"], claude_reader=self.reader)
+            except (pane.ToolError, pane.ReaderError) as e: errors.append(e.code)
+        with patch.object(self.reader, "snapshot", side_effect=blocked):
+            first = threading.Thread(target=read); first.start(); self.assertTrue(entered.wait(2))
+            other = threading.Thread(target=read, args=(second,)); other.start(); self.assertTrue(second.wait(2))
+            self.box.clear(self.box.epoch, self.box.revision)  # no waiting for blocked reader
+            release.set(); first.join(3); other.join(3)
+        self.assertFalse(first.is_alive() or other.is_alive())
+        self.assertEqual(sorted(errors), [409, 409])  # both captured revision1 before Close
 
 
 class MailboxTests(unittest.TestCase):

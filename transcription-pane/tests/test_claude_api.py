@@ -73,6 +73,8 @@ class ApiTests(unittest.TestCase):
         path.write_text(json.dumps(record(1)) + "\n")
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.httpd.claude_reader = ClaudeReader([{"id": "test", "root": self.temp.name}])
+        self.mailbox_patch = patch.object(server, "_tools", server.ToolMailbox())
+        self.mailbox_patch.start()
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.port = self.httpd.server_port
@@ -82,10 +84,11 @@ class ApiTests(unittest.TestCase):
         self.httpd.server_close()
         self.thread.join()
         self.temp.cleanup()
+        self.mailbox_patch.stop()
 
-    def request(self, path, method="GET", headers=None):
+    def request(self, path, method="GET", headers=None, data=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request(method, path, headers=headers or {})
+        conn.request(method, path, body=data, headers=headers or {})
         response = conn.getresponse()
         body = response.read()
         result = response.status, dict(response.getheaders()), json.loads(body)
@@ -130,6 +133,63 @@ class ApiTests(unittest.TestCase):
         for route in ("arm", "release", "send", "delivery", "control"):
             self.assertNotEqual(self.request("/api/claude/" + route, "POST")[0], 200)
             self.assertNotEqual(self.request("/api/claude/" + route)[0], 200)
+
+    def native_click(self):
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        # Lexical opaque payload stays raw through reader -> same mailbox -> HTTP.
+        large = "🌈\n" * 25000 + "TAIL"
+        first = json.dumps(record(1, kind="assistant", content=[{"type":"tool_use", "id":"call", "name":"mcp__workflowy__anchor", "input":"REPLACE"}]))
+        first = first.replace('"REPLACE"', '{ "big":900719925474099312345,"n":-0,"n":1e+09,"doc":' + json.dumps(large) + ' }')
+        second = record(2, 1, content=[{"type":"tool_result", "tool_use_id":"call", "content":"stub",
+                                       "savedArtifact":{"relativePath":"out.txt", "completeness":"limited"}}], sourceToolAssistantUUID=uid(1))
+        path.write_text(first + "\n" + json.dumps(second) + "\n")
+        saved = path.parent / "tool-results/out.txt"; saved.parent.mkdir(); saved.write_text(large)
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        page = self.request('/api/claude/events?' + urlencode({"sessionRef":row['sessionRef'], "scopeRef":row['scopes'][0]['scopeRef']}))[2]
+        d = {"schemaVersion":1, "backend":"claude", "callRef":page['events'][0]['calls'][0]['callRef'],
+             "fileEpoch":page['fileEpoch'], "selectorId":"fixture-page", "sequence":1, "observedAt":int(server.time.time()*1000)}
+        return d, large
+
+    def test_native_inspect_same_mailbox_exact_raw_copy_counts_and_artifact(self):
+        d, large = self.native_click()
+        origin = f'http://127.0.0.1:{self.port}'
+        status, headers, ack = self.request('/api/claude/inspect', 'POST', {"Content-Type":"application/json", "Origin":origin}, json.dumps(d))
+        self.assertEqual(status, 200); self.assertTrue(ack['ok'])
+        self.assertEqual(headers['Cache-Control'], 'no-store'); self.assertNotIn('Access-Control-Allow-Origin', headers)
+        mail = self.request('/api/tool-selection', headers={"Origin":origin})[2]
+        self.assertEqual(mail['revision'], ack['revision']); self.assertEqual(mail['selection'], ack['selection'])
+        query = urlencode({k: mail[k] for k in ('epoch', 'revision')})
+        status, headers, data = self.request('/api/tool-record?' + query, headers={"Origin":origin})
+        self.assertEqual(status, 200); self.assertNotIn('part', data)
+        raw = data['snapshot']
+        self.assertIn('900719925474099312345,"n":-0,"n":1e+09', raw['input'])
+        self.assertEqual(raw['inputBytes'], len(raw['input'].encode('utf-8')))
+        self.assertEqual(raw['output'], 'stub'); self.assertEqual(raw['outputBytes'], 4)
+        args = {k: raw[k] for k in ('artifactRef', 'callRef', 'fileEpoch')}
+        self.assertEqual(self.request('/api/claude/artifact?' + urlencode(args))[2]['text'], large)
+        self.assertEqual(self.request('/api/tool-record?' + query)[2]['snapshot']['output'], 'stub')
+        for path in ('/api/tool-selection', '/api/tool-record?' + query):
+            self.assertEqual(self.request(path, headers={"Host":"foreign.example"})[0], 403)
+            self.assertEqual(self.request(path, headers={"Origin":"http://127.0.0.1:9899"})[0], 403)
+        self.assertEqual(self.request('/api/tool-selection/clear', 'POST', {"Content-Type":"application/json", "Origin":origin}, json.dumps({k:mail[k] for k in ('epoch','revision')}))[0], 200)
+        self.assertIsNone(server._tools.snapshot()['selection'])
+
+    def test_native_inspect_origin_method_bounded_json_duplicate_and_unknown_fields(self):
+        d, _ = self.native_click()
+        for headers in ({"Origin":"http://127.0.0.1:9899"}, {"Host":"foreign.example"},
+                        {"Origin":"https://foreign.example"}, {"Sec-Fetch-Site":"cross-site"}):
+            status, headers, _ = self.request('/api/claude/inspect', 'POST', {"Content-Type":"application/json", **headers}, json.dumps(d))
+            self.assertEqual(status, 403); self.assertNotIn('Access-Control-Allow-Origin', headers)
+        for method in ('GET','HEAD','PUT','PATCH','DELETE'):
+            if method == 'HEAD': continue  # HEAD has no JSON response body
+            self.assertEqual(self.request('/api/claude/inspect', method)[0], 405)
+        self.assertEqual(self.request('/api/claude/inspect', 'OPTIONS')[0], 403)
+        for raw, code in ((json.dumps({**d,"toolName":"browser-label"}),400), (json.dumps(d)[:-1]+',"sequence":2}',400),
+                          ('[]',400), ('x'*32769,413)):
+            self.assertEqual(self.request('/api/claude/inspect','POST',{"Content-Type":"application/json"},raw)[0],code)
+        self.assertEqual(self.request('/api/claude/inspect?unexpected=1','POST',{"Content-Type":"application/json"},json.dumps(d))[0],403)
+        self.assertEqual(self.request('/api/claude/inspect','POST',{"Content-Type":"text/plain"},json.dumps(d))[0],403)
+        self.assertEqual(server._tools.revision, 0)
 
     def test_http_diagnostics_delta_and_stale_epoch(self):
         path = Path(self.temp.name) / (SESSION + ".jsonl")

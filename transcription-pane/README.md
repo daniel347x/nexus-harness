@@ -3,8 +3,24 @@
 ## U2 in progress: shared previews and bounded input descriptors
 
 The U2 prerequisite increment is **partial, tested offline, not activated**;
-the `/sessions` UI, backend/target handshake and Claude mailbox/inspector remain
-to be implemented. This is not an accepted/completed U2 or native input proof.
+the `/sessions` UI and backend/target handshake remain to be implemented.
+The one existing mailbox/inspector now also accepts deliberate Claude calls; this
+is still not an accepted/completed U2 or native input proof.
+
+`POST /api/claude/inspect` takes exactly schemaVersion1, backend:"claude", callRef,
+fileEpoch, selectorId, positive sequence and observedAt. It accepts bounded same-
+origin JSON only (32 KiB/no CORS) and validates the reader's original page/path/
+record/block/call/hash witness, never browser bodies/labels or fake OpenCode IDs.
+The same `/api/tool-selection`, `/api/tool-record` and compare-clear authority
+dispatches by source. Close/new click during native validation or read discards
+late completion. Legacy OpenCode schema/wire witnesses stay separate and intact.
+Native raw strings/counts/availability come only from the reader; display options
+never reserialize them. Missing is unknown and cannot be copied as a placeholder.
+No native live activity is inferred from a missing result: U2 read-only native
+snapshots stop routine reads; use explicit Refresh. Transient outages retain the
+last labeled snapshot with bounded backoff. Read saved artifact is an explicit
+separate contained view/Copy/count; it never replaces recorded-result Copy/count.
+Browser fixtures use synthetic/Windows policy shapes, not native qualification.
 
 `/tool-preview-core.js` serves the exact packaged extension pure module (0.1.12).
 It is the sole string crop/Workflowy short-first preview renderer; the extension
