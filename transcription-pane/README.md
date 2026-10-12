@@ -77,15 +77,46 @@ call refresh can follow only its uniquely extending path, including an eventual
 result; other branches cannot supply that result. Separate subagent traces show
 supported prose but still cannot supply main context/native targets.
 
-**Remaining before U1 is complete:** verify the complete reader/API fault matrix,
-including paging all malformed/unknown diagnostic boundaries (current diagnostics
-are capped per response), exact/over limits, trace/fork/provenance and delta/reset
-race breadth; expand all required fault/negative-control coverage. The current
-controller has guarded one-shot transport and hash-only telemetry but still needs
-delayed same-generation hook/turn correlation, owned-launch integration/metadata
-limits, preflight NEW-record boundary/provenance confirmation and a complete
-bounded attended N1/N2 recipe. The preflight script currently delegates launch;
-it does not collect acceptance proof. Requested model/effort and session prompt
+**Continuation 2 (still PARTIAL):** malformed/unknown boundaries now page to
+exhaustion, including diagnostic-only files. Event cursors freeze both the prose
+leaf and diagnostic snapshot revision; deltas expose only newly appended boundaries.
+The HTTP funnel enforces the complete 8 MiB envelope, not just prose bodies.
+
+The controller now serializes shared ownership/arm/delivery metadata under one
+OS operation lock across CLI/preflight/server instances. Guards corroborate actual
+native executable/cwd/exec receipt and server/socket/pane/start identity. Hook helper
+entry time is captured before stdin/parse/append; sequence gaps, reordering, missing
+or replaced streams fail closed. A Stop with a fresh helper sequence cannot restore
+idle merely by arriving late: it needs a unique full stored end-turn record for the
+current NEW human submission, beyond the operation's original main-path boundary.
+Permission/unknown boundaries cannot be cleared by an older end-turn. Record lag
+may resolve only that same witnessed turn; untracked submissions stay blocked.
+
+`tools/claude-preflight.py` now delegates to the controller's bounded coordinator,
+not only launch. It requires an actual attended terminal plus explicit flags, exact
+UUID/private observer and one-operation empty-prompt assertions. At most three
+<=2 KiB probes request <=128-token responses; no retry/queue or direct persistent
+controls. The current recipe uses two probes, NEW exact full user records plus newer
+prompt hashes, real Workflowy pair/effective startup values, explicit approval
+release/rearm, and an owned pidfd exit/dead-pane check. Private evidence contains
+hashes/metadata, plus an acquired sanitized field-layout fixture only when actual
+records exist. The recipe withholds N2 qualification for untested spontaneous-modal
+and direct-control cases, rather than pretending release or Stop solves them.
+
+The reader's controller-only checkpoint is bounded to 1000 fresh-run records and
+8 KiB per prose record; it refuses ambiguous/unsupported/mixed acceptance and checks
+the original prefix/FileEpoch. A fresh missing transcript has one empty FileEpoch
+in the same index until native creates it; the program never creates/repairs JSONL.
+An explicit installed version may be examined as **qualification-candidate** evidence
+only in this opt-in seam. That does not change fixture-supported history/context
+versions or qualify production input. Acquired fixtures are sanitized projections,
+not original bytes or giant/branch/offload proof.
+
+**Remaining before U1 is complete:** finish exact/over-limit, outage, trace/fork/ID/
+provenance and real HTTP boundary/reset matrices; reconcile every acceptance row and
+negative control. Review remaining native telemetry/input boundary robustness and
+the coordinator against actual permitted native format when auth/attendance exists.
+No actual N1/N2 inference/fixture was obtained. Requested model/effort and prompt
 flag help are not native success evidence. No persistent direct-control consent.
 
 `claude_controller.py` owns native launch/helper/telemetry/tmux transport, using

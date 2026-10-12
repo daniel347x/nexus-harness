@@ -62,6 +62,101 @@ class ReaderTests(unittest.TestCase):
         return [record(1, kind="assistant", content=[{"type": "tool_use", "id": "tool", "name": "same", "input": inp}]),
                 record(2, 1, content=[{"type": "tool_result", "tool_use_id": "tool", "content": out, **extra}], sourceToolAssistantUUID=uid(1))]
 
+    def native_reader(self, **kwargs):
+        return cr.ClaudeReader([{"id": "native-test", "root": str(self.root), "native": True}], **kwargs)
+
+    def test_native_checkpoint_exact_new_ancestry_and_full_prose(self):
+        self.write([record(1, content="old"), record(2, 1, kind="assistant", content="old response")])
+        reader = self.native_reader()
+        cp = reader.native_checkpoint(str(self.path), SESSION)
+        boundary = {k: cp[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(3, 2, content="full 🌈\n\ntail")) + "\n")
+        updated = reader.native_checkpoint(str(self.path), SESSION, boundary)
+        self.assertEqual(updated["fileEpoch"], cp["fileEpoch"])
+        self.assertEqual(updated["prose"][-1]["text"], "full 🌈\n\ntail")
+        self.assertGreaterEqual(updated["prose"][-1]["position"], boundary["count"])
+        # Distinguish witness rejection from the transient reindexing refusal
+        # below; otherwise a omitted-witness mutation can hide behind indexing.
+        with self.assertRaises(cr.ReaderError):
+            reader.native_checkpoint(str(self.path), SESSION, {**boundary, "fileEpoch": "wrong-epoch"})
+        with self.assertRaises(cr.ReaderError):
+            reader.native_checkpoint(str(self.path), SESSION, {**boundary, "chainHash": "wrong-prefix"})
+        self.path.write_text(self.path.read_text().replace('"old"', '"OLD"'))
+        with self.assertRaises(cr.ReaderError):
+            reader.native_checkpoint(str(self.path), SESSION, boundary)
+
+    def test_native_checkpoint_filtered_mixed_user_is_not_full_acceptance(self):
+        self.write([record(1, content=[{"type": "text", "text": "intended"},
+                                      {"type": "text", "text": "<system-reminder>excluded but stored"}])])
+        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
+        self.assertEqual(cp["prose"], [])
+        self.assertEqual(cp["lastActivityPosition"], 0)
+
+    def test_native_checkpoint_unknown_version_is_candidate_only(self):
+        self.write([record(1, version="2.1.296")])
+        with self.assertRaises(cr.ReaderError):
+            self.native_reader().native_checkpoint(str(self.path), SESSION)
+        candidate = self.native_reader(probe_version="2.1.296")
+        self.assertEqual(candidate.native_checkpoint(str(self.path), SESSION)["prose"][0]["text"], "hello")
+        page = candidate.sessions()["sessions"][0]
+        events = candidate.events(sessionRef=page["sessionRef"], scopeRef=page["scopes"][0]["scopeRef"])
+        self.assertEqual(candidate.context(events["targetRef"], 0)["text"], "")
+        self.assertNotIn("2.1.296", cr.SUPPORTED_VERSIONS)
+
+    def test_native_checkpoint_branch_trace_containment_and_wrong_session_refused(self):
+        self.write([record(1), record(2, 1), record(3, 1)])
+        with self.assertRaises(cr.ReaderError):
+            self.native_reader().native_checkpoint(str(self.path), SESSION)
+        with self.assertRaises(cr.ReaderError):
+            self.native_reader().native_checkpoint(str(self.path), uid(999))
+        outside = self.root.parent / (uid(888) + ".jsonl")
+        with self.assertRaises(cr.ReaderError):
+            self.native_reader().native_checkpoint(str(outside), uid(888))
+
+    def test_native_checkpoint_tool_pair_and_endturn_keep_real_positions(self):
+        rows = [record(1, content="probe"),
+                record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__workflowy_system", "input": {"verb": "ping", "params": {}}}]),
+                record(3, 2, content=[{"type": "tool_result", "tool_use_id": "ping", "content": "safe health"}], sourceToolAssistantUUID=uid(2)),
+                record(4, 3, kind="assistant", content=[{"type": "text", "text": "small reply"}])]
+        rows[-1]["message"]["stop_reason"] = "end_turn"
+        self.write(rows)
+        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
+        self.assertEqual(cp["lastActivityPosition"], 3)
+        self.assertTrue(cp["prose"][-1]["endTurn"])
+        self.assertEqual(cp["calls"][0]["resultUuid"], uid(3))
+        self.assertEqual(cp["calls"][0]["status"], "stored")
+
+    def test_native_fresh_missing_file_boundary_survives_first_creation(self):
+        reader = self.native_reader()
+        cp = reader.native_checkpoint(str(self.path), SESSION)
+        self.assertEqual(cp["count"], 0)
+        boundary = {k: cp[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
+        self.write([record(1, content="first")])
+        created = reader.native_checkpoint(str(self.path), SESSION, boundary)
+        self.assertEqual(created["fileEpoch"], cp["fileEpoch"])
+        self.assertEqual(created["prose"][0]["text"], "first")
+        self.path.unlink()
+        with self.assertRaises(cr.ReaderError):
+            reader.native_checkpoint(str(self.path), SESSION, boundary)
+
+    def test_native_acquired_fixture_is_sanitized_layout_not_original_body(self):
+        rows = [record(1, content="PRIVATE HUMAN CONTENT"), *self.pair(inp={"private": "PRIVATE INPUT"}, out="PRIVATE OUTPUT")]
+        rows[1]["parentUuid"] = uid(1)
+        rows[1]["uuid"] = uid(2)
+        rows[2]["uuid"] = uid(3)
+        rows[2]["parentUuid"] = rows[2]["sourceToolAssistantUUID"] = uid(2)
+        self.write(rows)
+        reader = self.native_reader()
+        fixture = reader.native_fixture(str(self.path), SESSION)
+        raw = json.dumps(fixture)
+        for private in ("PRIVATE HUMAN CONTENT", "PRIVATE INPUT", "PRIVATE OUTPUT", str(self.path)):
+            self.assertNotIn(private, raw)
+        self.assertEqual(fixture["sourceHash"], cr.digest(self.path.read_bytes()))
+        self.assertIn("NOT original bytes", fixture["origin"])
+        self.assertEqual(len(fixture["rawSnapshotEvidence"]), 2)
+        self.assertEqual(fixture["records"][2]["sourceToolAssistantUUID"], fixture["records"][1]["uuid"])
+
     def test_lexical_payload_duplicates_and_numbers(self):
         wire = json.dumps(self.pair()[0])
         wire = wire.replace('"input": false', '"input": { "x":90071992547409931234567890,"x":-0,"e":1.230e+500,"s":"\\u0041" }')
@@ -77,6 +172,42 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(len(page["events"]), 1)
         self.assertEqual(len(page["diagnostics"]), 2)
         self.assertIn("duplicate structural", page["diagnostics"][0]["status"])
+
+    def test_all_diagnostic_boundaries_page_even_without_main_leaf(self):
+        self.path.write_text("not-json\n" * 205 + '{"type":"future-metadata"}\n' * 5)
+        address = self.address()
+        cursor, seen, pages = None, [], 0
+        while True:
+            page = self.reader.events(**address, cursor=cursor)
+            seen.extend(d["offset"] for d in page["diagnostics"])
+            self.assertIsNone(page["targetRef"])
+            self.assertEqual(page["events"], [])
+            pages += 1
+            self.assertLessEqual(pages, 3)
+            if not page["hasMore"]:
+                break
+            cursor = page["nextCursor"]
+        self.assertEqual(pages, 3)
+        self.assertEqual(len(seen), 210)
+        self.assertEqual(len(set(seen)), 210)
+
+    def test_diagnostic_snapshot_freezes_append_and_delta_includes_new_boundary(self):
+        self.path.write_text("not-json\n" * 205 + json.dumps(record(1)) + "\n")
+        page = self.events()
+        revision = page["snapshotRevision"]
+        target = page["targetRef"]
+        with self.path.open("a") as f:
+            f.write("new-corrupt-boundary\n" + json.dumps(record(2, 1, content="appended")) + "\n")
+        found = list(page["diagnostics"])
+        while page["hasMore"]:
+            page = self.reader.events(targetRef=target, cursor=page["nextCursor"])
+            self.assertEqual(page["snapshotRevision"], revision)
+            found.extend(page["diagnostics"])
+        self.assertEqual(len(found), 205)
+        delta = self.reader.events(targetRef=target, cursor=page["deltaCursor"])
+        self.assertEqual(delta["change"], "append")
+        self.assertEqual([r["text"] for r in delta["events"]], ["appended"])
+        self.assertEqual(len(delta["diagnostics"]), 1)
 
     def test_unknown_version_excluded_context(self):
         self.write([record(1, version="future")])

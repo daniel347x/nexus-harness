@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
@@ -78,6 +79,41 @@ class ApiTests(unittest.TestCase):
         for route in ("arm", "release", "send", "delivery", "control"):
             self.assertNotEqual(self.request("/api/claude/" + route, "POST")[0], 200)
             self.assertNotEqual(self.request("/api/claude/" + route)[0], 200)
+
+    def test_http_diagnostics_delta_and_stale_epoch(self):
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        path.write_text("not-json\n" * 205 + json.dumps(record(1)) + "\n")
+        row = self.request("/api/claude/sessions")[2]["sessions"][0]
+        address = {"sessionRef": row["sessionRef"], "scopeRef": row["scopes"][0]["scopeRef"]}
+        page = self.request("/api/claude/events?" + urlencode(address))[2]
+        target = page["targetRef"]
+        count = len(page["diagnostics"])
+        while page["hasMore"]:
+            status, headers, page = self.request("/api/claude/events?" + urlencode({"targetRef": target, "cursor": page["nextCursor"]}))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            count += len(page["diagnostics"])
+        self.assertEqual(count, 205)
+        with path.open("a") as f:
+            f.write(json.dumps(record(2, 1, content="new 🌈")) + "\n")
+        status, _, delta = self.request("/api/claude/events?" + urlencode({"targetRef": target, "cursor": page["deltaCursor"]}))
+        self.assertEqual(status, 200)
+        self.assertEqual(delta["change"], "append")
+        self.assertEqual(delta["events"][0]["text"], "new 🌈")
+        path.write_text(json.dumps(record(3, content="replacement")) + "\n")
+        self.assertEqual(self.request("/api/claude/events?" + urlencode({"targetRef": target}))[0], 409)
+
+    def test_actual_http_full_envelope_bound_and_outage(self):
+        reader = self.httpd.claude_reader
+        with patch.object(reader, "sessions", return_value={"text": "x" * (8 * 1024 * 1024)}):
+            status, _, body = self.request("/api/claude/sessions")
+            self.assertEqual(status, 413)
+            self.assertEqual(body["status"], "response-limit")
+            self.assertNotIn("text", body)
+        with patch.object(reader, "sessions", side_effect=OSError("temporary outage")):
+            status, _, body = self.request("/api/claude/sessions")
+            self.assertEqual(status, 502)
+            self.assertEqual(body["status"], "read-failure")
 
 
 if __name__ == "__main__":

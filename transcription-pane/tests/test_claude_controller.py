@@ -1,4 +1,5 @@
 import json
+import hashlib
 from argparse import Namespace
 import os
 import subprocess
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_controller as cc
-from test_claude_reader import SESSION
+from test_claude_reader import SESSION, record, uid
 
 
 class ControllerTests(unittest.TestCase):
@@ -25,7 +26,17 @@ class ControllerTests(unittest.TestCase):
         cc.write_private(self.directory / "launch.json", self.meta)
         self.observed = {"pane": "%9", "socket": self.meta["socket"], "generation": "generation-1",
                          "native": [123, "start"], "server": [124, "start"], "dead": False,
-                         "writableClients": False, "bracketed": True}
+                          "writableClients": False, "bracketed": True, "paneMode": False,
+                          "cwd": self.meta["cwd"], "executable": str(cc.CLAUDE.resolve()), "execNative": self.meta["native"]}
+        (self.directory / "telemetry.jsonl").touch(mode=0o600)
+        self.cp = {"session": SESSION, "transcript": str(Path(self.meta["root"]) / (SESSION + ".jsonl")),
+                   "fileEpoch": "epoch", "count": 2, "chainHash": "prefix", "calls": [], "lastActivityPosition": 1, "cwd": self.meta["cwd"],
+                   "prose": [{"uuid": "old-user", "hash": "record-hash", "offset": 0, "position": 0,
+                              "kind": "user", "text": "old prompt", "textHash": hashlib.sha256(b"old prompt").hexdigest(), "endTurn": False},
+                             {"uuid": "old-assistant", "hash": "record-hash", "offset": 100, "position": 1,
+                              "kind": "assistant", "text": "old answer", "textHash": hashlib.sha256(b"old answer").hexdigest(), "endTurn": True}]}
+        self.reader = unittest.mock.Mock()
+        self.reader.native_checkpoint.side_effect = lambda *a: self.cp
         self.commands = []
         self.callback = None
 
@@ -35,8 +46,9 @@ class ControllerTests(unittest.TestCase):
                 self.callback(argv)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         self.run = run
-        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed)
+        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed, reader=self.reader)
         self.controller.observe(self.event(1, "SessionStart"))
+        self.controller.turn = {"hash": self.cp["prose"][0]["textHash"], "sequence": 1, "entryAt": 100, "minimumPosition": 0}
         self.controller.observe(self.event(2, "Stop"))
 
     def tearDown(self):
@@ -44,6 +56,8 @@ class ControllerTests(unittest.TestCase):
 
     def event(self, sequence, kind="Stop", **extra):
         return {"sequence": sequence, "kind": kind, "generation": self.meta["generation"],
+                "entryAt": sequence * 100, "cwd": self.meta["cwd"],
+                "lastAssistantHash": hashlib.sha256(b"old answer").hexdigest(),
                 "session": SESSION, "transcript": str(Path(self.meta["root"]) / (SESSION + ".jsonl")), **extra}
 
     def armed(self, text="literal 🌈\n\n`$; quotes 'tail'", **assertion):
@@ -89,6 +103,7 @@ class ControllerTests(unittest.TestCase):
     def test_known_blocked_activity(self):
         for activity in ("starting", "busy", "permission", "dialog", "error", "unknown", "dead"):
             self.controller.activity = activity
+            self.controller.pending_stop = None  # a real new activity hook clears its prior Stop witness
             self.controller.ownership = "owned"
             with self.assertRaises(cc.ControllerError):
                 self.controller.arm("hello", attended=True, normal_empty_prompt=True)
@@ -179,7 +194,7 @@ class ControllerTests(unittest.TestCase):
     def test_bounded_hash_only_telemetry_private_files(self):
         prompt = "PRIVATE full prompt"
         cc.emit_telemetry(self.directory, "UserPromptSubmit", json.dumps({"session_id": SESSION,
-            "transcript_path": str(Path(self.meta["root"]) / (SESSION + ".jsonl")), "prompt": prompt}).encode())
+            "cwd": self.meta["cwd"], "transcript_path": str(Path(self.meta["root"]) / (SESSION + ".jsonl")), "prompt": prompt}).encode())
         raw = (self.directory / "telemetry.jsonl").read_bytes()
         self.assertNotIn(prompt.encode(), raw)
         self.assertIn(b"promptHash", raw)
@@ -216,6 +231,8 @@ class ControllerTests(unittest.TestCase):
                 out = b'{"loggedIn":true,"authMethod":"oauth"}'
             elif "--help" in argv:
                 out = b'--append-system-prompt <prompt>'
+            elif "--version" in argv:
+                out = b'2.1.296 (Claude Code)'
             elif "new-session" in argv:
                 out = b'%9\t123\t124\n'
             else:
@@ -229,7 +246,7 @@ class ControllerTests(unittest.TestCase):
         token.read_text.return_value = "FAKE_TEST_TOKEN"
         with patch.object(cc, "fixed_run", run), patch.object(cc, "TOKEN_FILE", token), \
                 patch.object(cc.urllib.request, "urlopen"), \
-                patch.object(cc, "process_identity", side_effect=[(123, "native"), (124, "server"), None]):
+                 patch.object(cc, "process_identity", side_effect=[(123, "native"), (124, "server"), None, (124, "server")]):
             cc.launch_managed(args)
         meta = cc.read_private(launch_dir / "launch.json", cc.LAUNCH_METADATA_LIMIT)
         self.assertIn("WSL/Linux", meta["argv"][meta["argv"].index("--append-system-prompt") + 1])
@@ -243,6 +260,285 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("sh", launch)
         self.assertNotIn("-c", launch[-5:])
         self.assertEqual((launch_dir / "launch.json").stat().st_mode & 0o077, 0)
+
+    def append_native_user(self, text, position=2):
+        self.cp = {**self.cp, "count": position + 1, "lastActivityPosition": position, "chainHash": "new-prefix", "prose": [*self.cp["prose"],
+            {"kind": "user", "text": text, "textHash": hashlib.sha256(text.encode()).hexdigest(),
+             "position": position, "uuid": "new-user", "hash": "new-record-hash", "offset": 200, "endTurn": False}]}
+
+    def test_same_generation_late_stop_cannot_idle_identical_new_prompt(self):
+        text = self.armed("old prompt")
+        self.controller.transport(text)
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+        # Old Stop starts AFTER the new submit and gets a fresh helper sequence.
+        # Old identical human prose / old end-turn are not a NEW current turn.
+        self.assertFalse(self.controller.observe(self.event(4, "Stop")))
+        self.assertEqual(self.controller.activity, "busy")
+        self.assertIsNone(self.controller.arm_state)
+
+    def test_stop_record_lag_resolves_only_its_original_turn(self):
+        text = self.armed("new prompt")
+        self.controller.transport(text)
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+        answer_hash = hashlib.sha256(b"new answer").hexdigest()
+        self.assertFalse(self.controller.observe(self.event(4, "Stop", lastAssistantHash=answer_hash)))
+        self.append_native_user(text)
+        self.cp["prose"].append({"kind": "assistant", "textHash": answer_hash, "endTurn": True, "position": 3})
+        self.cp["lastActivityPosition"] = 3
+        self.controller.state()
+        self.assertEqual(self.controller.activity, "idle-candidate")
+        self.controller.observe(self.event(5, "PermissionRequest"))
+        self.controller.state()
+        self.assertEqual(self.controller.activity, "permission")
+
+    def test_overlapping_helper_invocation_and_sequence_gap_fail_closed(self):
+        self.assertFalse(self.controller.observe(self.event(3, "Stop", entryAt=150)))
+        self.assertEqual(self.controller.binding, "invalid")
+        self.assertIsNone(self.controller.arm_state)
+
+    def test_missing_sequence_cannot_restore_binding(self):
+        self.assertFalse(self.controller.observe(self.event(4, "SessionStart")))
+        self.assertEqual(self.controller.binding, "invalid")
+        self.assertFalse(self.controller.observe(self.event(3, "SessionStart")))
+        self.assertEqual(self.controller.binding, "invalid")
+
+    def test_missing_truncated_and_replaced_telemetry_fail_closed(self):
+        self.controller.state()
+        path = self.directory / "telemetry.jsonl"
+        path.unlink()
+        self.controller.state()
+        self.assertEqual(self.controller.binding, "invalid")
+
+    def test_actual_cwd_executable_exec_and_pane_mode_corroboration(self):
+        for key, value in (("cwd", "/other"), ("executable", "/bin/bash"), ("execNative", [123, "reused"])):
+            with self.subTest(key=key):
+                old = self.observed[key]
+                self.observed[key] = value
+                self.assertFalse(self.controller._same_process(self.observed))
+                self.observed[key] = old
+        self.armed()
+        self.observed["paneMode"] = True
+        with self.assertRaises(cc.ControllerError):
+            self.controller.transport("literal 🌈\n\n`$; quotes 'tail'")
+        self.assertFalse(any("paste-buffer" in a for a, _ in self.commands))
+
+    def test_shared_authority_release_prevents_stale_instance_paste(self):
+        text = self.armed()
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        other.release()
+        with self.assertRaises(cc.ControllerError):
+            self.controller.transport(text)
+        self.assertFalse(any("paste-buffer" in a for a, _ in self.commands))
+
+    def test_shared_authority_serializes_real_second_process(self):
+        text = self.armed()
+        script = ("import sys; sys.path.insert(0,sys.argv[1]); from claude_controller import *; "
+                  "ClaudeController(sys.argv[2]).release()")
+        def callback(argv):
+            if "load-buffer" in argv:
+                process = subprocess.run([sys.executable, "-c", script, str(Path(cc.__file__).parent), str(self.directory)],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+                self.assertNotEqual(process.returncode, 0)
+                self.assertIn(b"another managed operation", process.stderr)
+        self.callback = callback
+        self.controller.transport(text)
+        self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
+        subprocess.run([sys.executable, "-c", script, str(Path(cc.__file__).parent), str(self.directory)],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(self.controller.state()["ownership"], "released")
+
+    def test_second_instance_cannot_duplicate_possible_input(self):
+        text = self.armed()
+        self.controller.transport(text)
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        with self.assertRaises(cc.ControllerError):
+            other.transport(text)
+        self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
+
+    def test_new_full_record_and_newer_prompt_hook_required_for_confirmation(self):
+        text = self.armed()
+        sent = self.controller.transport(text)
+        self.append_native_user(text)
+        self.assertEqual(self.controller.confirm_preflight(sent["operation"], text)["delivery"], "pending")
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+        receipt = self.controller.confirm_preflight(sent["operation"], text)
+        self.assertEqual(receipt["delivery"], "confirmed")
+        self.assertEqual(receipt["evidence"]["uuid"], "new-user")
+        self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
+
+    def test_old_identical_wrong_full_text_and_multiple_new_users_do_not_confirm(self):
+        text = self.armed("old prompt")
+        sent = self.controller.transport(text)
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+        self.assertEqual(self.controller.confirm_preflight(sent["operation"], text)["delivery"], "pending")
+        self.append_native_user(text + " suffix")
+        self.assertEqual(self.controller.confirm_preflight(sent["operation"], text)["delivery"], "pending")
+        self.append_native_user(text, 3)
+        self.assertEqual(self.controller.confirm_preflight(sent["operation"], text)["delivery"], "pending")
+
+    def test_file_epoch_or_boundary_change_after_paste_is_uncertain(self):
+        text = self.armed()
+        sent = self.controller.transport(text)
+        self.reader.native_checkpoint.side_effect = cc.ReaderError(409, "stale-epoch", "changed")
+        self.assertEqual(self.controller.confirm_preflight(sent["operation"], text)["delivery"], "uncertain")
+        self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
+
+    def test_append_between_load_and_paste_blocks_and_retains_original(self):
+        text = self.armed()
+        self.callback = lambda argv: self.append_native_user("intervening prompt") if "load-buffer" in argv else None
+        with self.assertRaises(cc.ControllerError):
+            self.controller.transport(text)
+        self.assertEqual(self.controller.delivery, "not-sent")
+        self.assertFalse(any("paste-buffer" in a for a, _ in self.commands))
+
+    def test_preflight_actual_attendance_and_cost_bounds(self):
+        p = cc.PreflightCoordinator(self.controller, ask=lambda *a: True)
+        p.wait = lambda predicate: {"evidence": {}}  # a restored missing guard fails promptly, never waits 90s
+        for text in ("x" * 2049 + "128 tokens", "missing response bound"):
+            with self.assertRaises(cc.ControllerError):
+                p.send_probe(text)
+        p.prompts = 3
+        with self.assertRaises(cc.ControllerError):
+            p.send_probe("small reply in at most 128 tokens")
+        with patch.object(cc.sys.stdin, "isatty", return_value=False), patch.object(cc, "launch_managed") as launch:
+            with self.assertRaises(cc.ControllerError):
+                cc.preflight(Namespace(resume=None))
+            launch.assert_not_called()
+        self.assertEqual(self.commands, [])
+
+    def test_preflight_owner_refusal_never_types(self):
+        p = cc.PreflightCoordinator(self.controller, ask=lambda *a: False)
+        with self.assertRaises(cc.ControllerError):
+            p.send_probe("small reply in at most 128 tokens")
+        self.assertEqual(p.prompts, 0)
+        self.assertEqual(self.commands, [])
+
+    def test_probe_uses_actual_proc_socket_cwd_and_exec_receipt(self):
+        cc.write_private(self.directory / "exec.json", {"generation": self.meta["generation"], "native": [123, "start"]})
+        def run(argv, **kwargs):
+            if "list-clients" in argv:
+                out = b"1\n"
+            elif "#{pane_bracketed_paste}" in argv:
+                out = b"1\n"
+            else:
+                out = ("%9\t123\t0\t124\t0\t" + self.meta["socket"] + "\n").encode()
+            return subprocess.CompletedProcess(argv, 0, out, b"")
+        self.controller.run = run
+        with patch.object(cc, "process_details", return_value={"identity": (123, "start"), "cwd": self.meta["cwd"], "executable": str(cc.CLAUDE.resolve())}), \
+             patch.object(cc, "process_identity", return_value=(124, "start")):
+            self.assertTrue(self.controller._same_process(self.controller._probe()))
+        cc.write_private(self.directory / "exec.json", {"generation": "replaced", "native": [123, "start"]})
+        with patch.object(cc, "process_details", return_value={"identity": (123, "start"), "cwd": self.meta["cwd"], "executable": str(cc.CLAUDE.resolve())}), \
+             patch.object(cc, "process_identity", return_value=(124, "start")):
+            self.assertFalse(self.controller._same_process(self.controller._probe()))
+
+    def test_untracked_submission_or_unknown_recorded_cwd_cannot_rearm(self):
+        self.controller.turn["minimumPosition"] = None
+        with self.assertRaises(cc.ControllerError):
+            self.armed()
+        self.controller.turn["minimumPosition"] = 0
+        self.cp["cwd"] = "/other"
+        with self.assertRaises(cc.ControllerError):
+            self.armed()
+
+    def test_replaced_stream_and_incomplete_event_never_restore(self):
+        self.controller.state()
+        path = self.directory / "telemetry.jsonl"
+        replacement = self.directory / "replace.jsonl"
+        replacement.write_text(json.dumps(self.event(3, "Stop")) + "\n")
+        os.replace(replacement, path)
+        self.assertEqual(self.controller.state()["binding"], "invalid")
+
+    def test_preflight_deadline_has_no_second_paste(self):
+        ticks = iter(range(1000))
+        p = cc.PreflightCoordinator(self.controller, ask=lambda *a: True, clock=lambda: next(ticks), sleep=lambda t: None)
+        with self.assertRaises(cc.ControllerError):
+            p.send_probe("small reply in at most 128 tokens")
+        self.assertEqual(p.prompts, 1)
+        self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
+        self.assertEqual(self.controller.delivery, "pending")
+
+    def test_preflight_busy_permission_release_and_exit_evidence(self):
+        p = cc.PreflightCoordinator(self.controller, ask=lambda *a: True)
+        self.controller.observe(self.event(3, "PermissionRequest"))
+        calls = []
+        def ask(instruction, assertion):
+            calls.append(assertion)
+            self.assertEqual(self.controller.ownership, "released")
+            self.controller.observe(self.event(4, "PostToolUse"))
+            answer_hash = hashlib.sha256(b"post-approval answer").hexdigest()
+            self.cp["prose"].append({"kind": "assistant", "textHash": answer_hash, "position": 2, "endTurn": True})
+            self.cp["lastActivityPosition"] = 2
+            self.controller.observe(self.event(5, "Stop", lastAssistantHash=answer_hash))
+            return True
+        p.ask = ask
+        self.assertEqual(p.wait_idle()["activity"], "idle-candidate")
+        self.assertEqual(calls, ["APPROVED " + SESSION])
+        self.controller.run = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, b"%9\t1\n", b"")
+        real_close = os.close
+        with patch.object(cc, "process_identity", side_effect=[(123, "start"), None]), \
+             patch.object(cc.os, "pidfd_open", return_value=999), patch.object(cc.os, "close", side_effect=lambda fd: real_close(fd) if fd != 999 else None), \
+             patch.object(cc.signal, "pidfd_send_signal") as kill:
+            p.exit_proof()
+        kill.assert_called_once_with(999, cc.signal.SIGTERM)
+        self.assertEqual(p.evidence["noShellExit"], "PASS; owned pane dead")
+        self.assertEqual(self.controller.activity, "dead")
+
+    def test_full_bounded_coordinator_uses_real_reader_and_same_transport(self):
+        directory = self.directory / "coordinator"
+        directory.mkdir(mode=0o700)
+        root = directory / "projects"
+        root.mkdir()
+        path = root / (SESSION + ".jsonl")
+        meta = {**self.meta, "cwd": str(directory), "root": str(root), "socket": str(directory / "socket"),
+                "resumePromptSnapshot": "fresh-session", "cliVersion": "synthetic-v1"}
+        cc.write_private(directory / "launch.json", meta)
+        (directory / "telemetry.jsonl").touch(mode=0o600)
+        observed = {**self.observed, "socket": meta["socket"], "cwd": meta["cwd"]}
+        commands, rows, submitted = [], [], []
+        text_in_buffer = None
+        c = None
+        def event(kind, **extra):
+            n = c.seq + 1
+            return {"generation": meta["generation"], "sequence": n, "entryAt": n * 100,
+                    "session": SESSION, "transcript": str(path), "cwd": meta["cwd"], "kind": kind, **extra}
+        def run(argv, data=None):
+            nonlocal text_in_buffer
+            commands.append(argv)
+            if "load-buffer" in argv:
+                text_in_buffer = data.decode()
+            if "send-keys" in argv:
+                text = text_in_buffer
+                submitted.append(text)
+                n = len(rows) + 1
+                rows.append(record(n, n - 1 if n > 1 else None, content=text, cwd=meta["cwd"]))
+                if len(submitted) == 1:
+                    rows.append(record(n + 1, n, "assistant", [{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__workflowy_system", "input": {"verb": "ping", "params": {}}}], cwd=meta["cwd"]))
+                    rows.append(record(n + 2, n + 1, content=[{"type": "tool_result", "tool_use_id": "ping", "content": "safe synthetic health"}], sourceToolAssistantUUID=uid(n + 1), cwd=meta["cwd"]))
+                n = len(rows) + 1
+                answer = record(n, n - 1, "assistant", [{"type": "text", "text": "synthetic reply " + str(len(submitted))}], cwd=meta["cwd"])
+                answer["message"]["stop_reason"] = "end_turn"
+                rows.append(answer)
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                c.observe(event("UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+                c.observe(event("Stop", lastAssistantHash=hashlib.sha256(answer["message"]["content"][0]["text"].encode()).hexdigest()))
+            output = b"%9\t1\n" if "display-message" in argv else b""
+            return subprocess.CompletedProcess(argv, 0, output, b"")
+        c = cc.ClaudeController(directory, run=run, probe=lambda: observed)
+        c.observe(event("SessionStart", model=meta["model"], effort=meta["effort"]))
+        p = cc.PreflightCoordinator(c, ask=lambda *a: True, sleep=lambda t: None)
+        real_close = os.close
+        with patch.object(cc.os, "pidfd_open", return_value=999), patch.object(cc.os, "close", side_effect=lambda fd: real_close(fd) if fd != 999 else None), \
+             patch.object(cc, "process_identity", side_effect=[(123, "start"), None]), patch.object(cc.signal, "pidfd_send_signal"):
+            result = p.run()
+        self.assertEqual(len(submitted), 2)
+        self.assertTrue(all(len(t.encode()) <= 2048 and "128 tokens" in t for t in submitted))
+        self.assertTrue(all(r["delivery"] == "confirmed" for r in result["prompts"]))
+        self.assertTrue(result["N1"].startswith("PASS"))  # synthetic recipe evidence, NOT native gate evidence
+        self.assertTrue(result["N2"].startswith("BLOCKED"))
+        self.assertEqual(sum("paste-buffer" in a for a in commands), 2)
+        self.assertTrue((directory / "native-sanitized-fixture.json").exists())
+        self.assertFalse(result["nativeInput"])
 
 
 if __name__ == "__main__":

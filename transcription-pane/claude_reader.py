@@ -257,7 +257,7 @@ class FileIndex:
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
-                 index_records=INDEX_RECORDS, summary_limit=INDEX_SUMMARY_BYTES):
+                 index_records=INDEX_RECORDS, summary_limit=INDEX_SUMMARY_BYTES, probe_version=None):
         stores = stores if stores is not None else [{"id": "native", "root": "/home/daniel347x/.claude/projects", "native": True}]
         self.stores = {}
         for config in stores:
@@ -267,6 +267,7 @@ class ClaudeReader:
             self.stores[config["id"]] = {**config, "root": root, "ref": secrets.token_urlsafe(24)}
         self.scan_bytes, self.index_files, self.index_records = scan_bytes, index_files, index_records
         self.summary_limit = summary_limit
+        self.probe_version = probe_version  # narrow opt-in candidate evidence, not general fixture support
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
         self.discovery = None
@@ -796,26 +797,30 @@ class ClaudeReader:
                     expected = self._get(cursor, "event-cursor")[0]
                     if expected[:3] != (index.store, index.path, scope) or expected[4] != index.epoch:
                         raise ReaderError(409, "stale-epoch", "cursor scope/epoch changed")
-                    leafRef = self._ref("leaf", expected)
+                    leafRef = self._ref("leaf", expected) if expected[3] is not None else None
                 selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail") else (None, [])
-            if selected is None:
-                return envelope(sessionRef=sessionRef, scopeRef=scopeRef, fileEpoch=index.epoch, events=[],
-                                branches=choices, status="ambiguous" if index.status == "complete" else index.status,
-                                diagnostics=[{"status": index.status}], hasMore=False, nextCursor=None, targetRef=None)
+            path_status = "complete" if selected is not None else "ambiguous" if index.status == "complete" else index.status
+            selected = selected or []
             uid = selected[-1].uuid if selected else None
             identity = (index.store, index.path, scope, uid, index.epoch)
             start = 0
+            diagnostic_start = 0
+            snapshot_revision = index.revision
             if cursor:
-                expected, start, direction, boundary_revision = self._get(cursor, "event-cursor")
+                value = self._get(cursor, "event-cursor")
+                expected, start, direction, boundary_revision = value[:4]
+                diagnostic_start = value[4] if len(value) > 4 else 0
                 if expected != identity:
                     raise ReaderError(409, "stale-epoch", "cursor scope/leaf/epoch mismatch")
                 if boundary_revision > index.revision:
                     raise ReaderError(409, "stale", "index revision reset")
+                snapshot_revision = boundary_revision
                 if direction == "delta":
                     selected, choices = self._extension(index, scope, selected)
                     uid = selected[-1].uuid
                     identity = (index.store, index.path, scope, uid, index.epoch)
-            target = self._ref("target", identity) if scope == "main" else None
+                    snapshot_revision = index.revision
+            target = self._ref("target", identity) if scope == "main" and selected else None
             rows, diagnostics, used, end = [], [], 0, start
             for number in range(start, len(selected)):
                 record = selected[number]
@@ -830,21 +835,24 @@ class ClaudeReader:
                 rows.append(row)
                 used += size
                 end = number + 1
-                if record.reason:
-                    diagnostics.append({"offset": record.offset, "status": record.reason})
-            for record in index.records:
-                if record.kind == "diagnostic" and len(diagnostics) < 100:
-                    diagnostics.append({"offset": record.offset, "status": record.reason})
-            more = end < len(selected)
+            # Malformed/unknown boundaries share scope/epoch/snapshot paging;
+            # exhaustion of prose does not mean exhaustion of diagnostics.
+            boundaries = [r for r in index.records[:snapshot_revision]
+                          if r.reason and (r.scope == scope or r.kind == "diagnostic")]
+            diagnostic_end = min(diagnostic_start + 100, len(boundaries))
+            for record in boundaries[diagnostic_start:diagnostic_end]:
+                diagnostics.append({"offset": record.offset, "status": record.reason,
+                                    "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset))})
+            more = end < len(selected) or diagnostic_end < len(boundaries)
             return envelope(sessionRef=self._ref("session", (index.store, index.path)),
                             scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", identity),
                             fileEpoch=index.epoch, targetRef=target, events=rows, branches=choices,
                             traces=sorted({r.scope for r in index.records if r.scope != "main"}),
-                            diagnostics=diagnostics, indexRevision=index.revision,
-                            status="complete", hasMore=more,
+                            diagnostics=diagnostics, indexRevision=index.revision, snapshotRevision=snapshot_revision,
+                            status=path_status, hasMore=more,
                             change="append" if cursor and direction == "delta" else "snapshot",
-                            nextCursor=self._ref("event-cursor", (identity, end, "forward", index.revision)) if more else None,
-                            deltaCursor=self._ref("event-cursor", (identity, len(selected), "delta", index.revision)))
+                            nextCursor=self._ref("event-cursor", (identity, end, "forward", snapshot_revision, diagnostic_end)) if more else None,
+                            deltaCursor=self._ref("event-cursor", (identity, len(selected), "delta", snapshot_revision, len(boundaries))) if selected else None)
 
     def _join(self, index, call_record, call, selected):
         candidates = [(r, c) for r in selected for c in r.calls if c["id"] == call["id"]]
@@ -881,6 +889,190 @@ class ClaudeReader:
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
                 "calls": calls, "orphanResults": orphans, "replays": record.replay}
+
+    # @beacon[
+    #   id=opc-pane@native_checkpoint,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Controller-only exact configured native path witness: bounded fresh-run main ancestry and verified full human/assistant records, never browser paths or transport ACKs.,
+    # ]
+    def native_checkpoint(self, transcript, session, previous=None):
+        """Trusted controller seam, not an HTTP path parameter.
+
+        A checkpoint is metadata plus small, exact prose for the attended probe,
+        not a second history store. Fresh smoke is bounded to 1000 records/2 KiB
+        per human prompt; the general history reader retains its larger limits.
+        """
+        path = Path(transcript)
+        with self.lock:
+            stores = [(sid, c) for sid, c in self.stores.items()
+                      if c.get("native") and c["root"] in path.resolve().parents]
+            if len(stores) != 1 or path.stem != session or "subagents" in path.parts:
+                raise ReaderError(409, "ambiguous", "native checkpoint requires exact main native path")
+            sid, config = stores[0]
+            # Validate the original path, not only its resolved symlink target.
+            self.inventory.setdefault((sid, path), {"session": session, "sequence": 0,
+                                                   "cwd": "unknown", "title": session, "status": "indexing"})
+            try:
+                with open_contained(config["root"], path):
+                    pass
+                index = self._index(sid, path)
+            except ReaderError as e:
+                # Fresh native SessionStart may precede creation of its JSONL.
+                # Preserve ONE empty FileEpoch in the same index, never create or
+                # repair source history. Once any file existed, missing is an outage.
+                if e.status != "missing":
+                    raise
+                index = self.files.setdefault((sid, path), FileIndex(path, config["root"], session, sid))
+                if index.signature is not None or index.records or (previous and previous["count"]):
+                    raise
+                index.status = "complete"
+            if index.status != "complete" or len(index.records) > 1000:
+                raise ReaderError(409, "indexing", "complete bounded fresh-run native index required")
+            if any(r.reason and r.reason != "unsupported-version:" + str(self.probe_version) for r in index.records):
+                raise ReaderError(409, "unsupported", "native probe has unsupported/malformed records")
+            selected, choices = self._path(index, "main") if index.signature is not None else ([], [])
+            if selected is None:
+                if choices or index.records:
+                    raise ReaderError(409, "ambiguous", "native main ancestry is ambiguous")
+                selected = []
+            chain = [(r.uuid, r.hash) for r in selected]
+            count = previous["count"] if previous else len(chain)
+            prefix = digest(json.dumps(chain[:count], separators=(",", ":")).encode())
+            if previous and (previous["fileEpoch"] != index.epoch or previous["count"] > len(chain) or
+                             previous["chainHash"] != prefix or previous["transcript"] != str(path) or
+                             previous["session"] != session):
+                raise ReaderError(409, "stale-epoch", "native pre-operation ancestry changed")
+            prose, calls = [], []
+            for position, record in enumerate(selected):
+                if record.kind not in ("user", "assistant"):
+                    continue
+                wire, tree = self._read(index, record)
+                fields = tree.members()
+                message = fields["message"].members()
+                text = self._prose(fields, message, record)
+                if text and not record.calls and not record.results:
+                    if len(text.encode()) > 8192:
+                        raise ReaderError(413, "body-limit", "bounded native probe prose exceeded")
+                    # User acceptance must be the complete content, not a filtered
+                    # mixed array which happens to contain the intended substring.
+                    content = message["content"]
+                    pure = content.kind == "string" or all(
+                        scalar(b.members(), "type", "string") == "text" for b in content.children)
+                    full = content.scalar if content.kind == "string" else "\n\n".join(
+                        scalar(b.members(), "text", "string", default="") for b in content.children
+                        if scalar(b.members(), "type", "string") == "text")
+                    if record.kind == "assistant" or (pure and full == text):
+                        prose.append({"uuid": record.uuid, "hash": record.hash, "offset": record.offset,
+                                      "position": position, "kind": record.kind, "text": text,
+                                      "textHash": digest(text.encode()),
+                                      "endTurn": scalar(message, "stop_reason", "string") == "end_turn"})
+                for call in record.calls:
+                    status, result = self._join(index, record, call, selected)
+                    calls.append({"name": call["name"], "status": status,
+                                  "uuid": record.uuid, "id": call["id"],
+                                  "resultUuid": result[0].uuid if result else None})
+            if index.signature is not None:
+                self._stable(index)
+            return {"session": session, "transcript": str(path), "fileEpoch": index.epoch,
+                    "count": len(chain), "chainHash": digest(json.dumps(chain, separators=(",", ":")).encode()),
+                    "lastActivityPosition": max((n for n, r in enumerate(selected) if r.kind in ("user", "assistant")), default=-1),
+                    "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown",
+                    "prose": prose, "calls": calls}
+
+    # @beacon[
+    #   id=opc-pane@native_fixture,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Acquired-probe sanitizer: original source/snapshot hashes and a minimal typed field-layout fixture; no private prose/tool bodies, no claimed giant/branch/offload proof.,
+    # ]
+    def native_fixture(self, transcript, session):
+        """Minimal sanitized FIELD-LAYOUT projection, never original native bytes.
+
+        Private probe output only; a worker must review/commit any acquired fixture
+        separately. Unknown shapes remain refused by native_checkpoint.
+        """
+        with self.lock:
+            cp = self.native_checkpoint(transcript, session)
+            matches = [i for i in self.files.values() if str(i.path) == transcript and i.session == session]
+            if len(matches) != 1:
+                raise ReaderError(409, "ambiguous", "native fixture source unavailable")
+            index = matches[0]
+            selected, _ = self._path(index, "main")
+            if not selected or len(selected) > 50:
+                raise ReaderError(413, "body-limit", "minimal native probe fixture bound")
+            ids = {r.uuid: f"00000000-0000-4000-8000-{n + 100:012d}" for n, r in enumerate(selected)}
+            calls, rows, sizes, providers = {}, [], [], {}
+            fixture_session = "00000000-0000-4000-8000-000000000001"
+            for record in selected:
+                wire, root = self._read(index, record)
+                fields = root.members()
+                if record.kind not in ("user", "assistant", "system", "attachment"):
+                    continue
+                row = {"type": record.kind, "sessionId": fixture_session, "uuid": ids[record.uuid],
+                       "parentUuid": ids.get(record.parent), "cwd": "/sanitized/native", "isSidechain": False,
+                       "version": scalar(fields, "version", "string")}
+                if "origin" in fields:
+                    origin = scalar(fields["origin"].members(), "kind", "string")
+                    if origin is not None:
+                        row["origin"] = {"kind": origin}
+                if "sourceToolAssistantUUID" in fields:
+                    row["sourceToolAssistantUUID"] = ids.get(scalar(fields, "sourceToolAssistantUUID", "string"))
+                if record.kind in ("user", "assistant"):
+                    message = fields["message"].members()
+                    content = message["content"]
+                    if content.kind == "string":
+                        projected = "sanitized native prose" if content.scalar else ""
+                    else:
+                        projected = []
+                        for block in content.children:
+                            b = block.members()
+                            kind = scalar(b, "type", "string")
+                            value = {"type": kind}
+                            if kind == "text":
+                                value["text"] = "sanitized native prose" if scalar(b, "text", "string") else ""
+                            elif kind == "tool_use":
+                                call = scalar(b, "id", "string")
+                                value.update(id=calls.setdefault(call, "native-call-" + str(len(calls))), name=scalar(b, "name", "string"))
+                                if "input" in b:
+                                    inp = b["input"]
+                                    value["input"] = ({"sanitized": True} if inp.kind == "object" else [] if inp.kind == "array" else
+                                                      "sanitized input" if inp.kind == "string" else 0 if inp.kind == "number" else inp.scalar)
+                                    raw = projection(wire, inp)
+                                    sizes.append({"call": value["id"], "inputBytes": len(raw.encode()), "inputHash": digest(raw.encode())})
+                            elif kind == "tool_result":
+                                call = scalar(b, "tool_use_id", "string")
+                                value["tool_use_id"] = calls.setdefault(call, "native-call-" + str(len(calls)))
+                                if "content" in b:
+                                    result = b["content"]
+                                    if result.kind == "array":
+                                        value["content"] = []
+                                        for item in result.children:
+                                            typ = scalar(item.members(), "type", "string")
+                                            value["content"].append({"type": typ, "text": "sanitized result"} if typ == "text" else
+                                                                    {"type": typ, "sanitized": True})
+                                    else:
+                                        value["content"] = "sanitized result" if result.kind == "string" and result.scalar else result.scalar
+                                    raw = result_projection(wire, result)
+                                    sizes.append({"call": value["tool_use_id"], "outputBytes": len(raw.encode()), "outputHash": digest(raw.encode())})
+                                if "is_error" in b:
+                                    value["is_error"] = scalar(b, "is_error")
+                            elif kind in ("thinking", "redacted_thinking"):
+                                # No private reasoning/signatures in the acquired fixture.
+                                value = {"type": "redacted_thinking"}
+                            projected.append(value)
+                    row["message"] = {"role": record.kind, "content": projected}
+                    if "id" in message:
+                        provider = scalar(message, "id", "string")
+                        row["message"]["id"] = providers.setdefault(provider, "sanitized-provider-" + str(len(providers)))
+                    if "stop_reason" in message:
+                        row["message"]["stop_reason"] = scalar(message, "stop_reason")
+                rows.append(row)
+            self._stable(index)
+            return {"origin": "actual native probe; sanitized field-layout projection, NOT original bytes",
+                    "sourceHash": index.prefix_hash.hexdigest(), "fileEpoch": cp["fileEpoch"],
+                    "records": rows, "rawSnapshotEvidence": sizes,
+                    "limitations": "No giant/branch/subagent/offload proof; thinking removed; tool bodies sanitized"}
 
     def validate_target(self, targetRef):
         with self.lock:
