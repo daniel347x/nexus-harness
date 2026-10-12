@@ -203,6 +203,48 @@ class ControllerTests(unittest.TestCase):
         cc.emit_telemetry(self.directory, "Stop", b"x" * (cc.HOOK_INPUT + 1))
         self.assertIn(b'"status": "unknown"', (self.directory / "telemetry.jsonl").read_bytes())
 
+    def test_hook_exact_input_boundary_and_duplicate_metadata_fail_closed(self):
+        value = {"session_id": SESSION, "cwd": self.meta["cwd"],
+                 "transcript_path": str(Path(self.meta["root"]) / (SESSION + ".jsonl")), "prompt": ""}
+        framing = len(json.dumps(value).encode())
+        value["prompt"] = "x" * (cc.HOOK_INPUT - framing)
+        raw = json.dumps(value).encode()
+        self.assertEqual(len(raw), 4 * 1024 * 1024)
+        cc.emit_telemetry(self.directory, "UserPromptSubmit", raw)
+        events = (self.directory / "telemetry.jsonl").read_bytes().splitlines()
+        event = json.loads(events[-1])
+        self.assertNotIn("status", event)
+        self.assertEqual(event["promptHash"], hashlib.sha256(value["prompt"].encode()).hexdigest())
+        self.assertLessEqual(len(events[-1]) + 1, cc.HOOK_EVENT)
+        cc.emit_telemetry(self.directory, "UserPromptSubmit", raw + b" ")
+        valid = {**value, "prompt": "small"}
+        duplicate = json.dumps(valid).replace('"session_id":', '"session_id":"wrong","session_id":').encode()
+        cc.emit_telemetry(self.directory, "SessionStart", duplicate)
+        events = [json.loads(line) for line in (self.directory / "telemetry.jsonl").read_bytes().splitlines()]
+        self.assertEqual([e.get("status") for e in events[-2:]], ["unknown", "unknown"])
+        self.assertNotIn(value["prompt"].encode(), (self.directory / "telemetry.jsonl").read_bytes())
+
+    def test_nonobject_or_duplicate_stream_event_invalidates_without_crash(self):
+        for raw in (b'[]\n', b'{"sequence":3,"sequence":4}\n'):
+            with self.subTest(raw=raw):
+                self.controller.binding = "valid"
+                self.controller.telemetry_offset = 0
+                self.controller.telemetry_signature = None
+                (self.directory / "telemetry.jsonl").write_bytes(raw)
+                try:
+                    self.controller.refresh()
+                except AttributeError:
+                    self.fail("nonobject telemetry must invalidate, not crash the controller")
+                self.assertEqual(self.controller.binding, "invalid")
+                self.assertIsNone(self.controller.arm_state)
+
+    def test_prose_exact_transport_bound_and_over_limit_before_effects(self):
+        text = "🌈" * (cc.HOOK_INPUT // 4)
+        self.assertEqual(len(cc.prose_bytes(text)), 4 * 1024 * 1024)
+        with self.assertRaises(cc.ControllerError):
+            self.controller.transport(text + "x")
+        self.assertEqual(self.commands, [])
+
     def test_native_exec_is_execve_no_shell_fallback(self):
         meta = {**self.meta, "argv": [str(cc.CLAUDE), "--session-id", SESSION]}
         cc.write_private(self.directory / "launch.json", meta)
@@ -228,7 +270,7 @@ class ControllerTests(unittest.TestCase):
         def run(argv, **kwargs):
             calls.append(argv)
             if "auth" in argv:
-                out = b'{"loggedIn":true,"authMethod":"oauth"}'
+                out = b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
             elif "--help" in argv:
                 out = b'--append-system-prompt <prompt>'
             elif "--version" in argv:
@@ -247,7 +289,10 @@ class ControllerTests(unittest.TestCase):
         with patch.object(cc, "fixed_run", run), patch.object(cc, "TOKEN_FILE", token), \
                 patch.object(cc.urllib.request, "urlopen"), \
                  patch.object(cc, "process_identity", side_effect=[(123, "native"), (124, "server"), None, (124, "server")]):
-            cc.launch_managed(args)
+            try:
+                cc.launch_managed(args)
+            except cc.ControllerError:
+                self.fail("actual claude.ai/firstParty/Max login must not be rejected by our launcher")
         meta = cc.read_private(launch_dir / "launch.json", cc.LAUNCH_METADATA_LIMIT)
         self.assertIn("WSL/Linux", meta["argv"][meta["argv"].index("--append-system-prompt") + 1])
         self.assertFalse(meta["remoteControl"])
@@ -260,6 +305,25 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("sh", launch)
         self.assertNotIn("-c", launch[-5:])
         self.assertEqual((launch_dir / "launch.json").stat().st_mode & 0o077, 0)
+
+    def test_launch_rejects_api_cloud_and_invalid_auth_before_private_effects(self):
+        good = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}
+        args = Namespace(attended=True, allow_inference=True, effort="xhigh", permission="default",
+                         model="claude-opus-5-5", run_name="auth-test", resume=None,
+                         state_dir=str(self.directory / "auth-launch"), cwd=str(self.directory), root=str(self.directory / "projects"))
+        bad = [None, [], {**good, "loggedIn": "true"}, {**good, "loggedIn": False},
+               {**good, "authMethod": "apiKey"}, {**good, "authMethod": "console"},
+               {**good, "apiProvider": "bedrock"}, {**good, "apiProvider": "vertex"},
+               {**good, "apiProvider": None}, {"loggedIn": True, "authMethod": "oauth"}]
+        for auth in bad:
+            with self.subTest(auth=auth), patch.object(cc, "fixed_run", return_value=subprocess.CompletedProcess([], 0, json.dumps(auth).encode(), b"")) as run, \
+                    patch.object(cc, "TOKEN_FILE") as token, patch.object(cc.urllib.request, "urlopen") as network:
+                with self.assertRaises(cc.ControllerError):
+                    cc.launch_managed(args)
+                self.assertEqual(run.call_count, 1)
+                token.read_text.assert_not_called()
+                network.assert_not_called()
+                self.assertFalse(Path(args.state_dir).exists())
 
     def append_native_user(self, text, position=2):
         self.cp = {**self.cp, "count": position + 1, "lastActivityPosition": position, "chainHash": "new-prefix", "prose": [*self.cp["prose"],
@@ -413,6 +477,34 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(p.prompts, 0)
         self.assertEqual(self.commands, [])
 
+    def test_native_workflowy_probe_requires_exact_family_envelope_and_result(self):
+        good = {"name": "mcp__workflowy__system", "verb": "ping", "emptyParams": True,
+                "status": "stored", "resultUuid": "unique-result"}
+        self.assertEqual(cc.PreflightCoordinator.workflowy_probe({"calls": [good]}), [good])
+        for key, bad in (("name", "mcp__workflowy__workflowy_system"), ("name", "workflowy_system"),
+                         ("name", "mcp__workflowy__node"), ("verb", "config.get"),
+                         ("emptyParams", False), ("status", "error"), ("status", "ambiguous"), ("resultUuid", None)):
+            with self.subTest(key=key, bad=bad), self.assertRaises(cc.ControllerError):
+                cc.PreflightCoordinator.workflowy_probe({"calls": [{**good, key: bad}]})
+
+    def test_observed_effective_snapshot_is_not_retroactively_changed(self):
+        before = self.controller.state()
+        original = dict(before["effective"])
+        self.controller.observe(self.event(3, "statusLine", model="claude-opus-5-5", effort="high"))
+        self.assertEqual(before["effective"], original)
+        self.assertEqual(self.controller.state()["effective"]["effort"], "high")
+
+    def test_session_only_picker_requires_newer_effective_observation(self):
+        ticks = iter(range(1000))
+        p = cc.PreflightCoordinator(self.controller, clock=lambda: next(ticks), sleep=lambda t: None)
+        state = {"binding": "valid", "evidenceSequence": 5,
+                 "effective": {"model": self.meta["model"], "effort": "high"}}
+        with patch.object(self.controller, "state", return_value=state), self.assertRaises(cc.ControllerError):
+            p.observe_picker("high", 5)
+        with patch.object(self.controller, "state", return_value={**state, "evidenceSequence": 6}):
+            self.assertEqual(p.observe_picker("high", 5)["effective"]["effort"], "high")
+        self.assertEqual(self.commands, [])
+
     def test_probe_uses_actual_proc_socket_cwd_and_exec_receipt(self):
         cc.write_private(self.directory / "exec.json", {"generation": self.meta["generation"], "native": [123, "start"]})
         def run(argv, **kwargs):
@@ -513,7 +605,7 @@ class ControllerTests(unittest.TestCase):
                 n = len(rows) + 1
                 rows.append(record(n, n - 1 if n > 1 else None, content=text, cwd=meta["cwd"]))
                 if len(submitted) == 1:
-                    rows.append(record(n + 1, n, "assistant", [{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__workflowy_system", "input": {"verb": "ping", "params": {}}}], cwd=meta["cwd"]))
+                    rows.append(record(n + 1, n, "assistant", [{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__system", "input": {"verb": "ping", "params": {}}}], cwd=meta["cwd"]))
                     rows.append(record(n + 2, n + 1, content=[{"type": "tool_result", "tool_use_id": "ping", "content": "safe synthetic health"}], sourceToolAssistantUUID=uid(n + 1), cwd=meta["cwd"]))
                 n = len(rows) + 1
                 answer = record(n, n - 1, "assistant", [{"type": "text", "text": "synthetic reply " + str(len(submitted))}], cwd=meta["cwd"])
@@ -526,7 +618,12 @@ class ControllerTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, output, b"")
         c = cc.ClaudeController(directory, run=run, probe=lambda: observed)
         c.observe(event("SessionStart", model=meta["model"], effort=meta["effort"]))
-        p = cc.PreflightCoordinator(c, ask=lambda *a: True, sleep=lambda t: None)
+        def ask(instruction, assertion):
+            if assertion.startswith("SESSION-ONLY high "):
+                self.assertEqual(c.ownership, "released")
+                c.observe(event("statusLine", model=meta["model"], effort="high"))
+            return True
+        p = cc.PreflightCoordinator(c, ask=ask, sleep=lambda t: None)
         real_close = os.close
         with patch.object(cc.os, "pidfd_open", return_value=999), patch.object(cc.os, "close", side_effect=lambda fd: real_close(fd) if fd != 999 else None), \
              patch.object(cc, "process_identity", side_effect=[(123, "start"), None]), patch.object(cc.signal, "pidfd_send_signal"):
@@ -535,7 +632,16 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(all(len(t.encode()) <= 2048 and "128 tokens" in t for t in submitted))
         self.assertTrue(all(r["delivery"] == "confirmed" for r in result["prompts"]))
         self.assertTrue(result["N1"].startswith("PASS"))  # synthetic recipe evidence, NOT native gate evidence
+        self.assertIn('mcp__workflowy__system', submitted[0])
+        self.assertNotIn('workflowy_system', submitted[0])
+        self.assertEqual(result["workflowyPair"][0]["name"], "mcp__workflowy__system")
+        self.assertEqual(result["workflowyPair"][0]["inputBytes"], len('{"verb": "ping", "params": {}}'.encode()))
+        self.assertEqual(result["workflowyPair"][0]["outputBytes"], len("safe synthetic health".encode()))
         self.assertTrue(result["N2"].startswith("BLOCKED"))
+        self.assertEqual(result["sessionOnlyPicker"]["effective"]["effort"], "high")
+        self.assertEqual(result["effective"]["effort"], "xhigh")
+        self.assertGreater(result["sessionOnlyPicker"]["evidenceSequence"], result["sessionOnlyPicker"]["afterSequence"])
+        self.assertFalse(result["sessionOnlyPicker"]["directControlsQualified"])
         self.assertEqual(sum("paste-buffer" in a for a in commands), 2)
         self.assertTrue((directory / "native-sanitized-fixture.json").exists())
         self.assertFalse(result["nativeInput"])

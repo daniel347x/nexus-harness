@@ -894,7 +894,7 @@ class ClaudeReader:
     #   id=opc-pane@native_checkpoint,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Controller-only exact configured native path witness: bounded fresh-run main ancestry and verified full human/assistant records, never browser paths or transport ACKs.,
+    #   comment=Controller-only native witness: bounded fresh-run main ancestry/full prose and tool snapshot hashes/counts, exact safe system-ping envelope; never browser paths, arbitrary body logs or transport ACKs.,
     # ]
     def native_checkpoint(self, transcript, session, previous=None):
         """Trusted controller seam, not an HTTP path parameter.
@@ -969,9 +969,34 @@ class ClaudeReader:
                                       "endTurn": scalar(message, "stop_reason", "string") == "end_turn"})
                 for call in record.calls:
                     status, result = self._join(index, record, call, selected)
+                    block = message["content"].children[call["block"]].members()
+                    inp = projection(wire, block.get("input"))
+                    # The private checkpoint carries hashes/counts, not arbitrary
+                    # tool bodies. Only the harmless system-ping envelope is used
+                    # by preflight. Opaque duplicate payloads still remain legal
+                    # raw data; ambiguous envelopes cannot qualify the probe.
+                    verb, empty_params = None, False
+                    try:
+                        payload = block["input"].members()
+                        candidate = scalar(payload, "verb", "string")
+                        verb = "ping" if candidate == "ping" and call["name"] == "mcp__workflowy__system" else None
+                        empty_params = (set(payload) == {"verb", "params"} and
+                                        payload["params"].kind == "object" and not payload["params"].children)
+                    except (KeyError, ValueError):
+                        pass
+                    out = None
+                    if result:
+                        result_wire, result_tree = self._read(index, result[0])
+                        result_block = result_tree.members()["message"].members()["content"].children[result[1]["block"]].members()
+                        out = result_projection(result_wire, result_block.get("content"))
                     calls.append({"name": call["name"], "status": status,
                                   "uuid": record.uuid, "id": call["id"],
-                                  "resultUuid": result[0].uuid if result else None})
+                                  "resultUuid": result[0].uuid if result else None,
+                                  "verb": verb, "emptyParams": empty_params,
+                                  "inputBytes": len(inp.encode()) if inp is not None else None,
+                                  "outputBytes": len(out.encode()) if out is not None else None,
+                                  "inputHash": digest(inp.encode()) if inp is not None else None,
+                                  "outputHash": digest(out.encode()) if out is not None else None})
             if index.signature is not None:
                 self._stable(index)
             return {"session": session, "transcript": str(path), "fileEpoch": index.epoch,

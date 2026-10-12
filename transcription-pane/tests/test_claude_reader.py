@@ -116,7 +116,7 @@ class ReaderTests(unittest.TestCase):
 
     def test_native_checkpoint_tool_pair_and_endturn_keep_real_positions(self):
         rows = [record(1, content="probe"),
-                record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__workflowy_system", "input": {"verb": "ping", "params": {}}}]),
+                record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__system", "input": {"verb": "ping", "params": {}}}]),
                 record(3, 2, content=[{"type": "tool_result", "tool_use_id": "ping", "content": "safe health"}], sourceToolAssistantUUID=uid(2)),
                 record(4, 3, kind="assistant", content=[{"type": "text", "text": "small reply"}])]
         rows[-1]["message"]["stop_reason"] = "end_turn"
@@ -126,6 +126,10 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(cp["prose"][-1]["endTurn"])
         self.assertEqual(cp["calls"][0]["resultUuid"], uid(3))
         self.assertEqual(cp["calls"][0]["status"], "stored")
+        self.assertEqual(cp["calls"][0]["verb"], "ping")
+        self.assertTrue(cp["calls"][0]["emptyParams"])
+        self.assertEqual(cp["calls"][0]["inputBytes"], len('{"verb": "ping", "params": {}}'.encode()))
+        self.assertEqual(cp["calls"][0]["outputHash"], cr.digest(b"safe health"))
 
     def test_native_fresh_missing_file_boundary_survives_first_creation(self):
         reader = self.native_reader()
@@ -139,6 +143,15 @@ class ReaderTests(unittest.TestCase):
         self.path.unlink()
         with self.assertRaises(cr.ReaderError):
             reader.native_checkpoint(str(self.path), SESSION, boundary)
+
+    def test_checkpoint_probe_metadata_never_reinterprets_opaque_duplicates(self):
+        rows = self.pair(inp={"verb": "ping", "params": {}}, out="stored result")
+        wire = json.dumps(rows[0]).replace('"verb": "ping"', '"verb": "ping", "verb": "edit"')
+        self.path.write_text(wire + "\n" + json.dumps(rows[1]) + "\n")
+        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
+        self.assertIsNone(cp["calls"][0]["verb"])
+        self.assertFalse(cp["calls"][0]["emptyParams"])
+        self.assertIn('"verb": "ping", "verb": "edit"', self.snapshot()["input"])
 
     def test_native_acquired_fixture_is_sanitized_layout_not_original_body(self):
         rows = [record(1, content="PRIVATE HUMAN CONTENT"), *self.pair(inp={"private": "PRIVATE INPUT"}, out="PRIVATE OUTPUT")]
@@ -611,6 +624,140 @@ class ReaderTests(unittest.TestCase):
         index = next(iter(self.reader.files.values()))
         self.assertEqual(index.by_uuid, {})
         self.assertEqual(index.records, [])
+
+    def test_actual_source_record_exact_16mib_and_over_framed_continuation(self):
+        row = record(1, padding="")
+        base = json.dumps(row) + "\n"
+        wire = base.replace('"padding": ""', '"padding": "' + "x" * (cr.SOURCE_LIMIT - len(base.encode())) + '"')
+        self.assertEqual(len(wire.encode()), 16 * 1024 * 1024)
+        self.path.write_text(wire)
+        self.assertEqual(self.events()["events"][0]["text"], "hello")
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+        self.path.write_text(wire[:-1] + " \n" + json.dumps(record(2, content="after oversized line")) + "\n")
+        page = self.events()
+        self.assertEqual([e["text"] for e in page["events"]], ["after oversized line"])
+        self.assertIn("source-limit", str(page["diagnostics"]))
+
+    def test_actual_combined_snapshot_exact_8mib_and_one_byte_over(self):
+        size = cr.BODY_LIMIT // 2
+        snap = self.snapshot(self.pair("x" * size, "y" * size))
+        self.assertEqual(snap["inputBytes"] + snap["outputBytes"], 8 * 1024 * 1024)
+        self.assertEqual(snap["input"], "x" * size)
+        self.assertEqual(snap["output"], "y" * size)
+        self.write(self.pair("x" * size, "y" * (size + 1)))
+        # Refresh/rebuild the rewritten index, then select its new explicit epoch.
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+        with self.assertRaises(cr.ReaderError) as error:
+            self.snapshot()
+        self.assertEqual((error.exception.code, error.exception.status), (413, "body-limit"))
+
+    def test_actual_prose_body_and_whole_page_limits_are_not_prefixes(self):
+        for size in (cr.BODY_LIMIT, cr.BODY_LIMIT + 1):
+            with self.subTest(size=size):
+                self.write([record(1, content="z" * size)])
+                self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+                page = self.events()
+                row = page["events"][0]
+                self.assertIsNone(row["text"])
+                self.assertEqual(row["status"], "response-limit" if size == cr.BODY_LIMIT else "body-limit")
+                self.assertLessEqual(len(json.dumps(page).encode()), cr.PAGE_LIMIT)
+        self.write([record(n, n - 1 if n > 1 else None, content="x" * 100_000) for n in range(1, 102)])
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}], scan_bytes=32 * 1024 * 1024)
+        address, cursor, seen = self.address(), None, []
+        while True:
+            page = self.reader.events(**address, cursor=cursor)
+            self.assertLessEqual(len(page["events"]), 100)
+            self.assertLessEqual(len(json.dumps(page).encode()), 8 * 1024 * 1024)
+            self.assertTrue(all(e["text"] == "x" * 100_000 for e in page["events"]))
+            seen.extend(e["uuid"] for e in page["events"])
+            if not page["hasMore"]:
+                break
+            cursor = page["nextCursor"]
+        self.assertEqual(len(set(seen)), 101)
+
+    def test_actual_artifact_body_source_bounds_and_stub_independence(self):
+        self.write(self.pair("in", "stub", savedArtifact={"relativePath": "out.txt", "completeness": "full"}))
+        saved = self.path.parent / "tool-results"
+        saved.mkdir()
+        path = saved / "out.txt"
+        snap = self.snapshot()
+        path.write_bytes(b"x" * cr.BODY_LIMIT)
+        art = self.reader.artifact(snap["artifactRef"], snap["callRef"], snap["fileEpoch"])
+        self.assertEqual(art["bytes"], 8 * 1024 * 1024)
+        self.assertEqual(art["text"], "x" * cr.BODY_LIMIT)
+        for size, status in ((cr.BODY_LIMIT + 1, "body-limit"), (cr.SOURCE_LIMIT, "body-limit"),
+                             (cr.SOURCE_LIMIT + 1, "source-limit")):
+            with self.subTest(size=size):
+                with path.open("wb") as f:
+                    f.truncate(size)
+                with self.assertRaises(cr.ReaderError) as error:
+                    self.reader.artifact(snap["artifactRef"], snap["callRef"], snap["fileEpoch"])
+                self.assertEqual((error.exception.code, error.exception.status), (413, status))
+                self.assertEqual(self.reader.snapshot(snap["callRef"], snap["fileEpoch"])["output"], "stub")
+
+    def test_artifact_replaced_with_symlink_at_actual_open_is_refused(self):
+        self.write(self.pair("in", "stub", savedArtifact={"relativePath": "out.txt", "completeness": "full"}))
+        saved = self.path.parent / "tool-results"
+        saved.mkdir()
+        path = saved / "out.txt"
+        path.write_text("approved")
+        outside = self.root / "unapproved.txt"
+        outside.write_text("not an approved tool artifact")
+        snap = self.snapshot()
+        original = cr.os.open
+        def replace_at_open(name, flags, *args, **kwargs):
+            if name == "out.txt":
+                path.unlink()
+                path.symlink_to(outside)
+            return original(name, flags, *args, **kwargs)
+        with patch.object(cr.os, "open", replace_at_open), self.assertRaises(cr.ReaderError) as error:
+            self.reader.artifact(snap["artifactRef"], snap["callRef"], snap["fileEpoch"])
+        self.assertEqual(error.exception.code, 403)
+
+    def test_fork_sessions_and_agents_reused_record_tool_ids_stay_separate(self):
+        self.write(self.pair("main", "main result"))
+        other = uid(8000)
+        copy = [{**r, "sessionId": other} for r in self.pair("fork", "fork result")]
+        (self.path.parent / (other + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in copy))
+        agent = [{**r, "agentId": "separate", "isSidechain": True} for r in self.pair("agent", "agent result")]
+        with self.path.open("a") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in agent))
+        sessions = self.reader.sessions()["sessions"]
+        found = []
+        for session in sessions:
+            for scope in session["scopes"]:
+                page = self.reader.events(sessionRef=session["sessionRef"], scopeRef=scope["scopeRef"])
+                call = page["events"][0]["calls"][0]
+                snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
+                found.append((snap["input"], snap["output"]))
+                if scope["label"] != "main":
+                    self.assertIsNone(page["targetRef"])
+        self.assertCountEqual(found, [("main", "main result"), ("fork", "fork result"), ("agent", "agent result")])
+
+    def test_all_supported_provenance_exclusions_and_absent_origin(self):
+        excluded = [" /effort max", " !echo hidden", "<command-name>/help</command-name>",
+                    "<local-command-stdout>output", "<system-reminder>internal", "<bash-input>ls", "<bash-stdout>shell"]
+        rows = [record(1, content="genuine")]
+        for n, text in enumerate(excluded, 2):
+            rows.append(record(n, n - 1, content=text))
+        rows.append(record(9, 8, content="unknown provenance", origin={}))
+        rows.append(record(10, 9, content="metadata", isMeta=True))
+        missing = record(11, 10, content="absent origin")
+        del missing["origin"]
+        rows.append(missing)
+        self.write(rows)
+        context = self.reader.context(self.events()["targetRef"], 0)
+        self.assertEqual(context["text"], "[USER]\ngenuine")
+        self.assertEqual(len(context["exclusions"]), 10)
+
+    def test_native_artifact_reference_or_prose_path_never_opens_arbitrary_file(self):
+        rows = self.pair("input", "cat /etc/passwd", savedArtifact={"relativePath": "out.txt", "completeness": "full"})
+        rows = [{**r, "version": "2.1.185"} for r in rows]
+        self.write(rows)
+        snap = self.snapshot()
+        self.assertIsNone(snap["artifactRef"])
+        self.assertEqual(snap["output"], "cat /etc/passwd")
+        self.assertIn("unsupported-artifact-reference", str(self.events()["diagnostics"]))
 
 
 if __name__ == "__main__":

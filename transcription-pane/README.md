@@ -3,9 +3,12 @@
 ## Claude local history / U1 implementation in progress
 
 The first U1 reader/controller code is **partial, tested offline, not activated**.
-Do not enable native Send/control or treat this scaffold as accepted U1. N0 was
-checked on 2026-10-12: official WSL CLI 2.1.296, `loggedIn:false`. Dan action:
-`/home/daniel347x/.local/bin/claude auth login --claudeai`, then `claude auth status`.
+Do not enable native Send/control or treat this scaffold as accepted U1. **Linux
+login is resolved; do not log in again.** Dan's 2026-10-12 exact-executable receipt
+[ap:9SU5A4] reports `/home/daniel347x/.local/bin/claude` 2.1.296,
+`loggedIn:true`, `authMethod:claude.ai`, `apiProvider:firstParty`, Max. Earlier
+logged-out checks are historical. The launcher now accepts that actual spelling
+and refuses logged-in API/cloud or unknown-provider auth shapes before effects.
 No native fixture, inference or N1/N2 proof was produced; Windows/synthetic test
 history is not native readiness. The existing pane/editor/OpenCode route stays
 unchanged. No live pane/extension/daemon was restarted or reloaded.
@@ -98,7 +101,10 @@ UUID/private observer and one-operation empty-prompt assertions. At most three
 <=2 KiB probes request <=128-token responses; no retry/queue or direct persistent
 controls. The current recipe uses two probes, NEW exact full user records plus newer
 prompt hashes, real Workflowy pair/effective startup values, explicit approval
-release/rearm, and an owned pidfd exit/dead-pane check. Private evidence contains
+release/rearm, session-only picker effort change with newer effective telemetry,
+and an owned pidfd exit/dead-pane check. The picker step types no control commands
+and blocks if the official terminal cannot offer a session-only choice. It does
+not qualify a different persistent browser-direct path. Private evidence contains
 hashes/metadata, plus an acquired sanitized field-layout fixture only when actual
 records exist. The recipe withholds N2 qualification for untested spontaneous-modal
 and direct-control cases, rather than pretending release or Stop solves them.
@@ -119,6 +125,15 @@ the coordinator against actual permitted native format when auth/attendance exis
 No actual N1/N2 inference/fixture was obtained. Requested model/effort and prompt
 flag help are not native success evidence. No persistent direct-control consent.
 
+Continuation 4 now tests actual (unscaled) 16 MiB source records and 8 MiB combined
+snapshots, prose/page/envelope/artifact boundaries and one-byte overflow; artifact
+symlink replacement inside the actual open; separate fork/session/agent reused
+IDs; source framing; supported provenance exclusions; and real HTTP branch/epoch
+eviction. Hook input/transport acceptance is tested at 4 MiB and overflow. Invalid
+nonobject/duplicate telemetry fails closed; raw JSONL opaque duplicates remain
+preserved. These tests substantially reduce that remaining matrix, but are not a
+claim that every required row, native source shape or live gate is reconciled.
+
 `claude_controller.py` owns native launch/helper/telemetry/tmux transport, using
 fixed argv, stdin/named buffers, explicit Enter and no fallback shell. Secondary
 `manager-sessions/claude/start-manager-wsl.sh` delegates to it. Private state lives
@@ -128,6 +143,53 @@ opaquely into transient private MCP config; tests use no real auth/tokens. Exist
 Windows launcher/runtime and Manager agent body remain byte-identical. Production
 input stays disabled regardless of offline tests. Stop is only idle-candidate;
 actual owner observation/one-shot empty-prompt assertion is required, not inferred.
+
+### What a managed launch installs (and does not)
+
+Nothing is installed globally. For this one owned launch, the controller strips
+front matter from the unchanged Manager prompt, appends the WSL runtime override,
+and supplies it through the supported public `--append-system-prompt` argv flag.
+Private launch-local MCP config connects only the existing Windows Workflowy daemon
+at the fixed WSL-reachable URL; strict MCP config is used. Private settings install
+generation-tagged hook/statusLine helpers for identity, activity and effective
+settings, not an empty-editor sensor. No OpenCode restart, global Claude settings
+copy, token transfer, Windows launcher rewrite or provider/plugin installation.
+
+Native names under server key `workflowy` are expected to be
+`mcp__workflowy__node/anchor/beacon/glimpse/lightning_rod/slice_group/tag/system`,
+not doubled `workflowy_*` names. Keep the published `{verb,params}` envelopes and
+use `describe` for nested operation payloads. Preflight requests and validates the
+exact native `system` ping envelope/result, recording stored hashes and byte counts.
+Current evidence is daemon-registration source plus offline native-shaped fixtures,
+**not an actual native-client tools/list or subscription MCP call**. Safe 2.1.296
+`mcp --help` exposes configured-server management/health, not a tool-catalog-only
+command; no inferred client qualification or inference was run without an attendee.
+N1 must supply the actual native tool/result receipt. Daemon reachability is not
+browser/tab/cache readiness; no daemon restart/refresh loop is a remedy.
+
+A100 SSH, native worker definitions/seat/Conductor adapters, and OpenCode-only
+`context_status`/output-stub/fetch-timeout plugins are **not installed or qualified**.
+Native Agent/Task is not the OpenCode cast; `oc.sh` still runs OpenCode jobs. Linux
+auth alone proves none of those capabilities, native model/effort availability,
+managed paste, modal handling or usable cockpit activation. Persistent direct
+controls still require separate consent.
+
+Readiness research [ap:EKODQX]/[ap:7DAM9Q] is optional, PROPOSED, not this contract.
+Its old logged-out observation is superseded. No unattended runner, global install,
+new header-helper production file or stricter acceptance profile was adopted here.
+The existing launcher consumes the token opaquely into a restrictive transient file
+and deletes it; a headersHelper alternative/owner ACL/topology policy is separate.
+Current launch-local environment still requests 250000 MCP output tokens, 1h MCP
+tool timeout, 60s startup and disables auto-compaction. Those candidate choices are
+**not** proof of whole output, a short idle deadline, or measured native context.
+Use native `/context` and deliberate checkpoints; the OpenCode tool cannot measure
+a Claude UUID. Native retention/compaction and remembered context are different.
+Read saved results with paging; irreversible excerpts cannot be reconstructed.
+Consequential tests should log stdout/stderr to authorized files first and report
+real exits/hashes; do not rely on increased output limits or transport success.
+This unit's offline full-suite logs do that. A changed context/timeout/header policy
+or unattended completion certification needs its own qualification, not a hidden
+claim of parity. Preserve the existing OpenCode route.
 
 Focused offline checks (from companion root):
 `python3 -m unittest discover -s transcription-pane/tests -p 'test_claude_*.py' -v`

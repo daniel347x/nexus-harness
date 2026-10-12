@@ -269,6 +269,9 @@ class ClaudeController:
 
     def observe(self, event):
         with self._authority():
+            if not isinstance(event, dict):
+                self._invalidate("invalid native telemetry envelope")
+                return False
             if (event.get("generation") != self.meta["generation"] or type(event.get("sequence")) is not int or
                     event["sequence"] <= self.seq):
                 return False
@@ -406,7 +409,7 @@ class ClaudeController:
                             break
                         if len(raw) > HOOK_EVENT or not raw.endswith(b"\n"):
                             raise ControllerError("invalid/incomplete telemetry")
-                        self.observe(json.loads(raw))
+                        self.observe(telemetry_json(raw))
                         self.telemetry_offset = f.tell()
                     if f.tell() < st.st_size:
                         # No input until the whole current bounded stream is accounted.
@@ -438,7 +441,7 @@ class ClaudeController:
                             ownership=self.ownership, activity=self.activity,
                             arm="one-shot" if self.arm_state else "none", delivery=self.delivery, control=self.control,
                             revision=self.revision, evidenceSequence=self.seq, reason=self.reason,
-                            requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=self.effective,
+                            requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=dict(self.effective),
                             capabilities={"nativeInput": False, "productionQualified": False})
 
     def own(self, *, attended):
@@ -594,11 +597,24 @@ def manager_prompt(agent_path, runtime_path):
     return agent + "\n" + Path(runtime_path).read_text(encoding="utf-8")
 
 
+def telemetry_json(raw):
+    # Hooks/our stream are metadata authority, unlike opaque JSONL tool payloads.
+    # Duplicate fields cannot select an identity/sequence/effective value by order.
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate telemetry field")
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=unique)
+
+
 # @beacon[
 #   id=opc-pane@emit_telemetry,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Native hook/statusLine helper: bounded input becomes generation/identity/sequence metadata and prompt hash only, never full prompts or credentials.,
+#   comment=Native hook/statusLine helper: bounded unique-field input becomes generation/identity/sequence metadata and prompt hash only; ambiguous data fails closed, never full prompts or credentials.,
 # ]
 def emit_telemetry(directory, kind, raw, *, entry_at=None):
     directory = private_directory(directory)
@@ -608,7 +624,7 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
     try:
         if len(raw) > HOOK_INPUT:
             raise ValueError("hook input exceeds bound")
-        value = json.loads(raw)
+        value = telemetry_json(raw)
         if not isinstance(value, dict) or kind not in HOOK_KINDS:
             raise ValueError("unsupported native telemetry")
         cwd = value.get("cwd")
@@ -674,7 +690,7 @@ def native_exec(directory):
 #   id=opc-pane@launch_managed,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Explicit subscription-only managed WSL launch: private server, OS-held UUID writer lock, local Manager/MCP/settings and fixed execve helper; no fallback shell.,
+#   comment=Explicit first-party subscription managed WSL launch: validate native auth shape, private server/UUID writer lock, local Manager/MCP/settings and fixed execve helper; no fallback shell.,
 # ]
 def launch_managed(args, *, coordinator=None):
     if args.attended is not True or args.allow_inference is not True:
@@ -685,7 +701,12 @@ def launch_managed(args, *, coordinator=None):
         raise ControllerError("invalid run name")
     session = str(uuid.UUID(args.resume)) if args.resume else str(uuid.uuid4())
     auth = json.loads(fixed_run([str(CLAUDE), "auth", "status"]).stdout)
-    if auth.get("loggedIn") is not True or auth.get("authMethod") not in ("oauth", "claudeai"):
+    # Native 2.1.296 reports Dan's retained Max login as claude.ai, not
+    # OpenCode's OAuth spelling. Provider and login method are independent;
+    # a logged-in Console/API/cloud route is not subscription authorization.
+    if (not isinstance(auth, dict) or auth.get("loggedIn") is not True or
+            auth.get("authMethod") not in ("claude.ai", "oauth", "claudeai") or
+            auth.get("apiProvider") != "firstParty"):
         raise ControllerError("official subscription login required; no API substitute")
     help_text = fixed_run([str(CLAUDE), "--help"]).stdout.decode()
     version_text = fixed_run([str(CLAUDE), "--version"]).stdout.decode().strip()
@@ -761,7 +782,7 @@ def launch_managed(args, *, coordinator=None):
 #   id=opc-pane@PreflightCoordinator,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Bounded attended early checkpoint on the one controller/reader: <=3 small prompts, NEW exact acceptance, real tool/effective/owner/exit evidence; unobserved native cases never PASS.,
+#   comment=Bounded attended early checkpoint on the one controller/reader: <=3 small prompts, NEW exact acceptance, native system ping, fresh session-only picker/effective/owner/exit evidence; unobserved cases never PASS.,
 # ]
 class PreflightCoordinator:
     PROMPT_LIMIT = 2048
@@ -858,6 +879,22 @@ class PreflightCoordinator:
         c._invalidate("owned native exited", "dead")
         self.evidence["noShellExit"] = "PASS; owned pane dead"
 
+    @staticmethod
+    def workflowy_probe(checkpoint):
+        pairs = [call for call in checkpoint["calls"] if call["name"] == "mcp__workflowy__system" and
+                 call.get("verb") == "ping" and call.get("emptyParams") is True and
+                 call["status"] == "stored" and call["resultUuid"]]
+        if not pairs:
+            raise ControllerError("actual native system ping/tool-result envelope missing")
+        return pairs
+
+    def observe_picker(self, effort, watermark):
+        def current():
+            state = self.controller.state()
+            return state if (state["binding"] == "valid" and state["evidenceSequence"] > watermark and
+                             state["effective"] == {"model": self.controller.meta["model"], "effort": effort}) else None
+        return self.wait(current)
+
     def run(self):
         c = self.controller
         try:
@@ -872,7 +909,8 @@ class PreflightCoordinator:
                             "EMPTY " + c.meta["session"]):
                 raise ControllerError("fresh normal prompt not observed")
             c.initial_candidate(attended=True, normal_empty_prompt=True)
-            prompt = ("Bounded WSL Manager identity probe. Use Workflowy workflowy_system verb ping with params {} "
+            prompt = ("Bounded WSL Manager identity probe. Use native mcp__workflowy__system with "
+                      'the exact input {"verb":"ping","params":{}} '
                       "(read-only, no outline mutation). Then identify the WSL Manager runtime in at most 128 tokens.\n"
                       "Literal Unicode/metacharacters (do not execute): 🌈 café '$;`'\n\nTail: U1-PROBE-END")
             self.send_probe(prompt)
@@ -889,10 +927,7 @@ class PreflightCoordinator:
                 self.evidence["busyRefusal"] = "NOT RUN; busy window not observed"
             self.wait_idle()
             cp = c.checkpoint()
-            workflowy = [call for call in cp["calls"] if call["name"].startswith("mcp__workflowy__") and
-                         call["status"] == "stored" and call["resultUuid"]]
-            if not workflowy:
-                raise ControllerError("actual stored Workflowy tool/result pair missing")
+            workflowy = self.workflowy_probe(cp)
             self.evidence["workflowyPair"] = workflowy
             effective = c.state()["effective"]
             self.evidence["effective"] = effective
@@ -908,10 +943,20 @@ class PreflightCoordinator:
             unsent = "Unsent ownership probe. Reply in at most 128 tokens."
             c.arm(unsent, attended=True, normal_empty_prompt=True)
             c.release()
-            if not self.ask("Input is RELEASED/disarmed. In the owned official terminal open and close a session-only "
-                            "native picker/menu (make NO persistent direct command). Return to a normal empty prompt, "
-                            "detach writable clients. This tests release, not spontaneous-modal atomicity.", "RETURNED " + c.meta["session"]):
+            # The official picker, if it offers SESSION-ONLY effort, is a
+            # different path from unconsented persistent direct commands. No
+            # automatic keys, fallback slash text or restored-default guess.
+            effort = "high" if c.meta["effort"] != "high" else "medium"
+            watermark = c.state()["evidenceSequence"]
+            if not self.ask("Input is RELEASED/disarmed. Use the official SESSION-ONLY picker to change effort to " + effort +
+                             "; do NOT use persistent /effort or /model commands. If session-only selection is unavailable, "
+                             "decline: no substitute is authorized. Return to a normal empty prompt, detach writable clients. "
+                             "This tests picker/release, not spontaneous-modal atomicity.", "SESSION-ONLY " + effort + " " + c.meta["session"]):
                 raise ControllerError("terminal approval/release boundary not observed")
+            picker = self.observe_picker(effort, watermark)
+            self.evidence["sessionOnlyPicker"] = {"status": "observed", "effective": picker["effective"],
+                                                   "evidenceSequence": picker["evidenceSequence"], "afterSequence": watermark,
+                                                   "directControlsQualified": False}
             try:
                 c.transport(unsent)
             except ControllerError:
@@ -921,7 +966,8 @@ class PreflightCoordinator:
             self.send_probe("Small rearm probe after explicit release. Reply 'rearm observed' in at most 128 tokens.")
             self.wait_idle()
             self.exit_proof()
-            # The direct-control path and same-process spontaneous modal remain
+            # Picker evidence does not qualify the direct-control path. The
+            # direct-control path and same-process spontaneous modal remain
             # unqualified unless actually tested with separately granted consent.
             self.evidence["N2"] = "BLOCKED; acceptance/release/rearm/exit recorded, spontaneous-modal/direct-control qualification unproven"
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError):

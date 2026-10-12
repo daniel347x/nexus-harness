@@ -127,6 +127,37 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "read-failure")
         self.assertNotIn("Access-Control-Allow-Origin", headers)
 
+    def test_http_exact_envelope_limit_and_over_no_prefix(self):
+        limit = 8 * 1024 * 1024
+        for length, expected in ((limit - len(b'{"text":""}'), 200), (limit - len(b'{"text":""}') + 1, 413)):
+            with self.subTest(length=length), patch.object(self.httpd.claude_reader, "sessions", return_value={"text": "x" * length}):
+                status, headers, body = self.request("/api/claude/sessions")
+                self.assertEqual(status, expected)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                if expected == 200:
+                    self.assertEqual(body["text"], "x" * length)
+                else:
+                    self.assertNotIn("text", body)
+
+    def test_http_branch_choice_scope_mismatch_and_index_eviction(self):
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        path.write_text("".join(json.dumps(r) + "\n" for r in (record(1), record(2, 1, content="A"), record(3, 1, content="B"))))
+        row = self.request("/api/claude/sessions")[2]["sessions"][0]
+        address = {"sessionRef": row["sessionRef"], "scopeRef": row["scopes"][0]["scopeRef"]}
+        status, _, choices = self.request("/api/claude/events?" + urlencode(address))
+        self.assertEqual(status, 200)
+        self.assertEqual(choices["status"], "ambiguous")
+        self.assertIsNone(choices["targetRef"])
+        self.assertEqual(len(choices["branches"]), 2)
+        status, _, chosen = self.request("/api/claude/events?" + urlencode({**address, "leafRef": choices["branches"][0]["leafRef"]}))
+        self.assertEqual(status, 200)
+        self.assertEqual([e["text"] for e in chosen["events"]], ["hello", "A"])
+        self.assertEqual(self.request("/api/claude/events?" + urlencode({**address, "targetRef": chosen["targetRef"]}))[0], 400)
+        self.httpd.claude_reader.files.clear()
+        status, _, stale = self.request("/api/claude/events?" + urlencode({"targetRef": chosen["targetRef"]}))
+        self.assertEqual(status, 409)
+        self.assertEqual(stale["status"], "stale-epoch")
+
 
 if __name__ == "__main__":
     unittest.main()
