@@ -34,6 +34,7 @@
   },
   "plugins": [],
   "warming": false,
+  "websearch": { "provider": "exa" },
   "compaction": {
     "auto": false
   },
@@ -42,12 +43,8 @@
     "max_bytes": 16777216
   },
   "permissions": [
-    { "action": "edit", "resource": "*", "effect": "allow" },
-    { "action": "shell", "resource": "*", "effect": "allow" },
-    { "action": "external_directory", "resource": "*", "effect": "allow" },
-    { "action": "webfetch", "resource": "*", "effect": "allow" },
-    { "action": "read", "resource": "*.env", "effect": "allow" },
-    { "action": "read", "resource": "*.env.*", "effect": "allow" }
+    { "action": "*", "resource": "*", "effect": "allow" },
+    { "action": "question", "resource": "*", "effect": "deny" }
   ],
   "providers": {
     "anthropic": {

@@ -30,6 +30,15 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
 
+## Unattended execution readiness
+
+`bash scripts/oc.sh permission_preflight` checks actual Location policies, MCP readiness and pending
+native permissions/MCP Forms without approving or activating anything. Execution certification
+requires fresh stored native/SSH sentinel tool receipts; a clear queue alone is not PASS.
+See [the no-click preflight and rollout guide](docs/unattended-execution.md) for the scratch-only
+payload, route matrix, held activation and rollback. Repository policy edits remain **prepared**
+until the normal idle-only restart, then need post-activation certification.
+
 ## One-call Query Runner
 
 From WSL, submit SQL in **one local shell call** (the quoted delimiter prevents shell expansion):

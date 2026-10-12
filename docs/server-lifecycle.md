@@ -29,7 +29,11 @@ The script:
 6. Restarts the payload proxy when a provider routes through it.
 7. Runs `opencode service restart`, then waits for a new server process and a connected Workflowy MCP.
 
-`--check` runs step 2 alone and changes nothing.
+`--check` runs the isolated candidate check without installing or restarting the live service.
+Before probing, the script can regenerate the repository's `agents/agent/manager-quick.md` from
+`quick-worker/AGENTS.md`; inspect/commit any generated change, never edit the installed copy.
+Candidate acceptance is not no-click execution certification: see
+[unattended execution readiness](unattended-execution.md) for fresh tool receipts and route checks.
 
 MCP connected is not tab-registry proof: use Workflowy's `system.broker.status` for that.
 
