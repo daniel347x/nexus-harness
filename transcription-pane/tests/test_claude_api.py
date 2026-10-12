@@ -1,0 +1,84 @@
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+from claude_reader import ClaudeReader
+from test_claude_reader import SESSION, record
+
+
+class ApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        path.write_text(json.dumps(record(1)) + "\n")
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd.claude_reader = ClaudeReader([{"id": "test", "root": self.temp.name}])
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.httpd.server_port
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+        self.temp.cleanup()
+
+    def request(self, path, method="GET", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        response = conn.getresponse()
+        body = response.read()
+        result = response.status, dict(response.getheaders()), json.loads(body)
+        conn.close()
+        return result
+
+    def test_real_routes_and_schema_echo(self):
+        status, headers, result = self.request("/api/claude/sessions")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        row = result["sessions"][0]
+        status, _, page = self.request("/api/claude/events?" + urlencode({"sessionRef": row["sessionRef"], "scopeRef": row["scopes"][0]["scopeRef"]}))
+        self.assertEqual(status, 200)
+        status, _, context = self.request("/api/claude/context?" + urlencode({"targetRef": page["targetRef"], "targetRevision": 7}))
+        self.assertEqual(status, 200)
+        self.assertEqual(context["targetRevision"], 7)
+        self.assertEqual(context["text"], "[USER]\nhello")
+        self.assertEqual(context["backend"], "claude")
+        self.assertEqual(context["schemaVersion"], 1)
+
+    def test_origin_host_site_and_no_cors(self):
+        for headers in ({"Host": "evil:9911"}, {"Host": "127.0.0.1:9911"},
+                        {"Origin": "http://127.0.0.1:9899"}, {"Sec-Fetch-Site": "cross-site"},
+                        {"Origin": "https://example.com"}):
+            status, response_headers, _ = self.request("/api/claude/sessions", headers=headers)
+            self.assertEqual(status, 403)
+            self.assertNotIn("Access-Control-Allow-Origin", response_headers)
+        self.assertEqual(self.request("/api/claude/sessions", headers={"Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
+        self.assertEqual(self.request("/api/claude/sessions", "OPTIONS")[0], 403)
+
+    def test_unknown_duplicate_empty_path_fields_and_methods(self):
+        for suffix in ("?path=/etc/passwd", "?cursor=x&cursor=y", "?cursor=", "?workspace=x&unknown=x"):
+            self.assertEqual(self.request("/api/claude/sessions" + suffix)[0], 400)
+        self.assertEqual(self.request("/api/claude/context")[0], 400)
+        self.assertEqual(self.request("/api/claude/sessions", "POST")[0], 405)
+        self.assertEqual(self.request("/api/claude/not-real")[0], 404)
+
+    def test_binding_unqualified_mutations_disabled(self):
+        binding = self.request("/api/claude/binding")[2]
+        self.assertEqual(binding["binding"], "unbound")
+        self.assertFalse(binding["capabilities"]["nativeInput"])
+        for route in ("arm", "release", "send", "delivery", "control"):
+            self.assertNotEqual(self.request("/api/claude/" + route, "POST")[0], 200)
+            self.assertNotEqual(self.request("/api/claude/" + route)[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import json
 import mimetypes
+import os
 import pathlib
 import re
 import sys
@@ -34,6 +35,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
+sys.path.insert(0, str(HERE))
+from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
+from claude_controller import ClaudeController  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 
@@ -48,6 +52,18 @@ PANE_ORIGINS = ("http://127.0.0.1:9911", "http://localhost:9911")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
+
+
+def configured_claude_reader():
+    # Startup-only configuration; no request can add a root or name a path.
+    stores = [{"id": "native", "root": os.environ.get("CLAUDE_HISTORY_ROOT", "/home/daniel347x/.claude/projects"), "native": True}]
+    if os.environ.get("CLAUDE_WINDOWS_HISTORY_ROOT"):
+        stores.append({"id": "windows", "root": os.environ["CLAUDE_WINDOWS_HISTORY_ROOT"], "native": False})
+    return ClaudeReader(stores)
+
+
+_claude_reader = configured_claude_reader()
+_claude_controller = ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"]) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
 
 
 class ToolError(Exception):
@@ -526,7 +542,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane server with guarded Send and revision-bound tool inspector; exact part-wire snapshots and one fixed shared text/size script, never browser credentials or watcher bodies.,
+#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector plus contained Claude history read routes; native browser input remains unqualified.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -619,6 +635,64 @@ class Handler(BaseHTTPRequestHandler):
         except ToolError as e:
             return self._json(e.code, {"error": str(e)}, cors=cors)
 
+    def _claude_route(self, path, query):
+        try:
+            port = self.server.server_address[1]
+            hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+            host = self.headers.get("Host")
+            origin = self.headers.get("Origin")
+            if (host not in hosts or len(self.headers.get_all("Host", [])) != 1 or
+                    origin not in (None, "http://" + host) or
+                    len(self.headers.get_all("Origin", [])) > 1 or
+                    self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+                raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only U1 route; native input unqualified")
+            schemas = {
+                "/api/claude/sessions": {"cursor", "storeRef", "workspace"},
+                "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor"},
+                "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
+                "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
+                "/api/claude/binding": set(),
+            }
+            if path not in schemas:
+                if path in {"/api/claude/arm", "/api/claude/release", "/api/claude/send", "/api/claude/delivery", "/api/claude/control"}:
+                    raise ReaderError(409, "unqualified", "native production input remains disabled in U1")
+                raise ReaderError(404, "missing", "unknown Claude route")
+            try:
+                q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=16)
+                if set(q) - schemas[path] or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                    raise ValueError("unknown/duplicate/empty field")
+                args = {k: v[0] for k, v in q.items()}
+                for key in ("targetRevision", "budgetBytes"):
+                    if key in args:
+                        if not re.fullmatch(r"[0-9]{1,16}", args[key]):
+                            raise ValueError("invalid integer")
+                        args[key] = int(args[key])
+            except ValueError as e:
+                raise ReaderError(400, "schema", "invalid Claude query schema") from e
+            reader = getattr(self.server, "claude_reader", _claude_reader)
+            if path == "/api/claude/binding":
+                controller = getattr(self.server, "claude_controller", _claude_controller)
+                result = controller.state() if controller else envelope(bindingRef=None, binding="unbound", ownership="released", activity="unknown",
+                                  arm="none", delivery="none", control="none", capabilities={"nativeInput": False},
+                                  diagnostics=[{"status": "unqualified", "gate": "N1/N2/N3"}])
+            else:
+                method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
+                          "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
+                try:
+                    result = method(**args)
+                except TypeError as e:
+                    raise ReaderError(400, "schema", "required Claude query fields missing") from e
+            body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(body) > TOOL_PART_LIMIT:
+                raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
+            return self._send(200, body)
+        except ReaderError as e:
+            return self._json(e.code, envelope(status=e.status, error=str(e)))
+        except (OSError, UnicodeError, ValueError) as e:
+            return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
+
     # ---- OpenCode proxy
     def _proxy(self):
         path = self.path[len("/oc"):] or "/"
@@ -638,6 +712,8 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
     def _route(self):
         parsed = urlsplit(self.path)
+        if parsed.path.startswith("/api/claude/"):
+            return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._tool_route(parsed.path, parsed.query)
         if self.path == "/api/send":
@@ -682,6 +758,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, f.read_bytes(), ctype)
 
     def do_OPTIONS(self):
+        if urlsplit(self.path).path.startswith("/api/claude/"):
+            return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if self.path == "/api/send":

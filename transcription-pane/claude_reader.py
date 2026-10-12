@@ -1,0 +1,855 @@
+"""Configured-root Claude history. Bodies stay in JSONL; opaque refs never contain paths.
+
+Windows 2.1.185 and synthetic-v1 are fixture validated. Other versions are
+browse-with-diagnostics, never a native control/readiness qualification.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SOURCE_LIMIT = 16 * 1024 * 1024
+BODY_LIMIT = PAGE_LIMIT = 8 * 1024 * 1024
+PAGE_EVENTS = 100
+SCAN_BYTES = 1024 * 1024
+SCAN_LINES = 1000
+INDEX_RECORDS = 100_000
+INDEX_FILES = 32
+INDEX_SUMMARY_BYTES = 16 * 1024 * 1024
+HANDLE_LIMIT = 50_000
+DISCOVERY_STEPS = 1000
+PREVIEW_BYTES = 512
+SUPPORTED_VERSIONS = {"2.1.185", "synthetic-v1"}
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
+
+
+class ReaderError(Exception):
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def envelope(**values):
+    return {"schemaVersion": 1, "backend": "claude", **values}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def utf8_tail(text, size):
+    return text.encode("utf-8")[-size:].decode("utf-8", errors="ignore") if size > 0 else ""
+
+
+@dataclass
+class Span:
+    start: int
+    end: int
+    kind: str
+    scalar: object = None
+    children: list = field(default_factory=list)
+
+    def members(self):
+        if self.kind != "object":
+            raise ValueError("expected object")
+        result = {}
+        for key, value in self.children:
+            if key in result:
+                raise ValueError("duplicate structural field: " + key)
+            result[key] = value
+        return result
+
+
+# @beacon[
+#   id=opc-pane@parse_record,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Validate native JSON with lexical spans; only structural objects reject duplicate keys, opaque payloads keep their original tokens.,
+# ]
+def parse_record(raw):
+    """A bounded JSON grammar, not a regex payload extractor or numeric round trip."""
+    text = raw.decode("utf-8", errors="strict")
+    pos, tokens = 0, 0
+    decoder = json.JSONDecoder()
+
+    def ws():
+        nonlocal pos
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+
+    def value(depth=0):
+        nonlocal pos, tokens
+        tokens += 1
+        if tokens > 500_000 or depth > 128:
+            raise ValueError("JSON parser limit")
+        ws()
+        start = pos
+        if pos >= len(text):
+            raise ValueError("incomplete JSON value")
+        c = text[pos]
+        if c in "{[":
+            pos += 1
+            items = []
+            closing = "}" if c == "{" else "]"
+            ws()
+            if pos < len(text) and text[pos] == closing:
+                pos += 1
+                return Span(start, pos, "object" if c == "{" else "array", children=items)
+            while True:
+                if c == "{":
+                    key = value(depth + 1)
+                    if key.kind != "string":
+                        raise ValueError("object key is not a string")
+                    ws()
+                    if pos >= len(text) or text[pos] != ":":
+                        raise ValueError("missing colon")
+                    pos += 1
+                    items.append((key.scalar, value(depth + 1)))
+                else:
+                    items.append(value(depth + 1))
+                ws()
+                if pos >= len(text):
+                    raise ValueError("unclosed container")
+                sep = text[pos]
+                pos += 1
+                if sep == closing:
+                    break
+                if sep != ",":
+                    raise ValueError("invalid separator")
+            return Span(start, pos, "object" if c == "{" else "array", children=items)
+        if c == '"':
+            scalar, pos = decoder.raw_decode(text, pos)
+            # Reject lone surrogates: these cannot be a UTF-8 Copy snapshot.
+            scalar.encode("utf-8", errors="strict")
+            return Span(start, pos, "string", scalar)
+        for token, scalar in (("true", True), ("false", False), ("null", None)):
+            if text.startswith(token, pos):
+                pos += len(token)
+                return Span(start, pos, token, scalar)
+        match = re.match(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", text[pos:])
+        if not match:
+            raise ValueError("invalid JSON token")
+        pos += len(match[0])
+        return Span(start, pos, "number")
+
+    root = value()
+    ws()
+    if pos != len(text):
+        raise ValueError("trailing JSON data")
+    root.members()
+    return text, root
+
+
+def scalar(fields, key, kind=None, default=None):
+    node = fields.get(key)
+    if node is None:
+        return default
+    if kind and node.kind != kind:
+        raise ValueError("invalid structural field: " + key)
+    return node.scalar
+
+
+def projection(text, node):
+    if node is None:
+        return None
+    return node.scalar if node.kind == "string" else text[node.start:node.end]
+
+
+def result_projection(text, node):
+    if node is None:
+        return None
+    if node.kind != "array":
+        return projection(text, node)
+    pieces = []
+    for block in node.children:
+        fields = block.members() if block.kind == "object" else {}
+        if scalar(fields, "type", "string") == "text":
+            pieces.append(scalar(fields, "text", "string"))
+        else:
+            pieces.append(text[block.start:block.end])
+    return "\n\n".join(pieces)
+
+
+def open_contained(root, path):
+    """No symlink components, no FIFO blocking, canonical containment at every open.
+
+    dir_fd/O_NOFOLLOW traversal also closes directory replacement races on Linux.
+    Root is pinned canonically by startup configuration, never browser input.
+    """
+    root, path = Path(root), Path(path)
+    try:
+        relative = path.relative_to(root)
+        if not relative.parts or any(p in ("", ".", "..") or "%" in p for p in relative.parts):
+            raise ValueError("invalid contained path")
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in relative.parts[:-1]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+            body = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISREG(os.fstat(body).st_mode):
+            os.close(body)
+            raise ValueError("not a regular file")
+        return os.fdopen(body, "rb")
+    except FileNotFoundError as e:
+        raise ReaderError(404, "missing", "source or artifact missing") from e
+    except (OSError, ValueError) as e:
+        raise ReaderError(403, "containment", "source containment refused") from e
+
+
+@dataclass
+class Record:
+    offset: int
+    length: int
+    hash: str
+    uuid: str | None = None
+    parent: str | None = None
+    scope: str = "main"
+    kind: str = "diagnostic"
+    reason: str | None = None
+    calls: list = field(default_factory=list)
+    results: list = field(default_factory=list)
+    prose_bytes: int = 0
+    replay: int = 0
+
+
+@dataclass
+class FileIndex:
+    path: Path
+    root: Path
+    session: str
+    store: str
+    epoch: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    signature: tuple | None = None
+    offset: int = 0
+    records: list = field(default_factory=list)
+    by_uuid: dict = field(default_factory=dict)
+    ambiguous: set = field(default_factory=set)
+    cwds: set = field(default_factory=set)
+    title: str | None = None
+    revision: int = 0
+    status: str = "indexing"
+    summary_bytes: int = 0
+    # Rolling digest verifies preexisting bytes on a detected rewrite; not body storage.
+    prefix_hash: object = field(default_factory=hashlib.sha256)
+
+
+# @beacon[
+#   id=opc-pane@ClaudeReader,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Single configured-root native history authority: incremental offset index, explicit paths/epochs, lexical selected snapshots and prose-only context.,
+# ]
+class ClaudeReader:
+    def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
+                 index_records=INDEX_RECORDS, summary_limit=INDEX_SUMMARY_BYTES):
+        stores = stores if stores is not None else [{"id": "native", "root": "/home/daniel347x/.claude/projects", "native": True}]
+        self.stores = {}
+        for config in stores:
+            if set(config) - {"id", "root", "native"} or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", config["id"]):
+                raise ValueError("invalid configured store")
+            root = Path(config["root"]).expanduser().resolve()
+            self.stores[config["id"]] = {**config, "root": root, "ref": secrets.token_urlsafe(24)}
+        self.scan_bytes, self.index_files, self.index_records = scan_bytes, index_files, index_records
+        self.summary_limit = summary_limit
+        self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
+        self.inventory = OrderedDict()
+        self.discovery = None
+        self.inventory_revision = 0
+        self.lock = threading.RLock()
+
+    def _ref(self, kind, identity):
+        key = (kind, identity)
+        existing = self.reverse.get(key)
+        if existing in self.handles:
+            self.handles.move_to_end(existing)
+            return existing
+        ref = secrets.token_urlsafe(24)
+        self.handles[ref] = key
+        self.reverse[key] = ref
+        while len(self.handles) > HANDLE_LIMIT:
+            old, value = self.handles.popitem(last=False)
+            self.reverse.pop(value, None)
+        return ref
+
+    def _get(self, ref, kind):
+        if not isinstance(ref, str) or not OPAQUE.fullmatch(ref):
+            raise ReaderError(400, "schema", "invalid opaque " + kind + " handle")
+        value = self.handles.get(ref)
+        if value is None:
+            raise ReaderError(409, "stale", "handle expired; reselect")
+        if value[0] != kind:
+            raise ReaderError(400, "schema", "wrong handle kind")
+        return value[1]
+
+    def _walk(self):
+        for sid, config in self.stores.items():
+            root = config["root"]
+            if not root.is_dir():
+                yield ("diagnostic", {"storeRef": config["ref"], "status": "no-history"})
+                continue
+            # scandir is incremental; no recursively materialized full file inventory.
+            stack = [os.scandir(root)]
+            try:
+                while stack:
+                    try:
+                        entry = next(stack[-1])
+                    except StopIteration:
+                        stack.pop().close()
+                        continue
+                    yield ("progress", None)
+                    if entry.is_symlink():
+                        continue
+                    relative = Path(entry.path).relative_to(root)
+                    if entry.is_dir(follow_symlinks=False):
+                        if len(relative.parts) <= 4:
+                            stack.append(os.scandir(entry.path))
+                    elif entry.is_file(follow_symlinks=False) and entry.name.endswith(".jsonl"):
+                        if UUID.fullmatch(Path(entry.name).stem) or ("subagents" in relative.parts and entry.name.startswith("agent-")):
+                            yield ("file", (sid, Path(entry.path)))
+            finally:
+                for iterator in stack:
+                    iterator.close()
+
+    def _discover(self):
+        if self.discovery is None:
+            self.discovery = self._walk()
+        diagnostics, complete = [], False
+        for _ in range(DISCOVERY_STEPS):
+            try:
+                kind, value = next(self.discovery)
+            except StopIteration:
+                self.discovery = None
+                complete = True
+                break
+            except OSError:
+                self.discovery = None
+                diagnostics.append({"status": "read-failure"})
+                break
+            if kind == "diagnostic":
+                diagnostics.append(value)
+            if kind == "file" and value not in self.inventory:
+                sid, path = value
+                session = path.stem
+                if "subagents" in path.relative_to(self.stores[sid]["root"]).parts:
+                    # Native layout: <UUID>/subagents/agent-<ID>.jsonl. No project-name decoding.
+                    parts = path.relative_to(self.stores[sid]["root"]).parts
+                    at = parts.index("subagents")
+                    session = parts[at - 1] if at else ""
+                    if not UUID.fullmatch(session):
+                        diagnostics.append({"status": "unsupported-trace", "label": path.name})
+                        continue
+                self.inventory[value] = {"session": session, "status": "indexing", "cwd": "unknown", "title": session}
+                self.inventory_revision += 1
+        return diagnostics, complete
+
+    def _index(self, sid, path):
+        key = (sid, path)
+        if key not in self.files:
+            self.files[key] = FileIndex(path, self.stores[sid]["root"], self.inventory[key]["session"], sid)
+        self.files.move_to_end(key)
+        while len(self.files) > self.index_files:
+            self.files.popitem(last=False)
+        index = self.files[key]
+        self._refresh(index)
+        return index
+
+    def _reset(self, index):
+        fresh = FileIndex(index.path, index.root, index.session, index.store)
+        index.__dict__.update(fresh.__dict__)
+
+    def _refresh(self, index):
+        with open_contained(index.root, index.path) as source:
+            st = os.fstat(source.fileno())
+            signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if index.signature and (signature[:2] != index.signature[:2] or st.st_size < index.offset):
+                self._reset(index)
+            elif index.signature and signature != index.signature and index.offset:
+                # A detected change can combine rewrite + append. Verify the indexed prefix,
+                # never assume growth means append-only. Work is bounded per index operation:
+                # large-prefix validation reports indexing and continues on the next request.
+                witness = getattr(index, "validation", None)
+                if witness is None or witness[0] != signature:
+                    witness = [signature, 0, hashlib.sha256()]
+                    index.validation = witness
+                source.seek(witness[1])
+                chunk = source.read(min(self.scan_bytes, index.offset - witness[1]))
+                witness[2].update(chunk)
+                witness[1] += len(chunk)
+                if witness[1] < index.offset:
+                    index.status = "validating"
+                    return
+                del index.validation
+                if witness[2].digest() != index.prefix_hash.digest():
+                    self._reset(index)
+            source.seek(index.offset)
+            work = lines = 0
+            while work < self.scan_bytes and lines < SCAN_LINES:
+                if len(index.records) >= self.index_records or index.summary_bytes >= self.summary_limit:
+                    index.status = "index-limit"
+                    break
+                at = source.tell()
+                raw = source.readline(SOURCE_LIMIT + 1)
+                if not raw:
+                    index.status = "complete"
+                    break
+                if len(raw) > SOURCE_LIMIT:
+                    # Consume oversize framing in bounded calls, retaining no body.
+                    index.status = "source-limit"
+                    break
+                if not raw.endswith(b"\n"):
+                    index.status = "incomplete-tail"
+                    break
+                record = self._summarize(index, raw, at)
+                index.records.append(record)
+                index.summary_bytes += len(repr(record).encode("utf-8"))
+                index.prefix_hash.update(raw)
+                index.offset = source.tell()
+                work += len(raw)
+                lines += 1
+                index.revision += 1
+                index.status = "indexing"
+            if source.tell() == st.st_size and index.offset == st.st_size:
+                index.status = "complete"
+            index.signature = signature
+        self.inventory[(index.store, index.path)] = {
+            "session": index.session, "status": index.status,
+            "title": index.title or index.session,
+            "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "mixed" if index.cwds else "unknown"}
+
+    def _summarize(self, index, raw, offset):
+        record = Record(offset, len(raw), digest(raw))
+        try:
+            text, root = parse_record(raw)
+            fields = root.members()
+            kind = scalar(fields, "type", "string")
+            session = scalar(fields, "sessionId", "string")
+            if session is not None and session != index.session:
+                raise ValueError("session identity mismatch")
+            if kind in ("ai-title", "custom-title"):
+                title = scalar(fields, "aiTitle" if kind == "ai-title" else "customTitle", "string")
+                if title is not None:
+                    index.title = title[:4096]
+            cwd = scalar(fields, "cwd", "string")
+            if cwd is not None:
+                index.cwds.add(cwd[:4096])
+            uuid = scalar(fields, "uuid", "string")
+            parent = scalar(fields, "parentUuid")
+            if parent is not None and not isinstance(parent, str):
+                raise ValueError("invalid parent UUID")
+            if uuid is not None and not UUID.fullmatch(uuid):
+                raise ValueError("invalid record UUID")
+            record.uuid, record.parent = uuid, parent
+            agent = scalar(fields, "agentId", "string")
+            side = scalar(fields, "isSidechain", default=False)
+            if type(side) is not bool:
+                raise ValueError("invalid sidechain flag")
+            trace = "subagents" in index.path.relative_to(index.root).parts
+            record.scope = ("agent:" + (agent or index.path.stem)) if trace or agent else "sidechain" if side else "main"
+            version = scalar(fields, "version", "string")
+            if version not in (None, *SUPPORTED_VERSIONS):
+                record.reason = "unsupported-version:" + version
+            if uuid:
+                key = (record.scope, uuid)
+                prior = index.by_uuid.get(key)
+                if prior:
+                    if prior.hash == record.hash:
+                        prior.replay += 1
+                        record.kind = "replay"
+                        return record
+                    index.ambiguous.add(key)
+                    record.reason = "conflicting-uuid"
+                else:
+                    index.by_uuid[key] = record
+            record.kind = kind if kind in ("user", "assistant", "attachment", "system") else "metadata"
+            if record.kind in ("user", "assistant"):
+                if not uuid or session is None or "parentUuid" not in fields:
+                    raise ValueError("missing conversation identity")
+                message = fields["message"].members()
+                if scalar(message, "role", "string") != kind:
+                    raise ValueError("message role mismatch")
+                blocks = self._blocks(message)
+                prose = self._prose(fields, message, record)
+                record.prose_bytes = len(prose.encode("utf-8"))
+                for number, block in blocks:
+                    b = block.members()
+                    typ = scalar(b, "type", "string")
+                    if typ == "tool_use":
+                        callid = scalar(b, "id", "string")
+                        name = scalar(b, "name", "string")
+                        if kind != "assistant" or not callid or not name:
+                            raise ValueError("invalid tool use")
+                        inp = projection(text, b.get("input"))
+                        record.calls.append({"block": number, "id": callid, "name": name[:256],
+                                             "inputBytes": None if inp is None else len(inp.encode("utf-8")),
+                                             "preview": None if inp is None else inp.encode("utf-8")[:PREVIEW_BYTES].decode("utf-8", "ignore")})
+                    elif typ == "tool_result":
+                        callid = scalar(b, "tool_use_id", "string")
+                        error = scalar(b, "is_error", default=False)
+                        if kind != "user" or not callid or type(error) is not bool:
+                            raise ValueError("invalid tool result")
+                        out = result_projection(text, b.get("content"))
+                        record.results.append({"block": number, "id": callid, "error": error,
+                                               "source": scalar(fields, "sourceToolAssistantUUID", "string"),
+                                               "outputBytes": None if out is None else len(out.encode("utf-8"))})
+                    elif typ not in ("text", "thinking", "redacted_thinking"):
+                        record.reason = "unsupported-block:" + str(typ)
+            elif kind not in ("attachment", "system", "ai-title", "custom-title", "last-prompt", "mode",
+                              "permission-mode", "bridge-session", "queue-operation", "file-history-snapshot"):
+                record.reason = "unknown-metadata:" + str(kind)
+        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError) as e:
+            record.kind, record.reason = "diagnostic", "malformed:" + str(e)[:256]
+        return record
+
+    @staticmethod
+    def _blocks(message):
+        content = message.get("content")
+        if content is None or content.kind not in ("string", "array"):
+            raise ValueError("unsupported message content")
+        return list(enumerate(content.children)) if content.kind == "array" else []
+
+    @staticmethod
+    def _prose(fields, message, record):
+        if record.scope != "main" or scalar(fields, "isMeta", default=False):
+            return ""
+        content = message.get("content")
+        if record.kind == "user":
+            origin = fields.get("origin")
+            if origin is None or scalar(origin.members(), "kind", "string") != "human":
+                return ""
+        if content.kind == "string":
+            prose = content.scalar
+        else:
+            pieces = []
+            for block in content.children:
+                b = block.members()
+                if scalar(b, "type", "string") == "text":
+                    pieces.append(scalar(b, "text", "string"))
+            prose = "\n\n".join(pieces)
+        # Native command/internal output strings are not human conversation context.
+        if record.kind == "user" and (prose.lstrip().startswith(("/", "!", "<command-", "<local-command-", "<system-reminder>"))):
+            return ""
+        return prose
+
+    def _read(self, index, record):
+        with open_contained(index.root, index.path) as source:
+            st = os.fstat(source.fileno())
+            if index.signature and (st.st_dev, st.st_ino) != index.signature[:2]:
+                self._reset(index)
+                raise ReaderError(409, "stale-epoch", "file replaced; reselect")
+            source.seek(record.offset)
+            raw = source.read(record.length)
+        if digest(raw) != record.hash:
+            self._reset(index)
+            raise ReaderError(409, "stale-epoch", "indexed record changed; reselect")
+        return parse_record(raw)
+
+    def _session(self, ref):
+        sid, path = self._get(ref, "session")
+        if (sid, path) not in self.inventory:
+            raise ReaderError(404, "missing", "session no longer inventoried")
+        return self._index(sid, path)
+
+    def _scope_ref(self, index, scope):
+        return self._ref("scope", (index.store, index.path, scope))
+
+    def sessions(self, cursor=None, storeRef=None, workspace=None):
+        with self.lock:
+            diagnostics, discovery_done = self._discover()
+            sid_filter = None
+            if storeRef:
+                matches = [sid for sid, config in self.stores.items() if config["ref"] == storeRef]
+                if not matches:
+                    raise ReaderError(409, "stale", "unknown store; reselect")
+                sid_filter = matches[0]
+            start = 0
+            if cursor:
+                start, old_filter, old_workspace = self._get(cursor, "inventory-cursor")
+                if (old_filter, old_workspace) != (storeRef, workspace):
+                    raise ReaderError(400, "schema", "cursor filter mismatch")
+            rows, work = [], 0
+            items = list(self.inventory.items())
+            end = start
+            for position in range(start, len(items)):
+                (sid, path), summary = items[position]
+                end = position + 1
+                if sid_filter and sid != sid_filter:
+                    continue
+                if work >= PAGE_EVENTS:
+                    end = position
+                    break
+                work += 1
+                try:
+                    index = self._index(sid, path)
+                    summary = self.inventory[(sid, path)]
+                    scopes = sorted({r.scope for r in index.records}) or ["main"]
+                    epoch = index.epoch
+                except ReaderError as e:
+                    summary = {**summary, "status": e.status}
+                    scopes, epoch = [], None
+                if workspace is not None and summary["cwd"] != workspace:
+                    continue
+                config = self.stores[sid]
+                rows.append({"storeRef": config["ref"], "sessionRef": self._ref("session", (sid, path)),
+                             "uuid": summary["session"], "title": summary["title"], "cwd": summary["cwd"],
+                             "status": summary["status"], "fileEpoch": epoch,
+                             "scopes": [{"label": s, "scopeRef": self._scope_ref(index, s)} for s in scopes],
+                             "capabilities": {"history": True, "nativeInput": False},
+                             "source": "native" if config.get("native") else "windows-history"})
+            more = end < len(items) or not discovery_done
+            return envelope(sessions=rows, diagnostics=diagnostics, hasMore=more,
+                            nextCursor=self._ref("inventory-cursor", (end, storeRef, workspace)) if more else None,
+                            inventoryRevision=self.inventory_revision, status="complete" if discovery_done else "discovering")
+
+    def _path(self, index, scope, leafRef=None):
+        records = {r.uuid: r for r in index.records if r.scope == scope and r.uuid and r.kind != "replay"}
+        parents = {r.parent for r in records.values() if r.parent in records}
+        leaves = [r for uid, r in records.items() if uid not in parents]
+        choices = [{"leafRef": self._ref("leaf", (index.store, index.path, scope, r.uuid, index.epoch)),
+                    "uuid": r.uuid} for r in leaves]
+        if leafRef:
+            sid, path, sc, uid, epoch = self._get(leafRef, "leaf")
+            if (sid, path, sc, epoch) != (index.store, index.path, scope, index.epoch) or uid not in records:
+                raise ReaderError(409, "stale-epoch", "leaf identity changed; reselect")
+            leaf = records[uid]
+        elif len(leaves) == 1:
+            leaf = leaves[0]
+        else:
+            return None, choices
+        path, seen = [], set()
+        at = leaf
+        while at:
+            if at.uuid in seen or (scope, at.uuid) in index.ambiguous or at.kind == "diagnostic":
+                raise ReaderError(409, "ambiguous", "unsupported or conflicting parent chain")
+            self._read(index, at)  # lineage witnesses cannot splice rewritten ancestors
+            seen.add(at.uuid)
+            path.append(at)
+            if at.parent is not None and at.parent not in records:
+                raise ReaderError(409, "ambiguous", "missing parent linkage")
+            at = records.get(at.parent)
+        return list(reversed(path)), choices
+
+    def _target(self, targetRef):
+        sid, path, scope, uid, epoch = self._get(targetRef, "target")
+        index = self._index(sid, path)
+        if index.epoch != epoch:
+            raise ReaderError(409, "stale-epoch", "target epoch changed; reselect")
+        leaf = self._ref("leaf", (sid, path, scope, uid, epoch))
+        selected, choices = self._path(index, scope, leaf)
+        if index.status not in ("complete", "incomplete-tail"):
+            raise ReaderError(409, "indexing", "target validation requires complete index")
+        return index, scope, selected, choices
+
+    def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None, targetRef=None, cursor=None):
+        with self.lock:
+            if targetRef:
+                if any((sessionRef, scopeRef, leafRef, fileEpoch)):
+                    raise ReaderError(400, "schema", "mixed addressing forms")
+                index, scope, selected, choices = self._target(targetRef)
+            else:
+                if not sessionRef or not scopeRef:
+                    raise ReaderError(400, "schema", "sessionRef and scopeRef required")
+                index = self._session(sessionRef)
+                sid, path, scope = self._get(scopeRef, "scope")
+                if (sid, path) != (index.store, index.path):
+                    raise ReaderError(409, "ambiguous", "scope/session mismatch")
+                if fileEpoch and fileEpoch != index.epoch:
+                    raise ReaderError(409, "stale-epoch", "epoch changed; reselect")
+                selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail") else (None, [])
+            if selected is None:
+                return envelope(sessionRef=sessionRef, scopeRef=scopeRef, fileEpoch=index.epoch, events=[],
+                                branches=choices, status="ambiguous" if index.status == "complete" else index.status,
+                                diagnostics=[{"status": index.status}], hasMore=False, nextCursor=None, targetRef=None)
+            uid = selected[-1].uuid if selected else None
+            identity = (index.store, index.path, scope, uid, index.epoch)
+            start = 0
+            if cursor:
+                expected, start = self._get(cursor, "event-cursor")
+                if expected != identity:
+                    raise ReaderError(409, "stale-epoch", "cursor scope/leaf/epoch mismatch")
+            target = self._ref("target", identity) if scope == "main" else None
+            rows, diagnostics, used, end = [], [], 0, start
+            for number in range(start, len(selected)):
+                record = selected[number]
+                row = self._event(index, record, selected, identity)
+                size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+                if size > PAGE_LIMIT - 32 * 1024:
+                    row = {"recordRef": row["recordRef"], "kind": record.kind, "status": "response-limit",
+                           "bodyBytes": size, "text": None, "limitBytes": PAGE_LIMIT}
+                    size = len(json.dumps(row).encode())
+                if rows and (len(rows) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 32 * 1024):
+                    break
+                rows.append(row)
+                used += size
+                end = number + 1
+                if record.reason:
+                    diagnostics.append({"offset": record.offset, "status": record.reason})
+            for record in index.records:
+                if record.kind == "diagnostic" and len(diagnostics) < 100:
+                    diagnostics.append({"offset": record.offset, "status": record.reason})
+            more = end < len(selected)
+            return envelope(sessionRef=self._ref("session", (index.store, index.path)),
+                            scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", identity),
+                            fileEpoch=index.epoch, targetRef=target, events=rows, branches=choices,
+                            traces=sorted({r.scope for r in index.records if r.scope != "main"}),
+                            diagnostics=diagnostics, indexRevision=index.revision, change="snapshot",
+                            status="complete", hasMore=more,
+                            nextCursor=self._ref("event-cursor", (identity, end)) if more else None)
+
+    def _join(self, index, call_record, call, selected):
+        candidates = [(r, c) for r in selected for c in r.calls if c["id"] == call["id"]]
+        results = [(r, b) for r in selected for b in r.results if b["id"] == call["id"]]
+        if len(candidates) != 1 or len(results) > 1:
+            return "ambiguous", None
+        if not results:
+            return "pending-or-missing", None
+        result, block = results[0]
+        if block["source"] is not None and block["source"] != call_record.uuid:
+            return "ambiguous", None
+        return "error" if block["error"] else "stored", (result, block)
+
+    def _event(self, index, record, selected, identity):
+        text, root = self._read(index, record)
+        fields = root.members()
+        prose = self._prose(fields, fields["message"].members(), record) if record.kind in ("user", "assistant") else ""
+        size = len(prose.encode("utf-8"))
+        calls = []
+        for call in record.calls:
+            status, result = self._join(index, record, call, selected)
+            cref = self._ref("call", (identity, record.uuid, call["block"], call["id"]))
+            calls.append({**call, "callRef": cref, "status": status,
+                          "outputBytes": result[1]["outputBytes"] if result else None})
+        orphans = [b["id"] for b in record.results if not any(c["id"] == b["id"] for r in selected for c in r.calls)]
+        return {"recordRef": self._ref("record", (identity, record.uuid, record.offset)),
+                "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
+                "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
+                "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
+                "calls": calls, "orphanResults": orphans, "replays": record.replay}
+
+    def validate_target(self, targetRef):
+        with self.lock:
+            index, scope, selected, _ = self._target(targetRef)
+            return envelope(targetRef=targetRef, fileEpoch=index.epoch, scopeRef=self._scope_ref(index, scope),
+                            leafUuid=selected[-1].uuid, indexRevision=index.revision, status="valid")
+
+    def context(self, targetRef, targetRevision, budgetBytes=50 * 1024):
+        if type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024:
+            raise ReaderError(400, "schema", "native context budget must be 5–400 KiB")
+        if type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1:
+            raise ReaderError(400, "schema", "invalid targetRevision")
+        with self.lock:
+            index, scope, selected, _ = self._target(targetRef)
+            if scope != "main":
+                raise ReaderError(409, "ambiguous", "context requires main path")
+            blocks, users, diagnostics = [], 0, []
+            for record in reversed(selected):
+                text, root = self._read(index, record)
+                fields = root.members()
+                if record.kind not in ("user", "assistant"):
+                    diagnostics.append({"uuid": record.uuid, "reason": "control-or-metadata"})
+                    continue
+                prose = self._prose(fields, fields["message"].members(), record)
+                if not prose or record.reason or record.prose_bytes > BODY_LIMIT:
+                    diagnostics.append({"uuid": record.uuid, "reason": record.reason or "excluded-or-body-limit"})
+                    continue
+                label = "[USER]" if record.kind == "user" else "[ASSISTANT]"
+                block = label + "\n" + prose
+                existing = len("\n\n---\n\n".join(reversed(blocks)).encode("utf-8"))
+                separator = 7 if blocks else 0
+                room = budgetBytes - existing - separator
+                if len(block.encode("utf-8")) > room:
+                    remaining = room - len((label + "\n…").encode("utf-8"))
+                    if remaining > 0:
+                        blocks.append(label + "\n…" + utf8_tail(prose, remaining))
+                        users += record.kind == "user"
+                    break
+                blocks.append(block)
+                users += record.kind == "user"
+            result = "\n\n---\n\n".join(reversed(blocks))
+            return envelope(targetRef=targetRef, targetRevision=targetRevision,
+                            sessionRef=self._ref("session", (index.store, index.path)),
+                            scopeRef=self._scope_ref(index, scope), fileEpoch=index.epoch,
+                            leafUuid=selected[-1].uuid, indexRevision=index.revision,
+                            text=result, bytes=len(result.encode("utf-8")), turns=len(blocks), users=users,
+                            readAt=int(time.time() * 1000), exclusions=diagnostics[:100], status="stored")
+
+    def snapshot(self, callRef, fileEpoch):
+        with self.lock:
+            identity, uid, number, callid = self._get(callRef, "call")
+            sid, path, scope, leaf, epoch = identity
+            index = self._index(sid, path)
+            if epoch != fileEpoch or epoch != index.epoch:
+                raise ReaderError(409, "stale-epoch", "call witness changed; reselect")
+            selected, _ = self._path(index, scope, self._ref("leaf", identity))
+            if index.status not in ("complete", "incomplete-tail"):
+                raise ReaderError(409, "indexing", "selected snapshot unavailable during indexing")
+            matches = [(r, c) for r in selected for c in r.calls if (r.uuid, c["block"], c["id"]) == (uid, number, callid)]
+            if len(matches) != 1:
+                raise ReaderError(409, "ambiguous", "call witness unavailable")
+            record, call = matches[0]
+            text, root = self._read(index, record)
+            block = root.members()["message"].members()["content"].children[number].members()
+            inp = projection(text, block.get("input"))
+            status, result = self._join(index, record, call, selected)
+            out, artifact = None, None
+            if result:
+                rr, rb = result
+                wire, tree = self._read(index, rr)
+                resultblock = tree.members()["message"].members()["content"].children[rb["block"]].members()
+                out = result_projection(wire, resultblock.get("content"))
+                # Synthetic-v1 metadata is policy evidence only; no undocumented native regex.
+                saved = resultblock.get("savedArtifact")
+                if saved and scalar(tree.members(), "version", "string") == "synthetic-v1":
+                    metadata = saved.members()
+                    rel = scalar(metadata, "relativePath", "string")
+                    completeness = scalar(metadata, "completeness", "string")
+                    if rel and completeness in ("full", "limited"):
+                        artifact_path = index.path.parent / "tool-results" / rel
+                        artifact = self._ref("artifact", (callRef, epoch, artifact_path, completeness))
+            counts = [None if value is None else len(value.encode("utf-8")) for value in (inp, out)]
+            if sum(v or 0 for v in counts) > BODY_LIMIT:
+                raise ReaderError(413, "body-limit", "combined stored snapshot exceeds 8 MiB; not cropped")
+            return envelope(callRef=callRef, fileEpoch=epoch, input=inp, output=out,
+                            inputBytes=counts[0], outputBytes=counts[1], status=status,
+                            inputAvailability="stored" if inp is not None else "missing",
+                            outputAvailability="stored" if out is not None else status,
+                            caption="stored", artifactRef=artifact, provenance="recorded-jsonl")
+
+    def artifact(self, artifactRef, callRef, fileEpoch):
+        with self.lock:
+            expected, epoch, path, completeness = self._get(artifactRef, "artifact")
+            if (expected, epoch) != (callRef, fileEpoch):
+                raise ReaderError(409, "ambiguous", "artifact call/epoch witness mismatch")
+            self.snapshot(callRef, fileEpoch)
+            identity = self._get(callRef, "call")[0]
+            index = self.files[(identity[0], identity[1])]
+            approved = index.path.parent / "tool-results"
+            # Root walk must also validate the project/tool-results directory components.
+            if approved not in path.parents:
+                raise ReaderError(403, "containment", "artifact outside approved tool-results")
+            with open_contained(index.root, path) as source:
+                if os.fstat(source.fileno()).st_size > SOURCE_LIMIT:
+                    raise ReaderError(413, "source-limit", "artifact source exceeds 16 MiB")
+                raw = source.read(BODY_LIMIT + 1)
+            if len(raw) > BODY_LIMIT:
+                raise ReaderError(413, "body-limit", "saved artifact exceeds 8 MiB; not cropped")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeError as e:
+                raise ReaderError(409, "unsupported", "artifact is not UTF-8 text") from e
+            return envelope(artifactRef=artifactRef, callRef=callRef, fileEpoch=fileEpoch,
+                            text=text, bytes=len(raw), availability="stored", completeness=completeness,
+                            caption="saved " + completeness + " artifact; recorded snapshot unchanged")

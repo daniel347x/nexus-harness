@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "windows-2.1.185.jsonl": {
+    "kind": "sanitized-derived-history",
+    "cliVersion": "2.1.185",
+    "fixtureSha256": "b8f83a30b16784270d61248c2e0953f5390b608b919345d8e047120631d8aa16",
+    "sourceSha256": "3c86f40a8b2fb4ed4efa1a26d280d31914ed7a560af3706c6eaf4adab9096faa",
+    "sourceRecords": 35,
+    "sanitization": "Observed field layouts projected to seven representative records. All UUIDs, provider/tool IDs, paths, title and prose replaced. Attachments/internal content removed. Not byte-identical to source; not native WSL evidence.",
+    "observed": ["human-origin string", "attachment parent", "repeated provider id", "tool use/result", "sourceToolAssistantUUID"]
+  },
+  "synthetic-v1.jsonl": {
+    "kind": "synthetic-policy",
+    "cliVersion": null,
+    "fixtureSha256": "0b864c0cb6c1ba5534e2ed2025f3102e47f7160b54f85bfa448c9e07fe1bb3e6",
+    "observed": [],
+    "purpose": "Lexical duplicate/number and structured limited-artifact policy. savedArtifact is NOT an observed native format. Generated variants in tests cover branches, joins, malformed lines and limits."
+  },
+  "native": {"fixture": null, "N0": "BLOCKED", "N1": "NOT RUN", "N2": "NOT RUN", "observedCliVersion": "2.1.296", "loggedIn": false}
+}

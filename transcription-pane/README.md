@@ -1,5 +1,93 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## Claude local history / U1 implementation in progress
+
+The first U1 reader/controller code is **partial, tested offline, not activated**.
+Do not enable native Send/control or treat this scaffold as accepted U1. N0 was
+checked on 2026-10-12: official WSL CLI 2.1.296, `loggedIn:false`. Dan action:
+`/home/daniel347x/.local/bin/claude auth login --claudeai`, then `claude auth status`.
+No native fixture, inference or N1/N2 proof was produced; Windows/synthetic test
+history is not native readiness. The existing pane/editor/OpenCode route stays
+unchanged. No live pane/extension/daemon was restarted or reloaded.
+
+`claude_reader.py` is the sole JSONL/body authority; `server.py:Handler` owns the
+new read APIs. Startup-only `CLAUDE_HISTORY_ROOT` defaults to
+`/home/daniel347x/.claude/projects`; optional `CLAUDE_WINDOWS_HISTORY_ROOT` is
+history-only. `CLAUDE_CONTROLLER_RUN` may identify an explicitly managed private
+run for read-only binding telemetry. No browser request adds roots or file paths.
+Changing server configuration requires a future separately authorized restart.
+
+Schema v1 envelopes use `backend:"claude"`, opaque `storeRef`, `sessionRef`,
+`scopeRef`, `leafRef`, `recordRef`, `callRef`, `targetRef`, `artifactRef` and separate
+`fileEpoch`. Restart/handle eviction/file replacement requires explicit reselect.
+UUID/cwd/title/source are labels, not routing handles. Endpoints:
+
+- `GET /api/claude/sessions`: `cursor`, `storeRef`, `workspace`; whole inventory
+  paging with `hasMore`/`nextCursor`, no age filter or first-100 cutoff.
+- `GET /api/claude/events`: `sessionRef`+`scopeRef`, optional `leafRef`, `fileEpoch`,
+  `cursor`; or `targetRef`+optional cursor, never mixed. Explicit leaves, separate
+  trace labels, chronological full supported prose and bounded call summaries.
+- `GET /api/claude/context`: `targetRef`, required integer `targetRevision`,
+  optional `budgetBytes` (5–400 KiB, default 50 KiB). Genuine main-path prose only,
+  newest-first budget, chronological labels and UTF-8-safe oldest tail.
+- `GET /api/claude/artifact`: `artifactRef`, originating `callRef`, `fileEpoch`;
+  contained explicit saved view, never replaces recorded-stub Copy/count.
+- `GET /api/claude/binding`: orthogonal state, requested vs observed effective;
+  absence is unbound/unqualified. All browser mutation/delivery routes stay disabled.
+
+All are no-store and fixed listener-port loopback/same-origin only, with strict
+query/method handling and no cross-origin OPTIONS grant. Existing CodeNomad relay
+privileges do not apply to these routes. U2 `/sessions`/Inspect UI is not shipped.
+Selected snapshots are an internal reader operation for later mailbox integration.
+
+Raw native projection preserves lexical structured input/nontext JSON (including
+duplicate payload keys, huge numeric tokens, escapes and whitespace). Stored
+strings decode once; ordered result blocks use exactly two newlines. Known empty
+is zero; absent/unavailable is unknown, not fabricated zero. Source record read
+16 MiB; combined selected input/output and prose/page body 8 MiB; pages <=100
+whole events. Above-limit bodies are refused/unavailable, never full prefixes.
+Fixture-validated `2.1.185` and synthetic policy shapes are distinct. Unknown
+versions/blocks are diagnostics, not qualification. `savedArtifact` in synthetic
+fixtures is policy evidence only, **not an observed native offload format**.
+
+Index constants: scan 1 MiB/1000 lines per refresh (one whole bounded record may
+cross scan bytes); per-file 100,000 records/16 MiB summaries; 32 resident file
+indexes; 50,000 opaque handles; discovery 1000 entries per call; preview 512 UTF-8
+bytes. Bodies are released after indexing and reread only on explicit operations.
+Detected rewrite/append validates old-prefix witnesses in bounded continuations;
+each referenced record hash is revalidated at open, including same-length rewrites.
+Index eviction invalidates epoch refs. Incomplete final UTF-8/JSONL waits for newline.
+
+**Remaining before U1 is complete:** event/delta follow semantics and revision/reset
+continuations; enforce complete aggregate inventory/index-memory bounds; finish
+source-overlimit framing continuation; eliminate full ancestry body rereads from
+unchanged polls; expand all required fault/negative-control coverage. The current
+controller has guarded one-shot transport and hash-only telemetry but still needs
+delayed same-generation hook/turn correlation, owned-launch integration/metadata
+limits, preflight NEW-record boundary/provenance confirmation and a complete
+bounded attended N1/N2 recipe. The preflight script currently delegates launch;
+it does not collect acceptance proof. Requested model/effort and session prompt
+flag help are not native success evidence. No persistent direct-control consent.
+
+`claude_controller.py` owns native launch/helper/telemetry/tmux transport, using
+fixed argv, stdin/named buffers, explicit Enter and no fallback shell. Secondary
+`manager-sessions/claude/start-manager-wsl.sh` delegates to it. Private state lives
+only beneath `~/.local/state/opencode-companion/claude-cockpit-tests`, with 0700
+directories/0600 metadata. The authorized launch alone consumes the daemon token
+opaquely into transient private MCP config; tests use no real auth/tokens. Existing
+Windows launcher/runtime and Manager agent body remain byte-identical. Production
+input stays disabled regardless of offline tests. Stop is only idle-candidate;
+actual owner observation/one-shot empty-prompt assertion is required, not inferred.
+
+Focused offline checks (from companion root):
+`python3 -m unittest discover -s transcription-pane/tests -p 'test_claude_*.py' -v`
+and `python3 -m unittest discover -s ../manager-sessions/claude/tests -p 'test_*.py' -v`.
+The ordinary fast/full preservation commands below remain unchanged. Test doubles
+are not actual native evidence. Future Manager/Dan-only activation: save unsaved
+draft externally, wait for no Send/Refine/control/pending delivery, stop/start pane
+server via `start.sh`, reload the same `http://127.0.0.1:9911` profile/origin. No
+OpenCode/proxy/Workflowy restart; do not activate this partial as a usable cockpit.
+
 Dan's dictation pane, beside CodeNomad in a Chrome **split view** (right-click the CodeNomad tab → New split
 view → open `http://127.0.0.1:9911` on the other side). He works only in this pane:
 
