@@ -27,6 +27,8 @@ INDEX_FILES = 32
 INDEX_SUMMARY_BYTES = 16 * 1024 * 1024
 HANDLE_LIMIT = 50_000
 DISCOVERY_STEPS = 1000
+INVENTORY_FILES = 4096
+SUMMARY_FILES_PER_PAGE = 8
 PREVIEW_BYTES = 512
 SUPPORTED_VERSIONS = {"2.1.185", "synthetic-v1"}
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
@@ -268,6 +270,8 @@ class ClaudeReader:
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
         self.discovery = None
+        self.discovery_done = False
+        self.inventory_generation = secrets.token_urlsafe(24)
         self.inventory_revision = 0
         self.lock = threading.RLock()
 
@@ -325,6 +329,8 @@ class ClaudeReader:
                     iterator.close()
 
     def _discover(self):
+        if self.discovery_done:
+            return [], True
         if self.discovery is None:
             self.discovery = self._walk()
         diagnostics, complete = [], False
@@ -333,6 +339,7 @@ class ClaudeReader:
                 kind, value = next(self.discovery)
             except StopIteration:
                 self.discovery = None
+                self.discovery_done = True
                 complete = True
                 break
             except OSError:
@@ -354,6 +361,11 @@ class ClaudeReader:
                         continue
                 self.inventory[value] = {"session": session, "status": "indexing", "cwd": "unknown", "title": session}
                 self.inventory_revision += 1
+                self.inventory[value]["sequence"] = self.inventory_revision
+                # Never discover more unreturned summaries than one page can consume.
+                # The directory iterator is the continuation, not an all-store database.
+                if len(self.inventory) >= SUMMARY_FILES_PER_PAGE:
+                    break
         return diagnostics, complete
 
     def _index(self, sid, path):
@@ -365,11 +377,26 @@ class ClaudeReader:
             self.files.popitem(last=False)
         index = self.files[key]
         self._refresh(index)
+        self.inventory[key]["status"] = index.status
+        while len(self.files) > 1 and sum(i.summary_bytes for i in self.files.values()) > self.summary_limit:
+            self.files.popitem(last=False)
         return index
 
     def _reset(self, index):
         fresh = FileIndex(index.path, index.root, index.session, index.store)
+        index.__dict__.clear()
         index.__dict__.update(fresh.__dict__)
+
+    @staticmethod
+    def _signature(source):
+        st = os.fstat(source.fileno())
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def _stable(self, index):
+        with open_contained(index.root, index.path) as source:
+            current = self._signature(source)
+        if current != index.signature:
+            raise ReaderError(409, "changed-index", "source changed during read; refresh with original epoch")
 
     def _refresh(self, index):
         with open_contained(index.root, index.path) as source:
@@ -397,6 +424,20 @@ class ClaudeReader:
                     self._reset(index)
             source.seek(index.offset)
             work = lines = 0
+            if getattr(index, "skip", None):
+                start, length = index.skip
+                chunk = source.readline(self.scan_bytes)
+                index.prefix_hash.update(chunk)
+                index.offset = source.tell()
+                index.skip = (start, length + len(chunk))
+                if chunk.endswith(b"\n"):
+                    index.records.append(Record(start, index.skip[1], "", reason="source-limit"))
+                    index.summary_bytes += 640
+                    index.revision += 1
+                    del index.skip
+                index.signature = signature
+                index.status = "source-limit" if getattr(index, "skip", None) else "indexing"
+                return
             while work < self.scan_bytes and lines < SCAN_LINES:
                 if len(index.records) >= self.index_records or index.summary_bytes >= self.summary_limit:
                     index.status = "index-limit"
@@ -407,15 +448,29 @@ class ClaudeReader:
                     index.status = "complete"
                     break
                 if len(raw) > SOURCE_LIMIT:
-                    # Consume oversize framing in bounded calls, retaining no body.
-                    index.status = "source-limit"
+                    index.prefix_hash.update(raw)
+                    index.offset = source.tell()
+                    if raw.endswith(b"\n"):
+                        index.records.append(Record(at, len(raw), "", reason="source-limit"))
+                        index.summary_bytes += 640
+                        index.revision += 1
+                        index.status = "indexing"
+                    else:
+                        index.skip = (at, len(raw))
+                        index.status = "source-limit"
                     break
                 if not raw.endswith(b"\n"):
                     index.status = "incomplete-tail"
                     break
                 record = self._summarize(index, raw, at)
+                footprint = 640 + 2 * len(repr(record).encode("utf-8"))
+                if index.summary_bytes + footprint > self.summary_limit:
+                    if index.by_uuid.get((record.scope, record.uuid)) is record:
+                        del index.by_uuid[(record.scope, record.uuid)]
+                    index.status = "index-limit"
+                    break
                 index.records.append(record)
-                index.summary_bytes += len(repr(record).encode("utf-8"))
+                index.summary_bytes += footprint
                 index.prefix_hash.update(raw)
                 index.offset = source.tell()
                 work += len(raw)
@@ -425,10 +480,16 @@ class ClaudeReader:
             if source.tell() == st.st_size and index.offset == st.st_size:
                 index.status = "complete"
             index.signature = signature
-        self.inventory[(index.store, index.path)] = {
+        key = (index.store, index.path)
+        sequence = self.inventory.get(key, {}).get("sequence", 0)
+        self.inventory[key] = {
+            "sequence": sequence,
             "session": index.session, "status": index.status,
             "title": index.title or index.session,
             "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "mixed" if index.cwds else "unknown"}
+        self.inventory.move_to_end(key)
+        while len(self.inventory) > INVENTORY_FILES:
+            self.inventory.popitem(last=False)
 
     def _summarize(self, index, raw, offset):
         record = Record(offset, len(raw), digest(raw))
@@ -445,15 +506,18 @@ class ClaudeReader:
                     index.title = title[:4096]
             cwd = scalar(fields, "cwd", "string")
             if cwd is not None:
-                index.cwds.add(cwd[:4096])
+                if len(index.cwds) < 2:
+                    index.cwds.add(cwd if len(cwd) <= 4096 else "unknown")
             uuid = scalar(fields, "uuid", "string")
             parent = scalar(fields, "parentUuid")
-            if parent is not None and not isinstance(parent, str):
+            if parent is not None and (not isinstance(parent, str) or not UUID.fullmatch(parent)):
                 raise ValueError("invalid parent UUID")
             if uuid is not None and not UUID.fullmatch(uuid):
                 raise ValueError("invalid record UUID")
             record.uuid, record.parent = uuid, parent
             agent = scalar(fields, "agentId", "string")
+            if agent is not None and (not agent or len(agent) > 256):
+                raise ValueError("invalid agent identity")
             side = scalar(fields, "isSidechain", default=False)
             if type(side) is not bool:
                 raise ValueError("invalid sidechain flag")
@@ -478,11 +542,15 @@ class ClaudeReader:
             if record.kind in ("user", "assistant"):
                 if not uuid or session is None or "parentUuid" not in fields:
                     raise ValueError("missing conversation identity")
+                if version is None:
+                    record.reason = "unsupported-version:missing"
+                if "isMeta" in fields and fields["isMeta"].kind not in ("true", "false"):
+                    raise ValueError("invalid isMeta")
                 message = fields["message"].members()
                 if scalar(message, "role", "string") != kind:
                     raise ValueError("message role mismatch")
                 blocks = self._blocks(message)
-                prose = self._prose(fields, message, record)
+                prose = self._prose(fields, message, record, main_only=False)
                 record.prose_bytes = len(prose.encode("utf-8"))
                 for number, block in blocks:
                     b = block.members()
@@ -490,7 +558,7 @@ class ClaudeReader:
                     if typ == "tool_use":
                         callid = scalar(b, "id", "string")
                         name = scalar(b, "name", "string")
-                        if kind != "assistant" or not callid or not name:
+                        if kind != "assistant" or not callid or not name or len(callid) > 256 or len(name) > 256:
                             raise ValueError("invalid tool use")
                         inp = projection(text, b.get("input"))
                         record.calls.append({"block": number, "id": callid, "name": name[:256],
@@ -499,9 +567,11 @@ class ClaudeReader:
                     elif typ == "tool_result":
                         callid = scalar(b, "tool_use_id", "string")
                         error = scalar(b, "is_error", default=False)
-                        if kind != "user" or not callid or type(error) is not bool:
+                        if kind != "user" or not callid or len(callid) > 256 or type(error) is not bool:
                             raise ValueError("invalid tool result")
                         out = result_projection(text, b.get("content"))
+                        if "savedArtifact" in b and version != "synthetic-v1":
+                            record.reason = "unsupported-artifact-reference"
                         record.results.append({"block": number, "id": callid, "error": error,
                                                "source": scalar(fields, "sourceToolAssistantUUID", "string"),
                                                "outputBytes": None if out is None else len(out.encode("utf-8"))})
@@ -522,22 +592,29 @@ class ClaudeReader:
         return list(enumerate(content.children)) if content.kind == "array" else []
 
     @staticmethod
-    def _prose(fields, message, record):
-        if record.scope != "main" or scalar(fields, "isMeta", default=False):
+    def _prose(fields, message, record, *, main_only=True):
+        if (main_only and record.scope != "main") or scalar(fields, "isMeta", default=False):
             return ""
         content = message.get("content")
         if record.kind == "user":
             origin = fields.get("origin")
             if origin is None or scalar(origin.members(), "kind", "string") != "human":
                 return ""
+        def permitted(value):
+            if not isinstance(value, str):
+                raise ValueError("invalid text block")
+            markers = ("<command-", "<local-command-", "<system-reminder>", "<bash-input>", "<bash-stdout>")
+            return not value.lstrip().startswith(markers) and not (record.kind == "user" and value.lstrip().startswith(("/", "!")))
         if content.kind == "string":
-            prose = content.scalar
+            prose = content.scalar if permitted(content.scalar) else ""
         else:
             pieces = []
             for block in content.children:
                 b = block.members()
                 if scalar(b, "type", "string") == "text":
-                    pieces.append(scalar(b, "text", "string"))
+                    value = scalar(b, "text", "string")
+                    if permitted(value):
+                        pieces.append(value)
             prose = "\n\n".join(pieces)
         # Native command/internal output strings are not human conversation context.
         if record.kind == "user" and (prose.lstrip().startswith(("/", "!", "<command-", "<local-command-", "<system-reminder>"))):
@@ -545,6 +622,8 @@ class ClaudeReader:
         return prose
 
     def _read(self, index, record):
+        if record.length > SOURCE_LIMIT:
+            raise ReaderError(413, "source-limit", "record exceeds source read limit")
         with open_contained(index.root, index.path) as source:
             st = os.fstat(source.fileno())
             if index.signature and (st.st_dev, st.st_ino) != index.signature[:2]:
@@ -555,19 +634,50 @@ class ClaudeReader:
         if digest(raw) != record.hash:
             self._reset(index)
             raise ReaderError(409, "stale-epoch", "indexed record changed; reselect")
+        self._stable(index)
         return parse_record(raw)
 
     def _session(self, ref):
         sid, path = self._get(ref, "session")
         if (sid, path) not in self.inventory:
-            raise ReaderError(404, "missing", "session no longer inventoried")
+            # The opaque handle already authorizes this exact discovered path. No
+            # browser-provided path; summary eviction is not source reinterpretation.
+            session = self._session_uuid(sid, path)
+            self.inventory[(sid, path)] = {"session": session, "sequence": 0, "title": session,
+                                          "cwd": "unknown", "status": "indexing"}
         return self._index(sid, path)
+
+    def _session_uuid(self, sid, path):
+        relative = path.relative_to(self.stores[sid]["root"])
+        if "subagents" in relative.parts:
+            at = relative.parts.index("subagents")
+            return relative.parts[at - 1]
+        return path.stem
 
     def _scope_ref(self, index, scope):
         return self._ref("scope", (index.store, index.path, scope))
 
     def sessions(self, cursor=None, storeRef=None, workspace=None):
         with self.lock:
+            if not cursor:
+                if self.discovery is not None:
+                    self.discovery.close()
+                self.discovery = None
+                self.inventory_generation = secrets.token_urlsafe(24)
+                self.inventory.clear()
+                self.inventory_revision = 0
+                self.discovery_done = False
+            start = 0
+            if cursor:
+                generation, start, old_filter, old_workspace = self._get(cursor, "inventory-cursor")
+                if generation != self.inventory_generation:
+                    raise ReaderError(409, "stale", "inventory scan restarted; reselect")
+                if (old_filter, old_workspace) != (storeRef, workspace):
+                    raise ReaderError(400, "schema", "cursor filter mismatch")
+                # Returned summaries are safely evicted; index bodies were never cached.
+                for key in list(self.inventory):
+                    if self.inventory[key].get("sequence", 0) <= start:
+                        del self.inventory[key]
             diagnostics, discovery_done = self._discover()
             sid_filter = None
             if storeRef:
@@ -575,22 +685,18 @@ class ClaudeReader:
                 if not matches:
                     raise ReaderError(409, "stale", "unknown store; reselect")
                 sid_filter = matches[0]
-            start = 0
-            if cursor:
-                start, old_filter, old_workspace = self._get(cursor, "inventory-cursor")
-                if (old_filter, old_workspace) != (storeRef, workspace):
-                    raise ReaderError(400, "schema", "cursor filter mismatch")
             rows, work = [], 0
             items = list(self.inventory.items())
             end = start
-            for position in range(start, len(items)):
+            for position in range(len(items)):
                 (sid, path), summary = items[position]
-                end = position + 1
+                if summary.get("sequence", 0) <= start:
+                    continue
+                if work >= SUMMARY_FILES_PER_PAGE:
+                    break
+                end = max(end, summary.get("sequence", 0))
                 if sid_filter and sid != sid_filter:
                     continue
-                if work >= PAGE_EVENTS:
-                    end = position
-                    break
                 work += 1
                 try:
                     index = self._index(sid, path)
@@ -609,9 +715,9 @@ class ClaudeReader:
                              "scopes": [{"label": s, "scopeRef": self._scope_ref(index, s)} for s in scopes],
                              "capabilities": {"history": True, "nativeInput": False},
                              "source": "native" if config.get("native") else "windows-history"})
-            more = end < len(items) or not discovery_done
+            more = any(s.get("sequence", 0) > end for s in self.inventory.values()) or not discovery_done
             return envelope(sessions=rows, diagnostics=diagnostics, hasMore=more,
-                            nextCursor=self._ref("inventory-cursor", (end, storeRef, workspace)) if more else None,
+                            nextCursor=self._ref("inventory-cursor", (self.inventory_generation, end, storeRef, workspace)) if more else None,
                             inventoryRevision=self.inventory_revision, status="complete" if discovery_done else "discovering")
 
     def _path(self, index, scope, leafRef=None):
@@ -634,13 +740,31 @@ class ClaudeReader:
         while at:
             if at.uuid in seen or (scope, at.uuid) in index.ambiguous or at.kind == "diagnostic":
                 raise ReaderError(409, "ambiguous", "unsupported or conflicting parent chain")
-            self._read(index, at)  # lineage witnesses cannot splice rewritten ancestors
+            # Prefix witnesses validated by _refresh and stable file signature cover
+            # metadata ancestry; only returned/selected bodies require full rereads.
             seen.add(at.uuid)
             path.append(at)
             if at.parent is not None and at.parent not in records:
                 raise ReaderError(409, "ambiguous", "missing parent linkage")
             at = records.get(at.parent)
+        self._stable(index)
         return list(reversed(path)), choices
+
+    def _extension(self, index, scope, selected):
+        current, choices = self._path(index, scope)
+        if current is None:
+            descendants = []
+            for choice in choices:
+                path, _ = self._path(index, scope, choice["leafRef"])
+                if any(r.uuid == selected[-1].uuid for r in path):
+                    descendants.append(path)
+            if len(descendants) != 1:
+                raise ReaderError(409, "ambiguous", "multiple descendant leaves; explicitly reselect")
+            current = descendants[0]
+        boundary = selected[-1].uuid
+        if not any(r.uuid == boundary for r in current):
+            raise ReaderError(409, "stale", "selected path no longer extends boundary")
+        return current, choices
 
     def _target(self, targetRef):
         sid, path, scope, uid, epoch = self._get(targetRef, "target")
@@ -668,6 +792,11 @@ class ClaudeReader:
                     raise ReaderError(409, "ambiguous", "scope/session mismatch")
                 if fileEpoch and fileEpoch != index.epoch:
                     raise ReaderError(409, "stale-epoch", "epoch changed; reselect")
+                if cursor and not leafRef:
+                    expected = self._get(cursor, "event-cursor")[0]
+                    if expected[:3] != (index.store, index.path, scope) or expected[4] != index.epoch:
+                        raise ReaderError(409, "stale-epoch", "cursor scope/epoch changed")
+                    leafRef = self._ref("leaf", expected)
                 selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail") else (None, [])
             if selected is None:
                 return envelope(sessionRef=sessionRef, scopeRef=scopeRef, fileEpoch=index.epoch, events=[],
@@ -677,9 +806,15 @@ class ClaudeReader:
             identity = (index.store, index.path, scope, uid, index.epoch)
             start = 0
             if cursor:
-                expected, start = self._get(cursor, "event-cursor")
+                expected, start, direction, boundary_revision = self._get(cursor, "event-cursor")
                 if expected != identity:
                     raise ReaderError(409, "stale-epoch", "cursor scope/leaf/epoch mismatch")
+                if boundary_revision > index.revision:
+                    raise ReaderError(409, "stale", "index revision reset")
+                if direction == "delta":
+                    selected, choices = self._extension(index, scope, selected)
+                    uid = selected[-1].uuid
+                    identity = (index.store, index.path, scope, uid, index.epoch)
             target = self._ref("target", identity) if scope == "main" else None
             rows, diagnostics, used, end = [], [], 0, start
             for number in range(start, len(selected)):
@@ -705,9 +840,11 @@ class ClaudeReader:
                             scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", identity),
                             fileEpoch=index.epoch, targetRef=target, events=rows, branches=choices,
                             traces=sorted({r.scope for r in index.records if r.scope != "main"}),
-                            diagnostics=diagnostics, indexRevision=index.revision, change="snapshot",
+                            diagnostics=diagnostics, indexRevision=index.revision,
                             status="complete", hasMore=more,
-                            nextCursor=self._ref("event-cursor", (identity, end)) if more else None)
+                            change="append" if cursor and direction == "delta" else "snapshot",
+                            nextCursor=self._ref("event-cursor", (identity, end, "forward", index.revision)) if more else None,
+                            deltaCursor=self._ref("event-cursor", (identity, len(selected), "delta", index.revision)))
 
     def _join(self, index, call_record, call, selected):
         candidates = [(r, c) for r in selected for c in r.calls if c["id"] == call["id"]]
@@ -722,9 +859,15 @@ class ClaudeReader:
         return "error" if block["error"] else "stored", (result, block)
 
     def _event(self, index, record, selected, identity):
+        if record.kind not in ("user", "assistant"):
+            self._stable(index)
+            return {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
+                    "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
+                    "status": record.reason or "metadata", "text": "", "textBytes": 0,
+                    "calls": [], "orphanResults": [], "replays": record.replay}
         text, root = self._read(index, record)
         fields = root.members()
-        prose = self._prose(fields, fields["message"].members(), record) if record.kind in ("user", "assistant") else ""
+        prose = self._prose(fields, fields["message"].members(), record, main_only=False) if record.kind in ("user", "assistant") else ""
         size = len(prose.encode("utf-8"))
         calls = []
         for call in record.calls:
@@ -733,7 +876,7 @@ class ClaudeReader:
             calls.append({**call, "callRef": cref, "status": status,
                           "outputBytes": result[1]["outputBytes"] if result else None})
         orphans = [b["id"] for b in record.results if not any(c["id"] == b["id"] for r in selected for c in r.calls)]
-        return {"recordRef": self._ref("record", (identity, record.uuid, record.offset)),
+        return {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
                 "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
@@ -756,11 +899,11 @@ class ClaudeReader:
                 raise ReaderError(409, "ambiguous", "context requires main path")
             blocks, users, diagnostics = [], 0, []
             for record in reversed(selected):
-                text, root = self._read(index, record)
-                fields = root.members()
                 if record.kind not in ("user", "assistant"):
                     diagnostics.append({"uuid": record.uuid, "reason": "control-or-metadata"})
                     continue
+                text, root = self._read(index, record)
+                fields = root.members()
                 prose = self._prose(fields, fields["message"].members(), record)
                 if not prose or record.reason or record.prose_bytes > BODY_LIMIT:
                     diagnostics.append({"uuid": record.uuid, "reason": record.reason or "excluded-or-body-limit"})
@@ -794,6 +937,7 @@ class ClaudeReader:
             if epoch != fileEpoch or epoch != index.epoch:
                 raise ReaderError(409, "stale-epoch", "call witness changed; reselect")
             selected, _ = self._path(index, scope, self._ref("leaf", identity))
+            selected, _ = self._extension(index, scope, selected)
             if index.status not in ("complete", "incomplete-tail"):
                 raise ReaderError(409, "indexing", "selected snapshot unavailable during indexing")
             matches = [(r, c) for r in selected for c in r.calls if (r.uuid, c["block"], c["id"]) == (uid, number, callid)]

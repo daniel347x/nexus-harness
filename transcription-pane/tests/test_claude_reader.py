@@ -325,6 +325,162 @@ class ReaderTests(unittest.TestCase):
                 self.assertNotIn("Sanitized stored result", context["text"])
                 self.assertNotIn("recorded stub", context["text"])
 
+    def test_bounded_inventory_exhaustive_beyond_eviction_limit(self):
+        for n in range(1, 30):
+            session = uid(4000 + n)
+            (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        cursor, seen = None, []
+        with patch.object(cr, "INVENTORY_FILES", 4), patch.object(cr, "SUMMARY_FILES_PER_PAGE", 3):
+            for _ in range(40):
+                page = self.reader.sessions(cursor=cursor)
+                seen.extend(r["uuid"] for r in page["sessions"])
+                self.assertLessEqual(len(self.reader.inventory), 4)
+                if not page["hasMore"]:
+                    break
+                cursor = page["nextCursor"]
+            else:
+                self.fail("inventory continuation did not exhaust")
+        self.assertEqual(len(seen), 29)
+        self.assertEqual(len(set(seen)), 29)
+
+    def test_inventory_cursor_restarted_scan_is_stale(self):
+        for n in range(12):
+            session = uid(5000 + n)
+            (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        cursor = self.reader.sessions()["nextCursor"]
+        self.reader.sessions()
+        with self.assertRaises(cr.ReaderError) as error:
+            self.reader.sessions(cursor=cursor)
+        self.assertEqual(error.exception.status, "stale")
+
+    def test_discovery_suspends_before_unreturned_summary_cap(self):
+        for n in range(20):
+            session = uid(9000 + n)
+            (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        with patch.object(cr, "SUMMARY_FILES_PER_PAGE", 3):
+            _, complete = self.reader._discover()
+        self.assertFalse(complete)
+        self.assertLessEqual(len(self.reader.inventory), 3)
+
+    def test_aggregate_summary_memory_and_cwd_bounded(self):
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}], summary_limit=8000)
+        for n in range(12):
+            session = uid(6000 + n)
+            (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        cursor = None
+        while True:
+            page = self.reader.sessions(cursor=cursor)
+            self.assertLessEqual(sum(i.summary_bytes for i in self.reader.files.values()), 8000)
+            if not page["hasMore"]:
+                break
+            cursor = page["nextCursor"]
+        self.write([record(n, n - 1 if n > 1 else None, cwd="/cwd/" + str(n)) for n in range(1, 6)])
+        self.reader.summary_limit = cr.INDEX_SUMMARY_BYTES
+        reference = self.reader._ref("session", ("test", self.path))
+        selected = self.reader._session(reference)
+        self.assertEqual(len(selected.cwds), 2)
+        for index in self.reader.files.values():
+            self.assertLessEqual(len(index.cwds), 2)
+
+    def test_unchanged_target_validation_does_not_reread_all_bodies(self):
+        self.write([record(n, n - 1 if n > 1 else None) for n in range(1, 205)])
+        page = self.events()
+        with patch.object(self.reader, "_read", wraps=self.reader._read) as body:
+            self.reader.validate_target(page["targetRef"])
+            self.assertEqual(body.call_count, 0)
+
+    def test_append_delta_snapshot_boundary_and_key_stability(self):
+        self.write([record(1), record(2, 1)])
+        page = self.events()
+        old_epoch = page["fileEpoch"]
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(3, 2, content="new")) + "\n")
+        delta = self.reader.events(targetRef=page["targetRef"], cursor=page["deltaCursor"])
+        self.assertEqual(delta["change"], "append")
+        self.assertEqual([r["text"] for r in delta["events"]], ["new"])
+        self.assertEqual(delta["fileEpoch"], old_epoch)
+        self.assertNotEqual(delta["targetRef"], page["targetRef"])
+        old = self.reader.events(targetRef=page["targetRef"])
+        self.assertEqual(len(old["events"]), 2)  # old target never silently retargeted
+        self.assertEqual(old["events"][0]["recordRef"], page["events"][0]["recordRef"])
+        empty = self.reader.events(targetRef=delta["targetRef"], cursor=delta["deltaCursor"])
+        self.assertEqual(empty["events"], [])
+
+    def test_delta_new_branch_never_guesses_leaf(self):
+        self.write([record(1)])
+        page = self.events()
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(2, 1)) + "\n" + json.dumps(record(3, 1)) + "\n")
+        with self.assertRaises(cr.ReaderError) as error:
+            self.reader.events(targetRef=page["targetRef"], cursor=page["deltaCursor"])
+        self.assertEqual(error.exception.status, "ambiguous")
+
+    def test_paged_snapshot_append_does_not_splice_new_leaf(self):
+        self.write([record(n, n - 1 if n > 1 else None) for n in range(1, 103)])
+        address = self.address()
+        first = self.reader.events(**address)
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(103, 102)) + "\n")
+        second = self.reader.events(**address, cursor=first["nextCursor"])
+        self.assertEqual([r["uuid"] for r in second["events"]], [uid(101), uid(102)])
+        self.assertEqual(first["leafRef"], second["leafRef"])
+
+    def test_held_call_refresh_follows_only_unique_descendants(self):
+        self.write(self.pair()[:1])
+        page = self.events()
+        call = page["events"][0]["calls"][0]["callRef"]
+        self.assertEqual(self.reader.snapshot(call, page["fileEpoch"])["status"], "pending-or-missing")
+        with self.path.open("a") as f:
+            f.write(json.dumps(self.pair(out="completed")[1]) + "\n")
+        self.assertEqual(self.reader.snapshot(call, page["fileEpoch"])["output"], "completed")
+
+    def test_real_layout_subagent_is_separate_scope(self):
+        self.write([record(1, content="main")])
+        sub = self.path.parent / SESSION / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-other.jsonl").write_text(json.dumps(record(1, content="AGENT", agentId="other", isSidechain=True)) + "\n")
+        page = self.reader.sessions()
+        rows = page["sessions"]
+        self.assertEqual(len(rows), 2)
+        agent = next(r for r in rows if r["scopes"][0]["label"] != "main")
+        events = self.reader.events(sessionRef=agent["sessionRef"], scopeRef=agent["scopes"][0]["scopeRef"])
+        self.assertIsNone(events["targetRef"])
+        self.assertEqual(events["events"][0]["text"], "AGENT")
+        main = next(r for r in rows if r is not agent)
+        events = self.reader.events(sessionRef=main["sessionRef"], scopeRef=main["scopes"][0]["scopeRef"])
+        self.assertEqual(self.reader.context(events["targetRef"], 0)["text"], "[USER]\nmain")
+
+    def test_oversize_line_continuation_preserves_next_framed_record(self):
+        self.reader.scan_bytes = 64
+        self.path.write_bytes(b'"' + b'x' * 900 + b'"\n' + (json.dumps(record(1)) + '\n').encode())
+        with patch.object(cr, "SOURCE_LIMIT", 512):
+            for _ in range(20):
+                rows = self.reader.sessions()["sessions"]
+                if rows[0]["status"] == "complete":
+                    break
+            else:
+                self.fail("oversize framing did not continue")
+            page = self.reader.events(sessionRef=rows[0]["sessionRef"], scopeRef=rows[0]["scopes"][0]["scopeRef"])
+            self.assertEqual(page["events"][0]["text"], "hello")
+            self.assertIn("source-limit", str(page["diagnostics"]))
+
+    def test_internal_text_blocks_filtered_independently(self):
+        self.write([record(1, content=[{"type": "text", "text": "genuine"},
+                                     {"type": "text", "text": "<local-command-stdout>internal"},
+                                     {"type": "tool_result", "tool_use_id": "orphan", "content": "TOOL"}])])
+        page = self.events()
+        context = self.reader.context(page["targetRef"], 0)
+        self.assertEqual(context["text"], "[USER]\ngenuine")
+
+    def test_uncommitted_large_summary_not_retained_past_limit(self):
+        self.write(self.pair("large", "result"))
+        self.reader.summary_limit = 64
+        rows = self.reader.sessions()["sessions"]
+        self.assertEqual(rows[0]["status"], "index-limit")
+        index = next(iter(self.reader.files.values()))
+        self.assertEqual(index.by_uuid, {})
+        self.assertEqual(index.records, [])
+
 
 if __name__ == "__main__":
     unittest.main()

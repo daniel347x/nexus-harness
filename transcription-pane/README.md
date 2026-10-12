@@ -51,17 +51,36 @@ versions/blocks are diagnostics, not qualification. `savedArtifact` in synthetic
 fixtures is policy evidence only, **not an observed native offload format**.
 
 Index constants: scan 1 MiB/1000 lines per refresh (one whole bounded record may
-cross scan bytes); per-file 100,000 records/16 MiB summaries; 32 resident file
-indexes; 50,000 opaque handles; discovery 1000 entries per call; preview 512 UTF-8
-bytes. Bodies are released after indexing and reread only on explicit operations.
+cross scan bytes); per-file 100,000 records; aggregate 16 MiB summary-accounting
+units across at most 32 resident indexes (640 bytes plus twice the UTF-8 repr size
+per record; not a promise about total Python RSS); 50,000 opaque handles; inventory
+4096 summaries with at most eight newly discovered files/index refreshes per page;
+discovery 1000 directory entries per call; preview 512 UTF-8 bytes. One page has at
+most eight bounded scan operations, not an all-store scan. Bodies are released
+after indexing and reread only for returned prose or deliberately selected bodies.
 Detected rewrite/append validates old-prefix witnesses in bounded continuations;
 each referenced record hash is revalidated at open, including same-length rewrites.
-Index eviction invalidates epoch refs. Incomplete final UTF-8/JSONL waits for newline.
+Index eviction invalidates epoch refs. Metadata ancestry uses the validated prefix
+and stable file signature rather than rereading all ancestors on every operation.
+Oversize lines are drained to their unambiguous newline in bounded continuations;
+later framed records remain reachable. Incomplete final UTF-8/JSONL waits for newline.
 
-**Remaining before U1 is complete:** event/delta follow semantics and revision/reset
-continuations; enforce complete aggregate inventory/index-memory bounds; finish
-source-overlimit framing continuation; eliminate full ancestry body rereads from
-unchanged polls; expand all required fault/negative-control coverage. The current
+**Reader continuation (still PARTIAL):** inventory cursors carry a scan generation
+and ordinal; starting a new initial listing explicitly invalidates old scan cursors.
+Returned summaries may be evicted without losing the still-authorized exact source
+handle. Session paging has no age/first-N exclusion. Event `nextCursor` freezes the
+snapshot leaf/direction/revision/boundary; `deltaCursor` explicitly asks for a unique
+descendant extension and returns `change:"append"` plus the NEW leaf/target identity.
+The old target stays pinned. Branching or epoch change requires explicit reselect;
+it never guesses the newest leaf. Record keys remain stable across append. Held
+call refresh can follow only its uniquely extending path, including an eventual
+result; other branches cannot supply that result. Separate subagent traces show
+supported prose but still cannot supply main context/native targets.
+
+**Remaining before U1 is complete:** verify the complete reader/API fault matrix,
+including paging all malformed/unknown diagnostic boundaries (current diagnostics
+are capped per response), exact/over limits, trace/fork/provenance and delta/reset
+race breadth; expand all required fault/negative-control coverage. The current
 controller has guarded one-shot transport and hash-only telemetry but still needs
 delayed same-generation hook/turn correlation, owned-launch integration/metadata
 limits, preflight NEW-record boundary/provenance confirmation and a complete
