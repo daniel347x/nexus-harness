@@ -25,7 +25,9 @@
           "--user=ubuntu",
           "--key=/mnt/e/__daniel347x/__Scratch/ssh/keys/example-ssh-key/example-0000-003-id",
           "--timeout=3600000",
-          "--maxChars=none"
+          "--maxChars=none",
+          "--disableApproval",
+          "--group=dev"
         ]
       }
     }
