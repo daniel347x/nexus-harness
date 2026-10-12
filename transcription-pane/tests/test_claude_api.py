@@ -1,6 +1,7 @@
 import http.client
 import json
 import sys
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,56 @@ from test_claude_reader import SESSION, record, uid
 
 
 class ApiTests(unittest.TestCase):
+    def test_real_api_shared_core_different_tail_unicode_order_and_raw_authority(self):
+        previews = []
+        core = Path(__file__).resolve().parents[2] / "chrome-extension/codenomad-session-watcher/tool-preview-core.js"
+        program = "require('vm').runInThisContext(require('fs').readFileSync(process.argv[1],'utf8')); const data=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(opcToolPreview.preview(data,'mcp__workflowy__anchor',{descriptor:true}));"
+        for tail in ("TAIL-A😀", "TAIL-B😀"):
+            content = "🌈" * 200000 + tail
+            inp = {"params": {"content": content, "middle": "x" * 500, "tieFirst": "aa", "tieSecond": "bb", "target": 1,
+                              "nested": {"long": "q" * 129, "small": 0}}, "verb": "point.capture"}
+            path = Path(self.temp.name) / (SESSION + ".jsonl")
+            path.write_text(json.dumps(record(1, kind="assistant", content=[{"type":"tool_use", "id":"call", "name":"mcp__workflowy__anchor", "input":inp}])) + "\n")
+            self.httpd.claude_reader = ClaudeReader([{"id":"test", "root":self.temp.name}])
+            row = self.request('/api/claude/sessions')[2]['sessions'][0]
+            status, headers, page = self.request('/api/claude/events?' + urlencode({"sessionRef":row['sessionRef'], "scopeRef":row['scopes'][0]['scopeRef']}))
+            self.assertEqual(status, 200); self.assertEqual(headers['Cache-Control'], 'no-store')
+            call = page['events'][0]['calls'][0]
+            original = json.dumps(call['previewData'])
+            output = subprocess.run(['node', '-e', program, str(core)], input=original, text=True, capture_output=True, timeout=10, check=True).stdout.strip()
+            parsed = json.loads(output)
+            self.assertEqual(list(parsed)[0], 'verb')
+            self.assertEqual(list(parsed['params'])[:3], ['target', 'tieFirst', 'tieSecond'])
+            self.assertLess(list(parsed['params']).index('middle'), list(parsed['params']).index('content'))
+            self.assertEqual(list(parsed['params']['nested']), ['long', 'small'])
+            self.assertEqual(parsed['params']['content'], content[:64] + '…' + content[-64:])
+            self.assertEqual(json.dumps(call['previewData']), original)
+            snapshot = self.httpd.claude_reader.snapshot(call['callRef'], page['fileEpoch'])
+            self.assertEqual(json.loads(snapshot['input']), inp)
+            self.assertEqual(call['inputBytes'], snapshot['inputBytes'])
+            self.assertIsNone(call['outputBytes'])
+            previews.append(output)
+        self.assertNotEqual(previews[0], previews[1])
+
+    def test_fixed_preview_core_route_is_exact_shared_bytes_and_origin_bounded(self):
+        core = Path(__file__).resolve().parents[2] / "chrome-extension/codenomad-session-watcher/tool-preview-core.js"
+        for headers, expected in (({}, 200), ({"Origin": "http://127.0.0.1:9899"}, 403),
+                                  ({"Host": "foreign.example"}, 403), ({"Sec-Fetch-Site": "cross-site"}, 403)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request('GET', '/tool-preview-core.js', headers=headers)
+            response = conn.getresponse(); body = response.read()
+            self.assertEqual(response.status, expected)
+            self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+            if expected == 200:
+                self.assertEqual(body, core.read_bytes())
+            conn.close()
+        self.assertEqual(self.request('/tool-preview-core.js', 'POST')[0], 405)
+        status, headers, _ = self.request('/tool-preview-core.js', 'OPTIONS', {"Origin":"https://foreign.example"})
+        self.assertEqual(status, 403)
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(self.request('/tool-previews.js')[0], 404)  # no generic extension-file route
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         path = Path(self.temp.name) / (SESSION + ".jsonl")

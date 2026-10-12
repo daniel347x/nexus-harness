@@ -5,6 +5,41 @@ const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../tool-previews.js'), 'utf8');
 const shared = fs.readFileSync(path.join(__dirname, '../tool-record-text.js'), 'utf8');
+const core = fs.readFileSync(path.join(__dirname, '../tool-preview-core.js'), 'utf8');
+
+test('core is the sole crop/preview body and packaged scanner invokes it', async () => {
+  assert.doesNotMatch(source, /function\s+(?:cropString|preview)\s*\(/);
+  assert.match(source, /const \{ preview \} = opcToolPreview/);
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../manifest.json'), 'utf8'));
+  const scripts = manifest.content_scripts[0].js;
+  assert.ok(scripts.indexOf('tool-preview-core.js') < scripts.indexOf('tool-previews.js'));
+  const rowOne = row('part');
+  const h = harness([rowOne], () => record([['part', {params:{long:'x'.repeat(1000),short:1},verb:'read'}, 'mcp__workflowy__node']]));
+  await h.tick();
+  const preview = JSON.parse(rowOne.summary.label.textContent);
+  assert.deepEqual(Object.keys(preview), ['verb','params']);
+  assert.deepEqual(Object.keys(preview.params), ['short','long']);
+  assert.equal(preview.params.long, 'x'.repeat(64) + '…' + 'x'.repeat(64));
+});
+
+test('pure core Unicode edges, native families, stable ties and immutable inputs', () => {
+  const context = {TextEncoder}; vm.runInNewContext(core, context);
+  for (const length of [64,128,129,256,200000]) {
+    const text = '🌈'.repeat(length);
+    assert.equal(context.opcToolPreview.cropString(text), length <= 128 ? text : '🌈'.repeat(64)+'…'+'🌈'.repeat(64));
+  }
+  for (const family of ['node','system','anchor','beacon','glimpse','lightning_rod','slice_group','tag']) {
+    const input = {params:{large:'😀'.repeat(200),a:'aa',b:'bb',zero:0,nested:{large:1,small:0}},verb:'read'};
+    const before = JSON.stringify(input), actual = JSON.parse(context.opcToolPreview.preview(input,'mcp__workflowy__'+family));
+    assert.equal(JSON.stringify(input),before);
+    assert.deepEqual(Object.keys(actual),['verb','params']);
+    assert.deepEqual(Object.keys(actual.params).slice(0,3),['zero','a','b']);
+    assert.deepEqual(Object.keys(actual.params.nested),['large','small']);
+  }
+  const many = Object.fromEntries(Array.from({length:400},(_,i)=>['key'+i,i]));
+  assert.equal(Array.from(context.opcToolPreview.preview(many,'Bash')).length,1201);
+  assert.match(context.opcToolPreview.preview({schemaVersion:1,status:'unavailable',reason:'opaque precision'},'Bash',{descriptor:true}), /preview unavailable: opaque precision/);
+});
 
 function row(partId, messageId = 'message', sessionId = 'session', instanceId = 'instance') {
   const classes = new Set();
@@ -55,6 +90,7 @@ function harness(rows, fetcher) {
   };
   // Test-only visibility verifies originals remain retained; production exports no page globals.
   vm.runInNewContext(shared, context);
+  vm.runInNewContext(core, context);
   vm.runInNewContext(source.replace('const cache = new Map();', 'const cache = new Map(); globalThis.testCache = cache;'), context);
   return {
     requests, document, cache: context.testCache,

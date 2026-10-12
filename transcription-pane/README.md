@@ -1,5 +1,36 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## U2 in progress: shared previews and bounded input descriptors
+
+The U2 prerequisite increment is **partial, tested offline, not activated**;
+the `/sessions` UI, backend/target handshake and Claude mailbox/inspector remain
+to be implemented. This is not an accepted/completed U2 or native input proof.
+
+`/tool-preview-core.js` serves the exact packaged extension pure module (0.1.12).
+It is the sole string crop/Workflowy short-first preview renderer; the extension
+scanner delegates to it. The reader now supplies `calls[].previewData` instead of
+the arbitrary 512-byte raw prefix: schemaVersion1/status/value descriptors contain
+ordered objects/arrays, literal numeric tokens, and original string code-point /
+JSON-rendered lengths plus first/last128-code-point TRANSPORT edges. The core uses
+those facts for the required first/last64 display and original-length sorting.
+The reader never sorts, inserts ellipses or renders a preview. Native expected
+names are `mcp__workflowy__node/system/...`; existing OpenCode names still work.
+
+Projection ceilings: 64 KiB encoded descriptor per call, 2048 value nodes,
+depth32, keys <=4096 UTF-8 bytes, numeric lexemes <=128 chars. Missing, duplicate
+opaque payload keys, unsafe large integer precision and exceeded descriptor
+bounds yield labeled unavailable previews, not arbitrary first512 substitutes.
+Ordinary 200K string content retains its verb, short fields and both string edges.
+The existing aggregate index-summary and whole8MiB page bounds still apply.
+No full tool input/output body history is retained, and no per-row snapshot fetch
+is introduced. Exact selected raw snapshots/counts/FileEpoch/witnesses are unchanged.
+Preview numeric parsing is presentation-only; it is never lexical Copy authority.
+
+Future activation remains Manager/Dan-only after full U2 acceptance: save unsaved
+draft externally, idle pane-server stop/start and same-origin page reload;
+separately reload extension and CodeNomad for0.1.12. No OpenCode/proxy/Workflowy
+restart. N1/N2 are NOT RUN; resolved login does not qualify input or activation.
+
 ## Claude local history / U1 offline delivery
 
 The U1 reader/controller offline deliverables are **submitted for Conductor

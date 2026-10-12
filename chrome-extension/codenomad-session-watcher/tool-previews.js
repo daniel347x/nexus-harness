@@ -3,7 +3,7 @@
   'use strict';
   const ROW = '.tool-call'; // Also clear stale labels while recycled rows lack valid identity attributes.
   const cache = new Map();
-  const LIVE_INTERVAL = 2000, RETRY_INTERVAL = 15000, MAX_CACHE = 120, MAX_PREVIEW = 1200;
+  const LIVE_INTERVAL = 2000, RETRY_INTERVAL = 15000, MAX_CACHE = 120;
   const READ_LIMIT = 16 * 1024 * 1024, PART_LIMIT = 8 * 1024 * 1024, CACHE_BYTES = 8 * 1024 * 1024;
   const { rawMembers, toolSnapshotText, bytes, size, SIZE_NOTE } = opcToolText;
   let timer = null, activeReads = 0;
@@ -14,53 +14,7 @@
       ? { key: JSON.stringify([location.origin, ...ids]), ids } : null;
   }
 
-  function cropString(value) {
-    if (value.length <= 128) return value;
-    const head = [];
-    for (const character of value) { head.push(character); if (head.length === 129) break; }
-    if (head.length <= 128) return value;
-    // Only inspect the two edges, not millions of code points into an array.
-    let end = value.length, count = 0;
-    while (end > 0 && count++ < 64) {
-      end--;
-      const code = value.charCodeAt(end);
-      if (code >= 0xdc00 && code <= 0xdfff && end > 0) {
-        const previous = value.charCodeAt(end - 1);
-        if (previous >= 0xd800 && previous <= 0xdbff) end--;
-      }
-    }
-    return head.slice(0, 64).join('') + '…' + value.slice(end);
-  }
-
-  // @beacon[
-  //   id=auto-beacon@preview-opc-tools,
-  //   role=preview,
-  //   slice_labels=opc-codenomad-tools,
-  //   kind=ast,
-  //   comment=Preview-only Workflowy params ordering and Unicode string crops; original inputs stay untouched.,
-  // ]
-  function preview(input, toolName) {
-    if (input === undefined) return '';
-    let display = input;
-    const workflowy = /(?:^|[.:/_-])workflowy[.:/_-]+(?:node|anchor|beacon|glimpse|lightning_rod|slice_group|system|tag)$/i.test(toolName || '');
-    if (workflowy && input && typeof input === 'object' && !Array.isArray(input)) {
-      // Only the immediate params object is reordered. Measure before cropping; ties retain order.
-      const params = input.params;
-      display = { ...(Object.hasOwn(input, 'verb') ? { verb: input.verb } : {}), ...input };
-      if (params && typeof params === 'object' && !Array.isArray(params)) {
-        const entries = Object.entries(params).map(([key, value], index) => ({ key, value, index,
-          length: Array.from(JSON.stringify(value) ?? '').length }));
-        entries.sort((a, b) => a.length - b.length || a.index - b.index);
-        display.params = Object.fromEntries(entries.map(({ key, value }) => [key, value]));
-      }
-    }
-    // A stringify replacer crops string values at any depth, without sorting nested objects or
-    // mutating the original input. Code points preserve emoji/surrogate pairs at both crop edges.
-    const text = JSON.stringify(display, (_, value) => typeof value === 'string' ? cropString(value) : value);
-    if (!text) return '';
-    const characters = Array.from(text.replace(/\s+/g, ' '));
-    return characters.slice(0, MAX_PREVIEW).join('') + (characters.length > MAX_PREVIEW ? '…' : '');
-  }
+  const { preview } = opcToolPreview; // Shared core; no transformation body in scanner.
 
   // @beacon[
   //   id=auto-beacon@readMessage-opc-tools,

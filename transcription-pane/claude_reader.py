@@ -29,7 +29,9 @@ HANDLE_LIMIT = 50_000
 DISCOVERY_STEPS = 1000
 INVENTORY_FILES = 4096
 SUMMARY_FILES_PER_PAGE = 8
-PREVIEW_BYTES = 512
+PREVIEW_DATA_LIMIT = 64 * 1024
+PREVIEW_DATA_NODES = 2048
+PREVIEW_DATA_DEPTH = 32
 SUPPORTED_VERSIONS = {"2.1.185", "synthetic-v1"}
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
@@ -165,6 +167,69 @@ def projection(text, node):
     if node is None:
         return None
     return node.scalar if node.kind == "string" else text[node.start:node.end]
+
+
+# @beacon[
+#   id=opc-pane@preview_data,
+#   slice_labels=opc-pane,opc-codenomad-tools,
+#   kind=ast,
+#   comment=Bounded structural input transport facts and original string lengths/Unicode edges; only shared JS renders/sorts/crops, raw selected snapshots stay unchanged.,
+# ]
+def preview_data(text, span):
+    """Transport facts only; the shared JS core owns crop/sort/render."""
+    nodes, used = 0, 0
+
+    def charge(value):
+        nonlocal used
+        used += len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if used > PREVIEW_DATA_LIMIT:
+            raise ValueError("descriptor byte limit")
+
+    def project(value, depth=0):
+        nonlocal nodes
+        nodes += 1
+        if nodes > PREVIEW_DATA_NODES or depth > PREVIEW_DATA_DEPTH:
+            raise ValueError("descriptor structure limit")
+        if value.kind == "string":
+            original = value.scalar
+            # JSON.stringify string code-point length without a serialized copy.
+            length = 2 + sum(2 if c in '\\"\b\t\n\f\r' else 6 if ord(c) < 32 else 1 for c in original)
+            result = {"kind": "string", "characters": len(original), "jsonCharacters": length,
+                      "head": original[:128], "tail": original[-128:]}
+        elif value.kind == "number":
+            lexeme = text[value.start:value.end]
+            if len(lexeme) > 128 or (re.fullmatch(r"-?[0-9]+", lexeme) and abs(int(lexeme)) > 2**53 - 1):
+                raise ValueError("opaque numeric precision")
+            result = {"kind": "number", "lexeme": lexeme}
+        elif value.kind in ("null", "true", "false"):
+            result = {"kind": value.kind}
+        elif value.kind == "array":
+            charge({"kind": "array", "items": []})
+            return {"kind": "array", "items": [project(child, depth + 1) for child in value.children]}
+        elif value.kind == "object":
+            members = value.members()  # ambiguous payload duplicates remain raw, not previewable
+            charge({"kind": "object", "entries": []})
+            entries = []
+            for key, child in members.items():
+                if len(key.encode("utf-8")) > 4096:
+                    raise ValueError("descriptor key limit")
+                charge([key, None])
+                entries.append([key, project(child, depth + 1)])
+            return {"kind": "object", "entries": entries}
+        else:
+            raise ValueError("unsupported preview value")
+        charge(result)
+        return result
+
+    try:
+        if span is None:
+            return {"schemaVersion": 1, "status": "unavailable", "reason": "input missing"}
+        result = {"schemaVersion": 1, "status": "available", "value": project(span)}
+        if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > PREVIEW_DATA_LIMIT:
+            raise ValueError("descriptor byte limit")
+        return result
+    except (ValueError, UnicodeError, RecursionError) as error:
+        return {"schemaVersion": 1, "status": "unavailable", "reason": str(error)[:128]}
 
 
 def result_projection(text, node):
@@ -576,7 +641,7 @@ class ClaudeReader:
                         inp = projection(text, b.get("input"))
                         record.calls.append({"block": number, "id": callid, "name": name[:256],
                                              "inputBytes": None if inp is None else len(inp.encode("utf-8")),
-                                             "preview": None if inp is None else inp.encode("utf-8")[:PREVIEW_BYTES].decode("utf-8", "ignore")})
+                                              "previewData": preview_data(text, b.get("input"))})
                     elif typ == "tool_result":
                         callid = scalar(b, "tool_use_id", "string")
                         error = scalar(b, "is_error", default=False)

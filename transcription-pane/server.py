@@ -744,9 +744,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel == "tool-record-text.js":
+        if rel in ("tool-record-text.js", "tool-preview-core.js"):
+            if rel == "tool-preview-core.js":
+                host = self.headers.get("Host")
+                port = self.server.server_address[1]
+                if (host not in (f"127.0.0.1:{port}", f"localhost:{port}") or
+                        len(self.headers.get_all("Host", [])) != 1 or
+                        self.headers.get("Origin") not in (None, "http://" + host) or
+                        len(self.headers.get_all("Origin", [])) > 1 or
+                        self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+                    return self._json(403, {"error": "fixed loopback same-origin preview core only"})
             # One maintained browser snapshot/counting implementation, also packaged
-            # with the extension. Fixed path only; no general outside-static access.
+            # with the extension, plus the one pure preview core. Fixed paths only;
+            # no general outside-static access.
             shared = STATIC.parent.parent / "chrome-extension" / "codenomad-session-watcher" / rel
             return self._send(200, shared.read_bytes(), "text/javascript; charset=utf-8")
         f = (STATIC / rel).resolve()
@@ -758,6 +768,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, f.read_bytes(), ctype)
 
     def do_OPTIONS(self):
+        if urlsplit(self.path).path == "/tool-preview-core.js":
+            return self._json(403, {"error": "preview core grants no cross-origin preflight"})
         if urlsplit(self.path).path.startswith("/api/claude/"):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):

@@ -25,6 +25,50 @@ def record(n, parent=None, kind="user", content="hello", **extra):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_preview_data_preserves_transport_edges_original_lengths_and_raw(self):
+        values = []
+        for tail in ("TAIL-A😀", "TAIL-B😀"):
+            inp = {"params": {"content": "a" * 200000 + tail, "target": "[ap:ABC123]"}, "verb": "point.capture"}
+            self.write(self.pair(inp, "PRIVATE-OUTPUT-NOT-IN-ROWS"))
+            self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+            page = self.events()
+            call = page["events"][0]["calls"][0]
+            data = call["previewData"]
+            self.assertEqual(data["status"], "available")
+            self.assertNotIn("preview", call)  # no reachable arbitrary first512 fallback
+            self.assertNotIn("PRIVATE-OUTPUT-NOT-IN-ROWS", json.dumps(page))
+            self.assertLess(len(json.dumps(data).encode()), 4096)
+            params = dict(dict(data["value"]["entries"])["params"]["entries"])
+            self.assertEqual(params["content"]["head"], "a" * 128)
+            self.assertTrue(params["content"]["tail"].endswith(tail))
+            self.assertEqual(params["content"]["jsonCharacters"], len(inp["params"]["content"]) + 2)
+            snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
+            self.assertEqual(json.loads(snap["input"]), inp)
+            self.assertEqual(call["inputBytes"], snap["inputBytes"])
+            self.assertEqual(call["outputBytes"], len("PRIVATE-OUTPUT-NOT-IN-ROWS"))
+            values.append(data)
+        self.assertNotEqual(values[0], values[1])
+
+    def test_preview_data_limits_duplicates_and_opaque_numbers_do_not_change_raw(self):
+        for inp, reason in (([None] * (cr.PREVIEW_DATA_NODES + 1), "structure limit"),
+                            ({str(i): "😀" * 200 for i in range(500)}, "byte limit"),
+                            (2**80, "numeric precision")):
+            self.write(self.pair(inp))
+            self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+            page = self.events(); call = page["events"][0]["calls"][0]
+            data = call["previewData"]
+            self.assertEqual(data["status"], "unavailable")
+            self.assertIn(reason, data["reason"])
+            self.assertLess(len(json.dumps(data).encode()), cr.PREVIEW_DATA_LIMIT)
+            snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
+            self.assertEqual(json.loads(snap["input"]), inp)
+        wire = json.dumps(self.pair({"a": 1})[0]).replace('{"a": 1}', '{"a":1,"a":2}')
+        self.path.write_text(wire + "\n")
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}])
+        page = self.events(); call = page["events"][0]["calls"][0]
+        self.assertEqual(call["previewData"]["status"], "unavailable")
+        self.assertEqual(self.reader.snapshot(call["callRef"], page["fileEpoch"])["input"], '{"a":1,"a":2}')
+
     def setUp(self):
         base = Path.home() / ".local/state/opencode-companion/claude-cockpit-tests"
         base.mkdir(parents=True, exist_ok=True, mode=0o700)

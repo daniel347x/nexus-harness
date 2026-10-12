@@ -1,5 +1,23 @@
 # CodeNomad Session Watcher
 
+## Packaged 0.1.12: one shared preview core (U2 partial increment)
+
+`tool-preview-core.js` now owns the only `preview`/`cropString` implementation;
+the manifest and affected fixtures load it before `tool-previews.js`. Scanner
+record association, bounded caches, shared row requests/counts, native controls,
+watcher and inspector behavior are unchanged. Native `mcp__workflowy__<family>`
+and existing Workflowy names retain verb-first, original-rendered-value short-first
+params with stable ties, nested Unicode first/last64 crops and total1200-point cap.
+
+The same pure module accepts the pane reader's bounded structural previewData
+descriptors. This is presentation-only, never snapshot/raw Copy/count authority.
+The current increment is PARTIAL U2: a full `/sessions` consumer and native
+mailbox/target/inspector integration are still pending; do not claim both completed
+browser consumers or native client qualification. Packaged0.1.12 is not activation.
+Nothing was reloaded/restarted; final U2 checks/handoff and Manager/Dan idle
+authorization must precede activation. Extension reload + CodeNomad reload is
+distinct from a pane-server restart/page reload, with no OpenCode/proxy restart.
+
 Loaded unpacked in Chrome, this extension adds four small features to CodeNomad's loopback page:
 
 - `watcher.js` reads the visible session labels and reports the open session to the transcription pane.
