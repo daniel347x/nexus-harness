@@ -1145,7 +1145,14 @@ Named wrong-adapter/guard mutations must fail real assertions, not just import e
 Use unique ignored `tmp/chrome-cockpit-U2-*` profiles, never Dan's profile/live9911/9899.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
-    python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v
+    scratch=$(mktemp -d /tmp/opencode/cockpit-offline.XXXXXX)
+    mkdir -p tmp/u2-sol61  # legacy inspector fixture scratch root (ignored)
+    HOME="$scratch" python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v
+
+Use a fresh offline HOME so default private locks/journals/published-run pointers
+cannot overlap a running native cockpit. Controller fixtures additionally inject
+per-test journal directories. The legacy inspector scratch directory above is not
+native state; it is needed by its existing fixture, not by the product.
 
 Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live prompts, credentials or paid calls
 are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/

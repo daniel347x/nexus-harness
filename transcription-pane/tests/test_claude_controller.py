@@ -1361,7 +1361,8 @@ class ControllerTests(unittest.TestCase):
                 self.callback(argv)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         self.run = run
-        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed, reader=self.reader)
+        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed, reader=self.reader,
+                                             journal_root=self.directory / "journal")
         self.controller.observe(self.event(1, "SessionStart"))
         self.controller.turn = {"hash": self.cp["prose"][0]["textHash"], "sequence": 1, "entryAt": 100, "minimumPosition": 0}
         self.controller.observe(self.event(2, "Stop"))
@@ -1487,7 +1488,7 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(cc.ControllerError):
             self.controller.transport(text)
         self.assertEqual(sum("paste-buffer" in r[0] for r in self.commands), 1)
-        recovered = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed)
+        recovered = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, journal_root=self.directory / "journal")
         self.assertEqual(recovered.delivery, "uncertain")
 
     def test_edited_operation_consumes_arm(self):
@@ -1757,7 +1758,8 @@ class ControllerTests(unittest.TestCase):
 
     def test_shared_authority_release_prevents_stale_instance_paste(self):
         text = self.armed()
-        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         other.release()
         with self.assertRaises(cc.ControllerError):
             self.controller.transport(text)
@@ -1783,7 +1785,8 @@ class ControllerTests(unittest.TestCase):
     def test_second_instance_cannot_duplicate_possible_input(self):
         text = self.armed()
         self.controller.transport(text)
-        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         with self.assertRaises(cc.ControllerError):
             other.transport(text)
         self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
@@ -1895,7 +1898,8 @@ class ControllerTests(unittest.TestCase):
         (self.directory / "authority.json").unlink(missing_ok=True)
         path = self.directory / "telemetry.jsonl"
         path.write_text("".join(json.dumps(self.event(n, "SessionStart" if n == 1 else "statusLine")) + "\n" for n in range(1, 102)))
-        fresh = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        fresh = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         state = fresh.state()
         self.assertEqual(state["evidenceSequence"], 100)
         self.assertEqual(state["activity"], "unknown")
@@ -2068,7 +2072,7 @@ class ControllerTests(unittest.TestCase):
                 c.observe(event("Stop", lastAssistantHash=hashlib.sha256(answer["message"]["content"][0]["text"].encode()).hexdigest()))
             output = b"%9\t1\n" if "display-message" in argv else b""
             return subprocess.CompletedProcess(argv, 0, output, b"")
-        c = cc.ClaudeController(directory, run=run, probe=lambda: observed)
+        c = cc.ClaudeController(directory, run=run, probe=lambda: observed, journal_root=directory / "journal")
         c.observe(event("SessionStart", model=meta["model"], effort=meta["effort"]))
         def ask(instruction, assertion):
             if assertion.startswith("SESSION-ONLY high "):
