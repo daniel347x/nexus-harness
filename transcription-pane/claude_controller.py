@@ -185,6 +185,7 @@ STARTUP_DIALOG = re.compile(r"Enter to (confirm|continue|select)|Esc to (cancel|
 # highlighted answer (usually Yes), so a stray empty line only refreshes the screen.
 RELAY_KEYS = {"enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up", "left": "Left",
               "right": "Right", "esc": "Escape", "escape": "Escape", "tab": "Tab", "space": "Space"}
+LEAVE_TMUX = "leave this window: Ctrl+B, then D"
 RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right · a number · esc · type TEXT "
               "(an empty line just refreshes the screen)")
 
@@ -2163,13 +2164,17 @@ def launch_managed(args, *, coordinator=None):
             raise ControllerError("launch process identities unavailable")
         write_private(directory / "launch.json", meta)
         fixed_run(["tmux", "-S", meta["socket"], "set-option", "-g", "remain-on-exit", "on"])
+        # A watcher rarely in tmux forgets how to leave: say it in the window's own bottom bar.
+        fixed_run(["tmux", "-S", meta["socket"], "set-option", "-g", "status-right", " " + LEAVE_TMUX + " "])
+        fixed_run(["tmux", "-S", meta["socket"], "set-option", "-g", "status-right-length", "60"])
         print(json.dumps({"stateDir": str(directory), "session": session, "generation": meta["generation"],
                           "observe": ["tmux", "-S", meta["socket"], "attach-session", "-r"],
                           "status": "starting-unqualified"}), flush=True)
         if interactive:
-            print("Watch Claude Code live (read-only) in a second WSL terminal if you like: tmux -S " + meta["socket"] +
-                  " attach-session -r   (leave with Ctrl+B, then D). Every step below also shows its screen here.",
-                  flush=True)
+            print("\nOptional: watch Claude Code live in a second WSL terminal (read-only):\n"
+                  "    tmux -S " + meta["socket"] + " attach-session -r\n"
+                  "To LEAVE that window: press Ctrl+B, let go, then press D. (Its bottom bar says so too.)\n"
+                  "You don't need it: every step below shows Claude Code's screen here.\n", flush=True)
             if not relay_startup_dialogs(meta, directory):
                 print("Claude Code started without asking any startup question.", flush=True)
         result = None
@@ -2259,6 +2264,7 @@ class PreflightCoordinator:
         meta = self.controller.meta
         while True:
             show_native_screen(meta)
+            print("(Watching in a second window? Leave it with Ctrl+B, then D.)")
             print(instruction)
             answer = input("Type exactly " + assertion + " when true; 'decline' to stop; or " + RELAY_HELP + ": ").strip()
             if answer == assertion:
