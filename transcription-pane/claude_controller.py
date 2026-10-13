@@ -424,6 +424,15 @@ def qualification_telemetry(controller, prompt_sequence, modal_after, modal_befo
             "prompt": prompts[0], "modal": modals[-1]}
 
 
+def same_source(a, b):
+    """Same covered source bytes. Commit and tree ids are recorded but never compared:
+    an unrelated companion commit between stages must not fail a qualification."""
+    try:
+        return source_tree(a) == source_tree(b)
+    except (AttributeError, KeyError, TypeError):
+        return False
+
+
 def qualification_exit(directory, source, build, *, historical=False):
     """Prior OWNED no-shell exit on the exact same committed source/native build.
 
@@ -434,7 +443,7 @@ def qualification_exit(directory, source, build, *, historical=False):
     """
     directory = private_directory(directory)
     evidence = read_private(directory / "preflight-evidence.json", LAUNCH_METADATA_LIMIT)
-    if (type(evidence) is not dict or evidence.get("source") != source or evidence.get("build") != build or
+    if (type(evidence) is not dict or not same_source(evidence.get("source"), source) or evidence.get("build") != build or
             not str(evidence.get("N1", "")).startswith("PASS;") or
             evidence.get("noShellExit") != "PASS; owned pane dead" or
             type(evidence.get("exitBinding")) is not dict or
@@ -996,15 +1005,20 @@ class ClaudeController:
                 return None
             # The same reader admits the observed version ONLY for this exact
             # source/epoch. Unknown layouts and source replacement still refuse.
-            if proof["scope"] == "qualified-generation":
+            if evidence_only:
+                # A sealed receipt rests on our private evidence (proof hash, telemetry,
+                # operation journals, exit witness), never on Claude Code's own copy of the
+                # qualification transcript, which it deletes after cleanupPeriodDays.
+                cp = None
+            elif proof["scope"] == "qualified-generation":
                 cp = self.reader.adopt_qualified_source(proof["boundary"], self.meta["cliVersion"])
             else:
                 self.reader.qualify_native_source(proof["boundary"], self.meta["cliVersion"])
                 cp = self.reader.operation_checkpoint(proof["boundary"]["targetRef"], self.identity,
                                                      self.meta["session"], proof["boundary"])
             witness = gates["N1"]["record"]
-            if not any(all(row.get(k) == witness.get(k) for k in ("uuid", "hash", "offset", "position", "textHash"))
-                       for row in cp["eligible"]):
+            if cp is not None and not any(all(row.get(k) == witness.get(k) for k in ("uuid", "hash", "offset", "position", "textHash"))
+                                          for row in cp["eligible"]):
                 return None
             if witness.get("generation") != self.meta["generation"] or gates["N1"]["promptSequence"] > self.seq:
                 return None
@@ -1026,7 +1040,7 @@ class ClaudeController:
                         any(record["boundary"]["fileEpoch"] != proof["boundary"]["fileEpoch"] for record in verified)):
                     return None  # consistent original private epoch, never assigned to the new reader
                 for record in verified[:2]:
-                    if not any(all(row.get(k) == record["evidence"].get(k)
+                    if cp is not None and not any(all(row.get(k) == record["evidence"].get(k)
                                     for k in ("uuid", "hash", "offset", "position", "textHash")) for row in cp["eligible"]):
                         return None
                     if (type(record["entryBoundary"]) is not int or record["entryBoundary"] <= 0 or

@@ -747,6 +747,14 @@ class QualificationTests(unittest.TestCase):
                          "exitBinding":{"native":[99999999,"ended"],"generation":"prior-generation","session":SESSION}})
         self.proof["exitWitness"]=cc.qualification_exit(prior,self.source,self.proof["build"])
 
+    def test_exit_evidence_ignores_an_unrelated_commit_between_stages_but_not_a_source_change(self):
+        prior=self.c.directory/"prior-exit"
+        moved=self.copy(self.source);moved["companion"]["commit"]="9"*40;moved["companion"]["tree"]="8"*40
+        self.assertEqual(cc.qualification_exit(prior,moved,self.proof["build"]),self.proof["exitWitness"])
+        changed=self.copy(self.source);changed["companion"]["blobs"]["source"]="0"*64
+        with self.assertRaises(cc.ControllerError):cc.qualification_exit(prior,changed,self.proof["build"])
+        with self.assertRaises(cc.ControllerError):cc.qualification_exit(prior,{"bad":"shape"},self.proof["build"])
+
     def tearDown(self):
         self.source_patch.stop(); self.binary_patch.stop(); self.running_patch.stop(); self.f.tearDown()
 

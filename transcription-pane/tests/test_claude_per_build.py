@@ -117,6 +117,18 @@ class PerBuildTests(unittest.TestCase):
         self.assertEqual(launch["build"]["version"], "2.1.296 (double)")
         self.assertFalse(any("send-keys" in argv for argv, _ in self.f.commands[before:]))
 
+    def test_receipt_survives_claude_code_deleting_the_old_qualification_transcript(self):
+        # Claude Code deletes transcripts older than cleanupPeriodDays (default 30) at startup;
+        # the sealed private evidence must not expire with it (no monthly re-qualification).
+        self.q.c._invalidate("offline original process exited", "dead")
+        self.f.observed["dead"] = True
+        original = Path(self.final["boundary"]["transcript"])
+        self.assertTrue(original.exists())
+        original.unlink()
+        c = self.new_run()
+        c._test_observed["dead"] = False
+        self.assertTrue(c.state()["capabilities"]["productionQualified"])
+
     def test_same_major_update_adopted_major_change_and_config_source_mismatch_refused(self):
         c = self.new_run("2.9.1")
         self.assertTrue(c.state()["capabilities"]["productionQualified"])

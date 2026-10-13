@@ -80,7 +80,10 @@ and `--phase N3 --exit-proof DIRECTORY` commands remain available.
 Completed N3 seals `build-evidence.json` plus a content-addressed build receipt
 under private `~/.local/state/opencode-companion/claude-cockpit-tests/qualifications`.
 Its original records, telemetry and operation journals remain evidence and must not
-be deleted. Default N3 closes its test process and transient MCP config; the build
+be deleted. Claude Code's own copy of the qualification transcript is not needed: Claude
+Code deletes transcripts after `cleanupPeriodDays` (30 by default), and a sealed receipt
+rests only on this private evidence. A commit that does not touch the two covered files
+may land between the N1–N2 and N3 stages without failing the qualification. Default N3 closes its test process and transient MCP config; the build
 receipt survives. Optional N3 `--continue-production` retains that live process
 after the exact CONTINUE assertion and publishes it. Qualification/production
 receipts, full intended prose and token-bearing transient MCP config are **never Git
