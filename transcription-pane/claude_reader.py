@@ -973,6 +973,119 @@ class ClaudeReader:
                 "calls": calls, "orphanResults": orphans, "replays": record.replay}
 
     # @beacon[
+    #   id=opc-pane@operation_checkpoint,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Controller-only production acceptance witness: exact native main path/epoch and logical prefix plus full genuine human hashes; long history and large prose use reader limits, not the small smoke checkpoint.,
+    # ]
+    def operation_checkpoint(self, target_ref, transcript, session, previous=None, expected_text=None):
+        """Metadata only; never another parser/body store or a browser path route.
+
+        The selected target may be an ancestor of the current unique main leaf.
+        Every prior logical record/hash must still be its prefix. Replays do not
+        create candidates, and filtered mixed user content cannot acknowledge input.
+        """
+        with self.lock:
+            try:
+                index, scope, pinned, _ = self._target(target_ref)
+            except ReaderError as error:
+                if not previous or error.status != "stale":
+                    raise
+                # Only the controller's PRIVATE durable witness can restore a
+                # lost cache handle. No public request can select a filesystem path.
+                config = self.stores.get(previous["storeKey"])
+                if (not config or not config.get("native") or str(config["root"]) != previous["storeRoot"] or
+                        previous["session"] != session or previous["transcript"] != transcript or
+                        previous["targetRef"] != target_ref):
+                    raise ReaderError(409, "identity", "original durable native store identity unavailable")
+                self.inventory.setdefault((previous["storeKey"], Path(transcript)), {
+                    "session":session, "sequence":0, "cwd":"unknown", "title":session, "status":"indexing"})
+                index = self._index(previous["storeKey"], Path(transcript))
+                if index.status != "complete":
+                    raise ReaderError(409, "indexing", "restored native index still incomplete")
+                witness = previous.get("recoveryWitness", previous["sourceWitness"])
+                with open_contained(config["root"], Path(transcript)) as f:
+                    st = os.fstat(f.fileno())
+                    if [st.st_dev, st.st_ino] != witness["incarnation"] or st.st_size < witness["offset"]:
+                        raise ReaderError(409, "stale-epoch", "original file incarnation replaced/truncated")
+                    prefix = hashlib.sha256()
+                    remaining = witness["offset"]
+                    while remaining:
+                        block = f.read(min(SCAN_BYTES, remaining))
+                        if not block:
+                            raise ReaderError(409, "stale-epoch", "original prefix unavailable")
+                        prefix.update(block); remaining -= len(block)
+                    if prefix.hexdigest() != witness["prefixHash"]:
+                        raise ReaderError(409, "stale-epoch", "original durable byte prefix changed")
+                # Incarnation/prefix/record hashes prove the SAME epoch; do not
+                # invent acceptance from merely equal text in a new file/run.
+                index.epoch = previous["fileEpoch"]
+                scope = "main"
+                leaf = self._ref("leaf", (index.store, index.path, scope, previous["targetLeafUuid"], index.epoch))
+                pinned, _ = self._path(index, scope, leaf)
+            if (scope != "main" or not self.stores[index.store].get("native") or
+                    str(index.path) != transcript or index.session != session):
+                raise ReaderError(409, "identity", "operation requires exact bound native main target")
+            if index.status != "complete":
+                raise ReaderError(409, "indexing", "complete native operation index required")
+            selected, choices = self._path(index, "main")
+            if selected is None or len(choices) != 1 or not selected or selected[:len(pinned)] != pinned:
+                raise ReaderError(409, "ambiguous", "operation main path is not uniquely extending target")
+            if any(r.reason for r in selected):
+                raise ReaderError(409, "unsupported", "operation path contains unsupported records")
+            chain = [[r.uuid, r.hash] for r in selected]
+            base = previous["count"] if previous else len(chain)
+            prefix = digest(json.dumps(chain[:base], separators=(",", ":")).encode())
+            full_identity = {"storeRef": self.stores[index.store]["ref"],
+                             "sessionRef": self._ref("session", (index.store, index.path)), "scope": scope, "targetRef": target_ref,
+                             "session": session, "transcript": transcript, "fileEpoch": index.epoch,
+                             "storeKey": index.store, "storeRoot": str(index.root), "targetLeafUuid": pinned[-1].uuid}
+            if previous:
+                # Opaque store/session handles are cache-local; the durable store,
+                # UUID/path/incarnation and complete byte/logical prefix are authority.
+                full_identity.update(storeRef=previous["storeRef"], sessionRef=previous["sessionRef"])
+            if previous and (any(previous[k] != v for k, v in full_identity.items()) or
+                             base > len(chain) or previous["chainHash"] != prefix):
+                raise ReaderError(409, "stale-epoch", "original operation path/epoch/logical prefix changed")
+            eligible, assistants = [], []
+            for position, record in enumerate(selected):
+                if record.kind not in ("user", "assistant") or record.calls or record.results:
+                    continue
+                wire, tree = self._read(index, record)
+                fields = tree.members()
+                message = fields["message"].members()
+                text = self._prose(fields, message, record)
+                content = message["content"]
+                pure = content.kind == "string" or (content.kind == "array" and all(
+                    scalar(b.members(), "type", "string") == "text" for b in content.children))
+                full = content.scalar if content.kind == "string" else "\n\n".join(
+                    scalar(b.members(), "text", "string", default="") for b in content.children
+                    if scalar(b.members(), "type", "string") == "text") if content.kind == "array" else None
+                if not text or not pure or text != full:
+                    continue
+                raw = text.encode("utf-8", "strict")
+                if len(raw) > BODY_LIMIT:
+                    raise ReaderError(413, "body-limit", "full operation prose exceeds reader bound")
+                witness = {"uuid": record.uuid, "hash": record.hash, "offset": record.offset,
+                           "position": position, "textHash": digest(raw),
+                           "recordRef": self._ref("record", (index.store, index.path, record.scope,
+                                                           index.epoch, record.uuid, record.offset)),
+                           "exactText": expected_text is not None and text == expected_text}
+                if record.kind == "user":
+                    # Queued/delayed-origin rows are not a production acceptance witness.
+                    if scalar(fields, "promptSource", "string") != "queued":
+                        eligible.append(witness)
+                else:
+                    assistants.append({**witness, "endTurn": scalar(message, "stop_reason", "string") == "end_turn"})
+            self._stable(index)
+            return {**full_identity, "count": len(chain), "chain": chain,
+                    "chainHash": digest(json.dumps(chain, separators=(",", ":")).encode()),
+                    "sourceWitness": {"incarnation":list(index.signature[:2]), "offset":index.offset,
+                                      "prefixHash":index.prefix_hash.hexdigest()},
+                    "leafUuid": selected[-1].uuid, "eligible": eligible, "assistants": assistants,
+                    "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown"}
+
+    # @beacon[
     #   id=opc-pane@native_checkpoint,
     #   slice_labels=opc-pane,
     #   kind=ast,

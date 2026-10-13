@@ -40,10 +40,13 @@ EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 MODEL_IDS = {"claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"}  # candidate allowlist, NOT account/build qualification
 PERMISSIONS = {"default", "acceptEdits", "plan"}
 ACTIVITY = {"starting", "idle-candidate", "busy", "permission", "dialog", "error", "unknown", "dead"}
-HOOK_KINDS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+HOOK_KINDS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostModelSwitch",
               "PermissionRequest", "Stop", "StopFailure", "Notification", "statusLine"}
 AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery", "control", "revision", "seq",
-                    "telemetry_offset", "telemetry_signature", "identity", "effective", "reason", "turn", "pending_stop", "blocked_position", "entry_at")
+                    "telemetry_offset", "telemetry_signature", "identity", "effective", "reason", "turn", "pending_stop", "blocked_position", "entry_at",
+                    "control_revision", "control_evidence", "browser_arm_owner", "control_receipt")
+OPERATION_LIMIT = 32 * 1024 * 1024
+CONFIRMATION_SECONDS = 120
 
 
 class ControllerError(Exception):
@@ -229,10 +232,10 @@ class WriterLock:
 #   id=opc-pane@ClaudeController,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Single generation-bound native authority: OS-serialized shared state, exact process/cwd/socket evidence, turn-correlated hooks and guarded one-shot transport; browser input disabled.,
+#   comment=Single native authority: generation/process evidence and cockpit-global durable operations share OS-serialized one-shot transport; browser capability held pending actual attended qualification.,
 # ]
 class ClaudeController:
-    def __init__(self, run_dir, *, run=fixed_run, probe=None, reader=None):
+    def __init__(self, run_dir, *, run=fixed_run, probe=None, reader=None, journal_root=None):
         self.directory = private_directory(run_dir)
         self.meta = read_private(self.directory / "launch.json", LAUNCH_METADATA_LIMIT)
         self.run = run
@@ -248,6 +251,15 @@ class ClaudeController:
         self.arm_state = None
         self.delivery = "none"
         self.control = "none"
+        self.control_revision = 0
+        self.control_evidence = None
+        self.control_receipt = None
+        # ONE cockpit-wide journal namespace, never a per-target/generation namespace.
+        self.journal_root = Path(journal_root) if journal_root else PRIVATE_ROOT / "operations"
+        self.browser_arm = None  # never serialized; a restart cannot inherit an arm
+        self.browser_arm_owner = None
+        self.operations_depth = 0
+        self.execution_id = secrets.token_urlsafe(24)
         self.revision = 0
         self.seq = 0
         self.telemetry_offset = 0
@@ -297,6 +309,9 @@ class ClaudeController:
                             raise ControllerError("invalid shared authority generation/schema")
                         for key in AUTHORITY_FIELDS:
                             setattr(self, key, value[key])
+                        if self.browser_arm_owner and self.browser_arm_owner != self.execution_id:
+                            self.arm_state, self.browser_arm = None, None
+                            self.browser_arm_owner = None
                         self.authority_hash = fingerprint
                 self.authority_depth = 1
                 try:
@@ -345,6 +360,7 @@ class ClaudeController:
 
     def _invalidate(self, reason, activity="unknown"):
         self.binding, self.activity, self.arm_state = "invalid", activity, None
+        self.browser_arm, self.browser_arm_owner = None, None
         self.pending_stop = None
         self.reason = reason
         self.revision += 1
@@ -363,6 +379,7 @@ class ClaudeController:
             self.seq = event["sequence"]
             self.revision += 1
             self.arm_state = None
+            self.browser_arm, self.browser_arm_owner = None, None
             if event.get("status") == "unknown":
                 self._invalidate("missing/oversize/invalid native telemetry")
                 return False
@@ -425,6 +442,7 @@ class ClaudeController:
             if kind not in ("Stop", "statusLine"):
                 self.pending_stop = None
             if kind == "UserPromptSubmit":
+                previous_turn = self.turn
                 prompt_hash = event.get("promptHash")
                 if not isinstance(prompt_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", prompt_hash):
                     self._invalidate("missing prompt submission provenance")
@@ -437,6 +455,17 @@ class ClaudeController:
                             journal.get("generation") == self.meta["generation"] and self.seq > journal["telemetryBoundary"]):
                         minimum = journal["boundary"]["count"]
                 self.turn = {"hash": prompt_hash, "sequence": self.seq, "entryAt": entry, "minimumPosition": minimum}
+                if self.journal_root.exists():
+                    active = self._active_operation()
+                    if (active and active["kind"] == "send" and active["stage"] in ("possible-input", "entered") and
+                            active["generation"] == self.meta["generation"] and active["hash"] == prompt_hash and
+                            self.seq > active["telemetryBoundary"]):
+                        self.turn.update(minimumPosition=active["boundary"]["count"],
+                                         browserTarget=active["identity"]["targetRef"], browserBoundary={
+                                             k:v for k,v in active["boundary"].items() if k not in ("eligible", "assistants", "chain")},
+                                         browserOperation=active["operationId"], browserSubmissions=(
+                                             previous_turn.get("browserSubmissions", 0) + 1 if previous_turn and
+                                             previous_turn.get("browserOperation") == active["operationId"] else 1))
             if kind == "Stop":
                 # Helper arrival sequence is NOT the native turn identity. A late
                 # old Stop may get a new sequence; only unique full stored native
@@ -457,11 +486,22 @@ class ClaudeController:
             for key in ("model", "effort"):
                 if kind == "statusLine" or isinstance(event.get(key), str):
                     self.effective[key] = event.get(key)
+            if kind in ("statusLine", "PostModelSwitch"):
+                self.control_revision += 1
+                self.control_evidence = {"sequence": self.seq, "entryAt": entry,
+                                         "kind": kind, "generation": self.meta["generation"], "effective": dict(self.effective)}
             return True
 
     def _correlate_stop(self):
         try:
-            cp = self.checkpoint()
+            if self.turn and self.turn.get("browserTarget"):
+                cp = self.reader.operation_checkpoint(self.turn["browserTarget"], self.identity,
+                        self.meta["session"], self.turn["browserBoundary"])
+                cp = {**cp, "prose": [{**r, "kind": "user"} for r in cp["eligible"]] +
+                                     [{**r, "kind": "assistant"} for r in cp["assistants"]],
+                      "lastActivityPosition": cp["count"] - 1}
+            else:
+                cp = self.checkpoint()
             assistants = [r for r in cp["prose"] if r["kind"] == "assistant" and r["endTurn"]]
             users = [r for r in cp["prose"] if r["kind"] == "user"]
             matches = [r for r in assistants if r["textHash"] == self.pending_stop["hash"]]
@@ -523,20 +563,433 @@ class ClaudeController:
                     tuple(observed.get("execNative") or ()) == tuple(self.meta["native"]))
 
     def state(self):
+        # Global lock precedes generation lock everywhere; no AB/BA ordering.
+        if self.journal_root.exists():
+            with self._operations(), self._authority():
+                self.refresh()
+                active = self._active_operation()
+                if active:
+                    active = self._reconcile_operation(active)
+                return self._browser_state(active)
         with self._authority():
             self.refresh()
-            return envelope(binding=self.binding, bindingRef=self.meta["generation"] if self.binding == "valid" else None,
+            return self._browser_state(None)
+
+    def _browser_state(self, active):
+        return envelope(binding=self.binding, bindingRef=self.meta["generation"] if self.binding == "valid" else None,
+                            identity={"session":self.meta["session"], "transcript":self.identity, "cwd":self.meta["cwd"],
+                                      "generation":self.meta["generation"], "pane":self.meta["pane"], "socket":self.meta["socket"],
+                                      "native":self.meta["native"], "server":self.meta["server"]},
                             ownership=self.ownership, activity=self.activity,
                             arm="one-shot" if self.arm_state else "none", delivery=self.delivery, control=self.control,
-                            revision=self.revision, evidenceSequence=self.seq, reason=self.reason,
+                            revision=self.revision, activityRevision=self.revision, controlRevision=self.control_revision,
+                            evidenceRevision=self.control_revision, evidenceSequence=self.seq, reason=self.reason,
+                            unresolved=self._operation_result(active) if active else None,
+                            controlState=self.control_receipt,
                             requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=dict(self.effective),
-                            capabilities={"nativeInput": False, "productionQualified": False})
+                            capabilities={"nativeInput": self._browser_qualified(), "productionQualified": self._browser_qualified()})
 
+    def _browser_qualified(self):
+        """Held until actual attended build/capability qualification is delivered.
+
+        There is deliberately no HTTP, env, launch.json or persisted boolean that
+        enables this. Offline tests override this method on isolated process doubles.
+        Native evidence is NOT supplied by this assignment.
+        """
+        return False
+
+    def disarm_browser(self):
+        if hasattr(self, "directory"):
+            with self._authority():
+                self.browser_arm = None
+                self.browser_arm_owner = None
+                self.arm_state = None
+
+    @contextmanager
+    def _operations(self):
+        with self.lock:
+            with self._operations_locked():
+                yield
+
+    @contextmanager
+    def _operations_locked(self):
+        if self.operations_depth:
+            self.operations_depth += 1
+            try:
+                yield
+            finally:
+                self.operations_depth -= 1
+            return
+        root = self.journal_root
+        if not root.exists():
+            private_directory(root, create=True)
+        root = private_directory(root)
+        fd = os.open(root / "cockpit.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                raise OperationError(409, "owned", "another native operation owns the cockpit journal") from e
+            self.operations_depth = 1
+            try:
+                yield
+            finally:
+                self.operations_depth = 0
+        finally:
+            os.close(fd)
+
+    def _operation_path(self, operation_id):
+        return self.journal_root / (hashlib.sha256(operation_id.encode()).hexdigest() + ".json")
+
+    def _read_operation(self, path):
+        record = read_private(path, OPERATION_LIMIT)
+        required = {"schemaVersion", "operationId", "kind", "fingerprint", "hash", "text", "generation", "binding", "identity",
+                    "boundary", "telemetryBoundary", "activityRevision", "controlRevision", "targetRevision", "armId",
+                    "createdAt", "state", "stage", "evidence", "priorEffective", "entryBoundary", "executionId"}
+        if (type(record) is not dict or not required <= set(record) or record["schemaVersion"] != 1 or
+                record["kind"] not in ("send", "model", "effort") or type(record["text"]) is not str or
+                type(record["binding"]) is not dict or type(record["identity"]) is not dict or type(record["boundary"]) is not dict or
+                not {"storeRef", "sessionRef", "scope", "targetRef", "session", "transcript", "fileEpoch"} <= set(record["identity"]) or
+                not {"storeKey", "storeRoot", "sourceWitness", "count", "chainHash", "targetLeafUuid"} <= set(record["boundary"]) or
+                type(record["createdAt"]) not in (int, float) or
+                record["state"] not in ("not-sent", "pending", "confirmed", "uncertain", "applied", "fallback", "blocked", "error") or
+                record["stage"] not in ("prepared", "possible-input", "entered") or
+                not isinstance(record["operationId"], str) or self._operation_path(record["operationId"]) != path):
+            raise ControllerError("private operation journal corrupt/incomplete; native input blocked")
+        try:
+            digest = hashlib.sha256(prose_bytes(record["text"])).hexdigest() if record["kind"] == "send" else control_operation_hash(
+                record["kind"], record["value"], record["persistenceConsent"])
+            if digest != record["hash"] or (record["kind"] != "send" and (
+                    record["persistenceConsent"] is not True or record["text"] != "/"+record["kind"]+" "+record["value"])):
+                raise ValueError("private payload witness changed")
+            if record["state"] == "confirmed" and (type(record["evidence"]) is not dict or
+                    not {"recordRef", "uuid", "offset", "hash", "textHash", "fileEpoch", "generation", "promptSequence"} <= set(record["evidence"]) or
+                    record["evidence"]["textHash"] != record["hash"] or record["evidence"]["generation"] != record["generation"]):
+                raise ValueError("confirmed receipt lacks acceptance witness")
+            if record["state"] in ("applied", "fallback") and (type(record["evidence"]) is not dict or
+                    record["evidence"].get("generation") != record["generation"] or
+                    type(record.get("effective")) is not dict):
+                raise ValueError("control receipt lacks native effective witness")
+        except (ValueError, KeyError, TypeError, UnicodeError) as e:
+            raise ControllerError("private operation payload witness corrupt; native input blocked") from e
+        return record
+
+    def _active_operation(self):
+        path = self.journal_root / "active.json"
+        if not path.exists():
+            return None
+        active = read_private(path)
+        if (type(active) is not dict or set(active) != {"operationId"} or
+                (active["operationId"] is not None and (not isinstance(active["operationId"], str) or
+                 not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", active["operationId"])) )):
+            raise ControllerError("invalid global unresolved operation marker; input blocked")
+        if active["operationId"] is None:
+            return None
+        record = self._read_operation(self._operation_path(active["operationId"]))
+        if record.get("operationId") != active["operationId"]:
+            raise ControllerError("global unresolved operation identity unavailable")
+        return record
+
+    def _save_operation(self, record):
+        if len(json.dumps(record, ensure_ascii=False).encode()) > OPERATION_LIMIT:
+            raise ControllerError("private operation witness exceeds journal bound")
+        write_private(self._operation_path(record["operationId"]), record)
+
+    def _operation_result(self, record):
+        common = {"identity": {**record["identity"], "bindingRef":record["generation"], "targetRevision":record["targetRevision"]},
+                  "generation": record["generation"],
+                  "evidence": record.get("evidence"), "reason": record.get("reason", ""),
+                  "operationHash": record["hash"], "runtimeError": record.get("runtimeError")}
+        if record["kind"] == "send":
+            return envelope(deliveryId=record["operationId"], state=record["state"], **common)
+        return envelope(requestId=record["operationId"], status=record["state"],
+                        requested={record["kind"]: record["value"]}, effective=record.get("effective"),
+                        supported=True, persistence=record["persistence"], evidenceRevision=record.get("evidenceRevision"), **common)
+
+    def _browser_checkpoint(self, data, previous=None, text=None):
+        cp = self.reader.operation_checkpoint(data["targetRef"], self.identity,
+                                              self.meta["session"], previous, text)
+        if cp["cwd"] != self.meta["cwd"]:
+            raise ControllerError("native operation workspace not corroborated")
+        return cp
+
+    def _browser_guard(self, data, *, in_hand=False):
+        self.refresh()
+        if (not self._browser_qualified() or data["bindingRef"] != self.meta["generation"] or
+                data["activityRevision"] != self.revision or data["controlRevision"] != self.control_revision):
+            raise OperationError(409, "stale", "qualified binding/activity/control revision changed")
+        try:
+            self._guard(data["activityRevision"], operation_in_hand=in_hand)
+        except ControllerError as e:
+            raise OperationError(409, "blocked", "native binding/owner/activity/input-mode precondition changed") from e
+
+    # @beacon[
+    #   id=opc-pane@browser_request,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Single native operation engine: cockpit-global durable unresolved/idempotent journal, one-shot guarded shared input and exact reader/provenance confirmation; production qualification remains held.,
+    # ]
     def browser_request(self, action, data):
-        validate_browser_request(action, data)
-        # Explicit offline gate. This is NOT an alternate preflight transport,
-        # an acceptance ACK, or an authorization derived from a simulated arm.
-        raise OperationError(409, "unqualified", "native operation engine/qualification incomplete; input disabled")
+        try:
+            validate_browser_request(action, data)
+        except (OperationError, UnicodeError):
+            if action in ("send", "control", "arm"):
+                self.disarm_browser()
+            raise
+        if not hasattr(self, "directory"):
+            raise OperationError(409, "unqualified", "no managed native operation authority")
+        # Even unqualified builds can look up a durable receipt and release input.
+        if (action == "arm" or action in ("send", "control") and not self.journal_root.exists()) and not self._browser_qualified():
+            self.disarm_browser()
+            raise OperationError(409, "unqualified", "attended N1/N2/N3 build/capability qualification absent; input disabled")
+        with self._operations(), self._authority():
+            self.refresh()
+            if action == "delivery":
+                path = self._operation_path(data["deliveryId"])
+                if not path.exists():
+                    raise OperationError(404, "missing", "native delivery not found")
+                record = self._read_operation(path)
+                if record["kind"] != "send":
+                    raise OperationError(409, "identity", "operation is not a prose delivery")
+                return self._operation_result(self._reconcile_operation(record))
+            if action == "release":
+                expected_hash = self.browser_arm["data"]["operation"]["operationHash"] if self.browser_arm else None
+                self.disarm_browser()
+                if (data["bindingRef"] != self.meta["generation"] or data["activityRevision"] != self.revision or
+                        data["controlRevision"] != self.control_revision or
+                        (expected_hash is not None and data["operationHash"] != expected_hash)):
+                    raise OperationError(409, "stale", "release expected identity/revisions changed; refresh actual state")
+                self.release()
+                return self.state()
+            if action in ("send", "control"):
+                operation_id = data["deliveryId"] if action == "send" else data["requestId"]
+                path = self._operation_path(operation_id)
+                if path.exists():
+                    record = self._read_operation(path)
+                    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False,
+                                                            separators=(",", ":")).encode()).hexdigest()
+                    if record["fingerprint"] != fingerprint:
+                        self.disarm_browser()
+                        raise OperationError(409, "payload-mismatch", "same ID changed payload/identity; never retype")
+                    return self._operation_result(self._reconcile_operation(record))
+                if not self._browser_qualified():
+                    self.disarm_browser()
+                    raise OperationError(409, "unqualified", "new native operation requires attended build qualification")
+            if action == "arm":
+                self.browser_arm = None
+                self.arm_state = None
+                active = self._active_operation()
+                if active:
+                    self._reconcile_operation(active)
+                    if self._active_operation():
+                        raise OperationError(409, "unresolved", "native delivery/control unresolved globally; inspect/wait/release, never resend")
+                op = data["operation"]
+                if self._operation_path(op["operationId"]).exists():
+                    raise OperationError(409, "known-operation", "operation ID already exists; lookup/replay only")
+                if op["kind"] != "send" and data["persistenceConsent"] is not True:
+                    raise OperationError(409, "consent", "direct native control persistence consent absent; zero input")
+                # Explicit acquire at this attended arm, never after a Stop/timer.
+                before = self.revision
+                if (data["bindingRef"] != self.meta["generation"] or data["activityRevision"] != before or
+                        data["controlRevision"] != self.control_revision):
+                    raise OperationError(409, "stale", "arm expected identity/revisions changed")
+                try:
+                    self.own(attended=True)
+                except ControllerError as e:
+                    raise OperationError(409, "ownership", "native exclusive ownership revalidation refused") from e
+                data = {**data, "activityRevision": self.revision}
+                self._browser_guard(data)
+                cp = self._browser_checkpoint(data)
+                if self.turn:
+                    rows = [r for r in cp["eligible"] if self.turn.get("minimumPosition") is not None and
+                            r["position"] >= self.turn["minimumPosition"]]
+                    if len(rows) != 1 or rows[0]["textHash"] != self.turn["hash"]:
+                        raise OperationError(409, "unsynchronized", "prior prompt telemetry lacks its unique NEW eligible record")
+                self.browser_arm = {"armId": secrets.token_urlsafe(24), "data": data,
+                                    "sequence": self.seq, "boundary": cp}
+                self.browser_arm_owner = self.execution_id
+                self.arm_state = (op["operationHash"], self.revision, self.seq, self.boundary(cp))
+                return envelope(armId=self.browser_arm["armId"], operation=dict(op),
+                                bindingRef=self.meta["generation"], targetRef=data["targetRef"],
+                                targetRevision=data["targetRevision"], activityRevision=self.revision,
+                                controlRevision=self.control_revision, state=self.state())
+            # The existing-ID branch above is status-only. Only a NEW ID reaches input.
+            operation_id = data["deliveryId"] if action == "send" else data["requestId"]
+            fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False,
+                                                    separators=(",", ":")).encode()).hexdigest()
+            armed = self.browser_arm
+            self.disarm_browser()  # consumed before every attempted operation, even pre-input refusal
+            if self._active_operation():
+                raise OperationError(409, "unresolved", "another native operation remains unresolved globally")
+            kind = "send" if action == "send" else data["kind"]
+            if (not armed or armed["armId"] != data["armId"] or
+                    armed["data"]["operation"] != {"kind": kind, "operationId": operation_id, "operationHash": data["operationHash"]} or
+                    any(armed["data"][k] != data[k] for k in ("bindingRef", "targetRef", "targetRevision", "activityRevision", "controlRevision"))):
+                raise OperationError(409, "arm", "missing/changed one-shot operation identity")
+            if kind != "send" and (data["persistenceConsent"] is not True or
+                    any(armed["data"][k] != data[k] for k in ("value", "persistenceConsent"))):
+                raise OperationError(409, "consent", "control value/actual persistence consent changed; zero input")
+            self._browser_guard(data)
+            cp = self._browser_checkpoint(data, armed["boundary"])
+            if cp["count"] != armed["boundary"]["count"]:
+                raise OperationError(409, "activity", "native records changed after attended arm")
+            text = data["text"] if kind == "send" else "/" + kind + " " + data["value"]
+            record = {"schemaVersion": 1, "operationId": operation_id, "kind": kind,
+                      "fingerprint": fingerprint, "hash": data["operationHash"], "text": text,
+                      "generation": self.meta["generation"], "binding": dict(self.meta),
+                      "identity": {k: cp[k] for k in ("storeRef", "sessionRef", "scope", "targetRef", "session", "transcript", "fileEpoch")},
+                      "boundary": cp, "telemetryBoundary": armed["sequence"],
+                      "activityRevision": data["activityRevision"], "controlRevision": data["controlRevision"],
+                      "targetRevision": data["targetRevision"], "armId": data["armId"],
+                      "createdAt": time.time(), "state": "not-sent" if kind == "send" else "error", "stage": "prepared", "evidence": None,
+                      "priorEffective": dict(self.effective), "entryBoundary": self.entry_at,
+                      "executionId": self.execution_id}
+            if kind != "send":
+                record.update(value=data["value"], persistenceConsent=True,
+                              persistence="user model default may persist" if kind == "model" else
+                              "max native behavior requires qualification" if data["value"] == "max" else "per-model effort default may persist")
+            try:
+                self._save_operation(record)  # full private text + original witnesses BEFORE any input
+                write_private(self.journal_root / "active.json", {"operationId": operation_id})
+            except (OSError, ControllerError):
+                record.update(reason="journal persistence failed before input; original retained")
+                if kind == "send":self.delivery = "not-sent"
+                else:self.control = "error";record["state"]="error"
+                return self._operation_result(record)
+            def guard():
+                self._browser_guard(data, in_hand=True)
+                current = self._browser_checkpoint(data, cp)
+                if current["count"] != cp["count"]:
+                    raise ControllerError("native record activity changed before input stage")
+            def stage(value):
+                next_record = {**record, "stage":value, "state":"pending"}
+                self._save_operation(next_record)
+                record.update(next_record)  # failed pre-paste persistence means NO input occurred
+            try:
+                self._input_stages(text.encode("utf-8"), "claude-" + hashlib.sha256(operation_id.encode()).hexdigest(), guard, stage)
+                record.update(stage="entered", state="pending", reason="native record/effective evidence pending; transport ACK is not acceptance")
+                self.delivery = "pending" if kind == "send" else self.delivery
+                self.control = "pending" if kind != "send" else self.control
+                if kind != "send":
+                    self.control_revision += 1
+            except (OSError, subprocess.SubprocessError, ControllerError, ReaderError):
+                record.update(state=("not-sent" if record["stage"] == "prepared" else "uncertain") if kind == "send" else
+                                    ("error" if record["stage"] == "prepared" else "blocked"),
+                              reason="input stage failed; original retained; no automatic retry")
+            try:
+                self._save_operation(record)
+            except (OSError, ControllerError):
+                record.update(state=("not-sent" if record["stage"] == "prepared" else "uncertain") if kind == "send" else
+                                    ("error" if record["stage"] == "prepared" else "blocked"),
+                              reason="private receipt persistence failed; original retained; never retry input")
+                if kind == "send":self.delivery = record["state"]
+                else:self.control = record["state"]
+                return self._operation_result(record)
+            if kind == "send":self.delivery = record["state"]
+            else:self.control = record["state"]
+            if kind != "send":
+                self.control_receipt = self._operation_result(record)
+            if record["state"] in ("not-sent", "error"):
+                try:write_private(self.journal_root / "active.json", {"operationId": None})
+                except OSError:record["reason"] += "; global marker cleanup pending; new native input remains blocked"
+            return self._operation_result(record)
+
+    def _reconcile_operation(self, record):
+        if record["state"] in ("confirmed", "applied", "fallback", "not-sent", "error"):
+            if record["state"] == "confirmed" and record["generation"] == self.meta["generation"] and self.activity == "error":
+                record["runtimeError"] = "native runtime reported error AFTER acceptance; never retry the accepted prompt"
+                try:self._save_operation(record)
+                except (OSError, ControllerError):record["reason"] = "acceptance durable; late runtime-error persistence failed"
+            active = self._active_operation()
+            if active and active["operationId"] == record["operationId"]:
+                try:write_private(self.journal_root / "active.json", {"operationId": None})
+                except OSError:record["reason"] += "; global marker cleanup pending; new native input remains blocked"
+            return record
+        if record.get("executionId") != self.execution_id and record["state"] == "pending":
+            record.update(state="uncertain" if record["kind"] == "send" else "blocked",
+                          reason="server/controller restart recovered possible input; no automatic retry")
+        observed = self.probe()
+        if (record.get("invalidatedWitness") or record["generation"] != self.meta["generation"] or
+                record["binding"] != self.meta or self.binding != "valid" or not self._same_process(observed) or
+                observed.get("writableClients") or observed.get("paneMode")):
+            record.update(state="uncertain" if record["kind"] == "send" else "blocked",
+                          invalidatedWitness=True, reason="original generation/binding/exclusive-writer witness cannot be established; do not resend")
+        else:
+            try:
+                cp = self.reader.operation_checkpoint(record["identity"]["targetRef"], self.identity,
+                        self.meta["session"], record["boundary"], record["text"])
+                record["boundary"]["recoveryWitness"] = cp["sourceWitness"]
+                if record["kind"] == "send":
+                    new = [r for r in cp["eligible"] if r["position"] >= record["boundary"]["count"]]
+                    correlated = bool(self.turn and self.turn["sequence"] > record["telemetryBoundary"] and
+                                      self.turn["hash"] == record["hash"] and
+                                      self.turn.get("minimumPosition") == record["boundary"]["count"] and
+                                      self.turn.get("browserOperation") == record["operationId"] and
+                                      self.turn.get("browserSubmissions") == 1)
+                    if len(new) == 1 and new[0]["exactText"] and correlated:
+                        evidence = {**new[0], "fileEpoch": cp["fileEpoch"], "generation": record["generation"],
+                                    "promptSequence": self.turn["sequence"], "promptEntryAt": self.turn["entryAt"]}
+                        record.update(state="confirmed", evidence=evidence, reason="NEW exact eligible record and post-boundary prompt provenance confirmed")
+                        self.delivery = "confirmed"
+                    elif new and (len(new) != 1 or not new[0]["exactText"]):
+                        record.update(state="uncertain", invalidatedWitness=True, reason="conflicting/ambiguous NEW human records; do not resend")
+                else:
+                    if self.activity in ("permission", "dialog", "error", "unknown", "dead"):
+                        record.update(state="blocked", reason="native dialog/activity requires terminal release/handling; never repeat command")
+                    evidence = self.control_evidence
+                    key = record["kind"]
+                    if (self.activity == "idle-candidate" and evidence and evidence["sequence"] > record["telemetryBoundary"] and
+                            evidence["entryAt"] > record["entryBoundary"] and evidence["generation"] == record["generation"] and
+                            evidence["effective"].get(key) is not None and
+                            (evidence["kind"] == "PostModelSwitch" and key == "model" or
+                             evidence["effective"][key] != record["priorEffective"].get(key))):
+                        value = evidence["effective"][key]
+                        record.update(state="applied" if value == record["value"] else "fallback", effective=dict(evidence["effective"]),
+                                      evidence=dict(evidence), evidenceRevision=self.control_revision,
+                                      reason="post-operation native effective evidence; persistence disclosed")
+                        self.control = record["state"]
+            except ReaderError as e:
+                if e.status not in ("indexing", "changed-index", "read-failure", "missing"):
+                    record.update(state="uncertain" if record["kind"] == "send" else "blocked", invalidatedWitness=True,
+                                  reason="original path/epoch/record witness changed")
+            if self.activity == "error":
+                record["runtimeError"] = "native runtime reported error; acceptance and response success are separate"
+            if time.time() - record["createdAt"] >= CONFIRMATION_SECONDS and record["state"] == "pending":
+                record.update(state="uncertain" if record["kind"] == "send" else "blocked", reason="confirmation deadline; retain text, inspect/wait/release; no retry")
+        try:
+            self._save_operation(record)
+        except (OSError, ControllerError):
+            # Do not acknowledge an unpersisted confirmation or free the active
+            # marker. This is uncertainty STATE, never a safely retryable POST error.
+            record.update(state="uncertain" if record["kind"] == "send" else "blocked", evidence=None,
+                          reason="confirmation receipt persistence failed; retain original; polling only")
+            if record["kind"] == "send":self.delivery = "uncertain"
+            else:self.control = "blocked"
+            return record
+        if record["kind"] == "send":self.delivery = record["state"]
+        else:self.control = record["state"]
+        if record["kind"] != "send":
+            self.control_receipt = self._operation_result(record)
+        if record["state"] in ("confirmed", "applied", "fallback"):
+            try:write_private(self.journal_root / "active.json", {"operationId": None})
+            except OSError:record["reason"] += "; global marker cleanup pending; new native input remains blocked"
+        return record
+
+    def _input_stages(self, raw, buffer, guard, stage):
+        """ONE fixed-argv transport for smoke, prose and validated native controls."""
+        try:
+            guard()
+            self.tmux("load-buffer", "-b", buffer, "-", data=raw)
+            guard()
+            stage("possible-input")  # durable BEFORE paste, including timeout/crash ambiguity
+            self.tmux("paste-buffer", "-d", "-p", "-r", "-b", buffer, "-t", self.meta["pane"])
+            guard()
+            self.tmux("send-keys", "-t", self.meta["pane"], "Enter")
+        finally:
+            try:
+                self.tmux("delete-buffer", "-b", buffer)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def own(self, *, attended):
         with self._authority():
@@ -545,11 +998,13 @@ class ClaudeController:
             if attended is not True or self.binding != "valid" or not self._same_process(observed) or observed["writableClients"]:
                 raise ControllerError("explicit attended revalidation and no writable client required")
             self.ownership, self.arm_state = "owned", None
+            self.browser_arm, self.browser_arm_owner = None, None
             self.revision += 1
 
     def release(self):
         with self._authority():
             self.ownership, self.arm_state = "released", None
+            self.browser_arm, self.browser_arm_owner = None, None
             self.revision += 1
 
     def initial_candidate(self, *, attended, normal_empty_prompt):
@@ -573,7 +1028,8 @@ class ClaudeController:
         observed = self.probe()
         if (self.binding != "valid" or self.ownership != "owned" or self.activity != "idle-candidate" or
                 (self.delivery in ("pending", "uncertain") and not operation_in_hand) or not self._same_process(observed) or
-                observed["writableClients"] or observed.get("paneMode", True) or not observed["bracketed"] or self.revision != expected):
+                observed["writableClients"] or observed.get("paneMode", True) or not observed["bracketed"] or self.revision != expected or
+                (not operation_in_hand and self.journal_root.exists() and self._active_operation() is not None)):
             self.arm_state = None
             raise ControllerError("binding/owner/activity/revision/bracketed-paste precondition changed")
 
@@ -597,7 +1053,7 @@ class ClaudeController:
     def transport(self, text, *, boundary=None):
         """Preflight uses this same eventual U3 transport. ACK always remains pending."""
         raw = prose_bytes(text)
-        with self._authority():
+        with self._operations(), self._authority():
             armed = self.arm_state
             self.arm_state = None  # consumed even on failure
             if not armed or armed[0] != hashlib.sha256(raw).hexdigest():
@@ -619,30 +1075,22 @@ class ClaudeController:
                 write_private(self.directory / "preflight-delivery.json", {
                     "generation": self.meta["generation"], "operation": operation, "hash": armed[0],
                     "telemetryBoundary": armed[2], "stage": stage, "transcript": self.identity, "boundary": boundary})
-                self.tmux("load-buffer", "-b", buffer, "-", data=raw)
-                self._guard(armed[1])
-                unchanged_boundary()
-                # Persist possible-input state BEFORE invoking paste; timeout/partial failure is uncertain.
-                stage = "possible-input"
-                self.delivery = "pending"
-                write_private(self.directory / "preflight-delivery.json", {
-                    "generation": self.meta["generation"], "operation": operation, "hash": armed[0],
-                    "telemetryBoundary": armed[2], "stage": stage, "transcript": self.identity, "boundary": boundary})
-                self.tmux("paste-buffer", "-d", "-p", "-r", "-b", buffer, "-t", self.meta["pane"])
-                # Delivery already pending is the operation in hand, not permission to repeat it.
-                self._guard(armed[1], operation_in_hand=True)
-                unchanged_boundary()
-                self.tmux("send-keys", "-t", self.meta["pane"], "Enter")
+                def guard():
+                    self._guard(armed[1], operation_in_hand=stage == "possible-input")
+                    unchanged_boundary()
+                def persist(value):
+                    nonlocal stage
+                    stage = value
+                    self.delivery = "pending"
+                    write_private(self.directory / "preflight-delivery.json", {
+                        "generation": self.meta["generation"], "operation": operation, "hash": armed[0],
+                        "telemetryBoundary": armed[2], "stage": stage, "transcript": self.identity, "boundary": boundary})
+                self._input_stages(raw, buffer, guard, persist)
                 return envelope(operation=operation, delivery="pending", confirmed=False,
                                 hash=armed[0], evidenceSequence=armed[2], generation=self.meta["generation"])
             except (OSError, subprocess.SubprocessError, ControllerError, ReaderError) as e:
                 self.delivery = "not-sent" if stage == "not-sent" else "uncertain"
                 raise ControllerError("input " + self.delivery + "; original retained; no automatic retry") from e
-            finally:
-                try:
-                    self.tmux("delete-buffer", "-b", buffer)
-                except (OSError, subprocess.SubprocessError):
-                    pass  # cleanup never repeats input
 
     # @beacon[
     #   id=opc-pane@confirm_preflight,
@@ -737,7 +1185,9 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
             if not isinstance(message, str):
                 raise ValueError("Stop lacks native turn witness")
             event["lastAssistantHash"] = hashlib.sha256(message.encode()).hexdigest()
-        model, effort = value.get("model"), value.get("effort")
+        model, effort = value.get("to_model") if kind == "PostModelSwitch" else value.get("model"), value.get("effort")
+        if kind == "PostModelSwitch" and (not isinstance(model, str) or not model or len(model) > 256):
+            raise ValueError("PostModelSwitch lacks effective model")
         if isinstance(model, dict):
             model = model.get("id")
         if isinstance(effort, dict):

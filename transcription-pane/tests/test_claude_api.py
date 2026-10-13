@@ -15,9 +15,51 @@ import server
 from claude_reader import ClaudeReader
 from test_claude_reader import SESSION, record, uid
 from test_claude_controller import browser_body
+import test_claude_controller as controller_test
 
 
 class ApiTests(unittest.TestCase):
+    def test_actual_native_http_engine_pending_confirmed_replay_and_global_refusal(self):
+        fixture=controller_test.BrowserOperationTests();fixture.setUp()
+        try:
+            self.httpd.claude_reader=fixture.reader;self.httpd.claude_controller=fixture.controller
+            body=browser_body();body.update(bindingRef=fixture.meta['generation'],targetRef=fixture.target,
+                         activityRevision=fixture.controller.revision,controlRevision=fixture.controller.control_revision)
+            body['operation']['operationId']='http-1'
+            code,headers,ack=self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(body))
+            self.assertEqual(code,200);self.assertEqual(headers['Cache-Control'],'no-store')
+            request=browser_body('send');request.update(bindingRef=body['bindingRef'],targetRef=body['targetRef'],
+                    targetRevision=body['targetRevision'],activityRevision=ack['activityRevision'],controlRevision=ack['controlRevision'],
+                    armId=ack['armId'],deliveryId='http-1')
+            code,_,result=self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(request))
+            self.assertEqual((code,result['state']),(200,'pending'));self.assertEqual(result['identity']['targetRevision'],1)
+            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(request))[2]['state'],'pending')
+            changed={**request,'deliveryId':'new-http'}
+            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(changed))[0],409)
+            fixture.append_user(request['text']);fixture.submit_hook(request['text'])
+            code,_,receipt=self.request('/api/claude/delivery?deliveryId=http-1')
+            self.assertEqual((code,receipt['state']),(200,'confirmed'));self.assertEqual(receipt['evidence']['uuid'],uid(3))
+            self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
+        finally:
+            del self.httpd.claude_controller;fixture.tearDown()
+
+    def test_actual_http_parser_body_failure_disarms_without_input(self):
+        fixture=controller_test.BrowserOperationTests();fixture.setUp()
+        try:
+            self.httpd.claude_controller=fixture.controller
+            request=fixture.arm()
+            raw=json.dumps(request)[:-1]+',"schemaVersion":1}'
+            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},raw)[0],400)
+            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
+            fixture.arm(operation_id='another')
+            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json','Content-Length':str(4*1024*1024+1)},'{}')[0],413)
+            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
+            fixture.arm(operation_id='wrong-method')
+            self.assertEqual(self.request('/api/claude/send','GET')[0],405)
+            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
+        finally:
+            del self.httpd.claude_controller;fixture.tearDown()
+
     def test_closed_native_operation_routes_A_schema_and_unqualified_zero_input(self):
         for action,kind in (("arm","send"),("arm","model"),("arm","effort"),("send","send"),
                             ("control","model"),("control","effort"),("release","send")):

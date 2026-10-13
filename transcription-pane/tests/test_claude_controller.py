@@ -108,6 +108,382 @@ class BrowserSchemaTests(unittest.TestCase):
         self.assertEqual(cc.validate_browser_request("send",body)["text"],text)
 
 
+class BrowserOperationTests(unittest.TestCase):
+    """Real reader/journal/engine, only native process/input/qualification are doubles."""
+    def setUp(self):
+        cc.PRIVATE_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.temp = tempfile.TemporaryDirectory(dir=cc.PRIVATE_ROOT)
+        self.directory = Path(self.temp.name)
+        self.root = self.directory / "projects"
+        self.root.mkdir()
+        self.path = self.root / (SESSION + ".jsonl")
+        self.rows = [record(1, content="old prompt", cwd=str(self.directory)),
+                     record(2, 1, "assistant", [{"type":"text", "text":"old answer"}], cwd=str(self.directory))]
+        self.rows[-1]["message"]["stop_reason"] = "end_turn"
+        self.write_rows()
+        self.reader = cc.ClaudeReader([{"id":"native", "root":str(self.root), "native":True}])
+        self.target = self.current_target()
+        self.meta = {"generation":"generation-1", "session":SESSION, "root":str(self.root),
+                     "cwd":str(self.directory), "model":"claude-opus-5-5", "effort":"xhigh",
+                     "pane":"%9", "socket":str(self.directory/"socket"), "native":[123,"start"], "server":[124,"start"]}
+        cc.write_private(self.directory / "launch.json", self.meta)
+        (self.directory / "telemetry.jsonl").touch(mode=0o600)
+        self.observed = {"pane":"%9", "socket":self.meta["socket"], "generation":"generation-1", "native":[123,"start"],
+                         "server":[124,"start"], "dead":False, "writableClients":False, "bracketed":True,
+                         "paneMode":False, "cwd":self.meta["cwd"], "executable":str(cc.CLAUDE.resolve()), "execNative":self.meta["native"]}
+        self.commands, self.callback = [], None
+        self.controller = self.new_controller()
+        self.controller.observe(self.event("SessionStart"))
+        self.controller.turn = {"hash":hashlib.sha256(b"old prompt").hexdigest(), "sequence":1, "entryAt":100, "minimumPosition":0}
+        self.controller.observe(self.event("Stop", lastAssistantHash=hashlib.sha256(b"old answer").hexdigest()))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_native(self, argv, data=None):
+        self.commands.append((argv, data))
+        if self.callback:
+            self.callback(argv)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    def new_controller(self):
+        value = cc.ClaudeController(self.directory, run=self.run_native, probe=lambda:self.observed,
+                                   reader=self.reader, journal_root=self.directory/"journal")
+        value._browser_qualified = lambda:True  # test instance ONLY; no wire/config production override
+        return value
+
+    def write_rows(self):
+        self.path.write_text("".join(json.dumps(r, ensure_ascii=False)+"\n" for r in self.rows))
+
+    def current_target(self):
+        for _ in range(20):
+            session = self.reader.sessions()["sessions"][0]
+            if session["status"] == "complete":break
+        scope = next(r["scopeRef"] for r in session["scopes"] if r["label"] == "main")
+        return self.reader.events(sessionRef=session["sessionRef"], scopeRef=scope)["targetRef"]
+
+    def event(self, kind, **extra):
+        return {"sequence":self.controller.seq+1, "entryAt":(self.controller.seq+1)*100,
+                "kind":kind, "generation":self.meta["generation"], "session":SESSION,
+                "cwd":self.meta["cwd"], "transcript":str(self.path), **extra}
+
+    def arm(self, text="literal 🌈\n\n`$; quotes 'tail'", kind="send", consent=True, operation_id="delivery-1", value=None):
+        c = self.controller
+        digest = hashlib.sha256(text.encode()).hexdigest() if kind == "send" else cc.control_operation_hash(kind, value or "high", consent)
+        body = {"schemaVersion":1, "bindingRef":self.meta["generation"], "targetRef":self.target,
+                "targetRevision":1, "activityRevision":c.revision, "controlRevision":c.control_revision,
+                "operation":{"kind":kind, "operationId":operation_id, "operationHash":digest}, "attendedEmptyPrompt":True}
+        if kind != "send": body.update(value=value or "high", persistenceConsent=consent)
+        ack = c.browser_request("arm", body)
+        request = {k:body[k] for k in ("schemaVersion", "bindingRef", "targetRef", "targetRevision", "controlRevision")}
+        request.update(activityRevision=ack["activityRevision"], armId=ack["armId"], operationHash=digest)
+        if kind == "send": request.update(deliveryId=operation_id, text=text)
+        else: request.update(requestId=operation_id, kind=kind, value=value or "high", persistenceConsent=consent)
+        return request
+
+    def status(self, operation_id="delivery-1"):
+        return self.controller.browser_request("delivery", {"deliveryId":operation_id})
+
+    def append_user(self, text, n=3, parent=2, **extra):
+        self.rows.append(record(n, parent, content=text, cwd=self.meta["cwd"], **extra))
+        with self.path.open("a") as f: f.write(json.dumps(self.rows[-1], ensure_ascii=False)+"\n")
+
+    def submit_hook(self, text):
+        self.controller.observe(self.event("UserPromptSubmit", promptHash=hashlib.sha256(text.encode()).hexdigest()))
+
+    def test_actual_engine_literal_large_text_journal_before_paste_and_idempotent_lookup(self):
+        for size in (25000, 200000):
+            with self.subTest(size=size):
+                text = "😀\n\n$`; ' " + "x"*size + "TAIL"
+                request = self.arm(text, operation_id="d"+str(size))
+                def inside(argv):
+                    if "paste-buffer" in argv:
+                        journal = cc.read_private(self.controller._operation_path(request["deliveryId"]), cc.OPERATION_LIMIT)
+                        self.assertEqual((journal["text"],journal["stage"]),(text,"possible-input"))
+                        self.assertEqual(journal["boundary"]["chain"][-1][0],uid(2))
+                self.callback=inside
+                ack = self.controller.browser_request("send",request)
+                self.assertEqual(ack["state"],"pending")
+                self.assertEqual([data for argv,data in self.commands if "load-buffer" in argv][-1],text.encode())
+                self.assertEqual(self.controller.browser_request("send",request)["state"],"pending")
+                self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+                self.callback=None
+                # Exact new record PLUS newer hook, never paste/HTTP ACK.
+                self.append_user(text);self.submit_hook(text)
+                self.assertEqual(self.status(request["deliveryId"])["state"],"confirmed")
+                self.assertEqual(self.status(request["deliveryId"])["evidence"]["uuid"],uid(3))
+                # Next subcase is a separate isolated fixture, not automatic resend.
+                if size == 25000:
+                    self.tearDown();self.setUp()
+
+    def test_old_identical_record_hook_alone_queue_and_tool_results_never_confirm(self):
+        request=self.arm("old prompt")
+        self.controller.browser_request("send",request)
+        self.assertEqual(self.status()["state"],"pending")
+        self.submit_hook("old prompt")
+        self.assertEqual(self.status()["state"],"pending")
+        self.append_user("old prompt",promptSource="queued")
+        self.assertEqual(self.status()["state"],"pending")
+        self.append_user([{"type":"tool_result","tool_use_id":"tool-1","content":"old prompt"}],4,3)
+        self.assertEqual(self.status()["state"],"pending")
+
+    def test_new_record_without_hook_then_late_provenance_confirms_only_original(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.append_user(request["text"])
+        self.assertEqual(self.status()["state"],"pending")
+        self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"confirmed")
+        changed={**request,"targetRevision":2}
+        with self.assertRaises(cc.OperationError):self.controller.browser_request("send",changed)
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_global_unresolved_blocks_new_id_control_and_new_generation_after_restart(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.controller=self.new_controller()
+        self.assertEqual(self.status()["state"],"uncertain")
+        with self.assertRaises(cc.OperationError):self.arm(operation_id="new-id")
+        with self.assertRaises(cc.OperationError):self.arm(kind="effort",operation_id="control-1")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+        # A fresh run must still see the SAME cockpit-global active marker.
+        newdir=self.directory/"other-run";newdir.mkdir(mode=0o700)
+        cc.write_private(newdir/"launch.json",{**self.meta,"generation":"generation-2"})
+        (newdir/"telemetry.jsonl").touch(mode=0o600)
+        other=cc.ClaudeController(newdir,run=self.run_native,probe=lambda:self.observed,reader=self.reader,journal_root=self.directory/"journal")
+        self.assertEqual(other.browser_request("delivery",{"deliveryId":"delivery-1"})["state"],"uncertain")
+        self.assertIsNotNone(other.state()["unresolved"])
+
+    def test_deadline_keeps_global_lock_and_late_original_evidence_can_resolve(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        with patch.object(cc.time,"time",return_value=10**12):self.assertEqual(self.status()["state"],"uncertain")
+        with self.assertRaises(cc.OperationError):self.arm(operation_id="new-id")
+        self.append_user(request["text"]);self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"confirmed")
+
+    def test_wrong_text_multiple_candidates_file_epoch_and_branch_are_uncertain(self):
+        for defect in ("text","multiple","epoch","branch"):
+            with self.subTest(defect=defect):
+                if defect!="text":self.tearDown();self.setUp()
+                request=self.arm();self.controller.browser_request("send",request)
+                self.append_user("wrong" if defect=="text" else request["text"])
+                if defect=="multiple":self.append_user(request["text"],4,3)
+                if defect=="branch":self.append_user(request["text"],4,2)
+                if defect=="epoch":
+                    replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());os.replace(replacement,self.path)
+                self.submit_hook(request["text"])
+                self.assertEqual(self.status()["state"],"uncertain")
+
+    def test_activity_client_process_and_records_inside_input_stage_consume_arm(self):
+        for stage in ("load-buffer","paste-buffer"):
+            for defect in ("permission","client","exit","records"):
+                with self.subTest(stage=stage,defect=defect):
+                    if self.commands:self.tearDown();self.setUp()
+                    request=self.arm()
+                    def inside(argv):
+                        if stage in argv:
+                            if defect=="permission":self.controller.observe(self.event("PermissionRequest"))
+                            elif defect=="client":self.observed["writableClients"]=True
+                            elif defect=="exit":self.observed["dead"]=True
+                            else:self.append_user("intervening actor")
+                    self.callback=inside
+                    ack=self.controller.browser_request("send",request)
+                    self.assertEqual(ack["state"],"not-sent" if stage=="load-buffer" else "uncertain")
+                    self.assertFalse(any("send-keys" in argv for argv,_ in self.commands))
+                    self.assertIsNone(self.controller.browser_arm)
+                    before=len(self.commands);self.controller.browser_request("send",request);self.assertEqual(len(self.commands),before)
+
+    def test_journal_failure_and_malformed_attempt_have_zero_input_and_consume_arm(self):
+        request=self.arm()
+        with self.assertRaises(cc.OperationError):self.controller.browser_request("send",{**request,"unknown":True})
+        self.assertIsNone(self.controller.browser_arm)
+        self.assertFalse(self.commands)
+        request=self.arm(operation_id="d2")
+        with patch.object(self.controller,"_save_operation",side_effect=OSError("quota")):
+            self.assertEqual(self.controller.browser_request("send",request)["state"],"not-sent")
+        self.assertFalse(self.commands)
+
+    def test_transport_failure_after_possible_input_and_crash_never_repastes(self):
+        request=self.arm()
+        def crash(argv):
+            if "paste-buffer" in argv:raise SystemExit("synthetic abrupt process death")
+        self.callback=crash
+        with self.assertRaises(SystemExit):self.controller.browser_request("send",request)
+        self.callback=None;self.controller=self.new_controller()
+        self.assertEqual(self.status()["state"],"uncertain")
+        self.assertEqual(self.controller.browser_request("send",request)["state"],"uncertain")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_controls_require_actual_consent_and_post_operation_changed_effective_evidence(self):
+        with self.assertRaises(cc.OperationError):self.arm(kind="effort",consent=False)
+        self.assertFalse(self.commands)
+        self.controller.observe(self.event("statusLine",model="claude-opus-5-5",effort="xhigh"))
+        request=self.arm(kind="effort",operation_id="control-1")
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"pending")
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"pending")
+        self.controller.observe(self.event("statusLine",model="claude-opus-5-5",effort="xhigh"))
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"pending")
+        self.controller.observe(self.event("statusLine",model="claude-opus-5-5",effort="medium"))
+        receipt=self.controller.browser_request("control",request)
+        self.assertEqual((receipt["status"],receipt["effective"]["effort"]),("fallback","medium"))
+        self.assertIn("per-model",receipt["persistence"])
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+        self.assertEqual([data for argv,data in self.commands if "load-buffer" in argv],[b"/effort high"])
+
+    def test_control_modal_pending_blocks_send_and_release_never_abandons(self):
+        request=self.arm(kind="effort",operation_id="control-1")
+        self.controller.browser_request("control",request)
+        self.controller.observe(self.event("PermissionRequest"))
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"blocked")
+        c=self.controller
+        release={"schemaVersion":1,"bindingRef":self.meta["generation"],"activityRevision":c.revision,
+                 "controlRevision":c.control_revision,"operationHash":request["operationHash"]}
+        c.browser_request("release",release)
+        self.assertEqual(c.state()["ownership"],"released")
+        with self.assertRaises(cc.OperationError):self.arm(operation_id="new-send")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_actual_production_gate_cannot_be_enabled_by_launch_metadata_or_arm(self):
+        self.controller._browser_qualified = cc.ClaudeController._browser_qualified.__get__(self.controller)
+        self.assertFalse(self.controller.state()["capabilities"]["nativeInput"])
+        with self.assertRaises(cc.OperationError) as caught:self.arm()
+        self.assertEqual(caught.exception.status,"unqualified")
+        self.assertFalse(self.commands)
+
+    def test_long_history_and_large_full_acceptance_do_not_use_small_preflight_limits(self):
+        self.rows=[record(n,n-1 if n>1 else None,"assistant",[{"type":"text","text":"turn"}],cwd=self.meta["cwd"]) for n in range(1,1202)]
+        self.rows[-1]["message"]["stop_reason"]="end_turn"
+        self.write_rows();self.target=self.current_target();self.controller.turn=None
+        text="😀\n"*100000+"TAIL"
+        request=self.arm(text);self.controller.browser_request("send",request)
+        self.append_user(text,1202,1201);self.submit_hook(text)
+        self.assertEqual(self.status()["state"],"confirmed")
+        witness=cc.read_private(self.controller._operation_path("delivery-1"),cc.OPERATION_LIMIT)
+        self.assertEqual((witness["boundary"]["count"],witness["evidence"]["position"]),(1201,1201))
+
+    def test_duplicate_prompt_provenance_and_conflicting_writer_cannot_confirm(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.append_user(request["text"]);self.submit_hook(request["text"]);self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"pending")
+        self.observed["writableClients"]=True
+        self.assertEqual(self.status()["state"],"uncertain")
+        self.observed["writableClients"]=False
+        self.assertEqual(self.status()["state"],"uncertain")
+
+    def test_confirmed_receipt_survives_late_runtime_error_without_retry(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.append_user(request["text"]);self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"confirmed")
+        self.controller.observe(self.event("StopFailure"))
+        result=self.status()
+        self.assertEqual(result["state"],"confirmed");self.assertIn("AFTER acceptance",result["runtimeError"])
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_global_lock_serializes_actual_second_process_inside_paste_window(self):
+        request=self.arm()
+        outcomes=[]
+        def inside(argv):
+            if "paste-buffer" not in argv:return
+            program="import os,fcntl,sys; f=os.open(sys.argv[1],os.O_RDWR);\ntry: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(42)\nsys.exit(0)"
+            result=subprocess.run([sys.executable,"-c",program,str(self.directory/"journal/cockpit.lock")],timeout=10,capture_output=True)
+            outcomes.append(result.returncode)
+        self.callback=inside
+        self.assertEqual(self.controller.browser_request("send",request)["state"],"pending")
+        self.assertEqual(outcomes,[42])
+
+    def test_control_same_value_timer_not_ack_new_postmodelswitch_can_ack(self):
+        self.controller.observe(self.event("statusLine",model="claude-opus-5-5",effort="xhigh"))
+        request=self.arm(kind="model",operation_id="model-1",value="claude-opus-5-5")
+        self.controller.browser_request("control",request)
+        self.controller.observe(self.event("statusLine",model="claude-opus-5-5",effort="xhigh"))
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"pending")
+        self.controller.observe(self.event("PostModelSwitch",model="claude-opus-5-5"))
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"applied")
+        # Gate revocation still permits the known-ID read-existing result.
+        self.controller._browser_qualified=lambda:False
+        self.assertEqual(self.controller.browser_request("control",request)["status"],"applied")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_reader_and_controller_restart_restore_only_exact_private_incarnation_prefix(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.append_user(request["text"])
+        self.assertEqual(self.status()["state"],"pending")
+        self.reader=cc.ClaudeReader([{"id":"native","root":str(self.root),"native":True}])
+        self.controller=self.new_controller()
+        self.assertEqual(self.status()["state"],"uncertain")
+        self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"confirmed")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_same_length_candidate_rewrite_after_observation_cannot_recover_by_equality(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        self.append_user(request["text"])
+        self.assertEqual(self.status()["state"],"pending")
+        before=self.path.read_bytes();self.path.write_bytes(before.replace(b'"uuid": "'+uid(3).encode()+b'"',b'"uuid": "'+uid(4).encode()+b'"'))
+        self.reader=cc.ClaudeReader([{"id":"native","root":str(self.root),"native":True}])
+        self.controller=self.new_controller()
+        self.assertEqual(self.status()["state"],"uncertain")
+        self.submit_hook(request["text"])
+        self.assertEqual(self.status()["state"],"uncertain")
+
+    def test_restart_never_restores_a_live_browser_arm_or_allows_preflight_bypass(self):
+        request=self.arm()
+        self.controller=self.new_controller()
+        self.assertEqual(self.controller.state()["arm"],"none")
+        with self.assertRaises(cc.OperationError):self.controller.browser_request("send",request)
+        self.assertFalse(self.commands)
+        request=self.arm(operation_id="d2");self.controller.browser_request("send",request)
+        with self.assertRaises(cc.ControllerError):self.controller.arm("other",attended=True,normal_empty_prompt=True)
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_corrupt_journal_marker_payload_or_false_receipt_blocks_without_retry(self):
+        request=self.arm();self.controller.browser_request("send",request)
+        path=self.controller._operation_path("delivery-1")
+        original=cc.read_private(path,cc.OPERATION_LIMIT)
+        for damaged in ({**original,"state":"confirmed","evidence":None},{**original,"text":"changed bytes"}, {"kind":"send"}):
+            cc.write_private(path,damaged)
+            with self.assertRaises(cc.ControllerError):self.status()
+            with self.assertRaises(cc.ControllerError):self.arm(operation_id="new-id")
+        cc.write_private(path,original)
+        cc.write_private(self.directory/"journal/active.json",[])
+        with self.assertRaises(cc.ControllerError):self.controller.state()
+        with self.assertRaises(cc.ControllerError):self.arm(operation_id="new-id")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
+
+    def test_stage_and_confirmation_persistence_failures_are_states_not_retryable_transport_errors(self):
+        original=self.controller._save_operation
+        request=self.arm()
+        def no_possible(record):
+            if record['stage']=='possible-input':raise OSError('quota before paste')
+            return original(record)
+        with patch.object(self.controller,'_save_operation',side_effect=no_possible):
+            self.assertEqual(self.controller.browser_request('send',request)['state'],'not-sent')
+        self.assertFalse(any('paste-buffer' in argv for argv,_ in self.commands))
+        request=self.arm(operation_id='after-quota')
+        def no_entered(record):
+            if record['stage']=='entered':raise OSError('quota after Enter')
+            return original(record)
+        with patch.object(self.controller,'_save_operation',side_effect=no_entered):
+            self.assertEqual(self.controller.browser_request('send',request)['state'],'uncertain')
+        self.assertIsNotNone(self.controller._active_operation())
+        self.append_user(request['text']);self.submit_hook(request['text'])
+        def no_confirmation(record):
+            if record['state']=='confirmed':raise OSError('confirmation persistence failed')
+            return original(record)
+        with patch.object(self.controller,'_save_operation',side_effect=no_confirmation):
+            receipt=self.status('after-quota')
+            self.assertEqual(receipt['state'],'uncertain');self.assertIsNone(receipt['evidence'])
+            with self.assertRaises(cc.OperationError):self.arm(operation_id='new-id')
+        self.assertEqual(self.status('after-quota')['state'],'confirmed')
+        self.assertEqual(sum('paste-buffer' in argv for argv,_ in self.commands),1)
+
+    def test_post_model_switch_helper_projects_actual_to_model_not_requested_value(self):
+        payload={'session_id':SESSION,'transcript_path':str(self.path),'cwd':self.meta['cwd'],
+                 'from_model':'claude-opus-5-5','to_model':'claude-sonnet-5'}
+        cc.emit_telemetry(self.directory,'PostModelSwitch',json.dumps(payload).encode(),entry_at=10000)
+        observed=json.loads((self.directory/'telemetry.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(observed['model'],'claude-sonnet-5');self.assertNotIn('effort',observed)
+        self.assertNotIn('prompt',observed)
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         cc.PRIVATE_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)

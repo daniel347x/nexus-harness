@@ -1,5 +1,61 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## U3 Continuation 2: durable native operation engine delivered offline; UI/N3 still owed
+
+The SAME controller now executes the closed Arm/Release/Send/Delivery/Control
+state machine with a cockpit-global private journal, rather than an unqualified
+validator stub. **Production capability is still held: N1/N2/N3 NOT RUN.** The
+qualification predicate deliberately has no HTTP/environment/launch-metadata
+boolean bypass; only isolated offline test instances replace it with process
+doubles. Its actual attended qualification/enablement and the browser receipt /
+confirmed-only clear / native-control presentation and N3 harness remain unfinished
+U3 work. Do not call this a usable round trip or activate it. The earlier increment
+descriptions below are historical checkpoints, not current claims of completion.
+
+Production operations use the ONE fixed-argv input-stage method shared with
+preflight: UTF-8 stdin/named buffer, `paste-buffer -d -p -r`, then Enter only after
+rechecking native process/start/server/pane/cwd/generation, exclusive clients,
+bracketed input mode, activity/control revisions and the original record boundary.
+Direct controls are fixed allowlisted `/model VALUE` or `/effort VALUE`, never
+arbitrary slash prose; actual top-level persistence consent is required before Arm
+and again before input. Requested/effective settings remain separate. A prior value,
+unchanged status timer or command echo cannot acknowledge a control. New correlated
+PostModelSwitch or a changed post-boundary effective observation is required; absent
+effort remains unknown. A modal/unknown state remains blocked, with no second Enter
+or automatic command repeat. Real native source/control/modal mapping is unqualified.
+
+The private default journal namespace is
+`~/.local/state/opencode-companion/claude-cockpit-tests/operations`, shared across
+targets, browsers and launch generations. `cockpit.lock` serializes every operation;
+`active.json` points to at most one unresolved receipt; each operation's filename is
+SHA256 of its opaque ID. Private 0700/0600 files contain full intended text, full
+binding/generation/path/epoch/logical-prefix/eligible-record hashes, pre-input hook
+watermark, revisions and stages. These are operation receipts, not a transcript
+database, general logs or Git data. A single receipt is bounded to32MiB; overflow or
+failed atomic persistence refuses input without cropping. No native runtime/journal
+was created by this unattended assignment outside synthetic tests.
+
+Identical same-ID requests only read their existing receipt—even after gate
+revocation/restart. Changed same-ID payload/identity is409. Any unresolved delivery
+or control blocks new IDs globally, including a new target/generation and the
+preflight transport; Release disarms but NEVER abandons it. Browser arms are not
+restored from shared state. Possible-input is durable BEFORE paste; abrupt death,
+timeout, partial input and server restart preserve pending/uncertain, never grant a
+new paste. Confirmation has a tested120-second deadline; late valid ORIGINAL
+evidence may resolve it, with no retry/resend or abandonment endpoint.
+
+The ONE reader's `operation_checkpoint` uses its general source/body/index bounds,
+not the smoke's1000-record/8KiB prose limit. Only a unique NEW full genuine human
+record extending the original main logical prefix, exact UTF-8 text AND one newer
+correlated UserPromptSubmit confirms. Old identical records, queued/tool-result
+rows, mixed filtered substrings, duplicate prompt provenance, HTTP200/paste ACKs,
+wrong text/branch/path/epoch/generation or conflicting clients cannot confirm.
+Cache restart can restore the original private witness only after configured native
+store/UUID/path, device/inode and exact previously observed byte-prefix/hash proof;
+equal text in a replacement file is not recovery. Acceptance persists independently
+of a later native runtime error. The browser clear/recovery truth table is still the
+next implementation step, not implied by this controller proof.
+
 ## U3 in progress: identity-bound Claude history Refine; native input still blocked
 
 The first U3 increment integrates **history-only Refine**, not native Send/control.

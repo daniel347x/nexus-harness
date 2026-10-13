@@ -25,6 +25,39 @@ def record(n, parent=None, kind="user", content="hello", **extra):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_operation_checkpoint_full_new_prose_logical_prefix_and_private_recovery(self):
+        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
+        rows=[record(1,content="old"),record(2,1,"assistant",[{"type":"text","text":"answer"}])]
+        self.write(rows);target=self.events()["targetRef"]
+        initial=self.reader.operation_checkpoint(target,str(self.path),SESSION)
+        text="🌈\n"*60000+"TAIL"
+        rows.extend([record(3,2,content=[{"type":"text","text":text},{"type":"tool_result","tool_use_id":"c","content":"not prose"}]),
+                     record(4,3,content=text,promptSource="queued"),record(5,4,content=text)])
+        with self.path.open("a") as f:f.write("".join(json.dumps(r,ensure_ascii=False)+"\n" for r in rows[2:]))
+        current=self.reader.operation_checkpoint(target,str(self.path),SESSION,initial,text)
+        self.assertEqual([r["uuid"] for r in current["eligible"]],[uid(1),uid(5)])
+        self.assertTrue(current["eligible"][-1]["exactText"])
+        self.assertEqual(current["eligible"][-1]["textHash"],cr.digest(text.encode()))
+        self.assertEqual(current["chain"][:2],initial["chain"])
+        restarted=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
+        recovered=restarted.operation_checkpoint(target,str(self.path),SESSION,initial,text)
+        self.assertEqual(recovered["fileEpoch"],initial["fileEpoch"])
+        self.assertTrue(recovered["eligible"][-1]["exactText"])
+        wrong={**initial,"sourceWitness":{**initial["sourceWitness"],"prefixHash":"0"*64}}
+        with self.assertRaises(cr.ReaderError):
+            cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}]).operation_checkpoint(target,str(self.path),SESSION,wrong,text)
+
+    def test_operation_checkpoint_source_change_inside_projection_never_returns_witness(self):
+        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
+        self.write([record(1,content="intended")]);target=self.events()["targetRef"]
+        original=self.reader._read
+        def inside(index,record_ref):
+            value=original(index,record_ref)
+            replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());os.replace(replacement,self.path)
+            return value
+        with patch.object(self.reader,"_read",side_effect=inside):
+            with self.assertRaises(cr.ReaderError):self.reader.operation_checkpoint(target,str(self.path),SESSION)
+
     def test_preview_data_preserves_transport_edges_original_lengths_and_raw(self):
         values = []
         for tail in ("TAIL-A😀", "TAIL-B😀"):

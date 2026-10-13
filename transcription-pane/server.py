@@ -63,7 +63,7 @@ def configured_claude_reader():
 
 
 _claude_reader = configured_claude_reader()
-_claude_controller = ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"]) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
+_claude_controller = ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"], reader=_claude_reader) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
 
 
 class ToolError(Exception):
@@ -876,10 +876,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
             return self._send(200, body)
         except ReaderError as e:
+            if path in ("/api/claude/send", "/api/claude/control", "/api/claude/arm"):
+                controller = getattr(self.server, "claude_controller", _claude_controller)
+                if controller:
+                    controller.disarm_browser()
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except OperationError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
+            if path in ("/api/claude/send", "/api/claude/control", "/api/claude/arm"):
+                controller = getattr(self.server, "claude_controller", _claude_controller)
+                if controller:
+                    controller.disarm_browser()
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
         except (OSError, UnicodeError, ValueError, ControllerError) as e:
             return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
