@@ -2,6 +2,7 @@
 *.wav
 *.png
 .cache
+.codenomad
 __pycache__
 deprecated
 attachments
