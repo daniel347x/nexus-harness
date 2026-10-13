@@ -1378,7 +1378,10 @@ class ClaudeReader:
                 raise ReaderError(409, "unsupported", "native probe has unsupported/malformed records")
             selected, choices = self._path(index, "main") if index.signature is not None else ([], [])
             if selected is None:
-                if choices or index.records:
+                # Ambiguity is two or more competing leaves. A file holding only session bookkeeping
+                # (Claude Code 2.1.2xx writes title/mode/... lines before the first prompt) is an
+                # empty conversation, not an ambiguous one.
+                if choices:
                     raise ReaderError(409, "ambiguous", "native main ancestry is ambiguous")
                 selected = []
             chain = [(r.uuid, r.hash) for r in selected]

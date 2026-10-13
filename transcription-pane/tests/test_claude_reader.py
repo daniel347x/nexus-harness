@@ -355,6 +355,22 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(page["diagnostics"], [])
         self.assertEqual([e.get("text") for e in page["events"] if e.get("kind") == "user"], ["hello\nworld"])
 
+    def test_bookkeeping_only_file_is_an_empty_conversation_then_the_prompt_confirms(self):
+        path = self.path
+        bookkeeping = "".join(json.dumps({"type": k, "sessionId": SESSION}) + "\n"
+                              for k in ("custom-title", "agent-name", "mode", "permission-mode", "atis-latch"))
+        path.unlink(missing_ok=True)
+        reader = self.native_reader()
+        before = reader.native_checkpoint(str(path), SESSION)
+        boundary = {k: before[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
+        path.write_text(bookkeeping)
+        during = reader.native_checkpoint(str(path), SESSION, boundary)
+        self.assertEqual((during["count"], during["prose"]), (0, []))
+        with path.open("a") as stream:
+            stream.write(json.dumps(record(1, content="hello")) + "\n")
+        after = reader.native_checkpoint(str(path), SESSION, boundary)
+        self.assertEqual([p["text"] for p in after["prose"] if p["kind"] == "user"], ["hello"])
+
     def test_all_diagnostic_boundaries_page_even_without_main_leaf(self):
         # Unknown kinds that carry conversation identity stay diagnostics (bookkeeping is ignored).
         self.path.write_text("not-json\n" * 205 + '{"type":"future-metadata","message":{}}\n' * 5)
