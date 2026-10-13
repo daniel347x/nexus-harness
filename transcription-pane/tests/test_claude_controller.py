@@ -2179,9 +2179,29 @@ class StartupRelayTests(unittest.TestCase):
             return sent, "\n".join(shown)
 
     def test_trust_question_shown_and_only_the_humans_keys_sent(self):
-        sent, shown = self.relay(["down", ""], [self.TRUST, self.TRUST, "❯ \n"], statusline_after=2)
+        sent, shown = self.relay(["", "down", "enter"], [self.TRUST, self.TRUST, "❯ \n"], statusline_after=2)
         self.assertEqual(sent, [["Down"], ["Enter"]])
         self.assertIn("Yes, I trust this folder", shown)
+
+    def test_attended_step_shows_screen_relays_keys_and_needs_the_exact_assertion(self):
+        meta = {"socket": "/s.sock", "pane": "%1"}
+        co = cc.PreflightCoordinator.__new__(cc.PreflightCoordinator)
+        co.controller = type("C", (), {"meta": meta})()
+        for answers, expected, keys in ((["", "1", "enter", "typo", "EMPTY x"], True, [["-l", "1"], ["Enter"]]),
+                                        (["right", "decline"], False, [["Right"]])):
+            sent, printed, asked = [], [], iter(answers)
+            def run(argv, **kwargs):
+                if "capture-pane" in argv:
+                    return subprocess.CompletedProcess(argv, 0, self.TRUST.encode(), b"")
+                sent.append(argv[argv.index("%1") + 1:])
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            with patch.object(cc, "fixed_run", side_effect=run), patch.object(cc.sys.stdin, "isatty", return_value=True), \
+                    patch.object(cc.sys.stdout, "isatty", return_value=True), patch("builtins.input", lambda _: next(asked)), \
+                    patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a)))), \
+                    patch.object(cc.time, "sleep", lambda _: None):
+                self.assertIs(co._ask("Observe the EMPTY prompt.", "EMPTY x"), expected)
+            self.assertEqual(sent, keys)
+            self.assertTrue(any("Yes, I trust this folder" in line for line in printed))
 
     def test_numbers_text_esc_and_skip(self):
         sent, _ = self.relay(["2", "type hello", "esc", "skip"], [self.TRUST])

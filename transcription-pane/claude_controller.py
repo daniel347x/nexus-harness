@@ -181,8 +181,52 @@ def claude_trusts(cwd):
 
 
 STARTUP_DIALOG = re.compile(r"Enter to (confirm|continue|select)|Esc to (cancel|exit)|Press Enter|\(y/n\)", re.I)
-RELAY_KEYS = {"": "Enter", "enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up",
-              "esc": "Escape", "escape": "Escape", "tab": "Tab"}
+# Enter is the word "enter", never an empty line: in a permission dialog Enter picks the
+# highlighted answer (usually Yes), so a stray empty line only refreshes the screen.
+RELAY_KEYS = {"enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up", "left": "Left",
+              "right": "Right", "esc": "Escape", "escape": "Escape", "tab": "Tab", "space": "Space"}
+RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right · a number · esc · type TEXT "
+              "(an empty line just refreshes the screen)")
+
+
+def native_screen(meta, run=None):
+    """Claude Code's visible screen in the cockpit's private tmux pane, trimmed."""
+    raw = (run or fixed_run)(["tmux", "-S", meta["socket"], "capture-pane", "-p", "-t", meta["pane"]]).stdout
+    lines = [line.rstrip() for line in raw.decode("utf-8", "replace").splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def show_native_screen(meta, *, run=None, out=None, title="Claude Code's screen now"):
+    out = out or print
+    try:
+        text = native_screen(meta, run)
+    except (OSError, subprocess.SubprocessError):
+        out("(Claude Code's screen is unavailable)")
+        return None
+    out("\n--- " + title + " " + "-" * max(4, 66 - len(title)))
+    out(text)
+    out("-" * 72)
+    return text
+
+
+def relay_key(meta, answer, run=None):
+    """Send one human-chosen key (or literal text) to Claude Code. False if it is not a key."""
+    tmux = ["tmux", "-S", meta["socket"], "send-keys", "-t", meta["pane"]]
+    word = answer.strip()
+    if word.lower().startswith("type ") and len(word) > 5:
+        keys = ["-l", word[5:]]
+    elif word.isdigit():
+        keys = ["-l", word]
+    elif word.lower() in RELAY_KEYS:
+        keys = [RELAY_KEYS[word.lower()]]
+    else:
+        return False
+    (run or fixed_run)(tmux + keys)
+    return True
 
 
 # @beacon[
@@ -195,46 +239,34 @@ def relay_startup_dialogs(meta, directory, *, run=None, ask=input, out=print, cl
                           limit=180):
     """Until Claude Code reaches its prompt (statusLine telemetry), show any startup question it
     asks (folder trust, first-run offers) in THIS terminal and send exactly the keys the human
-    types. Never answers on its own; interactive launches only; no prompt exists yet."""
-    run = run or fixed_run
+    types. Never answers on its own; interactive launches only; no prompt exists yet.
+    Returns how many times a question was shown."""
     telemetry = Path(directory) / "telemetry.jsonl"
-    tmux = ["tmux", "-S", meta["socket"]]
-    deadline, explained = clock() + limit, False
+    deadline, shown = clock() + limit, 0
     while clock() < deadline:
         try:
             if telemetry.exists() and b'"statusLine"' in telemetry.read_bytes():
-                return
-            screen = run(tmux + ["capture-pane", "-p", "-t", meta["pane"]]).stdout.decode("utf-8", "replace")
+                return shown
+            screen = native_screen(meta, run)
         except (OSError, subprocess.SubprocessError):
-            return  # the native process went away; the launch's own checks report it
+            return shown  # the native process went away; the launch's own checks report it
         if not STARTUP_DIALOG.search(screen):
             sleep(0.5)
             continue
-        lines = [line.rstrip() for line in screen.splitlines()]
-        while lines and not lines[-1]:
-            lines.pop()
-        while lines and not lines[0]:
-            lines.pop(0)
-        out("\n--- Claude Code is asking (its own screen) " + "-" * 30)
-        out("\n".join(lines))
-        out("-" * 72)
-        if not explained:
-            out("Answer here: Enter = press Enter · down / up = move the cursor · a number = press it · "
-                "esc · type TEXT = type that text · skip = leave it (answer in the terminal yourself)")
-            explained = True
+        show_native_screen(meta, run=run, out=out, title="Claude Code is asking (its own screen)")
+        if not shown:
+            out("Answer here with " + RELAY_HELP + "; skip = leave it and answer in the terminal yourself")
+        shown += 1
         answer = ask("Your key: ").strip()
         if answer.lower() == "skip":
-            return
-        if answer.lower().startswith("type "):
-            run(tmux + ["send-keys", "-t", meta["pane"], "-l", answer[5:]])
-        elif answer.isdigit():
-            run(tmux + ["send-keys", "-t", meta["pane"], "-l", answer])
-        elif answer.lower() in RELAY_KEYS:
-            run(tmux + ["send-keys", "-t", meta["pane"], RELAY_KEYS[answer.lower()]])
-        else:
-            out("Not a key I send: Enter, down, up, a number, esc, type TEXT, or skip.")
+            return shown
+        if not answer:
+            continue
+        if not relay_key(meta, answer, run):
+            out("Not a key I send: " + RELAY_HELP + ", or skip.")
             continue
         sleep(1.0)
+    return shown
 
 
 def socket_path(directory):
@@ -2135,7 +2167,11 @@ def launch_managed(args, *, coordinator=None):
                           "observe": ["tmux", "-S", meta["socket"], "attach-session", "-r"],
                           "status": "starting-unqualified"}), flush=True)
         if interactive:
-            relay_startup_dialogs(meta, directory)
+            print("Watch Claude Code live (read-only) in a second WSL terminal if you like: tmux -S " + meta["socket"] +
+                  " attach-session -r   (leave with Ctrl+B, then D). Every step below also shows its screen here.",
+                  flush=True)
+            if not relay_startup_dialogs(meta, directory):
+                print("Claude Code started without asking any startup question.", flush=True)
         result = None
         controller = ClaudeController(directory) if production or coordinator is not None else None
         if production:
@@ -2215,11 +2251,24 @@ class PreflightCoordinator:
                          "nativeInput": False, "directControls": "unqualified; no persistent-default consent",
                          "modalBoundary": "unproven; arm/Stop is not atomic modal detection"}
 
-    @staticmethod
-    def _ask(instruction, assertion):
+    def _ask(self, instruction, assertion):
+        """One attended step in ONE terminal: Claude Code's current screen, the instruction, then either
+        the exact assertion, 'decline', or keys relayed to Claude Code (re-shown after each key)."""
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             raise ControllerError("actual attended terminal required; stdin flags are not an empty-prompt assertion")
-        return input(instruction + "\nType exactly " + assertion + ": ").strip() == assertion
+        meta = self.controller.meta
+        while True:
+            show_native_screen(meta)
+            print(instruction)
+            answer = input("Type exactly " + assertion + " when true; 'decline' to stop; or " + RELAY_HELP + ": ").strip()
+            if answer == assertion:
+                return True
+            if answer.lower() == "decline":
+                return False
+            if answer and not relay_key(meta, answer):
+                print("Not the assertion and not a key; nothing was sent.")
+            elif answer:
+                time.sleep(1.0)
 
     def save(self):
         write_private(self.controller.directory / "preflight-evidence.json", self.evidence)
@@ -2317,9 +2366,8 @@ class PreflightCoordinator:
         if source is not None:
             self.evidence.update(source=source, build=build)
         try:
-            if not self.ask("Claude Code's startup questions, if any, were shown and answered above. To watch it, attach "
-                            "the printed private socket READ-ONLY (-r) in a second terminal; never use an existing "
-                            "tmux/Claude session.", "ATTENDED " + c.meta["session"]):
+            if not self.ask("Claude Code is running; its screen is shown above at every step, and keys you type here "
+                            "go to it. Never use an existing tmux/Claude session.", "ATTENDED " + c.meta["session"]):
                 raise ControllerError("native attendance not established")
             state = self.wait(lambda: (s if s["binding"] == "valid" else None) if (s := c.state()) else None)
             if state["activity"] != "starting":
