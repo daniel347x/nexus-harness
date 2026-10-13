@@ -698,7 +698,7 @@ class ClaudeController:
     #   id=opc-pane@_qualification,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Revalidate source/build/live generation and durable N3 receipts; final proof privately adopts source witnesses and one NEW consented direct effort round trip qualifies non-max mechanism levels, never max persistence or model values by inference.,
+    #   comment=Revalidate source/build/live generation and durable N3 receipts; effort proof requires helper entry strictly after its durable operation start and qualifies non-max mechanism levels, never max persistence or model values by inference.,
     # ]
     def _qualification(self):
         """Revalidate proof on every input stage. No boolean/env/HTTP enablement.
@@ -808,6 +808,8 @@ class ClaudeController:
                 evidence = effort["evidence"]
                 if (evidence.get("kind") != "statusLine" or
                         evidence["sequence"] <= effort["telemetryBoundary"] or
+                        type(effort["entryBoundary"]) is not int or effort["entryBoundary"] <= 0 or
+                        type(evidence.get("entryAt")) is not int or
                         evidence["entryAt"] <= effort["entryBoundary"] or
                         evidence["effective"].get("effort") != effort["value"] or
                         evidence["effective"]["effort"] == effort["priorEffective"].get("effort")):
@@ -990,7 +992,7 @@ class ClaudeController:
     #   id=opc-pane@browser_request,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Single native operation engine: proof-bound support/consent and zero-input same-effort refusal, global unresolved/idempotent journal, stage revalidation and NEW reader/native-evidence acknowledgment only.,
+    #   comment=Single native operation engine: proof-bound consent/no-op guard and global unresolved/idempotent journal; controls durably capture helper-clock operation start before input, never credit delayed pre-operation evidence.,
     # ]
     def browser_request(self, action, data):
         try:
@@ -1120,8 +1122,11 @@ class ClaudeController:
                       "priorEffective": dict(self.effective), "entryBoundary": self.entry_at,
                       "executionId": self.execution_id}
             if kind != "send":
+                # Helper entry uses system-wide CLOCK_MONOTONIC, captured before
+                # stdin/parse/append. Append sequence and last observation alone
+                # cannot distinguish a delayed picker helper from this operation.
                 record.update(value=data["value"], persistenceConsent=True,
-                              persistence=persistence)
+                              persistence=persistence, entryBoundary=max(self.entry_at, time.monotonic_ns()))
             try:
                 self._save_operation(record)  # full private text + original witnesses BEFORE any input
                 write_private(self.journal_root / "active.json", {"operationId": operation_id})
@@ -1168,6 +1173,12 @@ class ClaudeController:
                 except OSError:record["reason"] += "; global marker cleanup pending; new native input remains blocked"
             return self._operation_result(record)
 
+    # @beacon[
+    #   id=opc-pane@_reconcile_operation,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Read-only original-operation reconciliation; control evidence must begin strictly after durable helper-clock operation start before applied/fallback can free the unresolved marker, with no second input.,
+    # ]
     def _reconcile_operation(self, record):
         if record["state"] in ("confirmed", "applied", "fallback", "not-sent", "error"):
             if record["state"] == "confirmed" and record["generation"] == self.meta["generation"] and self.activity == "error":
@@ -1213,6 +1224,8 @@ class ClaudeController:
                     evidence = self.control_evidence
                     key = record["kind"]
                     if (self.activity == "idle-candidate" and evidence and evidence["sequence"] > record["telemetryBoundary"] and
+                            type(record["entryBoundary"]) is int and record["entryBoundary"] > 0 and
+                            type(evidence.get("entryAt")) is int and
                             evidence["entryAt"] > record["entryBoundary"] and evidence["generation"] == record["generation"] and
                             evidence["effective"].get(key) is not None and
                             (evidence["kind"] == "PostModelSwitch" and key == "model" or

@@ -164,7 +164,7 @@ class BrowserOperationTests(unittest.TestCase):
         return self.reader.events(sessionRef=session["sessionRef"], scopeRef=scope)["targetRef"]
 
     def event(self, kind, **extra):
-        return {"sequence":self.controller.seq+1, "entryAt":(self.controller.seq+1)*100,
+        return {"sequence":self.controller.seq+1, "entryAt":max(cc.time.monotonic_ns(), self.controller.entry_at+1),
                 "kind":kind, "generation":self.meta["generation"], "session":SESSION,
                 "cwd":self.meta["cwd"], "transcript":str(self.path), **extra}
 
@@ -347,6 +347,150 @@ class BrowserOperationTests(unittest.TestCase):
                     self.assertEqual(result["status"],"error");self.assertIsNone(result["evidence"])
                 self.assertFalse(any("paste-buffer" in argv or "send-keys" in argv for argv,_ in self.commands))
                 self.assertIsNone(self.controller._active_operation());self.assertIsNone(self.controller.browser_arm)
+
+    def test_delayed_picker_before_arm_failed_paste_cannot_ack_control(self):
+        c = self.controller
+        c.observe(self.event("statusLine", model="claude-opus-5-5", effort="xhigh"))
+        c.release()
+        picker_entry = cc.time.monotonic_ns()  # helper starts during released session-only picker
+        arm_started = cc.time.monotonic_ns()
+        request = self.arm(kind="effort", value="high", operation_id="older-picker-failed-paste")
+        original_run = c.run
+        def failed_paste(argv, data=None):
+            if "paste-buffer" in argv:
+                raise cc.ControllerError("transport double: failed before processing paste")
+            return original_run(argv, data=data)
+        c.run = failed_paste
+        initial = c.browser_request("control", request)
+        self.assertEqual(initial["status"], "blocked")
+        self.assertTrue(c.observe(self.event("statusLine", entryAt=picker_entry,
+                                            model="claude-opus-5-5", effort="high")))
+        c.state()  # delayed append is NEW, but its helper invocation predates Arm
+        receipt = c.browser_request("control", request)
+        self.assertEqual(receipt["status"], "blocked", "older picker must not acknowledge zero successful input")
+        self.assertIsNone(receipt["evidence"])
+        self.assertEqual(c._active_operation()["operationId"], request["requestId"])
+        self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.commands), 0)
+        self.assertEqual(sum("send-keys" in argv for argv, _ in self.commands), 0)
+        self.assertLessEqual(picker_entry, arm_started)
+        with self.assertRaises(cc.OperationError) as caught:
+            self.arm(kind="effort", value="medium", operation_id="cannot-bypass-failed-paste")
+        self.assertEqual(caught.exception.status, "unresolved")
+
+    def test_delayed_picker_before_arm_successful_transport_cannot_apply_or_fallback(self):
+        cases = (("effort", "high", "high", "statusLine"),
+                 ("effort", "high", "medium", "statusLine"),
+                 ("model", "claude-sonnet-5", "claude-sonnet-5", "statusLine"),
+                 ("model", "claude-sonnet-5", "claude-sonnet-5", "PostModelSwitch"))
+        for index, (kind, requested, actual, hook) in enumerate(cases):
+            with self.subTest(kind=kind, actual=actual, hook=hook):
+                if index:
+                    self.tearDown(); self.setUp()
+                c = self.controller
+                c.observe(self.event("statusLine", model="claude-opus-5-5", effort="xhigh"))
+                c.release()
+                picker_entry = cc.time.monotonic_ns()
+                request = self.arm(kind=kind, value=requested, operation_id="older-picker-transport")
+                self.assertEqual(c.browser_request("control", request)["status"], "pending")
+                effective = {"model": "claude-opus-5-5", "effort": "xhigh", kind: actual}
+                self.assertTrue(c.observe(self.event(hook, entryAt=picker_entry, **effective)))
+                receipt = c.browser_request("control", request)
+                self.assertEqual(receipt["status"], "pending", "old helper is neither applied nor fallback evidence")
+                self.assertIsNone(receipt["evidence"])
+                self.assertEqual(c._active_operation()["operationId"], request["requestId"])
+                self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.commands), 1)
+                self.assertEqual(sum("send-keys" in argv for argv, _ in self.commands), 1)
+
+    def test_new_post_operation_helper_resolves_original_late_without_second_input(self):
+        c = self.controller
+        c.observe(self.event("statusLine", model="claude-opus-5-5", effort="xhigh"))
+        c.release()
+        picker_entry = cc.time.monotonic_ns()
+        request = self.arm(kind="effort", value="high", operation_id="late-original-control")
+        self.assertEqual(c.browser_request("control", request)["status"], "pending")
+        path = c._operation_path(request["requestId"])
+        original = c._read_operation(path)
+        self.assertTrue(c.observe(self.event("statusLine", entryAt=picker_entry,
+                                            model="claude-opus-5-5", effort="high")))
+        self.assertEqual(c.browser_request("control", request)["status"], "pending", "wait for a genuinely new helper")
+        with patch.object(cc.time, "time", return_value=original["createdAt"] + cc.CONFIRMATION_SECONDS + 1):
+            self.assertEqual(c.browser_request("control", request)["status"], "blocked")
+        with self.assertRaises(cc.OperationError) as caught:
+            self.arm(kind="effort", value="medium", operation_id="cannot-bypass-late-control")
+        self.assertEqual(caught.exception.status, "unresolved")
+        new_entry = cc.time.monotonic_ns()
+        self.assertGreater(new_entry, original["entryBoundary"])
+        self.assertTrue(c.observe(self.event("statusLine", entryAt=new_entry,
+                                            model="claude-opus-5-5", effort="high")))
+        c._browser_qualified = lambda: False  # late original receipt/replay needs no new input grant
+        receipt = c.browser_request("control", request)
+        self.assertEqual((receipt["status"], receipt["evidence"]["entryAt"]), ("applied", new_entry))
+        self.assertEqual(c._read_operation(path)["entryBoundary"], original["entryBoundary"])
+        self.assertIsNone(c._active_operation())
+        self.assertIsNone(c.browser_arm)
+        self.assertEqual(c.browser_request("control", request)["status"], "applied")
+        self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.commands), 1)
+        self.assertEqual(sum("send-keys" in argv for argv, _ in self.commands), 1)
+
+    def test_control_start_boundary_preserves_generation_and_out_of_order_refusals(self):
+        for index, defect in enumerate(("generation", "sequence", "gap", "entry", "cutoff-equality",
+                                        "unknown-cutoff", "boolean-cutoff", "zero-cutoff")):
+            with self.subTest(defect=defect):
+                if index:
+                    self.tearDown(); self.setUp()
+                c = self.controller
+                request = self.arm(kind="effort", value="high", operation_id="control-order-check")
+                operation_started = cc.time.monotonic_ns()
+                self.assertEqual(c.browser_request("control", request)["status"], "pending")
+                journal = c._read_operation(c._operation_path(request["requestId"]))
+                self.assertGreaterEqual(journal["entryBoundary"], operation_started,
+                                        "journal must bound this operation, not only the last observed helper")
+                event = self.event("statusLine", model="claude-opus-5-5", effort="high")
+                if defect == "generation": event["generation"] = "other-generation"
+                elif defect == "sequence": event["sequence"] = c.seq
+                elif defect == "gap": event["sequence"] = c.seq + 2
+                elif defect == "entry": event["entryAt"] = c.entry_at
+                elif defect == "cutoff-equality": event["entryAt"] = journal["entryBoundary"]
+                else:
+                    journal["entryBoundary"] = {"unknown-cutoff": None, "boolean-cutoff": True, "zero-cutoff": 0}[defect]
+                    c._save_operation(journal)
+                self.assertEqual(c.observe(event), defect.endswith("cutoff") or defect == "cutoff-equality")
+                receipt = c.browser_request("control", request)
+                self.assertNotIn(receipt["status"], ("applied", "fallback"))
+                self.assertIsNone(receipt["evidence"])
+                self.assertEqual(c._active_operation()["operationId"], request["requestId"])
+                self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.commands), 1)
+                self.assertEqual(sum("send-keys" in argv for argv, _ in self.commands), 1)
+
+    def test_control_start_boundary_survives_restart_and_replay_never_retypes(self):
+        c = self.controller
+        c.observe(self.event("statusLine", model="claude-opus-5-5", effort="xhigh"))
+        c.release()
+        picker_entry = cc.time.monotonic_ns()
+        request = self.arm(kind="effort", value="high", operation_id="reload-control-boundary")
+        self.assertEqual(c.browser_request("control", request)["status"], "pending")
+        path = c._operation_path(request["requestId"])
+        original = c._read_operation(path)
+        self.controller = c = self.new_controller()
+        self.assertEqual(c._read_operation(path)["entryBoundary"], original["entryBoundary"])
+        self.assertEqual(c.browser_request("control", request)["status"], "blocked")
+        self.assertTrue(c.observe(self.event("statusLine", entryAt=picker_entry,
+                                            model="claude-opus-5-5", effort="high")))
+        receipt = c.browser_request("control", request)
+        self.assertEqual(receipt["status"], "blocked", "reload must preserve the operation-specific cutoff")
+        self.assertIsNone(receipt["evidence"])
+        self.assertEqual(c._active_operation()["operationId"], request["requestId"])
+        with self.assertRaises(cc.OperationError) as caught:
+            self.arm(kind="effort", value="medium", operation_id="new-id-after-reload")
+        self.assertEqual(caught.exception.status, "unresolved")
+        self.assertTrue(c.observe(self.event("statusLine", model="claude-opus-5-5", effort="high")))
+        self.assertEqual(c.browser_request("control", request)["status"], "applied")
+        self.assertEqual(c._read_operation(path)["entryBoundary"], original["entryBoundary"])
+        self.assertIsNone(c._active_operation())
+        self.assertIsNone(c.browser_arm)
+        self.assertEqual(c.browser_request("control", request)["status"], "applied")
+        self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.commands), 1)
+        self.assertEqual(sum("send-keys" in argv for argv, _ in self.commands), 1)
 
     def test_control_modal_pending_blocks_send_and_release_never_abandons(self):
         request=self.arm(kind="effort",operation_id="control-1")
@@ -779,6 +923,35 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(self.c._browser_qualified())
         self.f.observed["generation"]="changed"
         self.assertFalse(self.c._browser_qualified())
+
+    def test_final_qualification_rejects_pre_operation_direct_effort_receipt(self):
+        entries = []
+        original_request = self.c.browser_request
+        def capture_picker_entry(action, data):
+            if action == "arm" and data["operation"]["kind"] == "effort":
+                entries.append(cc.time.monotonic_ns())
+            return original_request(action, data)
+        with patch.object(self.c, "browser_request", side_effect=capture_picker_entry):
+            final = self.complete_final_proof()
+        self.assertEqual(len(entries), 1)
+        operation = self.c._operation_path("n3-effort")
+        original = self.c._read_operation(operation)
+        self.assertGreater(original["evidence"]["sequence"], original["telemetryBoundary"])
+        self.assertEqual(original["evidence"]["effective"]["effort"], original["value"])
+        self.assertNotEqual(original["value"], original["priorEffective"]["effort"])
+        for entry in (entries[0], original["entryBoundary"], None, True):
+            with self.subTest(entry=entry):
+                receipt, proof = self.copy(original), self.copy(final)
+                receipt["evidence"]["entryAt"] = entry
+                proof["gates"]["N3"]["controls"][1]["evidence"] = self.copy(receipt["evidence"])
+                cc.write_private(operation, receipt)
+                cc.write_private(self.c.directory / "qualification.json", proof)
+                self.assertIsNone(self.c._qualification(), "new sequence/changed value cannot bless a pre-operation helper")
+                _, consumer = self.production_controller()
+                self.assertFalse(consumer.state()["capabilities"]["productionQualified"])
+        cc.write_private(operation, original)
+        cc.write_private(self.c.directory / "qualification.json", final)
+        self.assertTrue(self.c._browser_qualified(), "genuinely post-operation receipt still qualifies non-max effort")
 
     def production_controller(self, *, root=None):
         import server
