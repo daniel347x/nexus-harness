@@ -1,0 +1,166 @@
+"""Cockpit terminal relay: Claude Code's own screen in the launching terminal, and keys back.
+
+Shows the private tmux pane as Claude Code draws it (dim placeholder text, and its cursor as a
+highlighted block) and sends exactly the keys the human types. It never answers anything on its
+own. Display and human key relay only: the automated input path (Arm & Send) stays in
+claude_controller.py, so this file is outside the cockpit's build receipt and can change without
+a re-qualification.
+"""
+import re
+import subprocess
+import time
+import unicodedata
+from pathlib import Path
+
+STARTUP_DIALOG = re.compile(r"Enter to (confirm|continue|select)|Esc to (cancel|exit)|Press Enter|\(y/n\)", re.I)
+# Enter is the word "enter", never an empty line: in a permission dialog Enter picks the
+# highlighted answer (usually Yes), so a stray empty line only refreshes the screen.
+RELAY_KEYS = {"enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up", "left": "Left",
+              "right": "Right", "esc": "Escape", "escape": "Escape", "tab": "Tab", "space": "Space"}
+RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right · a number · esc · type TEXT "
+              "(an empty line just refreshes the screen)")
+LEAVE_TMUX = "leave this window: Ctrl+B, then D"
+READING_HINT = ("(The highlighted block is Claude Code's cursor, where typing goes; dim text after ❯ is only "
+                "a placeholder. Watching in a second window? Leave it with Ctrl+B, then D.)")
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def run_tmux(argv):
+    return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, shell=False, timeout=10)
+
+
+def _width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def mark_cursor(line, column):
+    """Draw the terminal cursor as a reverse-video cell at a display column, skipping colour codes."""
+    out, col, i = [], 0, 0
+    while i < len(line):
+        code = SGR.match(line, i)
+        if code:
+            out.append(code.group())
+            i = code.end()
+            continue
+        if col >= column:
+            return "".join(out) + "\x1b[7m" + line[i] + "\x1b[27m" + line[i + 1:]
+        out.append(line[i])
+        col += _width(line[i])
+        i += 1
+    return "".join(out) + " " * max(0, column - col) + "\x1b[7m \x1b[27m"
+
+
+def native_screen(meta, run=None, *, styled=False):
+    """Claude Code's visible screen, trimmed: (lines, index of the first kept pane row)."""
+    argv = ["tmux", "-S", meta["socket"], "capture-pane", "-p"] + (["-e"] if styled else []) + ["-t", meta["pane"]]
+    lines = [line.rstrip() for line in (run or run_tmux)(argv).stdout.decode("utf-8", "replace").splitlines()]
+    blank = lambda line: not SGR.sub("", line).strip()
+    while lines and blank(lines[-1]):
+        lines.pop()
+    first = 0
+    while first < len(lines) and blank(lines[first]):
+        first += 1
+    return lines[first:], first
+
+
+def screen_text(meta, run=None):
+    return "\n".join(native_screen(meta, run)[0])
+
+
+def show_native_screen(meta, *, run=None, out=None, title="Claude Code's screen now"):
+    out = out or print
+    run = run or run_tmux
+    try:
+        lines, first = native_screen(meta, run, styled=True)
+    except (OSError, subprocess.SubprocessError):
+        out("(Claude Code's screen is unavailable)")
+        return None
+    try:
+        x, y, visible = run(["tmux", "-S", meta["socket"], "display-message", "-p", "-t", meta["pane"],
+                             "#{cursor_x} #{cursor_y} #{cursor_flag}"]).stdout.decode().split()
+        if visible == "1" and 0 <= int(y) - first < len(lines):
+            lines[int(y) - first] = mark_cursor(lines[int(y) - first], int(x))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass  # the screen without a cursor is still the screen
+    out("\n--- " + title + " " + "-" * max(4, 66 - len(title)))
+    out("\n".join(lines) + "\x1b[0m")
+    out("-" * 72)
+    return "\n".join(lines)
+
+
+def relay_key(meta, answer, run=None):
+    """Send one human-chosen key (or literal text) to Claude Code. False if it is not a key."""
+    tmux = ["tmux", "-S", meta["socket"], "send-keys", "-t", meta["pane"]]
+    word = answer.strip()
+    if word.lower().startswith("type ") and len(word) > 5:
+        keys = ["-l", word[5:]]
+    elif word.isdigit():
+        keys = ["-l", word]
+    elif word.lower() in RELAY_KEYS:
+        keys = [RELAY_KEYS[word.lower()]]
+    else:
+        return False
+    (run or run_tmux)(tmux + keys)
+    return True
+
+
+# @beacon[
+#   id=opc-pane@relay_startup_dialogs,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Startup question relay: until Claude Code reaches its prompt, show any blocking startup question (folder trust, first-run offers) in the launching terminal and send exactly the keys the human types; never answers on its own.,
+# ]
+def relay_startup_dialogs(meta, directory, *, run=None, ask=None, out=None, clock=time.monotonic, sleep=None,
+                          limit=180):
+    """Until Claude Code reaches its prompt (statusLine telemetry), show any startup question it
+    asks (folder trust, first-run offers) in THIS terminal and send exactly the keys the human
+    types. Never answers on its own; interactive launches only; no prompt exists yet.
+    Returns how many times a question was shown."""
+    out, ask, sleep = out or print, ask or input, sleep or time.sleep
+    telemetry = Path(directory) / "telemetry.jsonl"
+    deadline, shown = clock() + limit, 0
+    while clock() < deadline:
+        try:
+            if telemetry.exists() and b'"statusLine"' in telemetry.read_bytes():
+                return shown
+            screen = screen_text(meta, run)
+        except (OSError, subprocess.SubprocessError):
+            return shown  # the native process went away; the launch's own checks report it
+        if not STARTUP_DIALOG.search(screen):
+            sleep(0.5)
+            continue
+        show_native_screen(meta, run=run, out=out, title="Claude Code is asking (its own screen)")
+        if not shown:
+            out("Answer here with " + RELAY_HELP + "; skip = leave it and answer in the terminal yourself")
+        shown += 1
+        answer = ask("Your key: ").strip()
+        if answer.lower() == "skip":
+            return shown
+        if not answer:
+            continue
+        if not relay_key(meta, answer, run):
+            out("Not a key I send: " + RELAY_HELP + ", or skip.")
+            continue
+        sleep(1.0)
+    return shown
+
+
+def attended_ask(meta, instruction, assertion, *, run=None, ask=None, out=None, sleep=None):
+    """One attended qualification step in ONE terminal: Claude Code's current screen, the instruction,
+    then the exact assertion (True), 'decline' (False), or keys relayed to Claude Code and re-shown."""
+    out, ask, sleep = out or print, ask or input, sleep or time.sleep
+    while True:
+        show_native_screen(meta, run=run, out=out)
+        out(READING_HINT)
+        out(instruction)
+        answer = ask("Type exactly " + assertion + " when true; 'decline' to stop; or " + RELAY_HELP + ": ").strip()
+        if answer == assertion:
+            return True
+        if answer.lower() == "decline":
+            return False
+        if answer and not relay_key(meta, answer, run):
+            out("Not the assertion and not a key; nothing was sent.")
+        elif answer:
+            sleep(1.0)

@@ -11,6 +11,7 @@ from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_controller as cc
+import cockpit_terminal as ct
 from test_claude_reader import SESSION, record, uid
 
 
@@ -2169,12 +2170,14 @@ class StartupRelayTests(unittest.TestCase):
                 if "capture-pane" in argv:
                     screen = screens[min(len(sent), len(screens) - 1)]
                     return subprocess.CompletedProcess(argv, 0, screen.encode(), b"")
+                if "display-message" in argv:
+                    return subprocess.CompletedProcess(argv, 0, b"2 4 1", b"")
                 sent.append(argv[argv.index("%1") + 1:])
                 if statusline_after is not None and len(sent) >= statusline_after:
                     (Path(directory) / "telemetry.jsonl").write_text('{"kind": "statusLine"}\n')
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
             ticks = iter(range(100000))
-            cc.relay_startup_dialogs(meta, directory, run=run, ask=lambda _: next(asked), out=shown.append,
+            ct.relay_startup_dialogs(meta, directory, run=run, ask=lambda _: next(asked), out=shown.append,
                                      clock=lambda: next(ticks), sleep=lambda _: None, limit=50)
             return sent, "\n".join(shown)
 
@@ -2193,15 +2196,24 @@ class StartupRelayTests(unittest.TestCase):
             def run(argv, **kwargs):
                 if "capture-pane" in argv:
                     return subprocess.CompletedProcess(argv, 0, self.TRUST.encode(), b"")
+                if "display-message" in argv:
+                    return subprocess.CompletedProcess(argv, 0, b"3 4 1", b"")
                 sent.append(argv[argv.index("%1") + 1:])
                 return subprocess.CompletedProcess(argv, 0, b"", b"")
-            with patch.object(cc, "fixed_run", side_effect=run), patch.object(cc.sys.stdin, "isatty", return_value=True), \
+            with patch.object(ct, "run_tmux", side_effect=run), patch.object(cc.sys.stdin, "isatty", return_value=True), \
                     patch.object(cc.sys.stdout, "isatty", return_value=True), patch("builtins.input", lambda _: next(asked)), \
                     patch("builtins.print", lambda *a, **k: printed.append(" ".join(map(str, a)))), \
-                    patch.object(cc.time, "sleep", lambda _: None):
+                    patch.object(ct.time, "sleep", lambda _: None):
                 self.assertIs(co._ask("Observe the EMPTY prompt.", "EMPTY x"), expected)
             self.assertEqual(sent, keys)
             self.assertTrue(any("Yes, I trust this folder" in line for line in printed))
+            self.assertTrue(any("\x1b[7mN\x1b[27mo, exit" in line for line in printed), "cursor block drawn at column 3")
+            self.assertTrue(any("dim text after ❯ is only a placeholder" in line for line in printed))
+
+    def test_cursor_block_skips_colour_codes_and_counts_wide_characters(self):
+        self.assertEqual(ct.mark_cursor("❯ \x1b[2mTry\x1b[0m", 2), "❯ \x1b[2m\x1b[7mT\x1b[27mry\x1b[0m")
+        self.assertEqual(ct.mark_cursor("宽x", 2), "宽\x1b[7mx\x1b[27m")
+        self.assertEqual(ct.mark_cursor("ab", 4), "ab  \x1b[7m \x1b[27m")
 
     def test_numbers_text_esc_and_skip(self):
         sent, _ = self.relay(["2", "type hello", "esc", "skip"], [self.TRUST])
