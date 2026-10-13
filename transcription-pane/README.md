@@ -1,13 +1,127 @@
 # transcription-pane: Transcription Control for OpenCode
 
-## U3 Continuation 5: proof-bound qualification path implemented offline; native gates NOT RUN
+## U3 final offline delivery — tested, not activated; native N1–N3 NOT RUN
+
+The complete offline voice/control implementation and final contract reconciliation
+are submitted in RESULT [ap:08LOTY], with the cumulative symbols in [ap:27UPJ6].
+Conductor acceptance/ordinary FINAL is next, not worker certification. Native input
+is **HELD**: no actual native acceptance, control/default, modal or no-shell proof
+was acquired in this unattended assignment. Do not log in again; Linux subscription
+login was already resolved by Dan. Offline/synthetic/Chrome evidence is not N1–N3.
+
+### Operating the delivered surface
+
+Use ONE editor at `http://127.0.0.1:9911` and `/sessions` on the right, with the same
+profile/origin. `localhost` has different recovery/provider storage. Dictate normally;
+Wispr supplies typing, not this app. Backend/target pill is routing authority.
+Browsing and Inspect NEVER target, launch or resume Claude. Windows/unbound histories
+can provide valid main-prose Refine context but cannot Send. Deliberate **Refine
+without conversation context** is an explicit choice, not an outage fallback.
+Refine uses your existing independent provider/API-key/model/prompts/dictionary;
+native subscription inference does not replace it. Tools/thinking/trace text is not
+Refine context. Native cache/unknown effort is `—`/unknown, never invented zero/Default.
+
+Once the exact native generation/build is actually qualified, **Arm & Send** names
+the UUID and full intended prose. Observe that exact official terminal at a normal
+EMPTY prompt with sole controller ownership and only read-only observers. It is a
+one-shot attended precondition, not atomic modal detection. Known busy/permission/
+dialog/unknown, changed identity/client/source or an unresolved operation blocks.
+Release for official approvals/menus/picker; handle them ONLY in the official
+terminal, then revalidate and rearm. Stop, short TTL or a local checkbox never enables
+input. No automatic permission answer, queue, second Enter or POST/input retry exists.
+
+Before input, full untrimmed original and additive native receipt are verified.
+Boundary trim alone determines intended text; internal Unicode/blank lines/tail
+are intact. Leading `/`/`!`, CR/terminal controls or invalid Unicode visibly refuse.
+Literal quotes/dollars/backticks/semicolons are prose, never shell interpolation.
+HTTP200/paste ACK is PENDING, not acceptance. Pending/uncertain preserves text and
+last-sent, globally blocks native Send/control but permits independent Refine/history/
+inspection. **Read status** is GET-only. Inspect exact transcript/terminal, wait or
+Release; never blindly resend. Manual abandonment/resend requires Dan/Conductor's
+explicit duplicate-warning recovery decision; there is no automatic abandon route.
+
+NEW exact eligible record plus newer correlated prompt provenance confirms acceptance,
+not successful inference. It saves intended last-sent; box clears ONLY if full bytes,
+draft/target/page revisions and active submission still match after clipboard await.
+Edit/restore/Refine/retarget/reload/new submission retains the current draft and focus.
+Storage/clipboard failure is visible; failed clear-save can restore already-sent text
+on reload. Native runtime failure AFTER acceptance does not authorize retry.
+
+Direct `/model` and `/effort` are separate from OpenCode/Refine settings. Only values
+actually qualified for this binding/build are supported. Fresh per-operation consent
+discloses USER model / PER-MODEL effort default effects; launch is NOT consent. Max
+remains unavailable without actual behavior/persistence evidence. Requested is not
+effective: newer correlated native evidence decides applied/fallback, never old timer
+data or command echo. Cache/modal requires Release/official handling; no hidden
+default read/rewrite/rollback. Official session-only picker is terminal work, not an
+acknowledgment of the different browser direct-command path.
+
+One held inspector/one preview core remains independent during all of this. Raw Copy
+and KiB count the retained stored data, not provider tokens or lost pre-stub originals.
+Artifact view/Copy is explicit and separately labeled. Missing/limit/stub/unsupported
+states remain honest; formatting limits fall back to COMPLETE raw/Pretty, not prefixes.
+
+### Activation and rollback receipt — FUTURE Manager/Dan only, NOT RUN
+
+1. Obtain Conductor acceptance and explicit idle authorization. Record the chosen
+   committed companion/secondary source and native build. Save important unsaved text
+   externally; original-history (10/2MiB UTF16) and browser receipts are bounded local
+   recovery, not an archive. Preserve current native journals/evidence independently.
+2. No Send/Refine/control or pending/uncertain native operation may be in flight.
+   Do not delete `active.json`, receipt files, native transcripts, settings or site
+   data to manufacture an idle boundary. Unresolved operations need human disposition.
+3. Install/use the accepted committed files at the coordinated checkout; server changes
+   require the existing pane-only restart below. Do NOT restart OpenCode/proxy/Workflowy.
+
+```sh
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh stop
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh
+```
+
+4. Reload SAME `http://127.0.0.1:9911`/profile left; open
+   `http://127.0.0.1:9911/sessions` right. Separately reload unpacked extension0.1.12 in
+   `chrome://extensions` and CodeNomad if the accepted shared-core package is not active.
+   No used page injection/reload or these commands happened in this implementation.
+5. Verify saved draft/recovery/provider choices, explicit backend/target, history and
+   held raw Copy/focus, OpenCode follow/manual/thinking/queue/Send, then attended Wispr/
+   physical split-view ergonomics at N4. Native capability stays held absent exact live
+   generation proof; read-only activation is NOT usable-native completion.
+
+Rollback source reference is accepted U2 **7230758a00e95e92f517e5f7b276b564b3f55a34**
+(secondary446186eb unchanged). At the same authorized idle boundary, preserve unsaved
+draft externally and all private unresolved journals/accepted receipts/default effects.
+For source-only rollback, Manager reviews the scoped diff and can restore these exact
+production files from that accepted pin, then commit/push the coordinated rollback:
+
+```sh
+git restore --source=7230758a00e95e92f517e5f7b276b564b3f55a34 -- \
+  transcription-pane/claude_controller.py transcription-pane/claude_reader.py \
+  transcription-pane/server.py transcription-pane/static/app.js \
+  transcription-pane/static/index.html transcription-pane/static/style.css \
+  transcription-pane/tools/claude-preflight.py transcription-pane/README.md
+```
+
+Do not reset the whole repository/unrelated host work, attach the old controller to
+an unresolved new journal or resume another native generation to infer acceptance.
+Old U2 native input is disabled; rollback does not reconcile/erase the new private
+operation. Retain it for human inspection with matching current evidence/source.
+Restart/reload the pane only as above after disposition; reverting source NEVER
+undoes native accepted messages or persistent defaults. No automated default/transcript
+rollback or blind resend. No secondary/extension rollback is required by U3 because
+their bytes are unchanged. These are handoff commands, not worker execution authority.
+
+### Attended qualification path and future commands
+
+The implementation below is CURRENT. Later explicitly named U1/U2/U3 incremental
+sections are preserved HISTORICAL milestones; their old “unimplemented/partial”
+statements describe those increments, not a missing final engine/UI/proof path.
 
 The SAME controller/preflight now implements `--phase N3`, not a permanent
 `_browser_qualified=False` stub. **There is no production qualification here:** no
 attendee, private native launch, token configuration, inference or persistence
 consent was supplied. N1/N2/N3 remain **NOT RUN**, native input held, not activated.
-The earlier headings below are preserved incremental history, not current missing
-code claims. Final whole-U3 matrices/manifest/activation reconciliation is still owed.
+The whole-U3 offline matrix/manifest/provenance/operating handoff is now reconciled
+in the same RESULT. Essential native evidence remains absent, not relabeled offline PASS.
 
 Capability is a proof for ONE exact committed source/build/native generation:
 companion and secondary commits/trees plus consequential source SHA256s, native

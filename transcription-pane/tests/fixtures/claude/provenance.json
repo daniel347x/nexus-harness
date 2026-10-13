@@ -26,10 +26,11 @@
     "qualification": "Production native Send/control disabled; no attendee or persistent-control consent in U3 invocation"
   },
   "u3OfflineIncrement": {
-    "status": "PARTIAL",
+    "status": "DELIVERED_OFFLINE; submitted for Conductor acceptance, not native-qualified or activated",
     "source": "synthetic policy fixtures, inert provider doubles and real isolated DOM only",
     "coverage": ["identity-bound main-prose Refine", "required context failure versus deliberate no-context", "source/target/draft/page interleavings", "full-original and provider regression", "single-controller durable operation engine and NEW-record/provenance acceptance (offline doubles)", "browser full-original/receipt/Arm-Send-release and GET-only crash recovery", "confirmed-only full-byte/draft/target/page/active-submission clearing and late error truth table", "requested/effective/persistence/consent native model-effort UI and exact closed commands (isolated qualified state doubles only)"],
-    "notDelivered": ["remaining final whole-unit matrices and manifest reconciliation", "attended N1-N3 qualification"],
+    "notDelivered": ["attended N1-N3 observations and native qualification", "Manager/Dan N4 activation and physical ergonomics"],
+    "finalReconciliation": "RESULT [ap:08LOTY] Continuation6 maps every U3 section5-14 clause/test/DoD/manifest/negative postcondition to actual source and retained evidence. Added real ephemeral Handler input-window versus Inspect/Close and inverse snapshot-window versus native Send/control cases, plus abrupt-death journal/Enter/confirmation-persistence cases. No native observations invented.",
     "qualificationSeam": "Implemented proof-bound preflight --phase N3 and controller capability/support checks; synthetic source/build/process/attendee doubles exercise real reader/journal/engine and ephemeral same-Handler cockpit. No native evidence or production proof acquired. Prior exact-source/build owned no-shell receipt required; no boolean/config/env/HTTP bypass. Max remains unsupported without actual persistence evidence.",
     "nativeObservations": []
   }

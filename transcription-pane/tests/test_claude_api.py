@@ -19,6 +19,128 @@ import test_claude_controller as controller_test
 
 
 class ApiTests(unittest.TestCase):
+    def test_native_send_and_controls_inside_input_window_leave_inspect_close_independent(self):
+        # Native and held-history targets deliberately differ. The same actual
+        # Handler must route each authority without borrowing the other's lock/ID.
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        path.write_text(json.dumps(record(1, kind='assistant', content=[
+            {'type':'tool_use','id':'held','name':'Read','input':{'path':'literal'}}]))+'\n')
+        reader = self.httpd.claude_reader
+        row = reader.sessions()['sessions'][0]
+        page = reader.events(sessionRef=row['sessionRef'], scopeRef=row['scopes'][0]['scopeRef'])
+        call = page['events'][0]['calls'][0]
+        for kind in ('send','model','effort'):
+            with self.subTest(kind=kind):
+                fixture = controller_test.BrowserOperationTests(); fixture.setUp()
+                entered, proceed = threading.Event(), threading.Event()
+                results = []
+                worker = None
+                try:
+                    self.httpd.claude_controller = fixture.controller
+                    click = {'schemaVersion':1,'backend':'claude','callRef':call['callRef'],
+                             'fileEpoch':page['fileEpoch'],'selectorId':'independent-'+kind,
+                             'sequence':1,'observedAt':int(server.time.time()*1000)+1}
+                    code,_,mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
+                    self.assertEqual(code,200)
+                    request = fixture.arm(kind=kind, value='claude-opus-5-5' if kind=='model' else 'high')
+                    self.assertEqual(self.request('/api/tool-selection')[2]['revision'],mail['revision'])
+                    def inside(argv):
+                        if 'load-buffer' in argv:
+                            entered.set()
+                            if not proceed.wait(3): raise AssertionError('Inspect/Close blocked behind native input')
+                    fixture.callback = inside
+                    action = 'send' if kind=='send' else 'control'
+                    def submit():
+                        try: results.append(self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(request)))
+                        except BaseException as error: results.append(error)
+                    worker = threading.Thread(target=submit); worker.start()
+                    self.assertTrue(entered.wait(2),'real load-to-paste window reached')
+                    # Both an existing read and a fresh deliberate Inspect/Close
+                    # complete WHILE the native OS/controller lock is held.
+                    cursor = urlencode({'epoch':mail['epoch'],'revision':mail['revision']})
+                    code,_,held = self.request('/api/tool-record?'+cursor)
+                    self.assertEqual(code,200); self.assertEqual(held['identity']['callRef'],call['callRef'])
+                    click.update(sequence=2,observedAt=int(server.time.time()*1000)+1)
+                    code,_,new_mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
+                    self.assertEqual(code,200)
+                    code,_,closed = self.request('/api/tool-selection/clear','POST',{'Content-Type':'application/json'},json.dumps(
+                        {'epoch':new_mail['epoch'],'revision':new_mail['revision']}))
+                    self.assertEqual(code,200); self.assertIsNone(closed['selection'])
+                    proceed.set(); worker.join(3)
+                    self.assertFalse(worker.is_alive()); self.assertEqual(len(results),1)
+                    self.assertIsInstance(results[0],tuple,results)
+                    code,_,outcome = results[0]
+                    self.assertEqual((code,outcome['state' if kind=='send' else 'status']),(200,'pending'))
+                    self.assertEqual(outcome['identity']['targetRef'],fixture.target)
+                    self.assertEqual(outcome['generation'],fixture.meta['generation'])
+                    self.assertIsNotNone(fixture.controller._active_operation())
+                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
+                    self.assertIsNone(self.request('/api/tool-selection')[2]['selection'])
+                    self.assertEqual(self.request('/api/tool-record?'+cursor)[0],409)
+                finally:
+                    proceed.set()
+                    if worker: worker.join(5)
+                    if hasattr(self.httpd,'claude_controller'): del self.httpd.claude_controller
+                    fixture.tearDown()
+
+    def test_close_inside_snapshot_window_does_not_cancel_pending_native_delivery_or_control(self):
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        path.write_text(json.dumps(record(1, kind='assistant', content=[
+            {'type':'tool_use','id':'held','name':'Read','input':{'path':'literal'}}]))+'\n')
+        reader = self.httpd.claude_reader
+        row = reader.sessions()['sessions'][0]
+        page = reader.events(sessionRef=row['sessionRef'],scopeRef=row['scopes'][0]['scopeRef'])
+        call = page['events'][0]['calls'][0]
+        for kind in ('send','effort'):
+            with self.subTest(kind=kind):
+                fixture = controller_test.BrowserOperationTests(); fixture.setUp()
+                entered, proceed = threading.Event(), threading.Event()
+                results = []
+                worker = None
+                try:
+                    self.httpd.claude_controller = fixture.controller
+                    click = {'schemaVersion':1,'backend':'claude','callRef':call['callRef'],
+                             'fileEpoch':page['fileEpoch'],'selectorId':'snapshot-'+kind,
+                             'sequence':1,'observedAt':int(server.time.time()*1000)+1}
+                    code,_,mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
+                    self.assertEqual(code,200)
+                    cursor = urlencode({'epoch':mail['epoch'],'revision':mail['revision']})
+                    original = reader.snapshot
+                    def delayed(*args,**kwargs):
+                        value = original(*args,**kwargs)
+                        entered.set()
+                        if not proceed.wait(3): raise AssertionError('native operation waited for held snapshot')
+                        return value
+                    with patch.object(reader,'snapshot',side_effect=delayed):
+                        worker = threading.Thread(target=lambda:results.append(self.request('/api/tool-record?'+cursor)))
+                        worker.start(); self.assertTrue(entered.wait(2))
+                        request = fixture.arm(kind=kind)
+                        action = 'send' if kind=='send' else 'control'
+                        code,_,outcome = self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(request))
+                        self.assertEqual((code,outcome['state' if kind=='send' else 'status']),(200,'pending'))
+                        self.assertEqual(self.request('/api/tool-selection/clear','POST',{'Content-Type':'application/json'},json.dumps(
+                            {'epoch':mail['epoch'],'revision':mail['revision']}))[0],200)
+                        proceed.set(); worker.join(3); self.assertFalse(worker.is_alive())
+                    self.assertEqual(results[0][0],409,'Close rejects the real late snapshot')
+                    self.assertIsNone(self.request('/api/tool-selection')[2]['selection'])
+                    self.assertEqual(fixture.controller._active_operation()['operationId'],request.get('deliveryId',request.get('requestId')))
+                    # Late original evidence still resolves; Close never abandons
+                    # the native journal or changes its acceptance/effective target.
+                    if kind=='send':
+                        fixture.append_user(request['text']);fixture.submit_hook(request['text'])
+                        receipt = fixture.status(); self.assertEqual(receipt['state'],'confirmed')
+                    else:
+                        fixture.controller.observe(fixture.event('statusLine',model='claude-opus-5-5',effort='high'))
+                        receipt = fixture.controller.browser_request('control',request)
+                        self.assertEqual(receipt['status'],'applied')
+                    self.assertEqual(receipt['identity']['targetRef'],fixture.target)
+                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
+                finally:
+                    proceed.set()
+                    if worker: worker.join(5)
+                    if hasattr(self.httpd,'claude_controller'): del self.httpd.claude_controller
+                    fixture.tearDown()
+
     def test_actual_native_http_engine_pending_confirmed_replay_and_global_refusal(self):
         fixture=controller_test.BrowserOperationTests();fixture.setUp()
         try:

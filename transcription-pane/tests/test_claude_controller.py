@@ -484,6 +484,41 @@ class BrowserOperationTests(unittest.TestCase):
         self.assertEqual(observed['model'],'claude-sonnet-5');self.assertNotIn('effort',observed)
         self.assertNotIn('prompt',observed)
 
+    def test_abrupt_death_before_input_after_enter_and_before_after_confirmation_persist(self):
+        for point in ('before-input','after-enter','before-confirm','after-confirm'):
+            with self.subTest(point=point):
+                if point!='before-input': self.tearDown(); self.setUp()
+                request = self.arm()
+                if point in ('before-input','after-enter'):
+                    def crash(argv):
+                        if ('load-buffer' if point=='before-input' else 'send-keys') in argv:
+                            raise SystemExit('isolated abrupt-death double')
+                    self.callback = crash
+                    with self.assertRaises(SystemExit): self.controller.browser_request('send',request)
+                    self.callback = None; self.controller = self.new_controller()
+                    expected = 'not-sent' if point=='before-input' else 'uncertain'
+                    self.assertEqual(self.controller.browser_request('send',request)['state'],expected)
+                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in self.commands),0 if point=='before-input' else 1)
+                else:
+                    self.controller.browser_request('send',request)
+                    self.append_user(request['text']); self.submit_hook(request['text'])
+                    original = self.controller._save_operation
+                    def crash(record):
+                        if record['state']=='confirmed':
+                            if point=='after-confirm': original(record)
+                            raise SystemExit('isolated confirmation-persist death')
+                        return original(record)
+                    with patch.object(self.controller,'_save_operation',side_effect=crash):
+                        with self.assertRaises(SystemExit): self.status()
+                    durable = cc.read_private(self.controller._operation_path('delivery-1'),cc.OPERATION_LIMIT)
+                    self.assertEqual(durable['state'],'confirmed' if point=='after-confirm' else 'pending')
+                    self.assertEqual(durable['evidence'] is not None,point=='after-confirm')
+                    self.controller = self.new_controller()
+                    self.assertEqual(self.status()['state'],'confirmed')
+                    self.assertEqual(self.controller.browser_request('send',request)['state'],'confirmed')
+                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in self.commands),1)
+                self.assertIsNone(self.controller.browser_arm)
+
 
 class QualificationTests(unittest.TestCase):
     """Real proof/reader/engine; explicit source/build/native/attendee DOUBLES only."""
@@ -997,13 +1032,23 @@ class ControllerTests(unittest.TestCase):
         cc.write_private(self.directory / "launch.json", meta)
         original = Path.cwd()
         try:
-            with patch.object(cc.os, "execve", side_effect=OSError("native exited")) as execute:
+            with patch.object(cc.os, "execve", side_effect=OSError("native exited")) as execute, \
+                    patch.object(cc.subprocess, "run") as fallback:
                 with self.assertRaises(OSError):
                     cc.native_exec(self.directory)
                 self.assertEqual(execute.call_args.args[0], str(cc.CLAUDE))
                 self.assertEqual(execute.call_args.args[1], meta["argv"])
+                fallback.assert_not_called()
         finally:
             os.chdir(original)
+
+    def test_fixed_run_uses_only_argv_stdin_shell_false_and_bounded_timeout(self):
+        argv = ['tmux','-S','private-fixture','load-buffer','-b','owned','-']
+        prose = "🌈\n\n'$`; literal tail".encode()
+        with patch.object(cc.subprocess,'run',return_value=subprocess.CompletedProcess(argv,0,b'',b'')) as run:
+            cc.fixed_run(argv,data=prose)
+        run.assert_called_once_with(argv,input=prose,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                    check=True,shell=False,timeout=10)
 
     def test_preflight_missing_grant_refused_before_native(self):
         with patch.object(cc, "fixed_run") as native:
