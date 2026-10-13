@@ -71,6 +71,13 @@
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     check('native controls unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('unavailable until U3'));
     check('all transport mocked no source errors',w.fixture.errors.length===0);
+    w.fixture.data={...w.fixture.page([w.fixture.event(9)]),status:'index-limit',targetRef:null,
+      indexLimit:{message:'Later history not indexed; only the indexed prefix is available.',indexedRecords:229,indexedBytes:3000000,sourceBytes:5933058},hasMore:true,nextCursor:'prefix-later'};
+    await api.browse(w.fixture.session);
+    check('saturated indexed prefix remains visible with truthful later-history marker',el('history-events').textContent.includes('Prose 9')&&/Later history not indexed.*Indexed 229 records/s.test(el('history-status').textContent));
+    check('prefix continuation enabled without pretending incomplete history is a target',!el('history-more').disabled&&el('history-target').disabled);
+    w.fixture.data={...w.fixture.data,events:[w.fixture.event(10)],hasMore:false,nextCursor:null};await api.page(api.state.next);
+    check('whole indexed prefix pages exhaust but retain later-history warning',api.state.rows.has('r9')&&api.state.rows.has('r10')&&api.state.next===null&&/Later history not indexed/.test(el('history-status').textContent));
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));

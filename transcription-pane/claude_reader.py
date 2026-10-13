@@ -24,7 +24,7 @@ SCAN_BYTES = 1024 * 1024
 SCAN_LINES = 1000
 INDEX_RECORDS = 100_000
 INDEX_FILES = 32
-INDEX_SUMMARY_BYTES = 16 * 1024 * 1024
+INDEX_SUMMARY_BYTES = 256 * 1024 * 1024
 HANDLE_LIMIT = 50_000
 DISCOVERY_STEPS = 1000
 INVENTORY_FILES = 4096
@@ -870,6 +870,12 @@ class ClaudeReader:
             raise ReaderError(409, "indexing", "target validation requires complete index")
         return index, scope, selected, choices
 
+    # @beacon[
+    #   id=opc-pane@events,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Whole-event chronological snapshot/delta paging; saturated indexes retain the indexed prefix and truthful later-history limit metadata without enabling incomplete targets.,
+    # ]
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None, targetRef=None, cursor=None):
         with self.lock:
             if targetRef:
@@ -890,8 +896,9 @@ class ClaudeReader:
                     if expected[:3] != (index.store, index.path, scope) or expected[4] != index.epoch:
                         raise ReaderError(409, "stale-epoch", "cursor scope/epoch changed")
                     leafRef = self._ref("leaf", expected) if expected[3] is not None else None
-                selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail") else (None, [])
-            path_status = "complete" if selected is not None else "ambiguous" if index.status == "complete" else index.status
+                selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail", "index-limit") else (None, [])
+            path_status = "index-limit" if index.status == "index-limit" else (
+                "complete" if selected is not None else "ambiguous" if index.status == "complete" else index.status)
             selected = selected or []
             uid = selected[-1].uuid if selected else None
             identity = (index.store, index.path, scope, uid, index.epoch)
@@ -912,7 +919,9 @@ class ClaudeReader:
                     uid = selected[-1].uuid
                     identity = (index.store, index.path, scope, uid, index.epoch)
                     snapshot_revision = index.revision
-            target = self._ref("target", identity) if scope == "main" and selected else None
+            # Incomplete history remains browseable, never a complete context/input
+            # target. Keep the existing _target/checkpoint/snapshot refusals intact.
+            target = self._ref("target", identity) if scope == "main" and selected and index.status != "index-limit" else None
             rows, diagnostics, used, end = [], [], 0, start
             for number in range(start, len(selected)):
                 record = selected[number]
@@ -942,6 +951,11 @@ class ClaudeReader:
                             traces=sorted({r.scope for r in index.records if r.scope != "main"}),
                             diagnostics=diagnostics, indexRevision=index.revision, snapshotRevision=snapshot_revision,
                             status=path_status, hasMore=more,
+                            indexLimit={"status": "index-limit", "message": "Later history not indexed; only the indexed prefix is available.",
+                                        "indexedRecords": len(index.records), "indexedBytes": index.offset,
+                                        "sourceBytes": index.signature[2], "summaryBytes": index.summary_bytes,
+                                        "summaryLimitBytes": self.summary_limit, "recordLimit": self.index_records}
+                                       if index.status == "index-limit" else None,
                             change="append" if cursor and direction == "delta" else "snapshot",
                             nextCursor=self._ref("event-cursor", (identity, end, "forward", snapshot_revision, diagnostic_end)) if more else None,
                             deltaCursor=self._ref("event-cursor", (identity, len(selected), "delta", snapshot_revision, len(boundaries))) if selected else None)

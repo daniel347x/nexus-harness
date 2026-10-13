@@ -24,7 +24,54 @@ def record(n, parent=None, kind="user", content="hello", **extra):
             "origin": {"kind": "human"}, "message": {"role": kind, "content": content}, **extra}
 
 
+def saturation_records(count=400):
+    """Audit2's unscaled ~5.7MiB / 400-call descriptor-heavy history."""
+    return [record(n, n-1 if n > 1 else None, "assistant", [{"type": "tool_use", "id": "call-"+str(n),
+        "name": "mcp__workflowy__anchor", "input": {"verb": "point.capture",
+        "params": {"field"+str(k): "x"*129 for k in range(100)}}}]) for n in range(1, count+1)]
+
+
 class ReaderTests(unittest.TestCase):
+    def test_summary_cap_is_256mib_and_other_source_body_page_record_bounds_unchanged(self):
+        self.assertEqual(cr.INDEX_SUMMARY_BYTES,256*1024*1024)
+        self.assertEqual((cr.SOURCE_LIMIT,cr.BODY_LIMIT,cr.PAGE_LIMIT,cr.PAGE_EVENTS,cr.INDEX_RECORDS),
+                         (16*1024*1024,8*1024*1024,8*1024*1024,100,100000))
+
+    def test_saturation_during_append_retains_frozen_pages_and_refuses_stale_witnesses(self):
+        self.reader = cr.ClaudeReader([{"id":"test", "root":str(self.root)}], summary_limit=16*1024*1024)
+        rows = saturation_records()
+        self.write(rows[:200])
+        for _ in range(20):
+            first = self.events()
+            if first["status"] == "complete": break
+        self.assertEqual(len(first["events"]), 100)
+        held = first["events"][0]["calls"][0]
+        self.assertEqual(self.reader.snapshot(held["callRef"], first["fileEpoch"])["inputBytes"], held["inputBytes"])
+        with self.path.open("a") as stream:
+            stream.write("".join(json.dumps(r)+"\n" for r in rows[200:]))
+        for _ in range(30):
+            current = self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"])
+            if current["status"] == "index-limit": break
+        self.assertEqual(current["status"], "index-limit")
+        self.assertGreater(current["indexLimit"]["indexedRecords"], 200)
+        self.assertEqual(current["fileEpoch"], first["fileEpoch"])
+        frozen = self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"], cursor=first["nextCursor"])
+        self.assertEqual([e["uuid"] for e in frozen["events"]], [uid(n) for n in range(101,201)])
+        self.assertFalse(frozen["hasMore"])
+        # Selection/full-context refuses incomplete indexes just as before.
+        with self.assertRaises(cr.ReaderError): self.reader.snapshot(held["callRef"], first["fileEpoch"])
+        with self.assertRaises(cr.ReaderError): self.reader.validate_target(first["targetRef"])
+        for shape in ("rewrite", "truncate", "replace", "evict"):
+            with self.subTest(shape=shape):
+                if shape == "rewrite":
+                    raw=self.path.read_bytes(); self.path.write_bytes(raw.replace(b'point.capture', b'point.extract', 1))
+                elif shape == "truncate": self.path.write_bytes(self.path.read_bytes()[:100])
+                elif shape == "replace":
+                    replacement=self.path.with_suffix(".new");replacement.write_bytes(self.path.read_bytes());replacement.replace(self.path)
+                else: self.reader.files.clear()
+                with self.assertRaises(cr.ReaderError):
+                    self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"], fileEpoch=first["fileEpoch"], cursor=first["nextCursor"])
+
     def test_controller_version_promotion_is_exact_source_epoch_and_preserves_general_bounds(self):
         import claude_reader as cr
         rows=[record(1,content="observed native user",cwd=str(self.root)),

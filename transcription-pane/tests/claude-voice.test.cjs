@@ -229,6 +229,20 @@ function controls(options={}) {
   f.el('native-model').value='claude-sonnet-5';f.el('native-effort').value='xhigh';f.el('native-control-consent').checked=true;
   return f;
 }
+test('already-effective effort is disabled and never creates a request or applied receipt; model unchanged',async()=>{
+  const f=controls();f.binding.effective.effort='xhigh';f.api.renderTarget();
+  assert.equal(f.el('native-effort-apply').disabled,true);assert.match(f.el('native-effort-support').textContent,/already effective.*not an applied receipt/);
+  await f.api.controlNative('effort');assert.equal(f.posts.length,0);assert.equal(f.api.state.nativeControlReceipt,null);
+  f.binding.effective.model=f.el('native-model').value;f.api.renderTarget();assert.equal(f.el('native-model-apply').disabled,false);
+});
+test('fresh same-effort observation or authoritative no-op refusal never becomes applied or strands Send',async()=>{
+  const fresh=controls(),read=fresh.ctx.fetch;fresh.ctx.fetch=(url,opts)=>{if(url==='/api/claude/binding')fresh.binding.effective.effort='xhigh';return read(url,opts);};
+  await fresh.api.controlNative('effort');assert.equal(fresh.posts.length,0);assert.equal(fresh.api.state.nativeControlReceipt,null);
+  const refused=controls();refused.setControl(()=>new Response(JSON.stringify({schemaVersion:1,backend:'claude',status:'no-op',error:'effort already effective; zero input'}),{status:409}));
+  await refused.api.controlNative('effort');assert.equal(refused.api.state.nativeControlReceipt.status,'error');assert.equal(refused.api.state.nativeControlReceipt.evidence,undefined);
+  refused.box.value='next ordinary Send';await refused.api.send();assert.equal(refused.posts.filter(p=>p.url.endsWith('/send')).length,1);
+  assert.doesNotMatch(refused.el('native-control-state').textContent,/acknowledged effective/);
+});
 
 test('isolated N3 attempt is visibly test-only, requires server capability, and cannot be enabled by a local scope label alone',async()=>{
   const f=delivery();f.box.value='small native test Reply in at most 128 tokens.';

@@ -66,7 +66,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext,pollNativeDelivery,initializeNativeDelivery}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,controlNative,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext,pollNativeDelivery,initializeNativeDelivery}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
@@ -138,6 +138,12 @@
     check('pending direct request is NOT effective ACK and disables duplicate Send/control',/pending.*NOT acknowledged/.test(el('native-control-state').textContent)&&el('send-btn').disabled&&el('native-model-apply').disabled&&/claude-haiku/.test(el('native-effective').textContent));
     f.binding.controlState=f.controlResult(control,'fallback',{model:'claude-haiku-4-5',effort:'high'});f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
     check('new correlated fallback control receipt shows actual effective mismatch, never request echo success',/fallback.*claude-haiku/.test(el('native-control-state').textContent)&&box.value===draft);
+    f.binding.effective.effort='high';await f.api.pollNativeDelivery(true);el('native-effort').value='high';
+    el('native-control-consent').checked=true;el('native-control-consent').dispatchEvent(new w.Event('change',{bubbles:true}));
+    const noopPosts=f.nativePosts.length;
+    check('already-effective effort Apply is disabled with truthful zero-input/non-receipt label',el('native-effort-apply').disabled&&/already effective.*not an applied receipt/.test(el('native-effort-support').textContent));
+    el('native-effort-apply').click();await f.api.controlNative('effort');
+    check('same-effort button/direct action sends no POST and does not manufacture applied receipt',f.nativePosts.length===noopPosts&&f.api.state.nativeControlReceipt.status==='fallback');
     el('native-effort').value='max';el('native-effort').dispatchEvent(new w.Event('change',{bubbles:true}));
     check('max stays unavailable until its actual tested persistence behavior is qualified, not all-effort session-only promise',el('native-effort-apply').disabled&&/NOT QUALIFIED/.test(el('native-effort-persistence').textContent));
     check('control fieldset wraps safely at420px with original editor and held inspector unchanged',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('tool-inspector').hidden&&f.errors.length===0);

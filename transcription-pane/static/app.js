@@ -1041,7 +1041,8 @@ async function nativeJSON(action, body) {
     const raw = await resp.text();
     if (utf8len(raw) > 8 * 1024 * 1024) throw new Error('native response exceeds 8 MiB; no cropped status');
     const data = JSON.parse(raw);
-    if (!resp.ok) throw new Error(data.error || 'native HTTP ' + resp.status);
+    if (!resp.ok) throw Object.assign(new Error(data.error || 'native HTTP ' + resp.status),
+      {nativeStatus:data.status, httpStatus:resp.status});
     if (data?.schemaVersion !== 1 || data.backend !== 'claude') throw new Error('native status schema mismatch');
     return data;
   } finally { clearTimeout(timer); }
@@ -1200,6 +1201,9 @@ function nativeControlSupported(kind, value) {
     Array.isArray(cap.nativeControls?.[kind]) && cap.nativeControls[kind].includes(value) &&
     (value !== 'max' || typeof cap.maxPersistence === 'string' && !!cap.maxPersistence);
 }
+function nativeEffortNoop(kind, value) {
+  return kind === 'effort' && value === state.nativeBinding?.effective?.effort;
+}
 function renderNativeControls() {
   const b = state.nativeBinding, r = state.nativeControlReceipt, control = b?.controlState;
   $('native-requested').textContent = 'Requested (not ACK): model ' + (b?.requested?.model || 'unknown') + ' · effort ' +
@@ -1213,8 +1217,9 @@ function renderNativeControls() {
   for (const kind of ['model','effort']) {
     const value = $('native-'+kind).value;
     $('native-'+kind+'-apply').disabled = state.backend !== 'claude' || !!nativeSendBlocked() || !!state.refineAbort ||
-      !nativeControlSupported(kind,value) || !$('native-control-consent').checked;
-    $('native-'+kind+'-support').textContent = nativeControlSupported(kind,value) ? 'fixture-qualified for this binding/build' : 'unsupported / unqualified; zero input';
+      !nativeControlSupported(kind,value) || nativeEffortNoop(kind,value) || !$('native-control-consent').checked;
+    $('native-'+kind+'-support').textContent = nativeEffortNoop(kind,value) ? 'already effective; zero input (not an applied receipt)' :
+      nativeControlSupported(kind,value) ? 'fixture-qualified for this binding/build' : 'unsupported / unqualified; zero input';
     $('native-'+kind+'-persistence').textContent = nativePersistence(kind,value);
   }
 }
@@ -1250,11 +1255,12 @@ function applyNativeControl(data) {
 //   id=opc-pane@controlNative,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Disclosed allowlisted native model/effort requests: explicit per-operation persistence consent, same one-shot owner/arm/serialized authority; requested never becomes effective without correlated receipt.,
+//   comment=Disclosed allowlisted native model/effort requests with zero-input same-effort refusal, fresh persistence consent and one-shot authority; only correlated native evidence creates an applied receipt.,
 // ]
 async function controlNative(kind) {
   if (!['model','effort'].includes(kind)) return status('Native control kind refused; zero input', 'err');
   const value = $('native-'+kind).value, t = state.claudeTarget && {...state.claudeTarget};
+  if (nativeEffortNoop(kind,value)) return status('Effort already effective; zero input, not an applied receipt', '');
   if (state.backend !== 'claude' || nativeSendBlocked() || state.refineAbort || !nativeControlSupported(kind,value) ||
       !$('native-control-consent').checked) return status('Native control blocked / persistence consent absent; zero input', 'err');
   const freeze = {backend:state.backend,pageEpoch:state.pageEpoch,targetRevision:state.targetRevision,draftRevision:state.draftRevision};
@@ -1267,6 +1273,7 @@ async function controlNative(kind) {
   try {
     const hash = await nativeHash(JSON.stringify({kind,persistenceConsent:true,value}));
     const b = await nativeJSON('binding');state.nativeBinding=b;state.nativeReadError='';
+    if (nativeEffortNoop(kind,value)) throw new Error('effort already effective; zero input, not an applied receipt');
     if (!current() || !nativeControlSupported(kind,value) || b.binding !== 'valid' || b.identity?.session !== t.uuid ||
         t.source !== 'native' || b.activity !== 'idle-candidate' || b.arm !== 'none' || b.unresolved ||
         !Number.isInteger(b.evidenceSequence) || !Number.isInteger(b.controlRevision)) throw new Error('native control identity/activity/support changed');
@@ -1294,9 +1301,10 @@ async function controlNative(kind) {
       operationHash:hash,kind,value,persistenceConsent:true}));
     status('Native control '+state.nativeControlReceipt.status+' · requested '+kind+' '+value+'; see actual effective evidence / persistence. No automatic repeat', '');
   } catch (e) {
+    const refusedNoop = e.httpStatus === 409 && e.nativeStatus === 'no-op';
     if (r && !['applied','fallback'].includes(state.nativeControlReceipt?.status)) saveNativeControl({...state.nativeControlReceipt,
-      status:attempted?'blocked':'error',reason:e.message+'; no command retry'});
-    status('Native control '+(attempted?'unresolved':'not sent')+': '+e.message+' · release / inspect / read status, never repeat automatically', 'err');
+      status:attempted&&!refusedNoop?'blocked':'error',reason:e.message+'; no command retry'});
+    status('Native control '+(attempted&&!refusedNoop?'unresolved':'not sent')+': '+e.message+' · release / inspect / read status, never repeat automatically', 'err');
   } finally {
     if (armAttempted&&!attempted) await releaseNativeInput(armed || {state:state.nativeBinding,operation:{operationHash:r.operationHash}});
     $('native-control-consent').checked=false;state.nativeArm=null;state.nativeBusy=false;renderTarget();

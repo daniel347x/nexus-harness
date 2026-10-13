@@ -13,12 +13,80 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 from claude_reader import ClaudeReader
-from test_claude_reader import SESSION, record, uid
+from test_claude_reader import SESSION, record, uid, saturation_records
 from test_claude_controller import browser_body
 import test_claude_controller as controller_test
 
 
 class ApiTests(unittest.TestCase):
+    def test_audit_saturation_defaults_and_limited_prefix_are_whole_exact_http_pages(self):
+        import claude_reader as cr
+        rows = saturation_records()
+        raw = "".join(json.dumps(r)+"\n" for r in rows).encode()
+        self.assertGreater(len(raw), 5*1024*1024);self.assertLess(len(raw), 6*1024*1024)
+        path=Path(self.temp.name)/(SESSION+'.jsonl');path.write_bytes(raw)
+        for limit in (None, 16*1024*1024):
+            with self.subTest(limit=limit):
+                reader=ClaudeReader([{"id":"test", "root":self.temp.name}], **({"summary_limit":limit} if limit else {}))
+                self.httpd.claude_reader=reader
+                reader.sessions()  # configured-root discovery establishes inventory identity
+                for _ in range(40):
+                    index=reader._index("test",path)
+                    if index.status in ("complete","index-limit"):break
+                sid=reader._ref("session",("test",path));scope=reader._scope_ref(index,"main")
+                address={"sessionRef":sid,"scopeRef":scope};seen=[];calls=[]
+                for _ in range(10):
+                    code,headers,page=self.request('/api/claude/events?'+urlencode(address))
+                    self.assertEqual(code,200,page);self.assertEqual(headers['Cache-Control'],'no-store')
+                    self.assertTrue(page['events']);self.assertLessEqual(len(page['events']),100)
+                    if limit:
+                        self.assertEqual(page['status'],'index-limit');self.assertIsNone(page['targetRef'])
+                        marker=page['indexLimit'];self.assertIn('Later history not indexed',marker['message'])
+                        self.assertEqual(marker['indexedRecords'],len(index.records))
+                        self.assertEqual(marker['indexedBytes'],index.offset);self.assertEqual(marker['sourceBytes'],len(raw))
+                        self.assertLessEqual(marker['summaryBytes'],limit)
+                    else:
+                        self.assertEqual(page['status'],'complete');self.assertIsNone(page['indexLimit'])
+                    for e in page['events']:
+                        seen.append(e['uuid']);calls.extend(e['calls'])
+                        self.assertEqual(e['calls'][0]['inputBytes'],len(json.dumps(rows[len(seen)-1]['message']['content'][0]['input']).encode()))
+                    if not page['hasMore']:
+                        self.assertIsNone(page['nextCursor']);break
+                    self.assertIsNotNone(page['nextCursor']);address['cursor']=page['nextCursor']
+                self.assertEqual(seen,[uid(n) for n in range(1,len(index.records)+1)])
+                self.assertEqual([c['id'] for c in calls],['call-'+str(n) for n in range(1,len(seen)+1)])
+                if limit:
+                    self.assertGreater(len(seen),200);self.assertLess(len(seen),400)
+                    # Reload/repeated reads preserve useful prefix, not an empty loop.
+                    self.assertEqual(len(self.request('/api/claude/events?'+urlencode({'sessionRef':sid,'scopeRef':scope}))[2]['events']),100)
+                    # Ordinary poll/delta uses the SAME Handler summary adapter;
+                    # exhausted prefix is not mistaken for complete source history.
+                    code,_,delta=self.request('/api/claude/events?'+urlencode({'sessionRef':sid,'scopeRef':scope,'cursor':page['deltaCursor']}))
+                    self.assertEqual(code,200,delta);self.assertEqual(delta['status'],'index-limit')
+                    self.assertEqual(delta['events'],[]);self.assertIsNotNone(delta['indexLimit'])
+                else:
+                    self.assertEqual(len(seen),400)
+                    for n in (0,228,399):
+                        snap=reader.snapshot(calls[n]['callRef'],page['fileEpoch'])
+                        expected=json.dumps(rows[n]['message']['content'][0]['input'])
+                        self.assertEqual(snap['input'],expected);self.assertEqual(snap['inputBytes'],len(expected.encode()))
+
+    def test_same_effort_http_refusal_creates_no_operation_and_next_send_arm_is_usable(self):
+        fixture=controller_test.BrowserOperationTests();fixture.setUp()
+        try:
+            c=fixture.controller;self.httpd.claude_controller=c
+            c.observe(fixture.event('statusLine',model='claude-opus-5-5',effort='xhigh'))
+            body=browser_body('arm','effort');body.update(bindingRef=c.meta['generation'],targetRef=fixture.target,
+                activityRevision=c.revision,controlRevision=c.control_revision)
+            code,_,refusal=self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(body))
+            self.assertEqual(code,409,refusal);self.assertEqual(refusal['status'],'no-op')
+            self.assertNotIn('evidence',refusal);self.assertFalse(c._operation_path(body['operation']['operationId']).exists())
+            self.assertIsNone(c._active_operation());self.assertIsNone(c.browser_arm);self.assertFalse(fixture.commands)
+            self.assertIn('armId',c.browser_request('arm',{**browser_body(), 'bindingRef':c.meta['generation'],
+                'targetRef':fixture.target,'activityRevision':c.revision,'controlRevision':c.control_revision}))
+        finally:
+            del self.httpd.claude_controller;fixture.tearDown()
+
     def test_native_send_and_controls_inside_input_window_leave_inspect_close_independent(self):
         # Native and held-history targets deliberately differ. The same actual
         # Handler must route each authority without borrowing the other's lock/ID.

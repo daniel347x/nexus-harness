@@ -775,8 +775,8 @@ class Handler(BaseHTTPRequestHandler):
             index = reader._index(identity[0], identity[1])
             if index.epoch != result["fileEpoch"] or identity[4] != index.epoch:
                 raise ReaderError(409, "stale-epoch", "summary update epoch changed")
-            if index.status not in ("complete", "incomplete-tail"):
-                raise ReaderError(409, "indexing", "summary update requires complete index")
+            if index.status not in ("complete", "incomplete-tail", "index-limit"):
+                raise ReaderError(409, "indexing", "summary update requires a validated index prefix")
             # Pin the already-issued response leaf: another append between the
             # reader call and this lock must not smuggle future results into it.
             selected, _ = reader._path(index, identity[2], result["leafRef"])

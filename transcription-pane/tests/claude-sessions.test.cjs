@@ -93,6 +93,15 @@ test('scope trace and ambiguous leaf have no target; browse never relays Inspect
   const f=fixture(()=>page([],{scopeRef:'trace',targetRef:null,status:'ambiguous',traces:['agent:a'],diagnostics:[{offset:4,status:'unsupported'}]}));
   await f.api.browse(session,session.scopes[1]);assert.equal(f.api.state.target,null);assert.match(f.el('history-status').textContent,/unsupported/);assert.equal(f.messages.length,0);assert.equal(f.requests.length,1);
 });
+test('index saturation displays later-history marker while indexed prefix pages remain usable',async()=>{
+  const limit={status:'index-limit',message:'Later history not indexed; only the indexed prefix is available.',indexedRecords:229,indexedBytes:3000000,sourceBytes:5933058};
+  const f=fixture(url=>{const cursor=new URLSearchParams(url.split('?')[1]).get('cursor');return page([event(cursor?2:1)],{
+    status:'index-limit',targetRef:null,indexLimit:limit,hasMore:!cursor,nextCursor:cursor?null:'prefix-next'});});
+  await f.api.browse(session);assert.match(f.el('history-status').textContent,/Later history not indexed.*Indexed 229 records \/ 3000000 source bytes of 5933058/s);
+  assert.equal(f.api.state.target,null);assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.next,'prefix-next');
+  await f.api.page(f.api.state.next);assert.ok(f.api.state.rows.has('r1'));assert.ok(f.api.state.rows.has('r2'));
+  assert.equal(f.api.state.next,null);assert.match(f.el('history-status').textContent,/Later history not indexed/);
+});
 test('target hello/presence/ACK is metadata-only and absent editor not applied; late ACK cannot claim newer action',async()=>{
   const f=fixture();await f.api.browse(session);f.api.useTarget();const first=f.messages[0];
   assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);const absent=[...f.timers.values()].at(-1);absent();assert.match(f.el('target-status').textContent,/not applied: no editor/);

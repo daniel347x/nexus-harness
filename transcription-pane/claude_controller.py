@@ -698,7 +698,7 @@ class ClaudeController:
     #   id=opc-pane@_qualification,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Revalidate source/build/live generation and durable N3 receipts; final proof privately adopts exact file/version witnesses into a distinct production reader with fresh browser identities, never a persisted attempt or boolean.,
+    #   comment=Revalidate source/build/live generation and durable N3 receipts; final proof privately adopts source witnesses and one NEW consented direct effort round trip qualifies non-max mechanism levels, never max persistence or model values by inference.,
     # ]
     def _qualification(self):
         """Revalidate proof on every input stage. No boolean/env/HTTP enablement.
@@ -801,6 +801,20 @@ class ClaudeController:
                     if not any(all(row.get(k) == record["evidence"].get(k)
                                    for k in ("uuid", "hash", "offset", "position", "textHash")) for row in cp["eligible"]):
                         return None
+                # Dan's mechanism-level relaxation applies ONLY after the actual
+                # direct round trip. The durable proof still records the one
+                # exercised value; neither startup nor isolated attempt expands it.
+                effort = verified[3]
+                evidence = effort["evidence"]
+                if (evidence.get("kind") != "statusLine" or
+                        evidence["sequence"] <= effort["telemetryBoundary"] or
+                        evidence["entryAt"] <= effort["entryBoundary"] or
+                        evidence["effective"].get("effort") != effort["value"] or
+                        evidence["effective"]["effort"] == effort["priorEffective"].get("effort")):
+                    return None
+                return {**proof, "controls": {"model": proof["controls"]["model"],
+                    "effort": ["low", "medium", "high", "xhigh"] +
+                              (["max"] if "max" in proof["controls"]["effort"] else [])}}
             return proof
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError,
                 AttributeError, UnicodeError, RecursionError):
@@ -838,6 +852,10 @@ class ClaudeController:
             raise OperationError(409, "unsupported", "actual max persistence behavior unqualified")
         return proof["maxPersistence"] if value == "max" else (
             "user model default may persist" if kind == "model" else "per-model effort default may persist")
+
+    def _refuse_effort_noop(self, kind, value):
+        if kind == "effort" and value == self.effective.get("effort"):
+            raise OperationError(409, "no-op", "effort already effective; zero input, no operation or applied receipt")
 
     def disarm_browser(self):
         if hasattr(self, "directory"):
@@ -962,6 +980,7 @@ class ClaudeController:
         kind = data["operation"]["kind"] if "operation" in data else data.get("kind")
         if kind in ("model", "effort"):
             self._control_supported(kind, data["value"])
+            self._refuse_effort_noop(kind, data["value"])
         try:
             self._guard(data["activityRevision"], operation_in_hand=in_hand)
         except ControllerError as e:
@@ -971,7 +990,7 @@ class ClaudeController:
     #   id=opc-pane@browser_request,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Single native operation engine: proof-bound per-control support and consent, cockpit-global durable unresolved/idempotent journal, stage revalidation and exact reader/provenance confirmation; absent native gates keep input held.,
+    #   comment=Single native operation engine: proof-bound support/consent and zero-input same-effort refusal, global unresolved/idempotent journal, stage revalidation and NEW reader/native-evidence acknowledgment only.,
     # ]
     def browser_request(self, action, data):
         try:
@@ -1039,6 +1058,8 @@ class ClaudeController:
                 if (data["bindingRef"] != self.meta["generation"] or data["activityRevision"] != before or
                         data["controlRevision"] != self.control_revision):
                     raise OperationError(409, "stale", "arm expected identity/revisions changed")
+                if op["kind"] != "send":
+                    self._refuse_effort_noop(op["kind"], data["value"])
                 try:
                     self.own(attended=True)
                 except ControllerError as e:

@@ -329,6 +329,25 @@ class BrowserOperationTests(unittest.TestCase):
         self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.commands),1)
         self.assertEqual([data for argv,data in self.commands if "load-buffer" in argv],[b"/effort high"])
 
+    def test_effort_becoming_equal_after_arm_or_inside_load_is_zero_input_not_applied(self):
+        for stage in ("after-arm", "load-buffer"):
+            with self.subTest(stage=stage):
+                if stage != "after-arm":self.tearDown();self.setUp()
+                request=self.arm(kind="effort",value="high")
+                if stage == "after-arm":
+                    self.controller.effective["effort"]="high"
+                    with self.assertRaises(cc.OperationError) as caught:self.controller.browser_request("control",request)
+                    self.assertEqual(caught.exception.status,"no-op")
+                    self.assertFalse(self.controller._operation_path(request["requestId"]).exists())
+                else:
+                    def changed(argv):
+                        if "load-buffer" in argv:self.controller.effective["effort"]="high"
+                    self.callback=changed
+                    result=self.controller.browser_request("control",request)
+                    self.assertEqual(result["status"],"error");self.assertIsNone(result["evidence"])
+                self.assertFalse(any("paste-buffer" in argv or "send-keys" in argv for argv,_ in self.commands))
+                self.assertIsNone(self.controller._active_operation());self.assertIsNone(self.controller.browser_arm)
+
     def test_control_modal_pending_blocks_send_and_release_never_abandons(self):
         request=self.arm(kind="effort",operation_id="control-1")
         self.controller.browser_request("control",request)
@@ -703,6 +722,63 @@ class QualificationTests(unittest.TestCase):
         cc.write_private(self.c.directory / "qualification.json", final)
         self.assertTrue(self.c._browser_qualified())
         return final
+
+    def test_final_effort_mechanism_all_nonmax_distinct_production_and_noop_refusal(self):
+        final=self.complete_final_proof()
+        self.assertEqual(final["controls"]["effort"],["high"],"proof records exercised command, not inferred observations")
+        self.c.release()
+        reader,c=self.production_controller();state=c.state()
+        self.assertEqual(state["effective"]["effort"],"high")
+        self.assertEqual(state["capabilities"]["nativeControls"]["effort"],["low","medium","high","xhigh"])
+        self.assertEqual(state["capabilities"]["nativeControls"]["model"],["claude-opus-5-5"])
+        session=reader.sessions()["sessions"][0]
+        scope=next(x["scopeRef"] for x in session["scopes"] if x["label"]=="main")
+        page=reader.events(sessionRef=session["sessionRef"],scopeRef=scope)
+        self.f.controller=c;self.f.reader=reader;self.f.target=page["targetRef"]
+        before=len(self.f.commands)
+        with self.assertRaises(cc.OperationError) as refused:self.f.arm(kind="effort",value="high",operation_id="same")
+        self.assertEqual(refused.exception.status,"no-op")
+        self.assertFalse(c._operation_path("same").exists());self.assertIsNone(c._active_operation())
+        self.assertEqual(len(self.f.commands),before)
+        for value in ("low","medium","xhigh","high"):
+            request=self.f.arm(kind="effort",value=value,operation_id="ordinary-"+value)
+            self.assertEqual(c.browser_request("control",request)["status"],"pending")
+            # Prior value, request echo and unchanged timer are NOT acknowledgment.
+            c.observe(self.f.event("statusLine",model="claude-opus-5-5",effort=c.effective["effort"]))
+            self.assertEqual(c.browser_request("control",request)["status"],"pending")
+            c.observe(self.f.event("statusLine",model="claude-opus-5-5",effort=value))
+            applied=c.browser_request("control",request)
+            self.assertEqual((applied["status"],applied["effective"]["effort"]),("applied",value))
+            self.assertGreater(applied["evidence"]["sequence"],c._read_operation(c._operation_path(request["requestId"]))["telemetryBoundary"])
+            self.assertIsNone(c._active_operation())
+        with self.assertRaises(cc.OperationError):self.f.arm(kind="effort",value="max",operation_id="max")
+        with self.assertRaises(cc.OperationError):self.f.arm(kind="effort",value="low",consent=False,operation_id="no-consent")
+        with self.assertRaises(cc.OperationError):self.f.arm(kind="model",value="claude-sonnet-5",operation_id="model-unproved")
+        self.assertIn("armId",c.browser_arm or self.f.controller.browser_request("arm",{
+            **browser_body(),"bindingRef":c.meta["generation"],"targetRef":self.f.target,
+            "activityRevision":c.revision,"controlRevision":c.control_revision}))
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands)-sum("paste-buffer" in argv for argv,_ in self.f.commands[:before]),4)
+
+    def test_effort_mechanism_needs_new_correlated_direct_receipt_and_generation(self):
+        final=self.complete_final_proof()
+        operation=self.c._operation_path("n3-effort");original=cc.read_private(operation,cc.OPERATION_LIMIT)
+        for defect in ("timer","sequence","entry","generation","kind","unacknowledged","max"):
+            with self.subTest(defect=defect):
+                proof=self.copy(final);receipt=self.copy(original)
+                if defect=="timer":receipt["priorEffective"]["effort"]="high"
+                elif defect=="sequence":receipt["evidence"]["sequence"]=receipt["telemetryBoundary"]
+                elif defect=="entry":receipt["evidence"]["entryAt"]=receipt["entryBoundary"]
+                elif defect=="generation":receipt["evidence"]["generation"]="other-generation"
+                elif defect=="kind":receipt["evidence"]["kind"]="PostModelSwitch"
+                elif defect=="unacknowledged":receipt["state"]="pending";receipt["evidence"]=None
+                else:proof["controls"]["effort"]=["max"]
+                proof["gates"]["N3"]["controls"][1].update(state=receipt["state"],evidence=receipt["evidence"])
+                cc.write_private(operation,receipt);cc.write_private(self.c.directory/"qualification.json",proof)
+                self.assertFalse(self.c._browser_qualified())
+        cc.write_private(operation,original);cc.write_private(self.c.directory/"qualification.json",final)
+        self.assertTrue(self.c._browser_qualified())
+        self.f.observed["generation"]="changed"
+        self.assertFalse(self.c._browser_qualified())
 
     def production_controller(self, *, root=None):
         import server

@@ -1,5 +1,49 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## Chain 2: bounded history prefix and qualified effort mechanism
+
+Offline repair only: **native N1–N3 and N4 NOT RUN; tested, not activated**.
+The final source/build still needs separately granted attended qualification. Do
+not reuse older source receipts, restart the working pane or change defaults on
+the authority of these instructions.
+
+The index-summary memory estimate is now **256 MiB**, not 16 MiB. If that estimate
+or the unchanged 100,000-record budget is reached, history still pages the indexed
+prefix as whole events with exact stored counts. The browser explicitly says
+**Later history not indexed**, with indexed record/source-byte counts. Exhaustion
+means exhaustion of that prefix, not of the transcript. There is no forward
+window/eviction traversal past this limit in this repair. Complete target/context
+and selected-snapshot validation still refuse an incomplete index; no source/body/
+page cap, lexical raw projection or stale-witness check was relaxed.
+
+### Future attended effort qualification and ordinary use
+
+Use the same N1–N2 checkpoint and N3 commands below on the FINAL repaired committed
+source/build. Start at session-scoped `--effort xhigh`, directly test
+`--control-effort high`, with separate persistence grant, attended PERSIST assertion
+and fresh browser consent. The effort test must CHANGE the observed value and
+receive NEW correlated post-operation **statusLine** evidence; a timer, request
+echo, old value or picker-only observation is not proof. The bounded N3 attempt
+still offers only its chosen direct test value and consumes one effort attempt.
+
+Dan's Chain 2 ruling: that ONE proved direct round trip qualifies the effort
+mechanism for **low, medium, high and xhigh** in the retained SAME generation.
+You need not run four direct commands or buy extra probes during qualification.
+The durable proof keeps the one actually exercised value; the final controller
+derives the non-max capability only after validating its real consented receipt.
+Model support remains per tested value. **max is not inferred**: it still needs
+its existing separately tested persistence proof/disclosure and is unavailable in
+this bounded recipe. These are support rules, never claims of native success.
+
+After separately granted continuation/N4, qualification ordinarily leaves effort
+`high`: select a DIFFERENT supported level for an actual between-turn change,
+consent afresh and Arm once. Applying the already-effective effort is disabled;
+the server also refuses it with **zero input, no operation/unresolved marker, and
+no applied receipt**. A newer observation making it equal before input likewise
+refuses. Other actual controls still require ownership, one-shot arm, unchanged
+generation/revisions and NEW acknowledgment; no hidden default rollback, command
+retry or automatic warning Enter. Release remains terminal handoff, never abandonment.
+
 ## Chain 1: qualified native generation → ordinary production cockpit
 
 This repairs the qualification/production seam; it is **offline delivery, NOT an
@@ -132,8 +176,9 @@ Edit/restore/Refine/retarget/reload/new submission retains the current draft and
 Storage/clipboard failure is visible; failed clear-save can restore already-sent text
 on reload. Native runtime failure AFTER acceptance does not authorize retry.
 
-Direct `/model` and `/effort` are separate from OpenCode/Refine settings. Only values
-actually qualified for this binding/build are supported. Fresh per-operation consent
+Direct `/model` and `/effort` are separate from OpenCode/Refine settings. Model values
+remain individually qualified; a proved direct effort round trip qualifies all four
+non-max levels for this binding/build as described above. Fresh per-operation consent
 discloses USER model / PER-MODEL effort default effects; launch is NOT consent. Max
 remains unavailable without actual behavior/persistence evidence. Requested is not
 effective: newer correlated native evidence decides applied/fallback, never old timer
@@ -242,13 +287,14 @@ physical Wispr/split-view ergonomics remain N4, not automated proof.
 
 Model/effort support is now enforced AUTHORITATIVELY before Arm and before each
 input stage, then projected as `capabilities.nativeControls.model/effort`. Only the
-actually requested/applied tested values enter the final support lists. Direct
+actually requested/applied tested model values enter final model support; one NEW
+consented direct effort round trip qualifies all four non-max mechanism levels. Direct
 model saves may affect the USER default; non-max effort may affect the PER-MODEL
 default. Separate CLI AND attended PERSIST assertions AND per-operation browser
 consent are required. No hidden rollback/settings reads. `max` stays unsupported
 in this bounded initial recipe: there is no actual max-persistence observation or
-disclosure, so no session-only guess. Other candidate values likewise do not imply
-support. The reader admits an observed candidate version only for the exact
+disclosure, so no session-only guess. Candidate lists, startup flags and picker
+observations alone still do not imply support. The reader admits an observed candidate version only for the exact
 qualified native source/epoch; unknown layouts/replacement still refuse and the
 general reader/200K operation bounds remain, not the small probe's8KiB limit.
 
@@ -641,7 +687,7 @@ versions/blocks are diagnostics, not qualification. `savedArtifact` in synthetic
 fixtures is policy evidence only, **not an observed native offload format**.
 
 Index constants: scan 1 MiB/1000 lines per refresh (one whole bounded record may
-cross scan bytes); per-file 100,000 records; aggregate 16 MiB summary-accounting
+cross scan bytes); per-file 100,000 records; aggregate 256 MiB summary-accounting
 units across at most 32 resident indexes (640 bytes plus twice the UTF-8 repr size
 per record; not a promise about total Python RSS); 50,000 opaque handles; inventory
 4096 summaries with at most eight newly discovered files/index refreshes per page;

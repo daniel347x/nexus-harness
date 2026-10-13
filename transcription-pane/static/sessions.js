@@ -198,7 +198,10 @@
           if(state.pages.length>BOOKMARKS){state.pages.shift();state.pageAt--;}
         }
         state.next=checkpoint.next;state.delta=data.deltaCursor;state.failures=0;state.nextPoll=Date.now()+3000;
-        message('history-status',`${data.status} · ${data.change} · ${state.newCount} new events${data.hasMore?' · Later pages available':''}\nTraces: ${(data.traces||[]).join(', ') || 'none'}\n`+(data.diagnostics||[]).map(d=>`${d.offset}: ${d.status}`).join('\n'),data.status==='ambiguous');
+        const limit=data.indexLimit;
+        message('history-status',`${data.status} · ${data.change} · ${state.newCount} new events${data.hasMore?' · Later pages available':''}\n`+
+          (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
+          `Traces: ${(data.traces||[]).join(', ') || 'none'}\n`+(data.diagnostics||[]).map(d=>`${d.offset}: ${d.status}`).join('\n'),data.status==='ambiguous'||!!limit);
       } catch(e) {if(generation===state.generation){
         if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message))state.blocked=true;
         state.nextPoll=Date.now()+Math.min(15000,3000*++state.failures);message('history-status','History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',true);
