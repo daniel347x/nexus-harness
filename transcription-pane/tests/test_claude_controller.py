@@ -7,11 +7,105 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_controller as cc
 from test_claude_reader import SESSION, record, uid
+
+
+def browser_body(action="arm", kind="send"):
+    text = "literal 🌈\n\n'$;` tail"
+    data = {"schemaVersion": 1, "bindingRef": "B"*32, "targetRef": "T"*32,
+            "targetRevision": 1, "activityRevision": 2, "controlRevision": 3}
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if action == "delivery":
+        return {"deliveryId": "operation-1"}
+    if action == "release":
+        return {k:v for k,v in {**data, "operationHash":None}.items() if k not in ("targetRef", "targetRevision")}
+    if action == "send":
+        return {**data, "deliveryId":"operation-1", "armId":"arm-1", "operationHash":digest, "text":text}
+    if kind != "send":
+        data.update(value="claude-opus-5-5" if kind == "model" else "xhigh", persistenceConsent=True)
+        digest = cc.control_operation_hash(kind, data["value"], True)
+    if action == "control":
+        return {**data, "requestId":"operation-1", "armId":"arm-1", "operationHash":digest, "kind":kind}
+    return {**data, "operation":{"kind":kind, "operationId":"operation-1", "operationHash":digest}, "attendedEmptyPrompt":True}
+
+
+class BrowserSchemaTests(unittest.TestCase):
+    def test_all_exact_operation_envelopes_validate_without_qualifying_or_input(self):
+        detached = object.__new__(cc.ClaudeController)
+        detached.transport = Mock(side_effect=AssertionError("no native input"))
+        for action, kind in (("arm","send"),("arm","model"),("arm","effort"),("send","send"),
+                             ("control","model"),("control","effort"),("release","send"),("delivery","send")):
+            body = browser_body(action,kind)
+            self.assertEqual(cc.validate_browser_request(action,body),body)
+            with self.assertRaises(cc.OperationError) as caught:
+                detached.browser_request(action,body)
+            self.assertEqual((caught.exception.code,caught.exception.status),(409,"unqualified"))
+        detached.transport.assert_not_called()
+
+    def test_arm_control_A_top_level_only_and_send_forbids_control_fields(self):
+        for kind in ("model", "effort"):
+            body = browser_body("arm",kind)
+            dual = json.loads(json.dumps(body))
+            dual["operation"]["value"] = body["value"]
+            with self.assertRaises(cc.OperationError): cc.validate_browser_request("arm",dual)
+            nested = json.loads(json.dumps(body))
+            for key in ("value", "persistenceConsent"):
+                nested["operation"][key] = nested.pop(key)
+            with self.assertRaises(cc.OperationError):
+                cc.validate_browser_request("arm",nested)
+            for field in ("value", "persistenceConsent"):
+                missing = {k:v for k,v in body.items() if k != field}
+                with self.assertRaises(cc.OperationError): cc.validate_browser_request("arm",missing)
+        for field, value in (("value","xhigh"),("persistenceConsent",True)):
+            with self.assertRaises(cc.OperationError):
+                cc.validate_browser_request("arm",{**browser_body(),field:value})
+
+    def test_required_unknown_and_wrong_types_are_closed_at_both_levels(self):
+        for action,kind in (("arm","send"),("arm","model"),("send","send"),("control","effort"),("release","send"),("delivery","send")):
+            body = browser_body(action,kind)
+            for key in body:
+                with self.assertRaises(cc.OperationError): cc.validate_browser_request(action,{k:v for k,v in body.items() if k != key})
+            with self.assertRaises(cc.OperationError): cc.validate_browser_request(action,{**body,"extra":"no"})
+        for key,value in (("schemaVersion",True),("targetRevision",True),("activityRevision",-1),
+                          ("controlRevision",2**53),("targetRef","/path"),("bindingRef",None),
+                          ("attendedEmptyPrompt",False),("operation",[])):
+            with self.assertRaises(cc.OperationError): cc.validate_browser_request("arm",{**browser_body(),key:value})
+        with self.assertRaises(cc.OperationError):
+            cc.validate_browser_request("arm",{**browser_body(),"operation":{**browser_body()["operation"],"extra":1}})
+
+    def test_unknown_top_level_field_never_validates_any_operation(self):
+        for action,kind in (("arm","send"),("arm","model"),("send","send"),("control","effort"),("release","send"),("delivery","send")):
+            with self.assertRaises(cc.OperationError):
+                cc.validate_browser_request(action,{**browser_body(action,kind),"unknown":1})
+
+    def test_exact_control_hash_consent_and_candidate_allowlist_not_requested_effective(self):
+        expected = hashlib.sha256(b'{"kind":"effort","persistenceConsent":true,"value":"xhigh"}').hexdigest()
+        self.assertEqual(cc.control_operation_hash("effort","xhigh",True),expected)
+        body=browser_body("control","effort")
+        for key,value in (("value","/effort xhigh\nEnter"),("value",1),("persistenceConsent","true")):
+            with self.assertRaises(cc.OperationError): cc.validate_browser_request("control",{**body,key:value})
+        with self.assertRaises(cc.OperationError) as caught:
+            cc.validate_browser_request("control",{**body,"persistenceConsent":False})
+        self.assertEqual(caught.exception.status,"payload-mismatch")
+        body.update(persistenceConsent=False,operationHash=cc.control_operation_hash("effort","xhigh",False))
+        self.assertEqual(cc.validate_browser_request("control",body)["persistenceConsent"],False)
+        # Correct hash with false consent is NOT authorization; current gate always refuses.
+        with self.assertRaises(cc.OperationError): object.__new__(cc.ClaudeController).browser_request("control",body)
+
+    def test_send_exact_UTF8_hash_no_normalization_and_reserved_encoding_control_refusal(self):
+        body=browser_body("send")
+        self.assertEqual(cc.validate_browser_request("send",body)["text"],body["text"])
+        for text in (" /model x", "\n!echo x", "x\r", "x\x1b", "x\x85", "x\ud800"):
+            with self.assertRaises(cc.OperationError): cc.validate_browser_request("send",{**body,"text":text})
+        with self.assertRaises(cc.OperationError) as caught:
+            cc.validate_browser_request("send",{**body,"text":body["text"]+" "})
+        self.assertEqual(caught.exception.status,"payload-mismatch")
+        text="😀\n"*40000+"TAIL";body.update(text=text,operationHash=hashlib.sha256(text.encode()).hexdigest())
+        self.assertEqual(cc.validate_browser_request("send",body)["text"],text)
 
 
 class ControllerTests(unittest.TestCase):

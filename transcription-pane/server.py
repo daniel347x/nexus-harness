@@ -37,7 +37,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
-from claude_controller import ClaudeController, ControllerError  # noqa: E402
+from claude_controller import ClaudeController, ControllerError, OperationError, validate_browser_request  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 
@@ -784,6 +784,28 @@ class Handler(BaseHTTPRequestHandler):
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
+            operations = {"/api/claude/" + name: name for name in ("arm", "release", "send", "delivery", "control")}
+            if path in operations:
+                action = operations[path]
+                if self.command != ("GET" if action == "delivery" else "POST"):
+                    raise ReaderError(405, "method", "wrong native operation method")
+                if action == "delivery":
+                    try:
+                        params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
+                        if set(params) != {"deliveryId"} or len(params["deliveryId"]) != 1:
+                            raise ValueError("one deliveryId required")
+                        data = {"deliveryId": params["deliveryId"][0]}
+                    except ValueError as e:
+                        raise ReaderError(400, "schema", "invalid native delivery query") from e
+                else:
+                    if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                        raise ReaderError(403, "origin", "pane same-origin JSON native operation only")
+                    data = self._bounded_json(4 * 1024 * 1024 if action == "send" else TOOL_SELECTION_LIMIT)
+                controller = getattr(self.server, "claude_controller", _claude_controller)
+                if controller is None:
+                    validate_browser_request(action, data)
+                    raise ReaderError(409, "unqualified", "no qualified managed controller; native input disabled")
+                return self._json(200, controller.browser_request(action, data))
             if path == "/api/claude/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "native Inspect requires POST")
@@ -802,8 +824,6 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/claude/binding": set(),
             }
             if path not in schemas:
-                if path in {"/api/claude/arm", "/api/claude/release", "/api/claude/send", "/api/claude/delivery", "/api/claude/control"}:
-                    raise ReaderError(409, "unqualified", "native production input remains disabled in U1")
                 raise ReaderError(404, "missing", "unknown Claude route")
             try:
                 q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=16)
@@ -856,6 +876,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
             return self._send(200, body)
         except ReaderError as e:
+            return self._json(e.code, envelope(status=e.status, error=str(e)))
+        except OperationError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))

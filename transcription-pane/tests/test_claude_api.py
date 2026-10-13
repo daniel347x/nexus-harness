@@ -14,9 +14,48 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 from claude_reader import ClaudeReader
 from test_claude_reader import SESSION, record, uid
+from test_claude_controller import browser_body
 
 
 class ApiTests(unittest.TestCase):
+    def test_closed_native_operation_routes_A_schema_and_unqualified_zero_input(self):
+        for action,kind in (("arm","send"),("arm","model"),("arm","effort"),("send","send"),
+                            ("control","model"),("control","effort"),("release","send")):
+            code, headers, data = self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(browser_body(action,kind)))
+            self.assertEqual(code,409);self.assertEqual(data['status'],'unqualified')
+            self.assertEqual(headers['Cache-Control'],'no-store');self.assertNotIn('Access-Control-Allow-Origin',headers)
+            self.assertEqual(self.request('/api/claude/'+action,'GET')[0],405)
+        self.assertEqual(self.request('/api/claude/delivery?deliveryId=operation-1')[0],409)
+        for query in ('','?deliveryId=','?deliveryId=x&deliveryId=y','?deliveryId=x&extra=y','?path=/other'):
+            self.assertEqual(self.request('/api/claude/delivery'+query)[0],400)
+        nested=browser_body('arm','effort')
+        for key in ('value','persistenceConsent'): nested['operation'][key]=nested.pop(key)
+        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(nested))[0],400)
+
+    def test_native_operation_duplicate_body_origin_method_type_and_unknown_fields_refused(self):
+        for action in ('arm','release','send','control'):
+            body=browser_body(action,'effort' if action=='control' else 'send')
+            url='/api/claude/'+action
+            for headers in ({'Origin':'http://127.0.0.1:9899'}, {'Sec-Fetch-Site':'cross-site'},{'Host':'foreign.example'}):
+                self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json',**headers},json.dumps(body))[0],403)
+            self.assertEqual(self.request(url,'POST',{},json.dumps(body))[0],403)
+            duplicate=json.dumps(body)[:-1]+',"schemaVersion":1}'
+            self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json'},duplicate)[0],400)
+            self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json'},json.dumps({**body,'unknown':True}))[0],400)
+            self.assertEqual(self.request(url,'OPTIONS')[0],403)
+
+    def test_native_operation_exact_body_bounds_are_visible_before_unqualified_input(self):
+        import hashlib
+        arm=json.dumps(browser_body(),separators=(',',':')).encode()
+        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},arm+b' '*(32768-len(arm)))[0],409)
+        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json','Content-Length':'32769'},b'{}')[0],413)
+        body=browser_body('send');body['text']='';body['operationHash']='0'*64
+        size=4*1024*1024-len(json.dumps(body,separators=(',',':')).encode())
+        body['text']='x'*size;body['operationHash']=hashlib.sha256(body['text'].encode()).hexdigest()
+        raw=json.dumps(body,separators=(',',':')).encode();self.assertEqual(len(raw),4*1024*1024)
+        self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},raw)[0],409)
+        self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json','Content-Length':str(len(raw)+1)},b'{}')[0],413)
+
     def test_native_refine_context_full_witness_exact_prose_large_transcription_separate(self):
         path = Path(self.temp.name) / (SESSION + '.jsonl')
         text = 'native prose 🌈\n\n' * 12000 + 'TAIL'

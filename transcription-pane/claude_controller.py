@@ -37,6 +37,7 @@ HOOK_EVENT = 32 * 1024
 TELEMETRY_BYTES = 4 * 1024 * 1024
 LAUNCH_METADATA_LIMIT = 128 * 1024
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+MODEL_IDS = {"claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"}  # candidate allowlist, NOT account/build qualification
 PERMISSIONS = {"default", "acceptEdits", "plan"}
 ACTIVITY = {"starting", "idle-candidate", "busy", "permission", "dialog", "error", "unknown", "dead"}
 HOOK_KINDS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
@@ -47,6 +48,87 @@ AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery",
 
 class ControllerError(Exception):
     pass
+
+
+class OperationError(ControllerError):
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def control_operation_hash(kind, value, persistence_consent):
+    raw = json.dumps({"kind": kind, "value": value, "persistenceConsent": persistence_consent},
+                     ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+# @beacon[
+#   id=opc-pane@validate_browser_request,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Closed native operation envelopes and exact hashes: top-level Arm consent/value per Z2URYU, literal prose and allowlisted controls; validation never authorizes input.,
+# ]
+def validate_browser_request(action, data):
+    common = {"schemaVersion", "bindingRef", "targetRef", "targetRevision", "activityRevision", "controlRevision"}
+    if type(data) is not dict:
+        raise OperationError(400, "schema", "native operation body must be an object")
+    schemas = {
+        "arm": common | {"operation", "attendedEmptyPrompt"},
+        "send": common | {"deliveryId", "armId", "operationHash", "text"},
+        "control": common | {"requestId", "armId", "operationHash", "kind", "value", "persistenceConsent"},
+        "release": {"schemaVersion", "bindingRef", "activityRevision", "controlRevision", "operationHash"},
+        "delivery": {"deliveryId"},
+    }
+    if action not in schemas:
+        raise OperationError(404, "missing", "unknown native operation")
+    required = schemas[action]
+    kind, operation = None, None
+    if action == "arm":
+        operation = data.get("operation")
+        if type(operation) is not dict or set(operation) != {"kind", "operationId", "operationHash"}:
+            raise OperationError(400, "schema", "Arm operation must have exactly kind/operationId/operationHash")
+        kind = operation.get("kind")
+        if kind not in ("send", "model", "effort"):
+            raise OperationError(400, "schema", "unsupported Arm kind")
+        if kind != "send":
+            required = required | {"value", "persistenceConsent"}
+        if data.get("attendedEmptyPrompt") is not True:
+            raise OperationError(400, "schema", "one-operation attended empty prompt assertion must be true")
+    elif action == "control":
+        kind = data.get("kind")
+        if kind not in ("model", "effort"):
+            raise OperationError(400, "schema", "unsupported native control kind")
+    if set(data) != required:
+        raise OperationError(400, "schema", "native operation has missing/unknown fields")
+    if action != "delivery" and (type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1):
+        raise OperationError(400, "schema", "native schemaVersion must be 1")
+    for key in ("bindingRef", "targetRef", "deliveryId", "requestId", "armId"):
+        if key in data and (not isinstance(data[key], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", data[key])):
+            raise OperationError(400, "schema", "invalid native opaque identity")
+    for key in ("targetRevision", "activityRevision", "controlRevision"):
+        if key in data and (type(data[key]) is not int or not 0 <= data[key] <= 2**53 - 1):
+            raise OperationError(400, "schema", "invalid native expected revision")
+    operation_hash = operation["operationHash"] if operation is not None else data.get("operationHash")
+    if action != "delivery" and not (action == "release" and operation_hash is None):
+        if not isinstance(operation_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", operation_hash):
+            raise OperationError(400, "schema", "invalid exact native operation hash")
+    if operation is not None and (not isinstance(operation["operationId"], str) or
+                                 not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", operation["operationId"])):
+        raise OperationError(400, "schema", "invalid native operationId")
+    if kind in ("model", "effort"):
+        value, consent = data["value"], data["persistenceConsent"]
+        if type(value) is not str or value not in (MODEL_IDS if kind == "model" else EFFORTS) or type(consent) is not bool:
+            raise OperationError(400, "schema", "native control requires an allowlisted value and boolean consent")
+        if control_operation_hash(kind, value, consent) != operation_hash:
+            raise OperationError(409, "payload-mismatch", "control hash differs from exact value/consent")
+    if action == "send":
+        try:
+            raw = prose_bytes(data["text"])
+        except (ControllerError, UnicodeError) as e:
+            raise OperationError(400, "schema", "invalid native prose; controls/encoding/bounds refused") from e
+        if hashlib.sha256(raw).hexdigest() != operation_hash:
+            raise OperationError(409, "payload-mismatch", "Send hash differs from exact intended text")
+    return data
 
 
 def private_directory(path, *, create=False):
@@ -449,6 +531,12 @@ class ClaudeController:
                             revision=self.revision, evidenceSequence=self.seq, reason=self.reason,
                             requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=dict(self.effective),
                             capabilities={"nativeInput": False, "productionQualified": False})
+
+    def browser_request(self, action, data):
+        validate_browser_request(action, data)
+        # Explicit offline gate. This is NOT an alternate preflight transport,
+        # an acceptance ACK, or an authorization derived from a simulated arm.
+        raise OperationError(409, "unqualified", "native operation engine/qualification incomplete; input disabled")
 
     def own(self, *, attended):
         with self._authority():

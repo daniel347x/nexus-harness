@@ -30,6 +30,17 @@ remain the committed-byte acceptance protocol. Current source/tests and partial
 receipt belong to RESULT [ap:08LOTY]; later continuation completes the SAME controller,
 strict input routes, durable acceptance journal, receipt/clearing and native controls.
 
+Continuation 1 installs the **closed operation envelopes and HTTP gates only** in
+that same controller/Handler; it does not deliver the operation engine. Arm/model/
+effort requires top-level `value`/`persistenceConsent` (Conductor [ap:Z2URYU]); nested
+`operation` stays exactly kind/operationId/operationHash. Send arms forbid those
+extra fields. Methods/unique fields/types/allowlist/exact UTF-8 hashes and 32 KiB
+Arm/Release/Control versus 4 MiB Send JSON bounds are checked before any input.
+Read-only delivery takes one opaque deliveryId. Even valid bodies return explicit
+unqualified409; no preflight transport is exposed and no mock Arm authorizes input.
+The candidate model allowlist is not account/build support evidence. Durable global
+delivery, idempotent operation execution and native controls/UI remain unfinished.
+
 ## U2 read-only cockpit: history, shared previews and one held inspector
 
 The U2 source is **delivered for Conductor acceptance, tested offline, not activated**.
