@@ -204,12 +204,36 @@ def process_details(pid):
     try:
         identity = process_identity(pid)
         cwd = str(Path(f"/proc/{int(pid)}/cwd").resolve(strict=True))
-        executable = str(Path(f"/proc/{int(pid)}/exe").resolve(strict=True))
+        # readlink, not resolve: a background auto-update may remove the running
+        # version file, which the kernel then reports with a " (deleted)" suffix.
+        executable = os.readlink(f"/proc/{int(pid)}/exe").removesuffix(" (deleted)")
         if identity != process_identity(pid):
             return None
         return {"identity": identity, "cwd": cwd, "executable": executable}
     except (OSError, ValueError):
         return None
+
+
+def running_binary(native):
+    """The file the native process actually executes: its path and [dev, ino, size,
+    mtime_ns]. Checked instead of the `claude` link, which Claude Code's background
+    auto-updater repoints at a new version while the running process keeps the old
+    one. ctime is left out because removing the old version file changes it."""
+    try:
+        pid = int(native[0])
+        link = f"/proc/{pid}/exe"
+        path = os.readlink(link).removesuffix(" (deleted)")
+        st = os.stat(link)
+        if process_identity(pid) != tuple(native):
+            return None
+        return {"path": path, "file": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]}
+    except (OSError, TypeError, ValueError, IndexError):
+        return None
+
+
+def runs_build(native, build):
+    running = running_binary(native)
+    return bool(running and running["path"] == build["path"] and running["file"] == list(build["file"][:4]))
 
 
 def fixed_run(argv, *, data=None):
@@ -574,7 +598,7 @@ class ClaudeController:
                     "bracketed": self.tmux("display-message", "-p", "-t", self.meta["pane"], "#{pane_bracketed_paste}").stdout.strip() == b"1",
                     "socket": line[5], "generation": evidence.get("generation"), "paneMode": line[4] != "0",
                     "cwd": native["cwd"] if native else None, "executable": native["executable"] if native else None,
-                    "execNative": evidence.get("native")}
+                    "execNative": evidence.get("native"), "execExecutable": evidence.get("executable")}
         except (OSError, subprocess.SubprocessError, ValueError, IndexError, ReaderError, ControllerError):
             return None
 
@@ -824,7 +848,9 @@ class ClaudeController:
                     observed.get("socket") == self.meta["socket"] and
                     observed.get("generation") == self.meta["generation"] and
                     observed.get("cwd") == self.meta["cwd"] and
-                     observed.get("executable") == str(CLAUDE.resolve()) and
+                     # The binary exec'd at launch, not today's `claude` link (auto-updates move it).
+                     observed.get("executable") is not None and
+                     observed.get("executable") == observed.get("execExecutable") and
                      tuple(observed.get("execNative") or ()) == tuple(self.meta["native"]) and
                      ("supervisor" not in self.meta or writer_lock_owned(self.directory, self.meta, self.meta["session"])))
 
@@ -909,7 +935,9 @@ class ClaudeController:
                     proof["boundary"]["session"] != self.meta["session"] or
                     proof["boundary"].get("storeRoot", self.meta["root"]) != self.meta["root"] or
                     (not evidence_only and (not self._same_process(self.probe()) or
-                                            proof["source"] != qualification_source(proof["source"])))):
+                                            # Covered bytes only: an unrelated companion commit moves HEAD,
+                                            # never the proof (the per-build receipt's rule).
+                                            source_tree(proof["source"]) != source_tree(qualification_source(proof["source"]))))):
                 return None
             observed = self.probe() if not evidence_only else None
             if not evidence_only and (observed.get("bracketed") is not True or observed.get("writableClients") or observed.get("paneMode")):
@@ -919,11 +947,9 @@ class ClaudeController:
             if proof["scope"] == "isolated-N3-attempt" and proof is not self.qualification_attempt:
                 return None  # a persisted attempt, including after restart, never grants input
             build = proof["build"]
-            st = CLAUDE.resolve(strict=True).stat() if not evidence_only else None
             if (not re.fullmatch(r"[0-9a-f]{64}", build["sha256"]) or
                     not build_version_matches(build["version"], self.meta["cliVersion"]) or
-                    (not evidence_only and (build["path"] != str(CLAUDE.resolve()) or build["file"] !=
-                                           [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]))):
+                    (not evidence_only and not runs_build(self.meta["native"], build))):
                 return None
             gates = proof["gates"]
             if (qualification_exit(proof["exitWitness"]["directory"], proof["source"], proof["build"], historical=evidence_only) != proof["exitWitness"] or
@@ -1153,13 +1179,11 @@ class ClaudeController:
             launch = read_private(self.directory / "launch-qualification.json", OPERATION_LIMIT)
             source = qualification_source()
             build = launch["build"]
-            st = CLAUDE.resolve(strict=True).stat()
             if (launch["scope"] != "qualified-build" or launch["binding"] != self._qualification_binding() or
                     launch["session"] != self.session or launch["receiptHash"] != link["hash"] or
                     launch["key"] != receipt["key"] or source_tree(source) != receipt["key"]["sourceTree"] or
                     build_key(source, build, launch_configuration(self.meta)) != receipt["key"] or
-                    build["file"] != [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] or
-                    build["path"] != str(CLAUDE.resolve()) or
+                    not runs_build(self.meta["native"], build) or
                     not build_version_matches(build["version"], self.meta["cliVersion"])):
                 return None
             if self._launch_self_check(proof["controls"]["model"]) != launch["selfCheck"]:

@@ -130,7 +130,7 @@ class BrowserOperationTests(unittest.TestCase):
         (self.directory / "telemetry.jsonl").touch(mode=0o600)
         self.observed = {"pane":"%9", "socket":self.meta["socket"], "generation":"generation-1", "native":[123,"start"],
                          "server":[124,"start"], "dead":False, "writableClients":False, "bracketed":True,
-                         "paneMode":False, "cwd":self.meta["cwd"], "executable":str(cc.CLAUDE.resolve()), "execNative":self.meta["native"]}
+                         "paneMode":False, "cwd":self.meta["cwd"], "executable":str(cc.CLAUDE.resolve()), "execNative":self.meta["native"], "execExecutable":str(cc.CLAUDE.resolve())}
         self.commands, self.callback = [], None
         self.controller = self.new_controller()
         self.controller.observe(self.event("SessionStart"))
@@ -703,7 +703,11 @@ class QualificationTests(unittest.TestCase):
         self.binary.write_bytes(b"explicit offline native binary double")
         self.binary_patch = patch.object(cc, "CLAUDE", self.binary)
         self.binary_patch.start()
-        self.f.observed["executable"] = str(self.binary)
+        self.f.observed["executable"] = self.f.observed["execExecutable"] = str(self.binary)
+        # Offline double of /proc/PID/exe: the file the "running" native process executes.
+        self.running_patch = patch.object(cc, "running_binary", side_effect=lambda native: (lambda st: {
+            "path": str(self.binary), "file": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]})(self.binary.stat()))
+        self.running_patch.start()
         self.source = {"companion": {"commit": "a"*40, "tree": "b"*40, "blobs": {"source": "c"*64}},
                        "secondary": {"commit": "d"*40, "tree": "e"*40, "blobs": {"runtime": "f"*64}}}
         self.source_patch = patch.object(cc, "qualification_source", return_value=self.copy(self.source))
@@ -744,7 +748,7 @@ class QualificationTests(unittest.TestCase):
         self.proof["exitWitness"]=cc.qualification_exit(prior,self.source,self.proof["build"])
 
     def tearDown(self):
-        self.source_patch.stop(); self.binary_patch.stop(); self.f.tearDown()
+        self.source_patch.stop(); self.binary_patch.stop(); self.running_patch.stop(); self.f.tearDown()
 
     def enable_attempt(self):
         self.c.qualification_attempt = self.copy(self.proof)
@@ -793,6 +797,10 @@ class QualificationTests(unittest.TestCase):
         self.c.qualification_attempt=self.copy(self.proof)
         self.source_mock.return_value={"different":"committed source"}
         self.assertFalse(self.c._browser_qualified())
+        self.source_mock.return_value=self.copy(self.source)
+        moved=self.copy(self.source);moved["companion"]["commit"]="9"*40;moved["companion"]["tree"]="8"*40
+        self.source_mock.return_value=moved  # an unrelated commit moves HEAD, not the covered bytes
+        self.assertTrue(self.c._browser_qualified())
         self.source_mock.return_value=self.copy(self.source)
         self.f.observed["native"]=[123,"new-start"]
         self.assertFalse(self.c._browser_qualified())
@@ -1348,7 +1356,7 @@ class ControllerTests(unittest.TestCase):
         self.observed = {"pane": "%9", "socket": self.meta["socket"], "generation": "generation-1",
                          "native": [123, "start"], "server": [124, "start"], "dead": False,
                           "writableClients": False, "bracketed": True, "paneMode": False,
-                          "cwd": self.meta["cwd"], "executable": str(cc.CLAUDE.resolve()), "execNative": self.meta["native"]}
+                          "cwd": self.meta["cwd"], "executable": str(cc.CLAUDE.resolve()), "execNative": self.meta["native"], "execExecutable": str(cc.CLAUDE.resolve())}
         (self.directory / "telemetry.jsonl").touch(mode=0o600)
         self.cp = {"session": SESSION, "transcript": str(Path(self.meta["root"]) / (SESSION + ".jsonl")),
                    "fileEpoch": "epoch", "count": 2, "chainHash": "prefix", "calls": [], "lastActivityPosition": 1, "cwd": self.meta["cwd"],
@@ -1968,7 +1976,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
 
     def test_probe_uses_actual_proc_socket_cwd_and_exec_receipt(self):
-        cc.write_private(self.directory / "exec.json", {"generation": self.meta["generation"], "native": [123, "start"]})
+        cc.write_private(self.directory / "exec.json", {"generation": self.meta["generation"], "native": [123, "start"], "executable": str(cc.CLAUDE.resolve())})
         def run(argv, **kwargs):
             if "list-clients" in argv:
                 out = b"1\n"
@@ -2107,6 +2115,47 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(sum("paste-buffer" in a for a in commands), 2)
         self.assertTrue((directory / "native-sanitized-fixture.json").exists())
         self.assertFalse(result["nativeInput"])
+
+
+class AutoUpdateTests(unittest.TestCase):
+    """A background Claude Code auto-update repoints the `claude` link and may remove the
+    old version file; the running process, and its qualification, must be unaffected."""
+
+    def test_running_binary_survives_link_move_and_file_removal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            versions = Path(temp) / "versions"; versions.mkdir()
+            old, new = versions / "2.1.296", versions / "2.1.297"
+            for path in (old, new):
+                path.write_bytes(Path("/bin/sleep").read_bytes()); path.chmod(0o755)
+            link = Path(temp) / "claude"; link.symlink_to(old)
+            st = old.stat()
+            build = {"path": str(old), "file": [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]}
+            process = subprocess.Popen([str(link), "30"])
+            try:
+                native = cc.process_identity(process.pid)
+                self.assertTrue(cc.runs_build(native, build))
+                link.unlink(); link.symlink_to(new)          # the updater moves the link
+                self.assertTrue(cc.runs_build(native, build))
+                old.unlink()                                 # and removes the running version
+                self.assertTrue(cc.runs_build(native, build))
+                self.assertEqual(cc.process_details(process.pid)["executable"], str(old))
+                self.assertFalse(cc.runs_build(native, {**build, "path": str(new)}))
+                self.assertFalse(cc.runs_build(native, {**build, "file": [0, 0, 0, 0, 0]}))
+                self.assertFalse(cc.runs_build([process.pid, "reused"], build))
+            finally:
+                process.kill(); process.wait()
+
+    def test_same_process_compares_the_launched_binary_not_the_current_link(self):
+        c = cc.ClaudeController.__new__(cc.ClaudeController)
+        c.meta = {"pane": "%9", "native": [123, "start"], "server": [124, "start"], "socket": "/s",
+                  "generation": "g", "cwd": "/w"}
+        observed = {"dead": False, "pane": "%9", "native": [123, "start"], "server": [124, "start"], "socket": "/s",
+                    "generation": "g", "cwd": "/w", "execNative": [123, "start"],
+                    "executable": "/v/2.1.296", "execExecutable": "/v/2.1.296"}
+        with patch.object(cc, "CLAUDE", Path("/v/2.1.297")):
+            self.assertTrue(c._same_process(observed))
+            self.assertFalse(c._same_process({**observed, "executable": "/bin/bash"}))
+            self.assertFalse(c._same_process({**observed, "executable": None, "execExecutable": None}))
 
 
 if __name__ == "__main__":

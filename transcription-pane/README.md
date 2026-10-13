@@ -43,6 +43,12 @@ source/configuration changes or writer-lock loss still withdraw input.
 
 Same-major Claude Code updates/reinstalls are trusted after the self-check: a
 receipt for X.y.z covers X.*.*. Each launch records its **actual** version/build.
+A background auto-update during a conversation changes nothing: the controller
+checks the binary the running process executes (`/proc/PID/exe`), not the
+`~/.local/bin/claude` link the updater moves, and tolerates the old version file
+being removed. The next launch simply runs the new version under the same receipt.
+Unrelated companion commits during a conversation do not withdraw input either; only
+the covered files' bytes count.
 Major changes, changed committed bytes of the two native-facing files
 (`claude_controller.py`, `claude_reader.py`) or changed model
 family/permission/hooks-statusLine configuration require one new qualification.
