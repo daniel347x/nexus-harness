@@ -1,0 +1,162 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
+const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
+const env=(fields={})=>({schemaVersion:1,backend:'claude',...fields});
+const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown',source:'windows-history',scopes:[{scopeRef:'scope',label:'main'},{scopeRef:'trace',label:'agent:a'}]};
+const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
+const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
+const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
+function fixture(transport) {
+  const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
+  class Node {
+    constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v};
+      const classes=new Set();this.classList={add:k=>classes.add(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
+    set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
+    append(...nodes){for(const n of nodes){if(n.tag==='fragment'){this.append(...[...n.children]);continue;}n.remove();n.parentNode=this;this.children.push(n);}}
+    prepend(node){node.remove();node.parentNode=this;this.children.unshift(node);}
+    replaceChildren(...nodes){for(const n of this.children)n.parentNode=null;this.children=[];this.append(...nodes);}
+    replaceWith(node){const p=this.parentNode,i=p.children.indexOf(this);node.remove();p.children[i]=node;node.parentNode=p;this.parentNode=null;}
+    remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);this.parentNode.children.splice(i,1);this.parentNode=null;}}
+    setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}
+    get scrollHeight(){return this.id==='history-viewport'?(elements.get('history-events')?.children.length||0)*100:100;}
+    getBoundingClientRect(){let top=0;if(this.parentNode?.id==='history-events')top=this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop;return {top,bottom:top+100,height:100};}
+  }
+  const el=name=>{if(!elements.has(name)){const n=new Node();n.id=name;elements.set(name,n);}return elements.get(name);};
+  let box=env({epoch:'mail',revision:1,selection:null});
+  const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment')};
+  const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
+    setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
+    BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{requests.push([url,options]);
+      let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
+      return data instanceof Response?data:new Response(JSON.stringify(data));}};
+  vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,messages,timers,box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+}
+test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
+  assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js|textarea/);
+  assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
+});
+test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
+  const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);
+  assert.ok(f.el('history-events').textContent.endsWith('🌈'.repeat(100001)));assert.match(f.el('history-events').textContent,/Out stored: —/);
+  assert.equal(f.api.state.rows.size,2);assert.ok(f.requests.every(([u])=>u.startsWith('/api/claude/events?')));assert.equal(f.messages.length,0);
+});
+test('production history calls shared descriptor core: different 200K tails, verb and original short-first ordering',async()=>{
+  const str=value=>({kind:'string',characters:Array.from(value).length,jsonCharacters:Array.from(JSON.stringify(value)).length,head:Array.from(value).slice(0,128).join(''),tail:Array.from(value).slice(-128).join('')});
+  const previews=[];
+  for(const tail of ['TAIL-A😀','TAIL-B😀']) {
+    const content='🌈'.repeat(200000)+tail, data={schemaVersion:1,status:'available',value:{kind:'object',entries:[['params',{kind:'object',entries:[['content',str(content)],['target',str('[ap:ABC123]')]]}],['verb',str('point.capture')]]}};
+    const ev=callEvent(1);ev.calls[0].name='mcp__workflowy__anchor';ev.calls[0].previewData=data;
+    const f=fixture(()=>page([ev]));await f.api.browse(session);const preview=f.api.state.rows.get('r1').calls[0].node.children[1].textContent,parsed=JSON.parse(preview);
+    assert.equal(Object.keys(parsed)[0],'verb');assert.equal(Object.keys(parsed.params)[0],'target');assert.equal(parsed.params.content,Array.from(content).slice(0,64).join('')+'…'+Array.from(content).slice(-64).join(''));previews.push(preview);
+  }
+  assert.notEqual(previews[0],previews[1]);
+});
+test('exhaustive cursor navigation beyond 100/200 with bounded viewport, checkpoints and no hidden history cutoff',async()=>{
+  const f=fixture(url=>{const q=new URLSearchParams(url.split('?')[1]);const n=Number((q.get('cursor')||'p0').slice(1));return page(Array.from({length:100},(_,i)=>event(n*100+i)),{hasMore:n<4,nextCursor:n<4?'p'+(n+1):null});});
+  await f.api.browse(session);await f.api.latest();assert.equal(f.requests.length,5);assert.equal(f.api.state.rows.size,200);assert.equal(f.api.state.next,null);assert.equal(f.api.state.pages.length,5);
+  await f.api.page('p3','older',3);assert.ok(f.api.state.rows.has('r300'));assert.equal(f.api.state.accepted,null);
+});
+test('unchanged keyed rows remain mounted; prepend pixel anchor and scrolled-up append/new count/Jump latest',async()=>{
+  const f=fixture();await f.api.browse(session);f.api.reconcile([event(2),event(3)],'forward','epoch');
+  const original=f.api.state.rows.get('r1').node;f.api.reconcile([event(1)],'delta','epoch');assert.equal(f.api.state.rows.get('r1').node,original);
+  f.el('history-viewport').scrollTop=25;const y=original.getBoundingClientRect().top;
+  f.api.reconcile([event(0)],'older','epoch');assert.equal(original.getBoundingClientRect().top,y);
+  const top=f.el('history-viewport').scrollTop;f.api.reconcile([event(4)],'delta','epoch');assert.equal(f.el('history-viewport').scrollTop,top);assert.equal(f.api.state.newCount,1);
+  await f.api.latest();assert.equal(f.el('history-viewport').scrollTop,f.el('history-viewport').scrollHeight);
+});
+test('tools-only/density do not change cursors, full identities or held selection',async()=>{
+  const f=fixture(()=>page([callEvent(1)]));await f.api.browse(session);const before=f.api.state.delta,row=f.api.state.rows.get('r1').node;
+  f.el('history-tools').checked=true;f.el('history-tools').onchange();f.el('history-density').value='5';f.el('history-density').onchange();
+  assert.equal(f.api.state.delta,before);assert.equal(f.api.state.rows.get('r1').node,row);assert.equal(f.el('history-events').attributes['--preview-lines'],'5');assert.equal(f.api.state.accepted,null);
+});
+test('append completion updates existing row counts/status without repaint, body fetch, target or selection change',async()=>{
+  let appended=false;const f=fixture(()=>appended?page([event(2)],{change:'append',summaryUpdates:[{recordRef:'r1',block:0,id:'id1',status:'stored',outputBytes:262144}]}):page([callEvent(1)]));
+  await f.api.browse(session);const mounted=f.api.state.rows.get('r1').node,call=mounted.children[2];appended=true;
+  await f.api.page('delta','delta');assert.equal(f.api.state.rows.get('r1').node,mounted);assert.match(call.textContent,/stored.*Out stored: 256.0 KiB/s);
+  assert.equal(f.api.state.accepted,null);assert.equal(f.messages.length,0);assert.equal(f.requests.filter(([u])=>u.includes('tool-record')||u.includes('/inspect')).length,0);
+});
+test('old scope response after A→B→A cannot paint or change target; FileEpoch error retains labeled snapshot',async()=>{
+  let release;const f=fixture(()=>new Promise(r=>release=r));const old=f.api.browse(session);await f.flush();const rold=release;
+  f.api.state.loading=false;const b=f.api.browse({...session,sessionRef:'B'});await f.flush();const rb=release;
+  f.api.state.loading=false;const a=f.api.browse(session);await f.flush();release(page([event(3)]));await a;rb(page([event(2)],{sessionRef:'B'}));await b;
+  rold(page([event(1)]));await old; // first request intentionally resolves last
+  assert.equal(f.api.state.rows.has('r2'),false);assert.equal(f.api.state.rows.has('r3'),true);
+  assert.equal(f.api.state.rows.has('r1'),false);
+  assert.equal(f.api.state.target,'target');
+});
+test('scope trace and ambiguous leaf have no target; browse never relays Inspect/target',async()=>{
+  const f=fixture(()=>page([],{scopeRef:'trace',targetRef:null,status:'ambiguous',traces:['agent:a'],diagnostics:[{offset:4,status:'unsupported'}]}));
+  await f.api.browse(session,session.scopes[1]);assert.equal(f.api.state.target,null);assert.match(f.el('history-status').textContent,/unsupported/);assert.equal(f.messages.length,0);assert.equal(f.requests.length,1);
+});
+test('target hello/presence/ACK is metadata-only and absent editor not applied; late ACK cannot claim newer action',async()=>{
+  const f=fixture();await f.api.browse(session);f.api.useTarget();const first=f.messages[0];
+  assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);const absent=[...f.timers.values()].at(-1);absent();assert.match(f.el('target-status').textContent,/not applied: no editor/);
+  f.api.useTarget();const hello=f.messages.at(-1);f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:9}});
+  const action=f.messages.at(-1);assert.equal(action.targetRevision,9);assert.deepEqual(Object.keys(action).sort(),['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].sort());
+  f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:first.clientId,editorId:'editor',actionId:first.requestId,actionRevision:1,applied:true}});assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
+  f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}});assert.match(f.el('target-status').textContent,/Target applied/);
+});
+test('Inspect is serial/latest-coalesced, ACK-only highlight, no retry/arrival selection',async()=>{
+  let release;let post=0;const f=fixture((url,opts)=>{if(url==='/api/claude/inspect'){post++;return new Promise(r=>release=()=>{const c=JSON.parse(opts.body);const m={epoch:'mail',revision:post,selection:{...c,selectorId:c.selectorId}};f.box(m);r(m);});}});
+  await f.api.browse(session);const c=n=>({key:'key'+n,callRef:'call'+n,fileEpoch:'epoch'});
+  f.api.inspect(c(1));await f.flush();f.api.inspect(c(2));f.api.inspect(c(3));assert.equal(post,1);assert.equal(f.api.state.accepted,null);release();await f.flush();assert.equal(post,2);release();await f.flush();await f.flush();
+  assert.equal(f.api.state.accepted.callRef,'call3');assert.match(f.el('inspect-status').textContent,/accepted/);assert.equal(post,2);
+});
+test('close or another backend after POST commit but before delayed ACK cannot claim accepted highlight',async()=>{
+  for(const selection of [null,{backend:'opencode',sessionId:'ses_real'}]) {
+    let release;const f=fixture((url,opts)=>{if(url==='/api/claude/inspect'){const click=JSON.parse(opts.body),m={epoch:'mail',revision:2,selection:click};f.box(m);return new Promise(r=>release=()=>r(m));}});
+    await f.api.browse(session);f.api.inspect({key:'held',callRef:'call1',fileEpoch:'epoch'});await f.flush();
+    f.box({epoch:'mail',revision:3,selection});release();await f.flush();await f.flush();assert.equal(f.api.state.accepted,null);assert.match(f.el('inspect-status').textContent,/closed or replaced/);
+    assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,1);
+  }
+});
+test('wrong FileEpoch/permanent response retains old view, blocks polls and requires deliberate reselect',async()=>{
+  let wrong=false;const f=fixture(()=>page([event(wrong?2:1)],{fileEpoch:wrong?'replacement':'epoch'}));await f.api.browse(session);wrong=true;
+  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.ok(f.api.state.rows.has('r1'));assert.equal(f.api.state.rows.has('r2'),false);
+  f.advance();const count=f.requests.length;await f.api.poll();assert.equal(f.requests.length,count);assert.match(f.el('history-status').textContent,/reload\/reselect/);
+});
+test('exact accepted call rehydrates remount and scope reset does not clear server held call',async()=>{
+  const f=fixture((url,opts)=>{if(url.startsWith('/api/claude/events'))return page([callEvent(1)]);if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);const m={epoch:'mail',revision:2,selection:{...c}};f.box(m);return m;}});
+  await f.api.browse(session);f.api.state.rows.get('r1').calls[0].node.onclick();await f.flush();await f.flush();assert.ok(f.api.state.accepted);assert.equal(f.api.state.rows.get('r1').calls[0].node.attributes['aria-pressed'],'true');
+  f.api.reconcile([event(2)],'delta','epoch');assert.ok(f.api.state.accepted);const postCount=f.requests.filter(([u])=>u==='/api/claude/inspect').length;
+  await f.api.browse(session);assert.equal(f.api.state.accepted,null);assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,postCount);
+  f.box({epoch:'mail',revision:3,selection:null});await f.api.poll();assert.equal(f.api.state.accepted,null);
+});
+test('production history sender and production pane receiver handshake over the same channel, browse independent',async()=>{
+  const {pane}=require('./pane-fixture.cjs'),editor=pane();
+  vm.runInContext('this.bridge={handleTargetMessage,setBackend};',editor.ctx);editor.api.state.editorId='editor';
+  const target='T'.repeat(32),identity={storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32)};
+  const targetData=env({...identity,status:'complete',targetRef:target,targetInfo:env({...identity,targetRef:target,scope:'main',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:'22222222-2222-4222-8222-222222222222',title:'Validated',source:'windows-history',bindingRef:null})});
+  editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});
+  const f=fixture(()=>page([event(1)],{targetRef:target}));await f.api.browse(session);editor.box.value='draft stays';
+  const work=[];f.api.state.channel={postMessage:data=>work.push(editor.ctx.bridge.handleTargetMessage({data}))};
+  editor.api.state.targetChannel={postMessage:data=>f.api.targetMessage({data})};
+  assert.equal(editor.api.state.backend,'opencode');assert.equal(editor.api.state.targetRevision,0);
+  f.api.useTarget();await Promise.all(work);await f.flush();await Promise.all(work);
+  assert.equal(editor.api.state.backend,'claude');assert.equal(editor.api.state.claudeTarget.targetRef,target);assert.match(f.el('target-status').textContent,/Target applied/);
+  assert.equal(editor.box.value,'draft stays');assert.equal(editor.el('send-btn').disabled,true);assert.equal(editor.api.state.targetRevision,1);
+  await f.api.browse(session);assert.equal(editor.api.state.targetRevision,1);assert.equal(editor.api.state.claudeTarget.targetRef,target);
+});
+test('accepted exact identity survives actual viewport eviction and older-page remount without another POST',async()=>{
+  const f=fixture((url,opts)=>{if(url.startsWith('/api/claude/events'))return page([callEvent(1)]);if(url==='/api/claude/inspect'){const m={epoch:'mail',revision:2,selection:JSON.parse(opts.body)};f.box(m);return m;}});
+  await f.api.browse(session);f.api.state.rows.get('r1').calls[0].node.onclick();await f.flush();await f.flush();const held=f.api.state.accepted.key;
+  f.el('history-viewport').scrollTop=250;f.api.reconcile(Array.from({length:201},(_,i)=>event(i+10)),'forward','epoch');assert.equal(f.api.state.rows.has('r1'),false);assert.equal(f.api.state.accepted.key,held);
+  const posts=f.requests.filter(([u])=>u==='/api/claude/inspect').length;f.api.reconcile([callEvent(1)],'older','epoch');assert.equal(f.api.state.rows.get('r1').calls[0].node.attributes['aria-pressed'],'true');assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,posts);
+});
+test('session inventory exhausts >100 with only one page resident; list refresh leaves browsing and target alone',async()=>{
+  const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:'discovering',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
+  await f.api.browse(session);const generation=f.api.state.generation,target=f.api.state.target;
+  await f.api.list();let count=8;while(f.api.state.listNext){await f.api.list(f.api.state.listNext);count+=8;}
+  assert.equal(count,136);assert.equal(f.el('sessions-list').children[0].children.length,9);assert.equal(f.api.state.generation,generation);assert.equal(f.api.state.target,target);assert.equal(f.messages.length,0);
+});
+test('transient outage is bounded backoff with no overlap; oversized client response is loud and never a prefix',async()=>{
+  let failure=false;const f=fixture(()=>failure?new Response(JSON.stringify({error:'offline'}),{status:502}):page([event(1)]));await f.api.browse(session);failure=true;
+  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.nextPoll,103000);const count=f.requests.length;
+  await f.api.poll();assert.equal(f.requests.length,count);assert.ok(f.api.state.rows.has('r1'));
+  const huge=fixture(()=>new Response('x'.repeat(8*1024*1024+1)));await huge.api.browse(session);assert.equal(huge.api.state.blocked,true);assert.equal(huge.api.state.rows.size,0);assert.match(huge.el('history-status').textContent,/limit; not cropped/);
+});

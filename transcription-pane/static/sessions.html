@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude stored history · Transcription Pane</title><link rel="stylesheet" href="/sessions.css"></head>
+<body>
+<header><h1>Claude stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
+<p>Read-only · N1/N2 NOT RUN · Native Refine / Send unavailable until U3. Browsing and Inspect never change the target.</p></header>
+<main>
+<aside aria-label="Session inventory"><div class="controls"><button id="sessions-refresh">Refresh list</button><button id="sessions-prev">Previous sessions</button><button id="sessions-more">More sessions</button></div>
+<p id="sessions-status" role="status"></p><div id="sessions-list"></div></aside>
+<section id="history" aria-label="Stored conversation">
+<h2 id="history-title">Choose a session to browse</h2>
+<p id="history-source"></p>
+<div class="controls"><label>Scope / trace <select id="history-scope"></select></label><label>Main leaf <select id="history-leaf"></select></label>
+<button id="history-target" disabled>Use for Refine / Send target</button></div>
+<p id="target-status" role="status">No target action. Open one editor tab on this same origin.</p>
+<div class="controls"><button id="history-reload" disabled>Reload / reselect history</button><button id="history-older" disabled>Load older page</button><button id="history-more" disabled>Load later page</button>
+<button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>
+<label>Preview lines <select id="history-density"><option value="3">3</option><option value="5">5</option></select></label></div>
+<p id="history-status" role="status"></p><p id="inspect-status" role="status">Inspect selects one held call in the existing editor.</p>
+<div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>
+<p id="history-window">History is paged; this page is not an archive or a second editor.</p>
+</section>
+</main>
+<script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script><script src="/sessions.js"></script>
+</body></html>

@@ -1,6 +1,6 @@
 # CodeNomad Session Watcher
 
-## Packaged 0.1.12: one shared preview core (U2 partial increment)
+## Packaged 0.1.12: one shared preview core (U2 read-only cockpit)
 
 `tool-preview-core.js` now owns the only `preview`/`cropString` implementation;
 the manifest and affected fixtures load it before `tool-previews.js`. Scanner
@@ -11,9 +11,12 @@ params with stable ties, nested Unicode first/last64 crops and total1200-point c
 
 The same pure module accepts the pane reader's bounded structural previewData
 descriptors. This is presentation-only, never snapshot/raw Copy/count authority.
-The current increment is PARTIAL U2: a full `/sessions` consumer and native
-mailbox/target/inspector integration are still pending; do not claim both completed
-browser consumers or native client qualification. Packaged0.1.12 is not activation.
+The served `/sessions` page now calls this same core with descriptor mode; it loads
+only pure helpers, never the CodeNomad scanner/observer/cache. Both production
+consumers have direct and real-DOM/offline checks. Native calls use the pane's ONE
+mailbox/held inspector, separate from explicit target ACK and browsing. This is
+submitted U2 source, not Conductor acceptance or native client qualification.
+Packaged0.1.12 is not activation.
 Nothing was reloaded/restarted; final U2 checks/handoff and Manager/Dan idle
 authorization must precede activation. Extension reload + CodeNomad reload is
 distinct from a pane-server restart/page reload, with no OpenCode/proxy restart.

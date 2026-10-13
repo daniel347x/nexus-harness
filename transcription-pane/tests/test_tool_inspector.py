@@ -74,6 +74,18 @@ class ClaudeMailboxTests(unittest.TestCase):
         mail = self.box.snapshot()
         return self.box.read_record(mail["epoch"], mail["revision"], claude_reader=self.reader)
 
+    def test_native_click_delayed_before_server_validation_cannot_reopen_close(self):
+        self.box.accept_claude(self.click, self.reader)
+        queued = {**self.click, "sequence":2, "observedAt":1000001}
+        with patch.object(pane.time, "time", return_value=1000.002):
+            self.box.clear(self.box.epoch, self.box.revision)
+            with self.assertRaises(pane.ReaderError) as error:
+                self.box.accept_claude(queued, self.reader)
+            self.assertEqual(error.exception.code, 409)
+            self.assertIsNone(self.box.selection)
+            self.box.accept_claude({**queued, "sequence":3, "observedAt":1000003}, self.reader)
+            self.assertEqual(self.box.selection["sequence"], 3)
+
     def test_native_click_and_legacy_opencode_share_one_revision_and_watermark(self):
         ack = self.box.accept_claude(self.click, self.reader)
         self.assertEqual(ack["revision"], 1)

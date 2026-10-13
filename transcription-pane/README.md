@@ -1,11 +1,44 @@
 # transcription-pane: Transcription Control for OpenCode
 
-## U2 in progress: shared previews and bounded input descriptors
+## U2 read-only cockpit: history, shared previews and one held inspector
 
-The U2 increments are **partial, tested offline, not activated**;
-the `/sessions` UI and its history-side target sender remain to be implemented.
-The one existing mailbox/inspector now also accepts deliberate Claude calls; this
-is still not an accepted/completed U2 or native input proof.
+The U2 source is **delivered for Conductor acceptance, tested offline, not activated**.
+`/sessions` is the same-origin right-hand stored-history page; `/` remains the only
+editor. Open one editor tab and one history tab on the SAME origin/profile. Native
+Refine / Send remain unavailable until U3. Login is resolved, N1/N2 NOT RUN; mock
+browser/HTTP checks are not a native input or physical ergonomics certificate.
+
+Browse a session by recorded workspace (unknown/mixed stays visible), choose its
+main leaf explicitly when ambiguous, or view a separately labeled trace. Browsing
+does not target or Inspect. Full supported prose uses safe whitespace-preserving
+text, not HTML execution or a 10k crop. Inventory is paged to exhaustion with More /
+Previous sessions. History starts chronologically: Load later page continues its
+opaque cursor, Jump to latest deliberately exhausts later pages, and Load older
+page reloads a prior checkpoint/prepends while preserving an event/pixel anchor.
+New append while scrolled up retains the viewport and shows a count. A unique append
+may update earlier tool status/counts through reader-owned `summaryUpdates` metadata;
+no output body/snapshot is fetched to update a bar. Branch/FileEpoch/stale/unsupported
+boundaries are visible and require Reload / reselect, never spliced offsets.
+
+Viewport limits: 200 whole events / 16 MiB view-accounting (twice encoded event size
+for retained exact comparison signature plus mounted text, not total browser RSS),
+256 page checkpoints and 256 inventory-back checkpoints; only one inventory page
+is mounted. Whole far-edge events are evicted; earlier history remains reachable by
+checkpoint reload or an explicit restart/forward traversal after checkpoint eviction.
+No artificial total-age/first-N exclusion, all-history tool-output cache or per-row
+GET. Tools-only / 3-line default / 5-line preview density are display-only. Pages are
+bounded to 8 MiB/100 events; reads time out at12s, no overlap, 3–15s transient backoff.
+Known empty is0; missing/unavailable sizes show —, not invented zero or native activity.
+
+Only explicit Use-for-target performs hello → editor-presence → metadata target →
+validation/applied-or-rejected ACK. Absent editor/channel says not applied; timeout
+withholds an applied claim and asks you to check the editor. No retry or second editor.
+Only deliberate tool-button click POSTs Inspect: serial latest-click coalescing,
+pending versus ACK-accepted highlight, visible failure/deliberate retry. Same-scope
+eviction/remount reattaches exact identity without a POST; scope change clears only
+the browser marker, not the held inspector. Close/another backend invalidates the
+highlight. Native clicks observed before Close are also rejected when HTTP arrives
+after Close (shared trusted-local observation-clock policy); a fresh click is needed.
 
 The existing editor now owns explicit `pane_backend_v1` (OpenCode default) and
 `pane_claude_target_v1` (schema1 opaque target + revalidated identity/labels).
@@ -27,7 +60,7 @@ It validates with `/api/claude/events?targetRef=...` and sends explicit applied/
 ACK matching actionId/revision. Newer validation or explicit pane action wins,
 including A→B→A. A request must carry the presence revision, not assume zero.
 At most32 history-client watermarks/page; validation deadline12s; no automatic POST
-or target retry. The history-side absent-editor/ACK timeout UI is STILL PENDING.
+or target retry. The history sender waits1.5s for presence and13s for the applied ACK.
 Only an applied ACK may claim targeting. Multiple editors remain unsupported.
 The events envelope now adds server/reader-owned `targetInfo`: store/session/main
 scope/leaf/FileEpoch, UUID/title/source and null binding; the channel never supplies
@@ -115,8 +148,8 @@ UUID/cwd/title/source are labels, not routing handles. Endpoints:
 
 All are no-store and fixed listener-port loopback/same-origin only, with strict
 query/method handling and no cross-origin OPTIONS grant. Existing CodeNomad relay
-privileges do not apply to these routes. U2 `/sessions`/Inspect UI is not shipped.
-Selected snapshots are an internal reader operation for later mailbox integration.
+privileges do not apply to these routes. U2 `/sessions`/Inspect uses the existing
+source-discriminated mailbox; the reader remains native snapshot authority.
 
 Raw native projection preserves lexical structured input/nontext JSON (including
 duplicate payload keys, huge numeric tokens, escapes and whitespace). Stored
@@ -133,7 +166,8 @@ cross scan bytes); per-file 100,000 records; aggregate 16 MiB summary-accounting
 units across at most 32 resident indexes (640 bytes plus twice the UTF-8 repr size
 per record; not a promise about total Python RSS); 50,000 opaque handles; inventory
 4096 summaries with at most eight newly discovered files/index refreshes per page;
-discovery 1000 directory entries per call; preview 512 UTF-8 bytes. One page has at
+discovery 1000 directory entries per call; U2 preview descriptors are bounded as
+documented above (the former512-byte input prefix is removed). One page has at
 most eight bounded scan operations, not an all-store scan. Bodies are released
 after indexing and reread only for returned prose or deliberately selected bodies.
 Detected rewrite/append validates old-prefix witnesses in bounded continuations;
@@ -587,6 +621,17 @@ is needed. Do not restart the pane server while a Send/Refine request is in flig
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+New history checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
+and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture
+loads actual history HTML/CSS/scripts with mocked transport; require process exit0,
+`data-test-passed="true"` and zero failed checks. It covers safe complete >200K prose,
+shared preview/counts, density/filter, keyed mount/pixel anchor/append/Jump latest,
+ACK highlighting/Close, absent editor/target ACK and420px layout. Node/actual ephemeral
+HTTP also connect production history → Handler → one mailbox → reader → existing
+inspector with exact raw Copy/counts, plus actual sender/receiver channel owners.
+Named wrong-adapter/guard mutations must fail real assertions, not just import errors.
+Use unique ignored `tmp/chrome-cockpit-U2-*` profiles, never Dan's profile/live9911/9899.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v

@@ -17,6 +17,101 @@ from test_claude_reader import SESSION, record, uid
 
 
 class ApiTests(unittest.TestCase):
+    def test_fixed_sessions_page_actual_assets_and_origin_no_preflight(self):
+        expected = (Path(__file__).resolve().parents[1] / 'static' / 'sessions.html').read_bytes()
+        for headers, code in (({}, 200), ({'Host':'foreign.example'},403),
+                              ({'Origin':'http://127.0.0.1:9899'},403), ({'Sec-Fetch-Site':'cross-site'},403)):
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            conn.request('GET', '/sessions', headers=headers)
+            response = conn.getresponse(); body = response.read()
+            self.assertEqual(response.status, code)
+            self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+            self.assertIsNone(response.getheader('Access-Control-Allow-Origin'))
+            if code == 200:
+                self.assertEqual(body, expected)
+                self.assertIn(b'/tool-preview-core.js', body)
+                self.assertNotIn(b'tool-previews.js', body)
+            conn.close()
+        self.assertEqual(self.request('/sessions','POST')[0],405)
+        self.assertEqual(self.request('/sessions','OPTIONS')[0],403)
+
+    def test_production_history_http_sender_one_mailbox_existing_inspector_exact_raw(self):
+        large = "🌈" * 50001 + "TAIL-END"
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        rows = [record(1, kind='assistant', content=[{'type':'tool_use','id':'call','name':'mcp__workflowy__anchor',
+                                                    'input':{'params':{'content':large,'target':'[ap:ABC123]'},'verb':'point.capture'}}]),
+                record(2,1,content=[{'type':'tool_result','tool_use_id':'call','content':'output\n\tretained'}],sourceToolAssistantUUID=uid(1))]
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in rows))
+        self.httpd.claude_reader = ClaudeReader([{'id':'test','root':self.temp.name}])
+        # Load the actual history/inspector VM fixtures' helper prefix only, not a
+        # second production UI or test-suite run. Both scripts execute real owners.
+        program = r"""
+const fs=require('node:fs'),assert=require('node:assert/strict'),path=require('node:path');
+const dir=process.argv[1],base=process.argv[2];
+function helper(file,marker){const text=fs.readFileSync(path.join(dir,file),'utf8');return new Function('require','__dirname','process',text.slice(0,text.indexOf(marker))+'\nreturn {fixture};')(require,dir,process).fixture;}
+const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=helper('tool-inspector.test.cjs',"test('native uses");
+(async()=>{
+ let inventory;
+ const h=history(async(url,opts)=>{const response=await fetch(base+url,opts);if(url.startsWith('/api/claude/sessions'))inventory=await response.clone().json();return response;});
+ await h.api.list();await h.api.browse(inventory.sessions[0]);
+ assert.equal(h.api.state.accepted,null);assert.equal(h.api.state.rows.size,2);
+ h.api.state.rows.values().next().value.calls[0].node.onclick();
+ for(let i=0;i<100&&h.api.state.posting;i++)await new Promise(r=>setTimeout(r,10));
+ assert.ok(h.api.state.accepted,'real same-origin Inspect ACK');
+ const mail=await (await fetch(base+'/api/tool-selection')).json();assert.equal(mail.selection.backend,'claude');
+ const raw=await (await fetch(base+'/api/tool-record?epoch='+mail.epoch+'&revision='+mail.revision)).json();
+ assert.equal(raw.identity.callRef,h.api.state.accepted.callRef);assert.equal(raw.provenance,'recorded-jsonl');
+ const p=inspector();p.mailbox(mail);p.response(raw);await p.api.pollInspection();
+ assert.equal(p.api.state().snapshot.input,raw.snapshot.input);assert.equal(p.api.state().snapshot.output,'output\n\tretained');
+ assert.ok(new TextEncoder().encode(raw.snapshot.input).length>200000);assert.equal(raw.snapshot.inputBytes,new TextEncoder().encode(raw.snapshot.input).length);await p.el('inspector-copy-input').onclick();assert.equal(p.copies[0],raw.snapshot.input);
+ assert.equal(p.el('inspector-input').focusCount,0);assert.ok(!raw.part);assert.equal(h.messages.length,0);
+ console.log('real history -> Handler -> one mailbox -> reader -> existing inspector: exact raw/copy/count');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(['node','-e',program,str(Path(__file__).resolve().parent),f'http://127.0.0.1:{self.port}'],
+                                text=True,capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_delta_completion_updates_original_call_summary_without_snapshots_or_bodies(self):
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        first = record(1,kind='assistant',content=[{'type':'tool_use','id':'call','name':'Read','input':{'x':1}}])
+        path.write_text(json.dumps(first)+'\n')
+        self.httpd.claude_reader = ClaudeReader([{'id':'test','root':self.temp.name}])
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        args = {'sessionRef':row['sessionRef'],'scopeRef':row['scopes'][0]['scopeRef']}
+        initial = self.request('/api/claude/events?'+urlencode(args))[2]
+        self.assertEqual(initial['events'][0]['calls'][0]['status'],'pending-or-missing')
+        output = 'secret raw output not in timeline' * 10000
+        with path.open('a') as handle:
+            handle.write(json.dumps(record(2,1,content=[{'type':'tool_result','tool_use_id':'call','content':output}],sourceToolAssistantUUID=uid(1)))+'\n')
+        with patch.object(self.httpd.claude_reader,'snapshot',side_effect=AssertionError('no per-row snapshot')):
+            code,_,delta = self.request('/api/claude/events?'+urlencode({**args,'cursor':initial['deltaCursor'],'fileEpoch':initial['fileEpoch']}))
+        self.assertEqual(code,200)
+        self.assertEqual(delta['summaryUpdates'],[{'recordRef':initial['events'][0]['recordRef'],'block':0,'id':'call','status':'stored','outputBytes':len(output.encode())}])
+        self.assertNotIn(output,json.dumps(delta))
+
+    def test_append_inside_summary_adapter_window_cannot_change_frozen_delta_leaf(self):
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        first = record(1,kind='assistant',content=[{'type':'tool_use','id':'call','name':'Read','input':{}}])
+        path.write_text(json.dumps(first)+'\n')
+        self.httpd.claude_reader = ClaudeReader([{'id':'test','root':self.temp.name}])
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        args = {'sessionRef':row['sessionRef'],'scopeRef':row['scopes'][0]['scopeRef']}
+        initial = self.request('/api/claude/events?'+urlencode(args))[2]
+        with path.open('a') as handle:
+            handle.write(json.dumps(record(2,1,content=[{'type':'tool_result','tool_use_id':'call','content':'A'}],sourceToolAssistantUUID=uid(1)))+'\n')
+        original = self.httpd.claude_reader.events
+        def after_page(**query):
+            response = original(**query)
+            with path.open('a') as handle:
+                handle.write(json.dumps(record(3,2,content=[{'type':'tool_result','tool_use_id':'call','content':'conflicting future'}],sourceToolAssistantUUID=uid(1)))+'\n')
+            return response
+        with patch.object(self.httpd.claude_reader,'events',side_effect=after_page):
+            code,_,delta = self.request('/api/claude/events?'+urlencode({**args,'cursor':initial['deltaCursor']}))
+        self.assertEqual(code,200)
+        self.assertEqual(delta['summaryUpdates'][0]['status'],'stored')
+        self.assertEqual(delta['summaryUpdates'][0]['outputBytes'],1)
+
     def test_real_api_shared_core_different_tail_unicode_order_and_raw_authority(self):
         previews = []
         core = Path(__file__).resolve().parents[2] / "chrome-extension/codenomad-session-watcher/tool-preview-core.js"

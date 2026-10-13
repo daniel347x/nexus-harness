@@ -1,0 +1,78 @@
+<!doctype html><meta charset="utf-8"><title>Isolated Claude history browser fixture</title>
+<style>body{margin:0}iframe{width:900px;height:900px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="history" title="Offline history"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,js,css]=await Promise.all(['sessions.html','sessions.js','sessions.css'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
+    const mock=`
+      window.fixture={requests:[],messages:[],errors:[],previewCalls:0,mail:{epoch:'mail',revision:1,selection:null}};
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
+      fixture.session={sessionRef:'session',uuid:'native-uuid',title:'Safe history',cwd:'unknown',source:'windows-history',scopes:[{scopeRef:'scope',label:'main'},{scopeRef:'trace',label:'agent:a'}]};
+      fixture.event=(n,text='Prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
+      fixture.call={...fixture.event(0),calls:[{callRef:'call0',block:0,id:'id0',name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'}}]};
+      fixture.page=events=>envelope({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta'});
+      fixture.data=fixture.page([fixture.call,fixture.event(1,'<img src=x onerror=alert(1)>\\n\\t'+ '🌈'.repeat(100001))]);
+      window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);fixture.channel=this;}};
+      window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session],hasMore:false,status:'complete'});
+        else if(url.startsWith('/api/claude/events'))data=fixture.data;
+        else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
+        else if(url==='/api/tool-selection')data=fixture.mail;else throw new Error('No live request: '+url);
+        return new Response(JSON.stringify(data));};
+    `;
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script');
+    const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+    const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
+    check('production initializes without errors',w.fixture.errors.length===0);
+    check('inventory labels unknown/workspace and read-only source',el('sessions-list').textContent.includes('windows-history')&&el('sessions-list').textContent.includes('unknown'));
+    check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.length===1);
+    el('sessions-list').querySelector('button').click();await sleep(50);
+    check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('pre').nextSibling!==null);
+    check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
+    check('shared production preview consumer invoked',w.fixture.previewCalls===1);
+    check('known empty versus missing stored sizes',el('history-events').textContent.includes('In stored: 0 KiB')&&el('history-events').textContent.includes('Out stored: —'));
+    check('three-line default',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3');
+    el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
+    check('five-line display-only choice',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5'&&w.fixture.requests.length===2);
+    el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));
+    check('tools filter retains underlying events/cursor',api.state.order.length===2&&getComputedStyle(el('history-events').children[1]).display==='none');
+    el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));
+    const first=el('history-events').firstChild,scroll=el('history-viewport');api.reconcile([w.fixture.event(0)],'delta','epoch');
+    // Restore call row after an intentional changed-event projection, then check unchanged keyed path.
+    api.reconcile([w.fixture.call],'delta','epoch');const mounted=el('history-events').firstChild;api.reconcile([w.fixture.call],'delta','epoch');
+    check('unchanged keyed event stays mounted',mounted===el('history-events').firstChild);
+    scroll.scrollTop=20;const anchor=el('history-events').firstChild,y=anchor.getBoundingClientRect().top;
+    api.reconcile([w.fixture.event(-1,'older\npage')],'older','epoch');
+    check('prepend preserves actual pixel anchor',Math.abs(anchor.getBoundingClientRect().top-y)<1);
+    const before=scroll.scrollTop;api.reconcile([w.fixture.event(2,'new appended prose')],'delta','epoch');
+    check('scrolled-up append retains viewport and new count',scroll.scrollTop===before&&api.state.newCount>0);
+    await api.latest();check('Jump latest deliberate',scroll.scrollTop+scroll.clientHeight>=scroll.scrollHeight-2);
+    el('history-events').querySelector('.tool-bar').click();await sleep(50);
+    check('deliberate Inspect ACK marker',el('history-events').querySelector('.tool-bar').getAttribute('aria-pressed')==='true');
+    check('Inspect has no target message or body GET',w.fixture.messages.length===0&&w.fixture.requests.every(([u])=>!u.includes('tool-record')&&!u.includes('artifact')));
+    w.fixture.mail={epoch:'mail',revision:99,selection:null};await api.poll();
+    check('Close replacement removes accepted marker',el('history-events').querySelector('.tool-bar').getAttribute('aria-pressed')==='false');
+    el('history-target').click();await sleep(1600);
+    check('absent editor does not claim applied',el('target-status').textContent.includes('not applied: no editor'));
+    el('history-target').click();const hello=w.fixture.messages.at(-1);
+    api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:7}});
+    const action=w.fixture.messages.at(-1);check('metadata-only target request',action.targetRef==='target'&&action.targetRevision===7&&!('text'in action));
+    api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}});
+    check('explicit matching ACK claims applied',el('target-status').textContent.includes('Target applied'));
+    frame.style.width='420px';await sleep(50);
+    check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    check('native controls unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('unavailable until U3'));
+    check('all transport mocked no source errors',w.fixture.errors.length===0);
+  }catch(e){results.push({name:e.message,passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
+  window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));
+})();
+</script>

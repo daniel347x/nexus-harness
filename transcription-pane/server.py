@@ -215,6 +215,7 @@ class ToolMailbox:
         self.revision = 0
         self.selection = None
         self.watermark = (0, None, 0)
+        self.cleared_at = 0  # native click observed before Close must not arrive later and reopen
         self.lock = threading.Lock()
         self.read_lock = threading.Lock()  # at most one bounded record read at a time
         self.association_cache = None  # (revision, error-or-None), never history/bodies
@@ -334,6 +335,8 @@ class ToolMailbox:
             selected.update(selectorId=selector, sequence=seq, observedAt=observed)
             with self.lock:
                 self._check(epoch, revision)
+                if observed <= self.cleared_at:
+                    raise ReaderError(409, "stale", "native Inspect was observed before Close; click again")
                 old_time, old_selector, old_seq = self.watermark
                 if observed < old_time or (observed == old_time and (selector != old_selector or seq <= old_seq)):
                     raise ReaderError(409, "stale", "stale native Inspect observation")
@@ -348,6 +351,7 @@ class ToolMailbox:
             self._check(epoch, revision)
             self.selection = None
             self.revision += 1
+            self.cleared_at = max(self.cleared_at, int(time.time() * 1000))
             self.association_cache = None
             # Keep the ordering watermark: an old delayed click cannot reopen.
             return {"epoch": self.epoch, "revision": self.revision, "selection": None}
@@ -743,6 +747,40 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
             raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
 
+    def _claude_summary_updates(self, reader, args, result):
+        """Append may complete an older visible call. Echo reader-owned metadata only.
+
+        No snapshot/body fetch or new query form: the existing delta cursor pins
+        the old path, and the reader alone establishes its unique extension/join.
+        The whole envelope still has the ordinary 8 MiB refusal ceiling.
+        """
+        if result.get("change") != "append" or not args.get("cursor"):
+            return
+        with reader.lock:
+            identity, start, direction = reader._get(args["cursor"], "event-cursor")[:3]
+            if direction != "delta":
+                return
+            index = reader._index(identity[0], identity[1])
+            if index.epoch != result["fileEpoch"] or identity[4] != index.epoch:
+                raise ReaderError(409, "stale-epoch", "summary update epoch changed")
+            if index.status not in ("complete", "incomplete-tail"):
+                raise ReaderError(409, "indexing", "summary update requires complete index")
+            # Pin the already-issued response leaf: another append between the
+            # reader call and this lock must not smuggle future results into it.
+            selected, _ = reader._path(index, identity[2], result["leafRef"])
+            changed = {b["id"] for record in selected[start:] for b in record.results}
+            updates = []
+            for record in selected[:start]:
+                for call in record.calls:
+                    if call["id"] not in changed:
+                        continue
+                    status, joined = reader._join(index, record, call, selected)
+                    updates.append({"recordRef": reader._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
+                                    "block": call["block"], "id": call["id"], "status": status,
+                                    "outputBytes": joined[1]["outputBytes"] if joined else None})
+            reader._stable(index)
+            result["summaryUpdates"] = updates
+
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
@@ -790,6 +828,8 @@ class Handler(BaseHTTPRequestHandler):
                           "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
                 try:
                     result = method(**args)
+                    if path == "/api/claude/events":
+                        self._claude_summary_updates(reader, args, result)
                     if path == "/api/claude/events" and result.get("targetRef"):
                         # Labels are reader-owned metadata, never supplied by the
                         # history channel. Recheck the target under the reader lock
@@ -873,6 +913,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
+        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css"):
+            try:
+                self._claude_origin()
+            except ReaderError as e:
+                return self._json(e.code, envelope(status=e.status, error=str(e)))
+            if rel == "sessions":
+                rel = "sessions.html"  # fixed page, never an outside-static resolver
         if rel in ("tool-record-text.js", "tool-preview-core.js"):
             if rel == "tool-preview-core.js":
                 host = self.headers.get("Host")
@@ -897,6 +944,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, f.read_bytes(), ctype)
 
     def do_OPTIONS(self):
+        if urlsplit(self.path).path in ("/sessions", "/sessions.html", "/sessions.js", "/sessions.css"):
+            return self._json(403, {"error": "history page grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/tool-preview-core.js":
             return self._json(403, {"error": "preview core grants no cross-origin preflight"})
         if urlsplit(self.path).path.startswith("/api/claude/"):
