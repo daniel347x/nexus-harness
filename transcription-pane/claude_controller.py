@@ -1896,34 +1896,39 @@ class PreflightCoordinator:
                                 "This is your observed isolated cockpit, not Wispr/physical N4 or mock native PASS.",
                                 "COCKPIT " + c.meta["session"]):
                     raise ControllerError("integrated cockpit outcomes unobserved")
-                summaries = [{k: r[k] for k in ("operationId", "hash", "state", "evidence")} for r in records]
-                gates["N3"] = {"deliveries": summaries[:2], "controls": summaries[2:],
-                               "cockpit": "observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
-                proof["scope"] = "qualified-generation"
-                # Seal ALL observed bytes/records, including the four N3 operations,
-                # not merely the early N1 prefix. Browser refs remain cache-local.
-                proof["boundary"] = c.reader.operation_checkpoint(boundary["targetRef"], c.identity, c.meta["session"])
-                c.qualification_attempt = None
-                write_private(c.directory / "qualification.json", proof)
-                if not c._browser_qualified():
-                    raise ControllerError("final native proof verification failed; input held")
-                self.evidence.update(N3="PASS; actual browser delivery/control receipts plus attended cockpit observations",
-                                     qualificationScope=proof["scope"], qualification=proof,
-                                     defaultEffects=[r["persistence"] for r in records[2:]])
-                self.save()
-                if continue_production:
-                    if not self.ask("Retain ONLY this still-live qualified generation for separately authorized production N4. "
-                                    "The supervisor must remain running; no restart/resume can inherit it. "
-                                    "Input will be RELEASED/disarmed; reselect and attend each production operation.",
-                                    "CONTINUE " + c.meta["session"]):
-                        raise ControllerError("production continuation not explicitly attended")
-                    self.evidence["productionContinuation"] = True
-                    self.evidence["qualificationAfterExit"] = "not exited; foreground writer supervisor retained; N4 NOT RUN"
-                else:
-                    # Default bounded smoke cleanup remains unchanged.
-                    self.exit_proof()
-                    self.evidence["nativeInput"] = False
-                    self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
+            # Close the isolated listener BEFORE changing its bounded attempt to
+            # a final proof or waiting for CONTINUE. That wait must not expose an
+            # unbounded production capability through the smoke HTTP funnel.
+            c.qualification_attempt = None
+            c.disarm_browser()
+            c.release()
+            summaries = [{k: r[k] for k in ("operationId", "hash", "state", "evidence")} for r in records]
+            gates["N3"] = {"deliveries": summaries[:2], "controls": summaries[2:],
+                           "cockpit": "observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
+            proof["scope"] = "qualified-generation"
+            # Seal ALL observed bytes/records, including the four N3 operations,
+            # not merely the early N1 prefix. Browser refs remain cache-local.
+            proof["boundary"] = c.reader.operation_checkpoint(boundary["targetRef"], c.identity, c.meta["session"])
+            write_private(c.directory / "qualification.json", proof)
+            if not c._browser_qualified():
+                raise ControllerError("final native proof verification failed; input held")
+            self.evidence.update(N3="PASS; actual browser delivery/control receipts plus attended cockpit observations",
+                                 qualificationScope=proof["scope"], qualification=proof,
+                                 defaultEffects=[r["persistence"] for r in records[2:]])
+            self.save()
+            if continue_production:
+                if not self.ask("Retain ONLY this still-live qualified generation for separately authorized production N4. "
+                                "The supervisor must remain running; no restart/resume can inherit it. "
+                                "Input is RELEASED/disarmed; reselect and attend each production operation.",
+                                "CONTINUE " + c.meta["session"]):
+                    raise ControllerError("production continuation not explicitly attended")
+                self.evidence["productionContinuation"] = True
+                self.evidence["qualificationAfterExit"] = "not exited; foreground writer supervisor retained; N4 NOT RUN"
+            else:
+                # Default bounded smoke cleanup remains unchanged.
+                self.exit_proof()
+                self.evidence["nativeInput"] = False
+                self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError):
             self.evidence["N3"] = "BLOCKED; retain operations/default effects; no retry or narrowed completion"
             (c.directory / "qualification.json").unlink(missing_ok=True)

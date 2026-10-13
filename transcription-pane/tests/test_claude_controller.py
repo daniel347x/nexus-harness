@@ -965,6 +965,13 @@ class QualificationTests(unittest.TestCase):
         count=0
         def ask(instruction,assertion):
             nonlocal count
+            if assertion.startswith("CONTINUE "):
+                import server
+                self.assertIsNot(server._claude_controller, self.c, "isolated listener must close BEFORE final retention wait")
+                self.assertEqual(self.c.ownership, "released")
+                self.assertIsNone(self.c.browser_arm)
+            if assertion.startswith("COCKPIT "):
+                self.assertEqual(self.c.qualification_attempt["scope"], "isolated-N3-attempt")
             if assertion.startswith("CONTINUE ") and decline_continue:
                 return False
             if assertion.startswith("MODAL "):
