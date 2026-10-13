@@ -2240,6 +2240,10 @@ class StartupRelayTests(unittest.TestCase):
         self.assertEqual(ct.mark_cursor("宽x", 2), "宽\x1b[7mx\x1b[27m")
         self.assertEqual(ct.mark_cursor("ab", 4), "ab  \x1b[7m \x1b[27m")
 
+    def test_slash_commands_and_real_arrow_keys(self):
+        sent, _ = self.relay(["/model", "\x1b[D", "\x1b[D\x1b[D", "\x1bOC", "skip"], [self.TRUST])
+        self.assertEqual(sent, [["-l", "/model"], ["Left"], ["Left", "Left"], ["Right"]])
+
     def test_numbers_text_esc_and_skip(self):
         sent, _ = self.relay(["2", "type hello", "esc", "skip"], [self.TRUST])
         self.assertEqual(sent, [["-l", "2"], ["-l", "hello"], ["Escape"]])
