@@ -2157,6 +2157,44 @@ class TrustTests(unittest.TestCase):
             self.assertFalse((cc.PRIVATE_ROOT / "trust-check-unused").exists())
 
 
+class StartupRelayTests(unittest.TestCase):
+    TRUST = (" Accessing workspace:\n /mnt/e/x/manager-sessions\n Quick safety check: Is this a project you trust?\n\n"
+             " ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel\n\n\n")
+
+    def relay(self, answers, screens, statusline_after=None):
+        with tempfile.TemporaryDirectory() as directory:
+            meta = {"socket": "/s.sock", "pane": "%1"}
+            sent, shown, asked = [], [], iter(answers)
+            def run(argv, **kwargs):
+                if "capture-pane" in argv:
+                    screen = screens[min(len(sent), len(screens) - 1)]
+                    return subprocess.CompletedProcess(argv, 0, screen.encode(), b"")
+                sent.append(argv[argv.index("%1") + 1:])
+                if statusline_after is not None and len(sent) >= statusline_after:
+                    (Path(directory) / "telemetry.jsonl").write_text('{"kind": "statusLine"}\n')
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            ticks = iter(range(100000))
+            cc.relay_startup_dialogs(meta, directory, run=run, ask=lambda _: next(asked), out=shown.append,
+                                     clock=lambda: next(ticks), sleep=lambda _: None, limit=50)
+            return sent, "\n".join(shown)
+
+    def test_trust_question_shown_and_only_the_humans_keys_sent(self):
+        sent, shown = self.relay(["down", ""], [self.TRUST, self.TRUST, "❯ \n"], statusline_after=2)
+        self.assertEqual(sent, [["Down"], ["Enter"]])
+        self.assertIn("Yes, I trust this folder", shown)
+
+    def test_numbers_text_esc_and_skip(self):
+        sent, _ = self.relay(["2", "type hello", "esc", "skip"], [self.TRUST])
+        self.assertEqual(sent, [["-l", "2"], ["-l", "hello"], ["Escape"]])
+
+    def test_no_question_sends_nothing_and_unknown_answers_send_nothing(self):
+        sent, _ = self.relay([], ["❯ \n  ⏵⏵ status line\n"])
+        self.assertEqual(sent, [])
+        sent, shown = self.relay(["yes please", "skip"], [self.TRUST])
+        self.assertEqual(sent, [])
+        self.assertIn("Not a key I send", shown)
+
+
 class SocketPathTests(unittest.TestCase):
     def test_default_run_names_get_a_short_private_socket_tmux_accepts(self):
         directory = cc.PRIVATE_ROOT / "Manager-20261013-152314-a05e2f-exit"  # the real name that hit 115 bytes

@@ -180,6 +180,63 @@ def claude_trusts(cwd):
                for d in (path, *path.parents))
 
 
+STARTUP_DIALOG = re.compile(r"Enter to (confirm|continue|select)|Esc to (cancel|exit)|Press Enter|\(y/n\)", re.I)
+RELAY_KEYS = {"": "Enter", "enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up",
+              "esc": "Escape", "escape": "Escape", "tab": "Tab"}
+
+
+# @beacon[
+#   id=opc-pane@relay_startup_dialogs,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Startup question relay: until Claude Code reaches its prompt, show any blocking startup question (folder trust, first-run offers) in the launching terminal and send exactly the keys the human types; never answers on its own.,
+# ]
+def relay_startup_dialogs(meta, directory, *, run=None, ask=input, out=print, clock=time.monotonic, sleep=time.sleep,
+                          limit=180):
+    """Until Claude Code reaches its prompt (statusLine telemetry), show any startup question it
+    asks (folder trust, first-run offers) in THIS terminal and send exactly the keys the human
+    types. Never answers on its own; interactive launches only; no prompt exists yet."""
+    run = run or fixed_run
+    telemetry = Path(directory) / "telemetry.jsonl"
+    tmux = ["tmux", "-S", meta["socket"]]
+    deadline, explained = clock() + limit, False
+    while clock() < deadline:
+        try:
+            if telemetry.exists() and b'"statusLine"' in telemetry.read_bytes():
+                return
+            screen = run(tmux + ["capture-pane", "-p", "-t", meta["pane"]]).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return  # the native process went away; the launch's own checks report it
+        if not STARTUP_DIALOG.search(screen):
+            sleep(0.5)
+            continue
+        lines = [line.rstrip() for line in screen.splitlines()]
+        while lines and not lines[-1]:
+            lines.pop()
+        while lines and not lines[0]:
+            lines.pop(0)
+        out("\n--- Claude Code is asking (its own screen) " + "-" * 30)
+        out("\n".join(lines))
+        out("-" * 72)
+        if not explained:
+            out("Answer here: Enter = press Enter · down / up = move the cursor · a number = press it · "
+                "esc · type TEXT = type that text · skip = leave it (answer in the terminal yourself)")
+            explained = True
+        answer = ask("Your key: ").strip()
+        if answer.lower() == "skip":
+            return
+        if answer.lower().startswith("type "):
+            run(tmux + ["send-keys", "-t", meta["pane"], "-l", answer[5:]])
+        elif answer.isdigit():
+            run(tmux + ["send-keys", "-t", meta["pane"], "-l", answer])
+        elif answer.lower() in RELAY_KEYS:
+            run(tmux + ["send-keys", "-t", meta["pane"], RELAY_KEYS[answer.lower()]])
+        else:
+            out("Not a key I send: Enter, down, up, a number, esc, type TEXT, or skip.")
+            continue
+        sleep(1.0)
+
+
 def socket_path(directory):
     """The run's private tmux socket. Kept short and outside the run directory: a Unix
     socket path may not exceed 107 bytes, and a per-run state path plus `tmux.sock`
@@ -2021,7 +2078,11 @@ def launch_managed(args, *, coordinator=None):
         raise ControllerError("native version unavailable")
     if "--append-system-prompt " not in help_text and "--append-system-prompt <" not in help_text:
         raise ControllerError("supported native append prompt mechanism unavailable; prompt not omitted")
-    if not claude_trusts(args.cwd):
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not claude_trusts(args.cwd) and interactive:
+        print("Claude Code has not trusted " + str(args.cwd) + " yet; it will ask, and the question will appear here.",
+              flush=True)
+    elif not claude_trusts(args.cwd):
         raise QualificationMismatch(
             "Claude Code has not trusted " + str(args.cwd) + " yet, so it would stop at its trust question. Once, in a WSL "
             "terminal: cd " + shlex.quote(str(args.cwd)) + " && " + shlex.quote(str(CLAUDE)) + " ; choose 'Yes, I trust this "
@@ -2073,6 +2134,8 @@ def launch_managed(args, *, coordinator=None):
         print(json.dumps({"stateDir": str(directory), "session": session, "generation": meta["generation"],
                           "observe": ["tmux", "-S", meta["socket"], "attach-session", "-r"],
                           "status": "starting-unqualified"}), flush=True)
+        if interactive:
+            relay_startup_dialogs(meta, directory)
         result = None
         controller = ClaudeController(directory) if production or coordinator is not None else None
         if production:
@@ -2254,9 +2317,9 @@ class PreflightCoordinator:
         if source is not None:
             self.evidence.update(source=source, build=build)
         try:
-            if not self.ask("Attach the exact printed private socket READ-ONLY (-r). If startup trust/permission "
-                            "needs approval, input is RELEASED: use the official terminal, then detach its writable "
-                            "client. Never use an existing tmux/Claude session.", "ATTENDED " + c.meta["session"]):
+            if not self.ask("Claude Code's startup questions, if any, were shown and answered above. To watch it, attach "
+                            "the printed private socket READ-ONLY (-r) in a second terminal; never use an existing "
+                            "tmux/Claude session.", "ATTENDED " + c.meta["session"]):
                 raise ControllerError("native attendance not established")
             state = self.wait(lambda: (s if s["binding"] == "valid" else None) if (s := c.state()) else None)
             if state["activity"] != "starting":
