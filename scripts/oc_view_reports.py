@@ -264,7 +264,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
     await asyncio.gather(*(history(sid) for sid in dict.fromkeys(
         [r.get("opencode_session_id") for r in displayed] + [w["id"] for w in workers])))
     for row in displayed[:-1]:
-        if row.get("report"):
+        if isinstance(row.get("report"), str) and row["report"].strip():
             requests.append({"handle": row["report"], "report": True})
     for worker in workers:
         socket = socket_of_worker(worker, histories.get(worker["id"], []))
@@ -321,7 +321,8 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
                 next_number = successor.get("number")
                 target = f"-{int(next_number):03d}" if next_number is not None else "successor"
                 lines.append(f"    +{wakes} wake-ups after handoff (post-handoff text; deferred to {target})")
-            account = found.get(row.get("report"))
+            report = row.get("report")
+            account = found.get(report) if isinstance(report, str) else None
             if account:
                 excerpt(f"{account['kind']} {account['source']}", account["text"])
 

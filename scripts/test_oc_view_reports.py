@@ -232,6 +232,14 @@ class WorkflowyTransport(unittest.TestCase):
 class LeanIntegration(unittest.TestCase):
     render = E.Rendering.render
 
+    def test_named_uuid_root_uses_its_canonical_ap_for_the_shared_header(self):
+        class WF:
+            async def read_note(self, handle):
+                return "[name: not editable] [ap:PROG01] Real name", "```yaml\nprogram_interface:\n  sessions: []\n```"
+            async def children(self, handle): return []
+        info = asyncio.run(V.load_program(WF(), "12345678-1234-1234-1234-123456789012", compact=True, pointers=False))
+        self.assertEqual(info["ap_core"], "PROG01")
+
     def test_actual_running_recent_named_headers_identical_with_same_evidence(self):
         import oc_running
         c = conductor(1)

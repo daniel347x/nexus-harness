@@ -510,6 +510,9 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
     try:
         root_name, root_note = await wf.read_note(program)
         info["root_name"] = root_name
+        root_ap = AP_RE.search(root_name)
+        if root_ap:
+            info["ap_core"] = root_ap[1]
         pi = extract_yaml_block(root_note, "program_interface")
         if pi:
             iface = pi.get("program_interface") or {}
