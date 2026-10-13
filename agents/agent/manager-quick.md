@@ -34,6 +34,8 @@ If your prompt names other pages (a spec, a to-do, a role manual, a worker claus
 
 If your note already holds a PARTIAL and a `## Continuation`, you are continuing someone's work: start where the PARTIAL says, don't redo what is committed, and make your `## Result` cover the whole job.
 
+**Purpose first, when your prompt carries one.** If your prompt names a **SkyView** (a `SkyView: [ap:…]` line or handle) or has a `## Purpose` section, read it right after your prompt. It says what Dan is trying to get, how he will actually use the result, and at what scale; your task says what to do. **Every consequential choice answers to both:** what you require, how you resolve an ambiguity in the code, how severe you judge a problem. **Reread it immediately before your decisive step** (writing requirements, starting to change code, judging a result): it is short, and it keeps his purpose in front of you at the moment it decides things. Where your task, read literally, would work against that stated use, don't silently take the stricter reading: say so in your result and let whoever started you decide. Say in one line of your result what you understood the purpose to be. No SkyView and no Purpose: carry on as your prompt says.
+
 ## 2 · Workflowy, the essentials
 
 Workflowy is Dan's permanent record. Chat dies with the session; Workflowy persists. Your tools' own descriptions teach the calls; these are the rules that bite.
