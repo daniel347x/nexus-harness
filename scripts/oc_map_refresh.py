@@ -5,8 +5,10 @@
         [--repo-path PATH] [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
 
 What it does, and refuses to do:
-  0. Reads the target node. A FOLDER node's note says `Root: <repo path>`; that is the repository root (or --repo-path).
-  1. FOLDER mode (default): writes a PROBE FILE at the repo root — `zz_oc_map_refresh_probe_<8hex>.py`, one function
+  0. Reads the target node. The repository's root FOLDER node says `Root: <repo path>` (or --repo-path); a subfolder
+     says `Path: <its name>`, and its disk folder is the root plus each ancestor's `Path:` segment.
+  1. FOLDER mode (default): writes a PROBE FILE inside the TARGET folder (the repo root only when the target is the root;
+     a probe outside the refreshed folder would never be mapped) — `zz_oc_map_refresh_probe_<8hex>.py`, one function
      `oc_map_refresh_probe_<8hex>()` — BEFORE launching. Its name is the sentinel: a brand-new symbol cannot resolve by name
      until BOTH the refresh job has reconciled the file into Workflowy AND the trailing /nodes-export cache refresh has
      landed. That is exactly the readiness the conductor needs, and it works whether or not the unit added symbols.
@@ -48,6 +50,8 @@ SENTINEL_POLL_S = 30
 BLIND_GRACE_S = 45
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_TIMEOUT = 2, 3, 4, 5
 ROOT_RE = re.compile(r"^\s*Root:\s*(.+?)\s*$", re.M)
+PATH_RE = re.compile(r"^\s*Path:\s*(.+?)\s*$", re.M)
+UUID_RE = re.compile(r"`([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`")
 
 
 def _j(txt: str) -> dict:
@@ -128,6 +132,30 @@ async def _adopt_running_job(wf: "Workflowy", root: str, launched_after: float) 
     return None
 
 
+async def _target_folder(wf: "Workflowy", node: str, note_txt: str, repo_path: str | None) -> tuple[Path | None, Path | None]:
+    """(repo root, disk folder of the target). The root node carries `Root:`; each folder below it carries
+    `Path: <name>`, so the folder is the root joined with the `Path:` segments from the root down to the target."""
+    m = ROOT_RE.search(note_txt or "")
+    if m:
+        root = _host_path(repo_path) if repo_path else _host_path(m.group(1))
+        return root, root
+    own = PATH_RE.search(note_txt or "")
+    if not own:
+        return (_host_path(repo_path), _host_path(repo_path)) if repo_path else (None, None)
+    parts = [own.group(1)]
+    chain = list(dict.fromkeys(UUID_RE.findall(await wf.call("node", "ancestors", {"node_handle": node, "uuids": "every-level"}))))
+    for uuid in reversed(chain[:-1]):  # nearest ancestor first; the last entry is the target itself
+        txt = await wf.read_note_text(uuid)
+        r, pth = ROOT_RE.search(txt or ""), PATH_RE.search(txt or "")
+        if r:
+            root = _host_path(repo_path) if repo_path else _host_path(r.group(1))
+            return root, root.joinpath(*parts)
+        if not pth:
+            break
+        parts.insert(0, pth.group(1))
+    return (_host_path(repo_path), _host_path(repo_path).joinpath(*parts)) if repo_path else (None, None)
+
+
 def _host_path(p: str) -> Path:
     """A path as the daemon wrote it (Windows `E:\\…`) or as the caller gave it, made usable on THIS host."""
     p = p.strip().strip('"').strip("'")
@@ -176,20 +204,21 @@ async def main(a: argparse.Namespace) -> int:
             if isinstance(j, dict) and j.get("success") is False:
                 print(f"target {a.node!r} did not resolve: {_err_text(j)}", file=sys.stderr)
                 return EXIT_REFUSED
-            m = ROOT_RE.search(note_txt or "")
-            repo_root = _host_path(a.repo_path) if a.repo_path else (_host_path(m.group(1)) if m else None)
-            print(f"target {a.node} · mode {a.mode} · root {repo_root if repo_root else '(none read)'}")
+            repo_root, probe_dir = (await _target_folder(wf, a.node, note_txt, a.repo_path)) if a.mode == "folder" else (
+                (_host_path(a.repo_path), None) if a.repo_path else (None, None))
+            print(f"target {a.node} · mode {a.mode} · root {repo_root if repo_root else '(none read)'}"
+                  + (f" · folder {probe_dir}" if probe_dir and probe_dir != repo_root else ""))
 
             # -- 1 · the probe (FOLDER mode only)
             use_probe = a.mode == "folder" and not a.no_probe
             if use_probe:
-                if repo_root is None or not repo_root.is_dir():
-                    print(f"cannot place the probe: repo root {repo_root!r} is not a directory on this host — pass --repo-path, "
+                if probe_dir is None or not probe_dir.is_dir():
+                    print(f"cannot place the probe: target folder {probe_dir!r} is not a directory on this host — pass --repo-path, "
                           f"or --no-probe with --expect-symbol", file=sys.stderr)
                     return EXIT_USAGE
                 tag = secrets.token_hex(4)
                 sentinel_symbol = f"oc_map_refresh_probe_{tag}"
-                probe_path = repo_root / f"zz_oc_map_refresh_probe_{tag}.py"
+                probe_path = probe_dir / f"zz_oc_map_refresh_probe_{tag}.py"
                 if not a.dry_run:
                     probe_path.write_text(_probe_text(sentinel_symbol), encoding="utf-8")
                 print(f"probe {'would be ' if a.dry_run else ''}written: {probe_path.name} · sentinel {sentinel_symbol}")
