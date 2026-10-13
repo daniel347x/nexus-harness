@@ -15,14 +15,15 @@ from pathlib import Path
 STARTUP_DIALOG = re.compile(r"Enter to (confirm|continue|select)|Esc to (cancel|exit)|Press Enter|\(y/n\)", re.I)
 # Enter is the word "enter", never an empty line: in a permission dialog Enter picks the
 # highlighted answer (usually Yes), so a stray empty line only refreshes the screen.
-RELAY_KEYS = {"enter": "Enter", "down": "Down", "d": "Down", "up": "Up", "u": "Up", "left": "Left",
+RELAY_KEYS = {"enter": "Enter", "down": "Down", "up": "Up", "left": "Left",
               "right": "Right", "esc": "Escape", "escape": "Escape", "tab": "Tab", "space": "Space"}
 # Real arrow keys typed at the relay prompt arrive as escape sequences; send them as those keys.
 ARROWS = {"\x1b[A": "Up", "\x1b[B": "Down", "\x1b[C": "Right", "\x1b[D": "Left",
           "\x1bOA": "Up", "\x1bOB": "Down", "\x1bOC": "Right", "\x1bOD": "Left"}
 ARROW_RUN = re.compile(r"(?:\x1b(?:\[|O)[ABCD])+")
-RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right (or your arrow keys) · a number · esc · "
-              "type TEXT · a /command (typed as-is) · an empty line just refreshes the screen")
+RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right (or your arrow keys) · a number or single "
+              "letter · esc · a /command (typed as-is) · the word type, a space, then any text · an empty line "
+              "just refreshes the screen")
 LEAVE_TMUX = "leave this window: Ctrl+B, then D"
 READING_HINT = ("(The highlighted block is Claude Code's cursor, where typing goes; dim text after ❯ is only "
                 "a placeholder. Watching in a second window? Leave it with Ctrl+B, then D.)")
@@ -105,8 +106,8 @@ def relay_key(meta, answer, run=None):
         keys = ["-l", word]  # a slash command is typed as-is; Enter stays a separate, deliberate key
     elif word.lower().startswith("type ") and len(word) > 5:
         keys = ["-l", word[5:]]
-    elif word.isdigit():
-        keys = ["-l", word]
+    elif word.isdigit() or (len(word) == 1 and word.isalpha()):
+        keys = ["-l", word]  # a number or a single letter (a menu hotkey such as the picker's s)
     elif word.lower() in RELAY_KEYS:
         keys = [RELAY_KEYS[word.lower()]]
     else:

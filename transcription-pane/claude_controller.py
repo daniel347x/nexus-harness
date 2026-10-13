@@ -2370,9 +2370,9 @@ class PreflightCoordinator:
             effort = "high" if c.meta["effort"] != "high" else "medium"
             watermark = c.state()["evidenceSequence"]
             if not self.ask("SESSION-ONLY EFFORT CHANGE (input is released to you): change Claude Code's effort to " + effort +
-                             " for THIS SESSION ONLY, using its model picker. From here: `type /model`, then `enter`; press "
-                             "`left` or `right` until the picker reads '" + effort.capitalize() + " effort'; then `type s` "
-                             "(s = use this session only; Enter would save it as your default). Claude Code then says '... for "
+                             " for THIS SESSION ONLY, using its model picker. Enter these one at a time: `/model`, then `enter` "
+                             "(the picker opens); then your left or right arrow key until the picker reads '" + effort.capitalize() +
+                             " effort'; then `s` (s = use this session only; Enter would save it as your default). Claude Code then says '... for "
                              "this session only with " + effort + " effort' and returns to an empty prompt. Do not type "
                              "`/effort " + effort + "` or `/model <name>`: those save defaults. If no session-only choice is "
                              "offered, decline. Type the line below only after Claude Code shows the change.",
@@ -2423,9 +2423,10 @@ class PreflightCoordinator:
         before_sequence = c.seq
         c.arm(unsent, attended=True, normal_empty_prompt=True)
         if not self.ask("MODAL TEST: the cockpit now holds its own test prompt armed but UNSENT (it must stay unsent). Make "
-                        "Claude Code show a real permission dialog with this harmless request: `type Use your Write tool to "
-                        "create the file .claude/qualification-modal-test.txt containing the single word test. Do not ask me "
-                        "first.` then `enter`. Wait until the screen shows 'Do you want to create qualification-modal-test.txt?' "
+                        "Claude Code show a real permission dialog with this harmless request. Enter the word type, a space, "
+                        "then the request, all on one line: `type Use your Write tool to create the file "
+                        ".claude/qualification-modal-test.txt containing the single word test. Do not ask me first.` "
+                        "Then `enter`. Wait until the screen shows 'Do you want to create qualification-modal-test.txt?' "
                         "with 1. Yes / 2. ... / 3. No. Do NOT answer it yet. (Writing inside .claude always asks, whatever the "
                         "allow-list.) Decline if no dialog appears; no mock or timeout counts.", "MODAL " + c.meta["session"]):
             raise ControllerError("actual after-arm modal boundary unobserved")
