@@ -207,8 +207,9 @@
     async function latest() {
       const generation=state.generation;state.newCount=0;
       // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
-      while(state.next && !state.blocked && generation===state.generation){const next=state.next;await page(next,'latest');if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
-      if(generation===state.generation)$('history-viewport').scrollTop=$('history-viewport').scrollHeight;
+      while(state.next && !state.blocked && generation===state.generation){const next=state.next;await page(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
+      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;
+        $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
     }
     async function mailbox() {
       const data=await json('/api/tool-selection');

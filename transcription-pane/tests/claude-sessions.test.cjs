@@ -160,3 +160,14 @@ test('transient outage is bounded backoff with no overlap; oversized client resp
   await f.api.poll();assert.equal(f.requests.length,count);assert.ok(f.api.state.rows.has('r1'));
   const huge=fixture(()=>new Response('x'.repeat(8*1024*1024+1)));await huge.api.browse(session);assert.equal(huge.api.state.blocked,true);assert.equal(huge.api.state.rows.size,0);assert.match(huge.el('history-status').textContent,/limit; not cropped/);
 });
+test('Jump-to-latest continuation cannot paint stale error after A→B→A with the same issued cursor',async()=>{
+  let release;const f=fixture(url=>{const q=new URLSearchParams(url.split('?')[1]);if(q.get('cursor')==='later')return new Promise(r=>release=r);return page([event(1)],{sessionRef:q.get('sessionRef'),hasMore:true,nextCursor:'later'});});
+  await f.api.browse(session);const old=f.api.latest();await f.flush();
+  await f.api.browse({...session,sessionRef:'B'});await f.api.browse(session);const status=f.el('history-status').textContent;
+  release(page([event(2)]));await old;assert.equal(f.el('history-status').textContent,status);assert.equal(f.api.state.rows.has('r2'),false);assert.equal(f.api.state.next,'later');
+});
+test('Jump-to-latest clears the displayed new-event counter as well as viewport state',async()=>{
+  let delta=false;const f=fixture(()=>page([event(delta?2:1)]));await f.api.browse(session);
+  f.api.reconcile([event(3),event(4)],'forward','epoch');f.el('history-viewport').scrollTop=0;delta=true;
+  await f.api.page('delta','delta');assert.match(f.el('history-status').textContent,/1 new events/);await f.api.latest();assert.match(f.el('history-status').textContent,/0 new events/);
+});
