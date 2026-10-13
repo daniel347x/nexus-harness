@@ -834,6 +834,37 @@ class ClaudeController:
         except (ReaderError, ControllerError, TypeError):
             return False
 
+    def _correlate_rejection(self):
+        """Idle after the human answered No to a permission dialog.
+
+        Claude Code fires no Stop hook for that interrupted turn, so the Stop
+        path can never clear it. The proof is native and exact instead: the
+        reader's rejected-turn tail (tool_use -> user-rejected tool_result ->
+        interrupt marker -> turn_duration, the last chained record), belonging to
+        the CURRENT witnessed prompt, and newer than the dialog this controller
+        saw block the turn. A human's word alone never makes this candidate.
+        """
+        try:
+            cp = self.checkpoint()
+            end = cp.get("interrupt")
+            users = [r for r in cp["prose"] if r["kind"] == "user"]
+            if not end or not users or end["endPosition"] != cp["count"] - 1:
+                return False
+            prompt = users[-1]
+            later = [r for r in cp["prose"] if r["kind"] == "assistant" and r["position"] > prompt["position"] and r["endTurn"]]
+            minimum = self.turn.get("minimumPosition")
+            valid = (prompt["textHash"] == self.turn["hash"] and prompt["position"] < end["callPosition"] and
+                     (minimum is None or prompt["position"] >= minimum) and not later and
+                     end["markerPosition"] >= self.blocked_position)
+            if valid:
+                self.activity = "idle-candidate"
+                self.blocked_position = None
+                self.reason = "turn ended by a rejected tool call (native interrupt record); input still requires Arm"
+                self.revision += 1
+            return valid
+        except (ReaderError, ControllerError, TypeError, KeyError):
+            return False
+
     def refresh(self):
         path = self.directory / "telemetry.jsonl"
         if path.exists():
@@ -866,6 +897,9 @@ class ClaudeController:
             self._invalidate("managed native process no longer matches", "dead")
         elif self.binding == "valid" and self.pending_stop:
             self._correlate_stop()  # transcript lag may resolve the SAME witnessed turn, never a newer one
+        elif (self.binding == "valid" and self.turn and self.blocked_position is not None and
+              self.activity in ("permission", "unknown")):
+            self._correlate_rejection()  # a rejected tool call ends the turn with NO Stop hook
         if self.binding == "valid" and (self.directory / "build-receipt.json").exists():
             self._adopt_build_binding()
 

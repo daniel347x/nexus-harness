@@ -1445,13 +1445,66 @@ class ClaudeReader:
                                   "outputBytes": len(out.encode()) if out is not None else None,
                                   "inputHash": digest(inp.encode()) if inp is not None else None,
                                   "outputHash": digest(out.encode()) if out is not None else None})
+            interrupt = self._rejected_turn_end(index, selected)
             if index.signature is not None:
                 self._stable(index)
             return {"session": session, "transcript": str(path), "fileEpoch": index.epoch,
                     "count": len(chain), "chainHash": digest(json.dumps(chain, separators=(",", ":")).encode()),
                     "lastActivityPosition": max((n for n, r in enumerate(selected) if r.kind in ("user", "assistant")), default=-1),
                     "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown",
-                    "prose": prose, "calls": calls}
+                    "prose": prose, "calls": calls, "interrupt": interrupt}
+
+    INTERRUPT_MARKER = "[Request interrupted by user for tool use]"
+
+    def _rejected_turn_end(self, index, selected):
+        """The native end of a turn whose tool call the human rejected, or None.
+
+        Claude Code fires NO Stop hook when the human answers No to a permission
+        dialog: the turn is interrupted. Its only native end-of-turn evidence is
+        the transcript tail, exactly: the assistant tool_use (stop_reason
+        tool_use) -> the user tool_result marked toolDenialKind user-rejected for
+        that call -> the synthetic "[Request interrupted by user for tool use]"
+        user record -> system turn_duration as the LAST chained record. Anything
+        else (a later record, another shape, Esc mid-generation) is not this proof.
+        """
+        # `selected` IS the parent chain, so adjacency here is native linkage. Claude Code may chain
+        # attachment records (reminders, hook context) between the pieces; they carry no turn activity.
+        anchors = [(n, r) for n, r in enumerate(selected) if r.kind != "attachment"][-4:]
+        if len(anchors) < 4 or anchors[-1][0] != len(selected) - 1:
+            return None
+        (call_at, call_rec), (result_at, result_rec), (marker_at, marker_rec), (end_at, end_rec) = anchors
+        if (call_rec.kind, result_rec.kind, marker_rec.kind, end_rec.kind) != ("assistant", "user", "user", "system"):
+            return None
+        if not call_rec.calls or len(result_rec.results) != 1 or marker_rec.calls or marker_rec.results:
+            return None
+        try:
+            end = self._read(index, end_rec)[1].members()
+            if scalar(end, "subtype", "string") != "turn_duration":
+                return None
+            marker = self._read(index, marker_rec)[1].members()
+            if scalar(marker, "isMeta", default=False) or "origin" in marker:
+                return None
+            content = marker["message"].members()["content"]
+            if content.kind == "string":
+                text = content.scalar
+            elif len(content.children) == 1 and scalar(content.children[0].members(), "type", "string") == "text":
+                text = scalar(content.children[0].members(), "text", "string")
+            else:
+                return None
+            if text != self.INTERRUPT_MARKER:
+                return None
+            result = self._read(index, result_rec)[1].members()
+            outcome = result_rec.results[0]
+            if (scalar(result, "toolDenialKind", "string") != "user-rejected" or
+                    outcome["source"] != call_rec.uuid or outcome["id"] not in {c["id"] for c in call_rec.calls}):
+                return None
+            call = self._read(index, call_rec)[1].members()
+            if scalar(call["message"].members(), "stop_reason", "string") != "tool_use":
+                return None
+        except (KeyError, ValueError, TypeError):
+            return None
+        return {"callPosition": call_at, "resultPosition": result_at, "markerPosition": marker_at, "endPosition": end_at,
+                "callId": outcome["id"], "callUuid": call_rec.uuid, "endUuid": end_rec.uuid}
 
     # @beacon[
     #   id=opc-pane@native_fixture,

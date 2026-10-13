@@ -1467,6 +1467,47 @@ class ControllerTests(unittest.TestCase):
                 self.assertFalse(self.controller._same_process(self.observed))
                 self.observed[key] = saved
 
+    def rejected(self, prompt="write it", marker=4, minimum=None):
+        """A typed prompt, its dialog, then the human's No: no Stop hook ever arrives."""
+        prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=prompt_hash))
+        self.controller.turn["minimumPosition"] = minimum
+        self.cp = {**self.cp, "count": 4, "lastActivityPosition": 3, "interrupt": None,
+                   "prose": self.cp["prose"] + [{"uuid": "new-user", "hash": "h", "offset": 200, "position": 2, "kind": "user",
+                                                 "text": prompt, "textHash": prompt_hash, "endTurn": False}]}
+        self.controller.observe(self.event(4, "PermissionRequest"))
+        self.assertEqual(self.controller.activity, "permission")
+        self.cp = {**self.cp, "count": 7, "interrupt": {"callPosition": 3, "resultPosition": 4, "markerPosition": marker,
+                                                       "endPosition": 6, "callId": "w", "callUuid": "c", "endUuid": "e"}}
+
+    def test_rejected_tool_call_ends_turn_without_stop(self):
+        self.rejected()
+        before = self.controller.revision
+        self.assertEqual(self.controller.state()["activity"], "idle-candidate")
+        self.assertGreater(self.controller.revision, before)
+        self.assertIsNone(self.controller.blocked_position)
+        # Still only a candidate: input needs a fresh attended Arm.
+        with self.assertRaises(cc.ControllerError):
+            self.controller.transport("hello")
+
+    def test_rejection_proof_must_belong_to_current_turn_and_dialog(self):
+        for number, case in enumerate(("no-interrupt", "older-than-dialog", "other-prompt", "not-last", "answered")):
+            with self.subTest(case=case):
+                if number:
+                    self.tearDown()
+                    self.setUp()
+                self.rejected(marker=1 if case == "older-than-dialog" else 4)
+                if case == "no-interrupt":
+                    self.cp["interrupt"] = None
+                elif case == "other-prompt":
+                    self.controller.turn["hash"] = "0" * 64
+                elif case == "not-last":
+                    self.cp["count"] = 8
+                elif case == "answered":
+                    self.cp["prose"] = self.cp["prose"] + [{"uuid": "a", "hash": "h", "offset": 300, "position": 5,
+                        "kind": "assistant", "text": "done", "textHash": "x", "endTurn": True}]
+                self.assertEqual(self.controller.state()["activity"], "permission")
+
     def test_old_out_of_order_hooks_no_restore(self):
         self.controller.observe(self.event(3, "PermissionRequest"))
         self.assertFalse(self.controller.observe(self.event(2, "Stop")))

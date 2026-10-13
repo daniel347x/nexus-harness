@@ -287,6 +287,45 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(cp["calls"][0]["inputBytes"], len('{"verb": "ping", "params": {}}'.encode()))
         self.assertEqual(cp["calls"][0]["outputHash"], cr.digest(b"safe health"))
 
+    def rejected_turn(self):
+        """Claude Code 2.1.296's shape when the human answers No to a permission dialog."""
+        call = record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "write", "name": "Write", "input": {"file_path": "x"}}])
+        call["message"]["stop_reason"] = "tool_use"
+        result = record(3, 2, content=[{"type": "tool_result", "tool_use_id": "write", "content": "rejected", "is_error": True}],
+                        sourceToolAssistantUUID=uid(2), toolUseResult="User rejected tool use", toolDenialKind="user-rejected")
+        marker = record(4, 3, content=[{"type": "text", "text": "[Request interrupted by user for tool use]"}])
+        end = {"sessionId": SESSION, "uuid": uid(5), "parentUuid": uid(4), "type": "system", "subtype": "turn_duration",
+               "isMeta": False, "version": "synthetic-v1", "isSidechain": False, "cwd": "/fixture"}
+        del result["origin"], marker["origin"]
+        return [record(1, content="write it"), call, result, marker, end]
+
+    def test_native_checkpoint_rejected_tool_turn_end(self):
+        rows = self.rejected_turn()
+        self.write(rows)
+        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
+        self.assertEqual(cp["interrupt"], {"callPosition": 1, "resultPosition": 2, "markerPosition": 3, "endPosition": 4,
+                                           "callId": "write", "callUuid": uid(2), "endUuid": uid(5)})
+        self.assertEqual([r["kind"] for r in cp["prose"]], ["user"])  # the marker is never human prose
+        # Live 2.1.296 chains an attachment between the tool_result and the marker.
+        rows = self.rejected_turn()
+        rows[3]["parentUuid"] = uid(7)
+        rows.insert(3, {"sessionId": SESSION, "uuid": uid(7), "parentUuid": uid(3), "type": "attachment",
+                        "attachment": {"type": "reminder"}, "version": "synthetic-v1", "isSidechain": False, "cwd": "/fixture"})
+        self.write(rows)
+        self.assertEqual(self.native_reader().native_checkpoint(str(self.path), SESSION)["interrupt"]["markerPosition"], 4)
+        # Every piece is required: no turn_duration yet, an approval, a human-typed lookalike, a later record.
+        for mutate in (lambda r: r.pop(),
+                       lambda r: r[2].update(toolDenialKind="user-approved"),
+                       lambda r: r[3].update(origin={"kind": "human"}),
+                       lambda r: r[3]["message"].update(content="[Request interrupted by user]"),
+                       lambda r: r[1]["message"].update(stop_reason="end_turn"),
+                       lambda r: r.append(record(6, 5, content="next"))):
+            with self.subTest(mutate=mutate):
+                rows = self.rejected_turn()
+                mutate(rows)
+                self.write(rows)
+                self.assertIsNone(self.native_reader().native_checkpoint(str(self.path), SESSION)["interrupt"])
+
     def test_native_fresh_missing_file_boundary_survives_first_creation(self):
         reader = self.native_reader()
         cp = reader.native_checkpoint(str(self.path), SESSION)
