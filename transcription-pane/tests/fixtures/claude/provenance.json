@@ -29,7 +29,8 @@
     "status": "PARTIAL",
     "source": "synthetic policy fixtures, inert provider doubles and real isolated DOM only",
     "coverage": ["identity-bound main-prose Refine", "required context failure versus deliberate no-context", "source/target/draft/page interleavings", "full-original and provider regression", "single-controller durable operation engine and NEW-record/provenance acceptance (offline doubles)", "browser full-original/receipt/Arm-Send-release and GET-only crash recovery", "confirmed-only full-byte/draft/target/page/active-submission clearing and late error truth table", "requested/effective/persistence/consent native model-effort UI and exact closed commands (isolated qualified state doubles only)"],
-    "notDelivered": ["actual N3 qualification/opt-in capability seam", "remaining final whole-unit matrices and manifest reconciliation", "attended N1-N3 qualification"],
+    "notDelivered": ["remaining final whole-unit matrices and manifest reconciliation", "attended N1-N3 qualification"],
+    "qualificationSeam": "Implemented proof-bound preflight --phase N3 and controller capability/support checks; synthetic source/build/process/attendee doubles exercise real reader/journal/engine and ephemeral same-Handler cockpit. No native evidence or production proof acquired. Prior exact-source/build owned no-shell receipt required; no boolean/config/env/HTTP bypass. Max remains unsupported without actual persistence evidence.",
     "nativeObservations": []
   }
 }

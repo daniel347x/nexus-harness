@@ -150,6 +150,7 @@ class BrowserOperationTests(unittest.TestCase):
         value = cc.ClaudeController(self.directory, run=self.run_native, probe=lambda:self.observed,
                                    reader=self.reader, journal_root=self.directory/"journal")
         value._browser_qualified = lambda:True  # test instance ONLY; no wire/config production override
+        value._control_supported = lambda kind, value: "user model default may persist" if kind == "model" else "per-model effort default may persist"
         return value
 
     def write_rows(self):
@@ -482,6 +483,273 @@ class BrowserOperationTests(unittest.TestCase):
         observed=json.loads((self.directory/'telemetry.jsonl').read_text().splitlines()[-1])
         self.assertEqual(observed['model'],'claude-sonnet-5');self.assertNotIn('effort',observed)
         self.assertNotIn('prompt',observed)
+
+
+class QualificationTests(unittest.TestCase):
+    """Real proof/reader/engine; explicit source/build/native/attendee DOUBLES only."""
+    def setUp(self):
+        import copy
+        self.copy = copy.deepcopy
+        self.f = BrowserOperationTests()
+        self.f.setUp()
+        self.c = self.f.controller
+        self.c.__dict__.pop("_browser_qualified")
+        self.c.__dict__.pop("_control_supported")
+        self.c.meta["cliVersion"] = "synthetic-v1"
+        self.c.reader.probe_version = "synthetic-v1"
+        cc.write_private(self.c.directory / "launch.json", self.c.meta)
+        self.binary = self.c.directory / "native-build"
+        self.binary.write_bytes(b"explicit offline native binary double")
+        self.binary_patch = patch.object(cc, "CLAUDE", self.binary)
+        self.binary_patch.start()
+        self.f.observed["executable"] = str(self.binary)
+        self.source = {"companion": {"commit": "a"*40, "tree": "b"*40, "blobs": {"source": "c"*64}},
+                       "secondary": {"commit": "d"*40, "tree": "e"*40, "blobs": {"runtime": "f"*64}}}
+        self.source_patch = patch.object(cc, "qualification_source", return_value=self.copy(self.source))
+        self.source_mock = self.source_patch.start()
+        # These are synthetic hash-only hook records, NOT native observations.
+        prompt = {"generation": self.c.meta["generation"], "session": SESSION, "transcript": str(self.f.path),
+                  "kind": "UserPromptSubmit", "sequence": 2, "entryAt": 200,
+                  "promptHash": hashlib.sha256(b"old prompt").hexdigest()}
+        modal = {**prompt, "kind": "Notification", "sequence": 3, "entryAt": 300}
+        raw = b"".join(json.dumps(e).encode()+b"\n" for e in (prompt, modal))
+        (self.c.directory / "telemetry.jsonl").write_bytes(raw)
+        self.c.telemetry_offset = len(raw)
+        self.c.seq, self.c.entry_at = 3, 300
+        self.c.pending_stop = None
+        self.c.effective = {"model": "claude-opus-5-5", "effort": "xhigh"}
+        boundary = self.c.reader.operation_checkpoint(self.f.target, str(self.f.path), SESSION)
+        record = {**boundary["eligible"][0], "generation": self.c.meta["generation"], "fileEpoch": boundary["fileEpoch"],
+                  "promptSequence":2,"promptEntryAt":200}
+        stat = self.binary.stat()
+        self.proof = {"schemaVersion": 1, "scope": "isolated-N3-attempt", "binding": self.c._qualification_binding(),
+                      "source": self.copy(self.source), "build": {"path": str(self.binary),
+                      "file": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns],
+                      "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(), "version": "synthetic-v1 (double)"},
+                      "boundary": boundary, "controls": {"model": ["claude-opus-5-5"], "effort": ["high"]},
+                      "maxPersistence": None, "telemetry": {"offset":len(raw), "prefixHash":hashlib.sha256(raw).hexdigest(),
+                      "prompt":prompt, "modal":modal}, "gates": {
+                      "N1": {"record":record,"promptSequence":2,"effective":dict(self.c.effective),"workflowyPair":[{
+                          "name":"mcp__workflowy__system","verb":"ping","emptyParams":True,"status":"stored","resultUuid":uid(2)}]},
+                      "N2": {"modalBefore":1,"modalAfter":2,"staleArmRefused":True,"busyRefusal":True,
+                             "attendedBoundary":"normal-empty-prompt; detected modal invalidates; no unattended claim"},
+                      "N3":"IN PROGRESS; isolated attended test only"}}
+        prior=self.c.directory/"prior-exit"
+        prior.mkdir(mode=0o700)
+        cc.write_private(prior/"preflight-evidence.json",{"source":self.copy(self.source),"build":self.proof["build"],
+                         "N1":"PASS; synthetic prior identity double","noShellExit":"PASS; owned pane dead",
+                         "generation":"prior-generation","session":SESSION,
+                         "exitBinding":{"native":[99999999,"ended"],"generation":"prior-generation","session":SESSION}})
+        self.proof["exitWitness"]=cc.qualification_exit(prior,self.source,self.proof["build"])
+
+    def tearDown(self):
+        self.source_patch.stop(); self.binary_patch.stop(); self.f.tearDown()
+
+    def enable_attempt(self):
+        self.c.qualification_attempt = self.copy(self.proof)
+        self.assertTrue(self.c._browser_qualified())
+
+    def complete_send(self, number, operation_id):
+        text = "small 🌈\n\nLiteral `$; tail. Reply in at most 128 tokens."
+        request = self.f.arm(text, operation_id=operation_id)
+        self.assertEqual(self.c.browser_request("send", request)["state"], "pending")
+        self.f.append_user(text, number, number-1)
+        self.f.submit_hook(text)
+        self.assertEqual(self.f.status(operation_id)["state"], "confirmed")
+        answer = record(number+1, number, "assistant", [{"type":"text","text":"small answer " + str(number)}],cwd=self.c.meta["cwd"])
+        answer["message"]["stop_reason"] = "end_turn"
+        self.f.rows.append(answer)
+        with self.f.path.open("a") as stream: stream.write(json.dumps(answer)+"\n")
+        self.c.observe(self.f.event("Stop",lastAssistantHash=hashlib.sha256(("small answer "+str(number)).encode()).hexdigest()))
+        return self.c._read_operation(self.c._operation_path(operation_id))
+
+    def test_no_boolean_or_persisted_attempt_enable_and_capability_scope_is_explicit(self):
+        self.assertFalse(self.c._browser_qualified())
+        cc.write_private(self.c.directory/"qualification.json", {"qualified":True,"N1":"PASS","N2":"PASS","N3":"PASS"})
+        self.assertFalse(self.c._browser_qualified())
+        cc.write_private(self.c.directory/"qualification.json",self.proof)
+        self.assertFalse(self.c._browser_qualified())
+        self.enable_attempt()
+        capability = self.c.state()["capabilities"]
+        self.assertTrue(capability["nativeInput"])
+        self.assertFalse(capability["productionQualified"])
+        self.assertEqual(capability["nativeControls"],self.proof["controls"])
+        self.c.qualification_attempt=None
+        self.assertFalse(self.c._browser_qualified())
+
+    def test_every_source_build_process_record_and_native_telemetry_witness_is_required(self):
+        self.enable_attempt()
+        mutations = [("binding", "generation", "other"), ("build", "sha256", "not-a-hash"),
+                     ("telemetry", "prefixHash", "0"*64), ("boundary", "fileEpoch", "wrong-epoch"),
+                     ("exitWitness", "hash", "0"*64)]
+        for parent,key,value in mutations:
+            self.c.qualification_attempt=self.copy(self.proof)
+            self.c.qualification_attempt[parent][key]=value
+            self.assertFalse(self.c._browser_qualified(),parent)
+        self.c.qualification_attempt=self.copy(self.proof)
+        self.c.qualification_attempt["gates"]["N1"]["record"]["hash"]="0"*64
+        self.assertFalse(self.c._browser_qualified())
+        self.c.qualification_attempt=self.copy(self.proof)
+        self.source_mock.return_value={"different":"committed source"}
+        self.assertFalse(self.c._browser_qualified())
+        self.source_mock.return_value=self.copy(self.source)
+        self.f.observed["native"]=[123,"new-start"]
+        self.assertFalse(self.c._browser_qualified())
+        self.f.observed["native"]=self.c.meta["native"]
+        self.binary.write_bytes(b"changed native executable")
+        self.assertFalse(self.c._browser_qualified())
+        self.assertEqual(self.f.commands,[])
+
+    def test_control_support_is_authoritative_before_arm_and_inside_load_to_paste(self):
+        self.enable_attempt()
+        for kind,value in (("effort","max"),("effort","xhigh"),("model","claude-sonnet-5")):
+            with self.assertRaises(cc.OperationError):self.f.arm(kind=kind,value=value)
+        self.assertEqual(self.f.commands,[])
+        request=self.f.arm(kind="effort",value="high")
+        def change(argv):
+            if "load-buffer" in argv:self.c.qualification_attempt["controls"]["effort"]=["xhigh"]
+        self.f.callback=change
+        result=self.c.browser_request("control",request)
+        self.assertEqual(result["status"],"error")
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands),0)
+        self.assertIsNone(self.c.browser_arm)
+
+    def test_two_small_attempt_bound_and_final_proof_requires_actual_durable_receipts(self):
+        self.enable_attempt()
+        with self.assertRaises(cc.OperationError):
+            request=self.f.arm("large"*600+"128 tokens",operation_id="large")
+            self.c.browser_request("send",request)
+        deliveries=[self.complete_send(3,"n3-first"),self.complete_send(5,"n3-second")]
+        with self.assertRaises(cc.OperationError):
+            request=self.f.arm("third Reply in at most 128 tokens.",operation_id="n3-third")
+            self.c.browser_request("send",request)
+        receipts=[]
+        for kind,value,event in (("model","claude-opus-5-5","PostModelSwitch"),("effort","high","statusLine")):
+            request=self.f.arm(kind=kind,value=value,operation_id="n3-"+kind)
+            self.assertEqual(self.c.browser_request("control",request)["status"],"pending")
+            self.c.observe(self.f.event(event,model="claude-opus-5-5",effort=value if kind=="effort" else "xhigh"))
+            self.c.state()
+            receipts.append(self.c._read_operation(self.c._operation_path("n3-"+kind)))
+            self.assertEqual(receipts[-1]["state"],"applied")
+        final=self.copy(self.c.qualification_attempt)
+        final["scope"]="qualified-generation"
+        summary=lambda r:{k:r[k] for k in ("operationId","hash","state","evidence")}
+        final["gates"]["N3"]={"deliveries":list(map(summary,deliveries)),"controls":list(map(summary,receipts)),
+                             "cockpit":"observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
+        self.c.qualification_attempt=None
+        cc.write_private(self.c.directory/"qualification.json",final)
+        self.assertTrue(self.c._browser_qualified())
+        self.assertTrue(self.c.state()["capabilities"]["productionQualified"])
+        record_path=self.c._operation_path("n3-effort")
+        saved=cc.read_private(record_path,cc.OPERATION_LIMIT)
+        saved["evidence"]["sequence"]=0
+        cc.write_private(record_path,saved)
+        self.assertFalse(self.c._browser_qualified())
+
+    def test_cli_n3_no_attendee_or_persistence_grant_has_zero_native_effects(self):
+        from types import SimpleNamespace
+        args=SimpleNamespace(resume=None,phase="N3",control_model="claude-opus-5-5",control_effort="high",persistence_consent=False)
+        with patch.object(cc.sys.stdin,"isatty",return_value=True),patch.object(cc.sys.stdout,"isatty",return_value=True),patch.object(cc,"launch_managed") as launch:
+            with self.assertRaises(cc.ControllerError):cc.preflight(args)
+            launch.assert_not_called()
+        args.persistence_consent=True
+        with patch.object(cc.sys.stdin,"isatty",return_value=False),patch.object(cc,"launch_managed") as launch:
+            with self.assertRaises(cc.ControllerError):cc.preflight(args)
+            launch.assert_not_called()
+
+    def test_same_coordinator_ephemeral_cockpit_routes_use_same_engine_and_restore_globals(self):
+        import server
+        import urllib.request
+        old=(server._claude_reader,server._claude_controller,server._tools)
+        self.enable_attempt()
+        with cc.PreflightCoordinator(self.c,ask=lambda *_:False).cockpit() as origin:
+            self.assertNotIn(origin.rsplit(":",1)[1],("9911","9899"))
+            with urllib.request.urlopen(origin+"/api/claude/binding",timeout=5) as response:
+                body=json.load(response)
+            self.assertTrue(body["capabilities"]["nativeInput"])
+            self.assertFalse(body["capabilities"]["productionQualified"])
+            with urllib.request.urlopen(origin+"/sessions",timeout=5) as response:
+                self.assertIn(b"sessions.js",response.read())
+            self.assertIs(server._claude_controller,self.c)
+        self.assertEqual(old,(server._claude_reader,server._claude_controller,server._tools))
+
+    def test_full_n3_coordinator_real_reader_engine_proofs_with_explicit_native_and_cockpit_doubles(self):
+        co=cc.PreflightCoordinator(self.c)
+        co.evidence.update(prompts=[{"evidence":self.proof["gates"]["N1"]["record"]}],
+                           workflowyPair=self.proof["gates"]["N1"]["workflowyPair"],effective=dict(self.c.effective),
+                           busyRefusal="PASS; synthetic observed busy refusal",N1="PASS; synthetic native layout")
+        emitted=[]
+        def hook(kind,**extra):
+            event=self.f.event(kind,**extra)
+            with (self.c.directory/"telemetry.jsonl").open("a") as stream:stream.write(json.dumps(event)+"\n")
+            self.c.observe(event)
+            self.c.telemetry_offset=(self.c.directory/"telemetry.jsonl").stat().st_size
+            emitted.append(event)
+        count=0
+        def ask(instruction,assertion):
+            nonlocal count
+            if assertion.startswith("MODAL "):
+                hook("Notification")
+            elif assertion.startswith("BOUNDARY "):
+                answer=record(3,2,"assistant",[{"type":"text","text":"modal closed answer"}],cwd=self.c.meta["cwd"])
+                answer["message"]["stop_reason"]="end_turn"
+                self.f.rows.append(answer)
+                with self.f.path.open("a") as stream:stream.write(json.dumps(answer)+"\n")
+                hook("Stop",lastAssistantHash=hashlib.sha256(b"modal closed answer").hexdigest())
+            elif assertion.startswith("OBSERVE SEND "):
+                number=4 if count==0 else 6
+                self.complete_send(number,"browser-"+str(count));count+=1
+            elif assertion.startswith("OBSERVE MODEL ") or assertion.startswith("OBSERVE EFFORT "):
+                kind="model" if "MODEL" in assertion else "effort"
+                value="claude-opus-5-5" if kind=="model" else "high"
+                request=self.f.arm(kind=kind,value=value,operation_id="browser-"+kind)
+                self.assertEqual(self.c.browser_request("control",request)["status"],"pending")
+                hook("PostModelSwitch" if kind=="model" else "statusLine",model="claude-opus-5-5",effort="xhigh" if kind=="model" else "high")
+            return True  # ONLY this fixture's explicit synthetic attendee
+        co.ask=ask
+        self.c.own(attended=True)
+        def exit_double():
+            self.assertTrue(self.c._browser_qualified())
+            self.c._invalidate("synthetic owned exit","dead")
+            co.evidence["noShellExit"]="PASS; synthetic owned exit, NOT native"
+        co.exit_proof=exit_double
+        result=co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"])
+        self.assertTrue(result["N3"].startswith("PASS;"))
+        self.assertEqual(len(result["qualification"]["gates"]["N3"]["deliveries"]),2)
+        self.assertEqual(len(result["defaultEffects"]),2)
+        self.assertFalse(self.c._browser_qualified())
+        self.assertIsNone(self.c.qualification_attempt)
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands),4)
+
+    def test_n3_absent_modal_or_consent_never_exposes_cockpit_or_retries(self):
+        self.c.own(attended=True)
+        co=cc.PreflightCoordinator(self.c,ask=lambda *_:False)
+        co.evidence["busyRefusal"]="PASS; synthetic observed busy"
+        with patch.object(co,"cockpit") as cockpit:
+            with self.assertRaises(cc.ControllerError):
+                co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"])
+            cockpit.assert_not_called()
+        self.assertEqual(self.f.commands,[])
+        self.assertIsNone(self.c.qualification_attempt)
+
+    def test_qualification_source_checks_real_committed_blobs_not_only_head(self):
+        self.source_patch.stop()
+        self.source_patch=patch.object(cc,"qualification_source",wraps=cc.qualification_source)
+        self.source_mock=self.source_patch.start()
+        repo=self.c.directory/"source-repo";repo.mkdir()
+        secondary=self.c.directory/"runtime-repo";secondary.mkdir()
+        for root,paths in ((repo,cc.QUALIFICATION_FILES),(secondary,cc.QUALIFICATION_SECONDARY)):
+            for path in paths:
+                file=root/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text("offline source "+path)
+            subprocess.run(["git","init","-q",str(root)],check=True,timeout=10)
+            subprocess.run(["git","-C",str(root),"add","."],check=True,timeout=10)
+            subprocess.run(["git","-C",str(root),"-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","-qm","offline source"],check=True,timeout=10)
+        with patch.object(cc,"COMPANION",repo),patch.object(cc,"SECONDARY",secondary):
+            witness=cc.qualification_source()
+            self.assertEqual(cc.qualification_source(witness),witness)
+            (repo/cc.QUALIFICATION_FILES[0]).write_text("dirty replacement")
+            with self.assertRaises(cc.ControllerError):cc.qualification_source()
+            with self.assertRaises(cc.ControllerError):cc.qualification_source(witness)
 
 
 class ControllerTests(unittest.TestCase):

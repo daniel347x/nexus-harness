@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Opt-in attended U1 checkpoint delegate. No ordinary test invokes inference.
+"""Opt-in attended N1/N2 or --phase N3 delegate. No ordinary test invokes inference.
 
 The controller's bounded coordinator records actual NEW-record, Workflowy,
 ownership and exit evidence when auth/attendance permit it. Unobserved native
 modal/direct-control cases remain BLOCKED, never inferred from offline mocks.
-Production input remains disabled; this file has no separate transport.
+N3 requires separate --persistence-consent and --control-model/--control-effort,
+then actual per-operation terminal/browser assertions. Only exact committed-source,
+build, process/generation, native record and integrated effective-control proof
+confers scoped capability. An isolated attempt is never restored after restart.
+This file has no separate transport, reader, server or qualification boolean.
 """
 import sys
 from pathlib import Path

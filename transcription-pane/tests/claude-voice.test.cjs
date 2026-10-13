@@ -229,6 +229,18 @@ function controls(options={}) {
   f.el('native-model').value='claude-sonnet-5';f.el('native-effort').value='xhigh';f.el('native-control-consent').checked=true;
   return f;
 }
+
+test('isolated N3 attempt is visibly test-only, requires server capability, and cannot be enabled by a local scope label alone',async()=>{
+  const f=delivery();f.box.value='small native test Reply in at most 128 tokens.';
+  f.binding.capabilities={nativeInput:false,productionQualified:false,qualificationScope:'isolated-N3-attempt'};
+  await f.api.send();assert.equal(f.posts.length,0);
+  f.binding.capabilities.nativeInput=true;f.binding.capabilities.qualificationScope='unknown';
+  await f.api.send();assert.equal(f.posts.length,0);
+  f.binding.capabilities.qualificationScope='isolated-N3-attempt';
+  await f.api.send();assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,1);
+  f.api.renderTarget();assert.match(f.el('native-state').textContent,/ISOLATED N3 TEST ONLY/);
+  assert.equal(f.box.value,'small native test Reply in at most 128 tokens.');
+});
 test('native controls disclose persistent default effects, require actual per-operation consent/support and never contaminate Refine/OpenCode',async()=>{
   for(const mode of ['consent','model','support','max']) {
     const f=controls();f.box.value='dictation';

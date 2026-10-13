@@ -141,6 +141,10 @@
     el('native-effort').value='max';el('native-effort').dispatchEvent(new w.Event('change',{bubbles:true}));
     check('max stays unavailable until its actual tested persistence behavior is qualified, not all-effort session-only promise',el('native-effort-apply').disabled&&/NOT QUALIFIED/.test(el('native-effort-persistence').textContent));
     check('control fieldset wraps safely at420px with original editor and held inspector unchanged',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('tool-inspector').hidden&&f.errors.length===0);
+    f.binding.capabilities.productionQualified=false;f.binding.capabilities.qualificationScope='isolated-N3-attempt';await f.api.pollNativeDelivery(true);
+    check('isolated N3 scope is visibly TEST ONLY, never a production qualification claim',/ISOLATED N3 TEST ONLY/.test(el('native-state').textContent)&&!el('native-arm-send').disabled);
+    f.binding.capabilities.nativeInput=false;await f.api.pollNativeDelivery(true);
+    check('an isolated scope label alone cannot enable real Arm/Send or control buttons',el('native-arm-send').disabled&&el('native-model-apply').disabled&&el('native-effort-apply').disabled);
   }catch(e){rows.push({name:'fixture error: '+e.message,passed:false});}
   const failed=rows.filter(r=>!r.passed).length;
   window.testResults={passed:rows.length-failed,failed,results:rows};document.body.dataset.testPassed=String(failed===0);

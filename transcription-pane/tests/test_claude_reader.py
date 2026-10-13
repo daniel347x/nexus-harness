@@ -25,6 +25,29 @@ def record(n, parent=None, kind="user", content="hello", **extra):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_controller_version_promotion_is_exact_source_epoch_and_preserves_general_bounds(self):
+        import claude_reader as cr
+        rows=[record(1,content="observed native user",cwd=str(self.root)),
+              record(2,1,"assistant",[{"type":"text","text":"observed native answer"}],cwd=str(self.root))]
+        for row in rows:row["version"]="2.1.296"
+        self.write(rows)
+        reader=cr.ClaudeReader([{"id":"native","root":str(self.root),"native":True}],probe_version="2.1.296")
+        cp=reader.native_checkpoint(str(self.path),SESSION,None)
+        reader.qualify_native_source(cp,"2.1.296")
+        session=reader.sessions()["sessions"][0]
+        scope=next(s["scopeRef"] for s in session["scopes"] if s["label"]=="main")
+        events=reader.events(sessionRef=session["sessionRef"],scopeRef=scope)
+        target=events["targetRef"]
+        self.assertEqual(reader.operation_checkpoint(target,str(self.path),SESSION)["count"],2)
+        # General operation witnesses do not inherit the SMALL smoke's 8KiB prose limit.
+        row=record(3,2,content="x"*200000,cwd=str(self.root));row["version"]="2.1.296"
+        with self.path.open("a") as stream:stream.write(json.dumps(row)+"\n")
+        reader.qualify_native_source(cp,"2.1.296")
+        self.assertEqual(len(reader.operation_checkpoint(target,str(self.path),SESSION)["eligible"]),2)
+        self.assertNotIn("2.1.296",cr.SUPPORTED_VERSIONS)
+        replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());replacement.replace(self.path)
+        with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
+
     def test_operation_checkpoint_full_new_prose_logical_prefix_and_private_recovery(self):
         self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
         rows=[record(1,content="old"),record(2,1,"assistant",[{"type":"text","text":"answer"}])]

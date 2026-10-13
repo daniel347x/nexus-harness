@@ -1,5 +1,101 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## U3 Continuation 5: proof-bound qualification path implemented offline; native gates NOT RUN
+
+The SAME controller/preflight now implements `--phase N3`, not a permanent
+`_browser_qualified=False` stub. **There is no production qualification here:** no
+attendee, private native launch, token configuration, inference or persistence
+consent was supplied. N1/N2/N3 remain **NOT RUN**, native input held, not activated.
+The earlier headings below are preserved incremental history, not current missing
+code claims. Final whole-U3 matrices/manifest/activation reconciliation is still owed.
+
+Capability is a proof for ONE exact committed source/build/native generation:
+companion and secondary commits/trees plus consequential source SHA256s, native
+executable path/hash/stat/version, private server/socket/pane/process/start/cwd/
+UUID/path/launch hash, original reader epoch/logical prefix and exact accepted
+record, real prompt/modal telemetry prefix, and a prior owned **no-shell exit** on
+the SAME source/build. Every input stage rechecks the current proof. Source/build/
+generation/path/epoch changes withdraw input; journal lookup/release remain usable.
+No environment/config/HTTP/launch boolean can unlock it. A persisted N3 attempt
+cannot survive restart. A final proof additionally verifies four actual durable
+operation receipts: two confirmed NEW-record/provenance sends and two applied
+consented direct controls. A requested value, timer, mock PASS or print-mode MCP
+receipt is not that proof.
+
+The isolated N3 cockpit uses the production Handler/assets/controller on a NEW
+ephemeral loopback listener and a fresh browser profile, never the used9911/9899
+pages. Before its input capability appears, N1's actual Manager/Workflowy/record/
+effective evidence and N2's actual busy refusal and detected after-arm modal /
+release/revalidation must be observed. Missing/undetectable modal evidence blocks
+N2 for Conductor/Dan's consequential choice; TTL/Stop/assertions never solve it.
+Only this coordinator instance has a nonpersistent **ISOLATED N3 TEST ONLY**
+attempt. Its engine allows at most two <=2KiB browser prompts requesting <=128-token
+replies after the one small N1 probe, and one attempt per selected model/effort
+control. Failure consumes the attempt; no extra IDs/retry/queue bypass the bound.
+The UI's scope caption alone cannot grant input. Actual browser context/Refine,
+history/held inspection and unchanged-versus-retained draft outcomes also need the
+attendee's observation. Native receipts corroborate acceptance/effective settings;
+physical Wispr/split-view ergonomics remain N4, not automated proof.
+
+Model/effort support is now enforced AUTHORITATIVELY before Arm and before each
+input stage, then projected as `capabilities.nativeControls.model/effort`. Only the
+actually requested/applied tested values enter the final support lists. Direct
+model saves may affect the USER default; non-max effort may affect the PER-MODEL
+default. Separate CLI AND attended PERSIST assertions AND per-operation browser
+consent are required. No hidden rollback/settings reads. `max` stays unsupported
+in this bounded initial recipe: there is no actual max-persistence observation or
+disclosure, so no session-only guess. Other candidate values likewise do not imply
+support. The reader admits an observed candidate version only for the exact
+qualified native source/epoch; unknown layouts/replacement still refuse and the
+general reader/200K operation bounds remain, not the small probe's8KiB limit.
+
+### Future attended commands — NOT RUN; require a new explicit native/runtime grant
+
+First obtain a bounded, attended private checkpoint/no-shell receipt on the FINAL
+committed source/build. The historical U1 receipt lacks these new pins and cannot
+qualify changed code. Use a NEW run name/state directory beneath the granted
+private `~/.local/state/opencode-companion/claude-cockpit-tests` root:
+
+```sh
+python3 transcription-pane/tools/claude-preflight.py --phase N1-N2 --attended --allow-inference \
+  --model claude-opus-5-5 --effort xhigh --permission default \
+  --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
+  --run-name U3-exit-UNIQUE \
+  --state-dir /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE
+```
+
+That recipe uses at most two small prompts and an official SESSION-ONLY picker,
+then verifies its OWNED native pane dead/no shell. It may honestly report N2
+BLOCKED for unobserved direct/modal cases while supplying the narrower N1/no-shell
+witness; N3 separately must observe those cases, never promote that blocked gate.
+Only after explicit direct-default consent and a separately agreed small smoke
+budget, run the new fresh-generation N3 recipe (at most three small native prompts
+in this invocation; do not confuse the two invocations' combined usage):
+
+```sh
+python3 transcription-pane/tools/claude-preflight.py --phase N3 --attended --allow-inference \
+  --model claude-opus-5-5 --effort xhigh --permission default \
+  --control-model claude-opus-5-5 --control-effort high --persistence-consent \
+  --exit-proof /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE \
+  --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
+  --run-name U3-native-UNIQUE \
+  --state-dir /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-native-UNIQUE
+```
+
+The operator follows printed read-only tmux observation instructions, handles
+official approvals ONLY after Release, opens the printed ephemeral cockpit/history
+in a new profile, and conducts the four instructed browser operations. A Refine
+provider is independent and requires its own cost/credential authorization; the
+native CLI is never a provider substitute. Decline any unavailable step. The
+tool does not retry, guess fallback support, buy giant/branch/offload probes or
+silently narrow completion. Private `preflight-evidence.json` and
+`qualification.json` contain sanitized metadata/hashes plus receipt references;
+private operation journals retain intended text and must never be committed.
+Final no-shell exit closes the isolated run and revokes its generation capability.
+A new live generation cannot inherit it: future production launch/qualification
+and N4 activation need explicit Manager/Dan authorization. No working cockpit
+server/browser/OpenCode/proxy/Workflowy restart is part of this smoke.
+
 ## U3 Continuation 4: browser receipt / attended Send and control UI; N3 still owed
 
 The existing editor now has **Arm & Send this one draft**, **Release input for

@@ -1,7 +1,7 @@
-"""One managed native launch/binding/preflight transport. No browser input in U1.
+"""One managed native launch/binding/attended qualification and input authority.
 
 An arm is an attended operating assertion, never atomic TUI-modal detection.
-All native qualification remains false until actual gates are recorded externally.
+Unobserved native gates never confer input capability.
 """
 from __future__ import annotations
 
@@ -47,6 +47,17 @@ AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery",
                     "control_revision", "control_evidence", "browser_arm_owner", "control_receipt")
 OPERATION_LIMIT = 32 * 1024 * 1024
 CONFIRMATION_SECONDS = 120
+QUALIFICATION_FILES = (
+    "transcription-pane/claude_controller.py", "transcription-pane/claude_reader.py",
+    "transcription-pane/server.py", "transcription-pane/tools/claude-preflight.py",
+    "transcription-pane/static/app.js", "transcription-pane/static/index.html",
+    "transcription-pane/static/style.css", "transcription-pane/static/sessions.js",
+    "transcription-pane/static/sessions.html", "transcription-pane/static/sessions.css", "transcription-pane/start.sh",
+    "transcription-pane/static/tool-inspector.js", "transcription-pane/static/refine-defaults.js",
+    "chrome-extension/codenomad-session-watcher/tool-preview-core.js",
+    "chrome-extension/codenomad-session-watcher/tool-record-text.js",
+    "chrome-extension/codenomad-session-watcher/manifest.json", "agents/agent/manager.md")
+QUALIFICATION_SECONDARY = ("claude/claude-runtime-wsl.md", "claude/start-manager-wsl.sh")
 
 
 class ControllerError(Exception):
@@ -197,6 +208,83 @@ def fixed_run(argv, *, data=None):
                           check=True, shell=False, timeout=10)
 
 
+def qualification_source(expected=None):
+    """Exact committed source, not HEAD alone or a configuration enable flag."""
+    result = {}
+    for label, root, paths in (("companion", COMPANION, QUALIFICATION_FILES),
+                               ("secondary", SECONDARY, QUALIFICATION_SECONDARY)):
+        def git(*args):
+            return fixed_run(["git", "-C", str(root), *args]).stdout
+        commit = git("rev-parse", "HEAD").decode().strip()
+        tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+        blobs = {}
+        for path in paths:
+            raw = (root / path).read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if (digest != expected[label]["blobs"][path] if expected else raw != git("show", "HEAD:" + path)):
+                raise ControllerError("qualification requires committed source bytes; no dirty-source proof")
+            blobs[path] = digest
+        # Commit/tree cannot change during collection. Unrelated dirty work is not
+        # silently adopted or included; every consequential source blob is checked.
+        if commit != git("rev-parse", "HEAD").decode().strip():
+            raise ControllerError("qualification source pin changed")
+        result[label] = {"commit": commit, "tree": tree, "blobs": blobs}
+    return result
+
+
+def qualification_build():
+    path = CLAUDE.resolve(strict=True)
+    before = path.stat()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    version = fixed_run([str(CLAUDE), "--version"]).stdout.decode().strip()
+    after = path.stat()
+    identity = lambda st: [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    if identity(before) != identity(after):
+        raise ControllerError("native build changed during qualification")
+    return {"path": str(path), "file": identity(after), "sha256": digest.hexdigest(), "version": version}
+
+
+def qualification_telemetry(controller, prompt_sequence, modal_after, modal_before):
+    with open_contained(controller.directory, controller.directory / "telemetry.jsonl") as stream:
+        raw = stream.read(TELEMETRY_BYTES + 1)
+    if len(raw) > TELEMETRY_BYTES or not raw.endswith(b"\n"):
+        raise ControllerError("complete bounded qualification telemetry required")
+    events = [telemetry_json(line) for line in raw.splitlines()]
+    current = [e for e in events if type(e) is dict and e.get("generation") == controller.meta["generation"] and
+               e.get("session") == controller.meta["session"] and e.get("transcript") == controller.identity]
+    prompts = [e for e in current if e.get("kind") == "UserPromptSubmit" and e.get("sequence") == prompt_sequence]
+    modals = [e for e in current if e.get("kind") in ("PermissionRequest", "Notification") and
+              modal_before < e.get("sequence", 0) <= modal_after]
+    if len(prompts) != 1 or not modals:
+        raise ControllerError("actual post-arm native modal and prompt metadata absent")
+    return {"offset": len(raw), "prefixHash": hashlib.sha256(raw).hexdigest(),
+            "prompt": prompts[0], "modal": modals[-1]}
+
+
+def qualification_exit(directory, source, build):
+    """Prior OWNED no-shell exit on the exact same committed source/native build.
+
+    N3 input cannot qualify its own future exit while the process is still alive.
+    A prior bounded checkpoint provides that evidence, never a launch boolean.
+    """
+    directory = private_directory(directory)
+    evidence = read_private(directory / "preflight-evidence.json", LAUNCH_METADATA_LIMIT)
+    if (type(evidence) is not dict or evidence.get("source") != source or evidence.get("build") != build or
+            not str(evidence.get("N1", "")).startswith("PASS;") or
+            evidence.get("noShellExit") != "PASS; owned pane dead" or
+            type(evidence.get("exitBinding")) is not dict or
+            evidence["exitBinding"].get("generation") != evidence.get("generation") or
+            evidence["exitBinding"].get("session") != evidence.get("session") or
+            type(evidence["exitBinding"].get("native")) is not list or len(evidence["exitBinding"]["native"]) != 2 or
+            process_identity(evidence["exitBinding"]["native"][0]) == tuple(evidence["exitBinding"]["native"])):
+        raise ControllerError("prior exact-build owned no-shell exit evidence unavailable")
+    return {"directory": str(directory), "hash": hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest(),
+            "binding": evidence["exitBinding"]}
+
+
 def prose_bytes(text):
     if not isinstance(text, str) or not text.strip():
         raise ControllerError("empty prose")
@@ -232,7 +320,7 @@ class WriterLock:
 #   id=opc-pane@ClaudeController,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Single native authority: generation/process evidence and cockpit-global durable operations share OS-serialized one-shot transport; browser capability held pending actual attended qualification.,
+#   comment=Single native authority: exact committed-source/build/generation and recorded native gates qualify scoped capability; OS-serialized durable operations consume authoritative support/consent and one-shot transport, never config booleans.,
 # ]
 class ClaudeController:
     def __init__(self, run_dir, *, run=fixed_run, probe=None, reader=None, journal_root=None):
@@ -260,6 +348,8 @@ class ClaudeController:
         self.browser_arm_owner = None
         self.operations_depth = 0
         self.execution_id = secrets.token_urlsafe(24)
+        self.qualification_attempt = None  # coordinator-only, never restored by HTTP/config/restart
+        self.qualification_budget = {"send": 0, "model": 0, "effort": 0}
         self.revision = 0
         self.seq = 0
         self.telemetry_offset = 0
@@ -576,6 +666,8 @@ class ClaudeController:
             return self._browser_state(None)
 
     def _browser_state(self, active):
+        qualified = self._qualification()
+        enabled = self._browser_qualified()
         return envelope(binding=self.binding, bindingRef=self.meta["generation"] if self.binding == "valid" else None,
                             identity={"session":self.meta["session"], "transcript":self.identity, "cwd":self.meta["cwd"],
                                       "generation":self.meta["generation"], "pane":self.meta["pane"], "socket":self.meta["socket"],
@@ -587,16 +679,152 @@ class ClaudeController:
                             unresolved=self._operation_result(active) if active else None,
                             controlState=self.control_receipt,
                             requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=dict(self.effective),
-                            capabilities={"nativeInput": self._browser_qualified(), "productionQualified": self._browser_qualified()})
+                            capabilities={"nativeInput": enabled, "productionQualified": bool(qualified and qualified["scope"] == "qualified-generation"),
+                                          "qualificationScope": qualified.get("scope") if qualified else None,
+                                          "nativeControls": qualified.get("controls", {}) if qualified else {},
+                                          "maxPersistence": qualified.get("maxPersistence") if qualified else None})
 
     def _browser_qualified(self):
-        """Held until actual attended build/capability qualification is delivered.
+        return bool(self._qualification())
 
-        There is deliberately no HTTP, env, launch.json or persisted boolean that
-        enables this. Offline tests override this method on isolated process doubles.
-        Native evidence is NOT supplied by this assignment.
+    def _qualification_binding(self):
+        return {"generation": self.meta["generation"], "session": self.meta["session"],
+                "transcript": self.identity, "root": self.meta["root"], "cwd": self.meta["cwd"],
+                "socket": self.meta["socket"], "pane": self.meta["pane"],
+                "native": list(self.meta["native"]), "server": list(self.meta["server"]),
+                "launchHash": hashlib.sha256(json.dumps(self.meta, sort_keys=True).encode()).hexdigest()}
+
+    # @beacon[
+    #   id=opc-pane@_qualification,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Revalidate source blobs, native build/process, exact transcript prefix, recorded prompt/modal metadata, prior no-shell exit and durable N3 delivery/control receipts; an in-memory isolated attempt never survives restart.,
+    # ]
+    def _qualification(self):
+        """Revalidate proof on every input stage. No boolean/env/HTTP enablement.
+
+        During N3 only THIS coordinator/HTTP instance may use a nonpersistent
+        attempt. A final proof is reusable solely in its original live generation.
+        Same-user malicious forgery is outside the declared threat model; private
+        files still require actual source, process, record and gate witnesses.
         """
-        return False
+        if not hasattr(self, "directory"):
+            return None
+        try:
+            proof = self.qualification_attempt
+            if proof is None:
+                path = self.directory / "qualification.json"
+                if not path.exists():
+                    return None
+                proof = read_private(path, LAUNCH_METADATA_LIMIT)
+            if (type(proof) is not dict or set(proof) != {"schemaVersion", "scope", "binding", "source", "build",
+                    "boundary", "gates", "controls", "maxPersistence", "telemetry", "exitWitness"} or proof["schemaVersion"] != 1 or
+                    proof["scope"] not in ("isolated-N3-attempt", "qualified-generation") or
+                    proof["binding"] != self._qualification_binding() or self.binding != "valid" or
+                    not self._same_process(self.probe()) or proof["source"] != qualification_source(proof["source"])):
+                return None
+            observed = self.probe()
+            if observed.get("bracketed") is not True or observed.get("writableClients") or observed.get("paneMode"):
+                return None
+            if proof["scope"] == "isolated-N3-attempt" and proof is not self.qualification_attempt:
+                return None  # a persisted attempt, including after restart, never grants input
+            build = proof["build"]
+            st = CLAUDE.resolve(strict=True).stat()
+            if (build["path"] != str(CLAUDE.resolve()) or build["file"] !=
+                    [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] or
+                    not re.fullmatch(r"[0-9a-f]{64}", build["sha256"]) or
+                    not build["version"].startswith(self.meta["cliVersion"] + " ")):
+                return None
+            gates = proof["gates"]
+            if (qualification_exit(proof["exitWitness"]["directory"], proof["source"], proof["build"]) != proof["exitWitness"] or
+                    proof["exitWitness"]["binding"]["generation"] == self.meta["generation"]):
+                return None
+            if not self._qualification_gates(gates, final=proof["scope"] == "qualified-generation"):
+                return None
+            telemetry = proof["telemetry"]
+            if type(telemetry["offset"]) is not int or not 0 < telemetry["offset"] <= TELEMETRY_BYTES:
+                return None
+            with open_contained(self.directory, self.directory / "telemetry.jsonl") as stream:
+                prefix = stream.read(telemetry["offset"])
+            if (len(prefix) != telemetry["offset"] or
+                    hashlib.sha256(prefix).hexdigest() != telemetry["prefixHash"] or
+                    telemetry["prompt"]["promptHash"] != gates["N1"]["record"]["textHash"] or
+                    telemetry["prompt"]["sequence"] != gates["N1"]["promptSequence"] or
+                    telemetry["modal"]["kind"] not in ("PermissionRequest", "Notification") or
+                    any(e.get("generation") != self.meta["generation"] or e.get("transcript") != self.identity
+                        for e in (telemetry["prompt"], telemetry["modal"])) or
+                    telemetry["prompt"] not in [telemetry_json(line) for line in prefix.splitlines()] or
+                    telemetry["modal"] not in [telemetry_json(line) for line in prefix.splitlines()]):
+                return None
+            for kind, allowed in (("model", MODEL_IDS), ("effort", EFFORTS)):
+                values = proof["controls"].get(kind)
+                if (type(values) is not list or not values or len(set(values)) != len(values) or
+                        any(type(v) is not str or v not in allowed for v in values)):
+                    return None
+            if "max" in proof["controls"]["effort"] and not proof["maxPersistence"]:
+                return None
+            # The same reader admits the observed version ONLY for this exact
+            # source/epoch. Unknown layouts and source replacement still refuse.
+            self.reader.qualify_native_source(proof["boundary"], self.meta["cliVersion"])
+            cp = self.reader.operation_checkpoint(proof["boundary"]["targetRef"], self.identity,
+                                                 self.meta["session"], proof["boundary"])
+            witness = gates["N1"]["record"]
+            if not any(all(row.get(k) == witness.get(k) for k in ("uuid", "hash", "offset", "position", "textHash"))
+                       for row in cp["eligible"]):
+                return None
+            if witness.get("generation") != self.meta["generation"] or gates["N1"]["promptSequence"] > self.seq:
+                return None
+            if proof["scope"] == "qualified-generation":
+                verified = []
+                for summary in gates["N3"]["deliveries"] + gates["N3"]["controls"]:
+                    record = self._read_operation(self._operation_path(summary["operationId"]))
+                    if (record["generation"] != self.meta["generation"] or record["hash"] != summary["hash"] or
+                            record["state"] != summary["state"] or record.get("evidence") != summary["evidence"]):
+                        return None
+                    verified.append(record)
+                if (len({r["operationId"] for r in verified}) != 4 or
+                        [r["kind"] for r in verified] != ["send", "send", "model", "effort"] or
+                        any(r["state"] != "confirmed" for r in verified[:2]) or
+                        any(r["state"] != "applied" or r["persistenceConsent"] is not True for r in verified[2:]) or
+                        proof["controls"] != {"model": [verified[2]["value"]], "effort": [verified[3]["value"]]}):
+                    return None
+            return proof
+        except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError,
+                AttributeError, UnicodeError, RecursionError):
+            return None
+
+    @staticmethod
+    def _qualification_gates(gates, *, final):
+        if type(gates) is not dict or set(gates) != {"N1", "N2", "N3"}:
+            return False
+        n1, n2, n3 = gates["N1"], gates["N2"], gates["N3"]
+        if (type(n1) is not dict or not {"record", "workflowyPair", "effective", "promptSequence"} <= set(n1) or
+                not n1["record"].get("hash") or not n1["record"].get("textHash") or
+                type(n1["promptSequence"]) is not int or n1["promptSequence"] <= 0 or
+                not n1["effective"].get("model") or not n1["effective"].get("effort")):
+            return False
+        PreflightCoordinator.workflowy_probe({"calls": n1["workflowyPair"]})
+        if (type(n2) is not dict or set(n2) != {"modalBefore", "modalAfter", "staleArmRefused", "attendedBoundary", "busyRefusal"} or
+                type(n2["modalBefore"]) is not int or type(n2["modalAfter"]) is not int or
+                n2["modalAfter"] <= n2["modalBefore"] or n2["staleArmRefused"] is not True or n2["busyRefusal"] is not True or
+                n2["attendedBoundary"] != "normal-empty-prompt; detected modal invalidates; no unattended claim"):
+            return False
+        if not final:
+            return n3 == "IN PROGRESS; isolated attended test only"
+        return (type(n3) is dict and set(n3) == {"deliveries", "controls", "cockpit"} and
+                len(n3["deliveries"]) == 2 and len(n3["controls"]) == 2 and
+                n3["cockpit"] == "observed context/refine/history/held-inspector/unchanged-and-retained-draft")
+
+    def _control_supported(self, kind, value):
+        proof = self._qualification()
+        # Legacy isolated tests that substitute the qualification method also
+        # substitute this seam. Production never falls back to candidate lists.
+        if not proof or value not in proof["controls"].get(kind, []):
+            raise OperationError(409, "unsupported", "native control value lacks this build/generation proof")
+        if kind == "effort" and value == "max" and not proof["maxPersistence"]:
+            raise OperationError(409, "unsupported", "actual max persistence behavior unqualified")
+        return proof["maxPersistence"] if value == "max" else (
+            "user model default may persist" if kind == "model" else "per-model effort default may persist")
 
     def disarm_browser(self):
         if hasattr(self, "directory"):
@@ -718,6 +946,9 @@ class ClaudeController:
         if (not self._browser_qualified() or data["bindingRef"] != self.meta["generation"] or
                 data["activityRevision"] != self.revision or data["controlRevision"] != self.control_revision):
             raise OperationError(409, "stale", "qualified binding/activity/control revision changed")
+        kind = data["operation"]["kind"] if "operation" in data else data.get("kind")
+        if kind in ("model", "effort"):
+            self._control_supported(kind, data["value"])
         try:
             self._guard(data["activityRevision"], operation_in_hand=in_hand)
         except ControllerError as e:
@@ -727,7 +958,7 @@ class ClaudeController:
     #   id=opc-pane@browser_request,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Single native operation engine: cockpit-global durable unresolved/idempotent journal, one-shot guarded shared input and exact reader/provenance confirmation; production qualification remains held.,
+    #   comment=Single native operation engine: proof-bound per-control support and consent, cockpit-global durable unresolved/idempotent journal, stage revalidation and exact reader/provenance confirmation; absent native gates keep input held.,
     # ]
     def browser_request(self, action, data):
         try:
@@ -788,6 +1019,8 @@ class ClaudeController:
                     raise OperationError(409, "known-operation", "operation ID already exists; lookup/replay only")
                 if op["kind"] != "send" and data["persistenceConsent"] is not True:
                     raise OperationError(409, "consent", "direct native control persistence consent absent; zero input")
+                if op["kind"] != "send":
+                    self._control_supported(op["kind"], data["value"])
                 # Explicit acquire at this attended arm, never after a Stop/timer.
                 before = self.revision
                 if (data["bindingRef"] != self.meta["generation"] or data["activityRevision"] != before or
@@ -829,7 +1062,15 @@ class ClaudeController:
             if kind != "send" and (data["persistenceConsent"] is not True or
                     any(armed["data"][k] != data[k] for k in ("value", "persistenceConsent"))):
                 raise OperationError(409, "consent", "control value/actual persistence consent changed; zero input")
+            persistence = self._control_supported(kind, data["value"]) if kind != "send" else None
             self._browser_guard(data)
+            proof = self._qualification()
+            if proof and proof["scope"] == "isolated-N3-attempt":
+                if (self.qualification_budget[kind] >= (2 if kind == "send" else 1) or
+                        kind == "send" and (len(prose_bytes(data["text"])) > PreflightCoordinator.PROMPT_LIMIT or
+                                            "128 tokens" not in data["text"])):
+                    raise OperationError(409, "smoke-bound", "isolated N3 small-cost/one-attempt bound; no automatic retry")
+                self.qualification_budget[kind] += 1  # consume even on subsequent failure
             cp = self._browser_checkpoint(data, armed["boundary"])
             if cp["count"] != armed["boundary"]["count"]:
                 raise OperationError(409, "activity", "native records changed after attended arm")
@@ -846,8 +1087,7 @@ class ClaudeController:
                       "executionId": self.execution_id}
             if kind != "send":
                 record.update(value=data["value"], persistenceConsent=True,
-                              persistence="user model default may persist" if kind == "model" else
-                              "max native behavior requires qualification" if data["value"] == "max" else "per-model effort default may persist")
+                              persistence=persistence)
             try:
                 self._save_operation(record)  # full private text + original witnesses BEFORE any input
                 write_private(self.journal_root / "active.json", {"operationId": operation_id})
@@ -1282,7 +1522,7 @@ def launch_managed(args, *, coordinator=None):
         del config
         command = shlex.join([sys.executable, str(Path(__file__).resolve()), "telemetry", "--state-dir", str(directory)])
         hooks = {kind: [{"hooks": [{"type": "command", "command": command + " --kind " + kind}]}]
-                 for kind in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "StopFailure", "Notification")}
+                 for kind in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostModelSwitch", "PermissionRequest", "Stop", "StopFailure", "Notification")}
         write_private(directory / "settings.json", {"hooks": hooks, "statusLine": {"type": "command", "command": command + " --kind statusLine"}})
         argv = [str(CLAUDE), "--resume" if args.resume else "--session-id", session,
                 "--name", args.run_name, "--model", args.model, "--effort", args.effort,
@@ -1425,6 +1665,7 @@ class PreflightCoordinator:
             raise ControllerError("dead pane/no-fallback-shell proof unavailable")
         c._invalidate("owned native exited", "dead")
         self.evidence["noShellExit"] = "PASS; owned pane dead"
+        self.evidence["exitBinding"] = c._qualification_binding()
 
     @staticmethod
     def workflowy_probe(checkpoint):
@@ -1442,8 +1683,10 @@ class PreflightCoordinator:
                              state["effective"] == {"model": self.controller.meta["model"], "effort": effort}) else None
         return self.wait(current)
 
-    def run(self):
+    def run(self, *, phase="N1-N2", control_model=None, control_effort=None, source=None, build=None, exit_witness=None):
         c = self.controller
+        if source is not None:
+            self.evidence.update(source=source, build=build)
         try:
             if not self.ask("Attach the exact printed private socket READ-ONLY (-r). If startup trust/permission "
                             "needs approval, input is RELEASED: use the official terminal, then detach its writable "
@@ -1485,6 +1728,8 @@ class PreflightCoordinator:
             self.evidence["fixture"] = {"path": "native-sanitized-fixture.json", "sourceHash": fixture["sourceHash"],
                                         "origin": fixture["origin"], "limitations": fixture["limitations"]}
             self.evidence["N1"] = "PASS; candidate version/identity, NEW full record, Workflowy pair and effective startup flags"
+            if phase == "N3":
+                return self.run_n3(source, build, cp, control_model, control_effort, exit_witness)
             # Deliberate after-arm release invalidates the immutable operation;
             # do NOT send /model or /effort without persistent-default consent.
             unsent = "Unsent ownership probe. Reply in at most 128 tokens."
@@ -1528,11 +1773,185 @@ class PreflightCoordinator:
             self.save()
         return self.evidence
 
+    # @beacon[
+    #   id=opc-pane@run_n3,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Attended isolated N3 on committed source: real N1 records and modal invalidation precede bounded browser attempts; direct consent/effective receipts and observed cockpit outcomes alone publish a generation-bound proof.,
+    # ]
+    def run_n3(self, source, build, native_boundary, model, effort, exit_witness):
+        c = self.controller
+        self.evidence["N3"] = "NOT RUN"
+        if not str(self.evidence.get("busyRefusal", "")).startswith("PASS;"):
+            raise ControllerError("actual busy refusal window unobserved; N2 input qualification withheld")
+        # Test the real after-arm detection path WITHOUT pasting a modal approval.
+        unsent = "Unsent N2 modal boundary. Reply in at most 128 tokens."
+        before = c.revision
+        before_sequence = c.seq
+        c.arm(unsent, attended=True, normal_empty_prompt=True)
+        if not self.ask("Introduce/observe an actual native modal in this OWNED isolated run after arm; do not submit prose. "
+                        "Detach writable clients. Decline if not safely observable; no mock or TTL proof.", "MODAL " + c.meta["session"]):
+            raise ControllerError("actual after-arm modal boundary unobserved")
+        modal = c.state()
+        if modal["activity"] not in ("permission", "dialog", "unknown") or modal["activityRevision"] <= before:
+            raise ControllerError("after-arm native modal not detected; N2 fails, Conductor/Dan decision required")
+        try:
+            c.transport(unsent)
+        except ControllerError:
+            pass
+        else:
+            raise ControllerError("after-arm modal failed to consume/refuse input")
+        c.release()
+        if not self.ask("Input RELEASED. Handle the official modal; return to normal EMPTY prompt, detach writable clients. "
+                        "Confirm the useful attended discipline excludes accidental approvals; this is NOT atomic/unattended readiness.",
+                        "BOUNDARY " + c.meta["session"]):
+            raise ControllerError("attended modal operating boundary not established")
+        self.wait_idle()  # human assertion never overrides missing/unknown telemetry
+        c.own(attended=True)
+        self.evidence["N2"] = "PASS; observed after-arm modal invalidation and attended release/revalidation; no unattended claim"
+        c.reader.qualify_native_source(native_boundary, c.meta["cliVersion"])
+        sid = next(sid for sid, config in c.reader.stores.items() if config.get("native") and
+                   config["root"] in Path(c.identity).resolve().parents)
+        index = c.reader._index(sid, Path(c.identity))
+        session_ref = c.reader._ref("session", (sid, index.path))
+        events = c.reader.events(sessionRef=session_ref, scopeRef=c.reader._scope_ref(index, "main"))
+        boundary = c.reader.operation_checkpoint(events["targetRef"], c.identity, c.meta["session"])
+        n1_record = self.evidence["prompts"][0]["evidence"]
+        gates = {"N1": {"record": n1_record, "promptSequence": n1_record["promptSequence"],
+                        "workflowyPair": self.evidence["workflowyPair"], "effective": self.evidence["effective"]},
+                 "N2": {"modalBefore": before, "modalAfter": modal["activityRevision"], "staleArmRefused": True,
+                        "busyRefusal": True,
+                        "attendedBoundary": "normal-empty-prompt; detected modal invalidates; no unattended claim"},
+                 "N3": "IN PROGRESS; isolated attended test only"}
+        proof = {"schemaVersion": 1, "scope": "isolated-N3-attempt", "binding": c._qualification_binding(),
+                 "source": source, "build": build, "boundary": boundary, "gates": gates,
+                 "controls": {"model": [model], "effort": [effort]}, "maxPersistence": None,
+                 "exitWitness": exit_witness,
+                 "telemetry": qualification_telemetry(c, n1_record["promptSequence"], modal["evidenceSequence"], before_sequence)}
+        if not self.ask("N3 DIRECT controls may save the USER model default and PER-MODEL effort default. "
+                        "Only " + model + " / " + effort + " will be tested; no hidden rollback or picker substitution. "
+                        "This consent is separate from launch; each browser operation also requires consent.",
+                        "PERSIST " + c.meta["session"]):
+            raise ControllerError("direct persistence consent absent; zero control input")
+        c.qualification_attempt = proof
+        self.evidence.update(source=source, build=build, qualificationScope=proof["scope"],
+                             persistenceConsent="explicit attended PERSIST assertion plus per-operation browser consent")
+        self.save()
+        started = time.time()
+        try:
+            if not c._browser_qualified():
+                raise ControllerError("proof-bound isolated N3 capability unavailable")
+            with self.cockpit() as origin:
+                print(json.dumps({"isolatedN3": origin, "history": origin + "/sessions", "session": c.meta["session"],
+                                  "status": "isolated-test-only; no live deployment", "costBound": "two <=2KiB browser prompts; <=128-token requested replies"}), flush=True)
+                records = []
+                for kind, instruction in (
+                        ("send", "Select the exact UUID in this isolated history and Use for target. Inspect the REAL Workflowy pair. "
+                         "Dictate/refine a small multiline Unicode prompt ending with 'Reply in at most 128 tokens.' "
+                         "Arm&Send; leave it unchanged and observe confirmed-only clear/last-sent."),
+                        ("send", "Send a second SMALL prompt requesting at most 128 tokens. Before confirmation edit/restore/retarget; "
+                         "observe acceptance in original target with current draft/focus retained; keep a large OFFLINE stored call held independently."),
+                        ("model", "Use the browser DIRECT model control " + model + "; explicitly consent, Arm once, "
+                         "observe NEW PostModelSwitch/effective ACK. Cache/modal requires Release/official handling; NEVER repeat."),
+                        ("effort", "Use the browser DIRECT effort control " + effort + "; explicitly consent, Arm once, "
+                         "observe NEW effective ACK and disclosed default effect. No picker substitution/repeat.")):
+                    if not self.ask(instruction, "OBSERVE " + kind.upper() + " " + c.meta["session"]):
+                        raise ControllerError("integrated native/browser observation incomplete")
+                    receipt = self.wait(lambda: self.n3_receipt(kind, started, {r["operationId"] for r in records}))
+                    records.append(receipt)
+                    self.evidence["N3Operations"] = [{k: r[k] for k in ("operationId", "kind", "hash", "state", "evidence")}
+                                                     for r in records]
+                    self.evidence["defaultEffects"] = [r["persistence"] for r in records if r["kind"] != "send"]
+                    self.save()  # partial accepted/default effects survive a later blocked step
+                    self.wait_idle()
+                if not self.ask("Verify actual context view equals submitted prose, successful independent Refine, history/held raw Copy/size, "
+                                "unchanged clear versus edited/retargeted retention, pending/release/rearm and requested/effective separation. "
+                                "This is your observed isolated cockpit, not Wispr/physical N4 or mock native PASS.",
+                                "COCKPIT " + c.meta["session"]):
+                    raise ControllerError("integrated cockpit outcomes unobserved")
+                summaries = [{k: r[k] for k in ("operationId", "hash", "state", "evidence")} for r in records]
+                gates["N3"] = {"deliveries": summaries[:2], "controls": summaries[2:],
+                               "cockpit": "observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
+                proof["scope"] = "qualified-generation"
+                c.qualification_attempt = None
+                write_private(c.directory / "qualification.json", proof)
+                if not c._browser_qualified():
+                    raise ControllerError("final native proof verification failed; input held")
+                self.evidence.update(N3="PASS; actual browser delivery/control receipts plus attended cockpit observations",
+                                     qualificationScope=proof["scope"], qualification=proof,
+                                     defaultEffects=[r["persistence"] for r in records[2:]])
+                self.save()
+                # This is an isolated smoke, not service activation. Exit proof
+                # immediately revokes its exact live-generation capability.
+                self.exit_proof()
+                self.evidence["nativeInput"] = False
+                self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
+        except (ControllerError, ReaderError, OSError, subprocess.SubprocessError):
+            self.evidence["N3"] = "BLOCKED; retain operations/default effects; no retry or narrowed completion"
+            (c.directory / "qualification.json").unlink(missing_ok=True)
+            raise
+        finally:
+            c.qualification_attempt = None
+            c.disarm_browser()
+            c.release()
+            self.save()
+        return self.evidence
+
+    def n3_receipt(self, kind, started, seen):
+        c = self.controller
+        c.state()  # real receipt reconciliation, not request echo
+        paths = list(c.journal_root.glob("*.json")) if c.journal_root.exists() else []
+        if len(paths) > 256:
+            raise ControllerError("bounded isolated receipt inventory exceeded")
+        found = []
+        for path in paths:
+            if path.name == "active.json":
+                continue
+            record = c._read_operation(path)
+            if (record["generation"] == c.meta["generation"] and record["createdAt"] >= started and
+                    record["operationId"] not in seen and record["kind"] == kind):
+                found.append(record)
+        if len(found) > 1:
+            raise ControllerError("ambiguous integrated native attempt; no repeated input")
+        if not found:
+            return None
+        record = found[0]
+        if record["state"] in ("uncertain", "blocked", "error", "not-sent", "fallback"):
+            raise ControllerError("native integrated attempt unresolved/unsupported; inspect, never repeat")
+        return record if record["state"] == ("confirmed" if kind == "send" else "applied") else None
+
+    @contextmanager
+    def cockpit(self):
+        # Same production Handler/assets/controller, fresh ephemeral listener and
+        # fresh human browser profile only. Never 9911/9899, never the used cockpit.
+        import server
+        from http.server import ThreadingHTTPServer
+        old_reader, old_controller, old_mailbox = server._claude_reader, server._claude_controller, server._tools
+        server._claude_reader, server._claude_controller = self.controller.reader, self.controller
+        server._tools = server.ToolMailbox()
+        http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield "http://127.0.0.1:" + str(http.server_address[1])
+        finally:
+            http.shutdown(); http.server_close(); thread.join(timeout=5)
+            server._claude_reader, server._claude_controller, server._tools = old_reader, old_controller, old_mailbox
+
 
 def preflight(args):
-    if not sys.stdin.isatty() or not sys.stdout.isatty() or args.resume:
+    if (not sys.stdin.isatty() or not sys.stdout.isatty() or args.resume or
+            getattr(args, "attended", False) is not True or getattr(args, "allow_inference", False) is not True):
         raise ControllerError("fresh actual attended terminal required for native preflight")
-    return launch_managed(args, coordinator=lambda c: PreflightCoordinator(c).run())
+    phase = getattr(args, "phase", "N1-N2")
+    model, effort = getattr(args, "control_model", None), getattr(args, "control_effort", None)
+    if phase == "N3" and (not getattr(args, "persistence_consent", False) or model not in MODEL_IDS or
+                          effort not in EFFORTS - {"max"}):
+        raise ControllerError("N3 requires explicit direct-control persistence consent and small model/non-max effort choices")
+    source, build = qualification_source(), qualification_build()
+    exit_witness = qualification_exit(getattr(args, "exit_proof", ""), source, build) if phase == "N3" else None
+    return launch_managed(args, coordinator=lambda c: PreflightCoordinator(c).run(
+        phase=phase, control_model=model, control_effort=effort, source=source, build=build, exit_witness=exit_witness))
 
 
 def main(argv=None):
@@ -1547,6 +1966,12 @@ def main(argv=None):
         launch.add_argument("--permission", choices=sorted(PERMISSIONS), default="default")
         launch.add_argument("--root", default="/home/daniel347x/.claude/projects")
         launch.add_argument("--resume")
+        if name == "preflight":
+            launch.add_argument("--phase", choices=("N1-N2", "N3"), default="N1-N2")
+            launch.add_argument("--persistence-consent", action="store_true")
+            launch.add_argument("--control-model", choices=sorted(MODEL_IDS))
+            launch.add_argument("--control-effort", choices=sorted(EFFORTS - {"max"}))
+            launch.add_argument("--exit-proof", help="prior granted private N1/N2 run with exact-source/build no-shell exit receipt")
     for name in ("native-exec", "telemetry", "state"):
         p = sub.add_parser(name)
         p.add_argument("--state-dir", required=True)

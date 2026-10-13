@@ -992,7 +992,7 @@ function nativeSendBlocked() {
   if (state.nativeBusy) return 'BLOCKED · native operation in flight';
   if (nativeUnresolved()) return 'BLOCKED · unresolved native operation globally; wait / inspect / release, never resend';
   if (state.nativeReadError) return 'BLOCKED · native state unavailable';
-  if (!b?.capabilities?.nativeInput || !b.capabilities.productionQualified) return 'BLOCKED · attended N1–N3 qualification absent';
+  if (!b?.capabilities?.nativeInput || (!b.capabilities.productionQualified && b.capabilities.qualificationScope !== 'isolated-N3-attempt')) return 'BLOCKED · attended N1–N3 qualification absent';
   if (b.binding !== 'valid' || !t || t.source !== 'native' || t.uuid !== b.identity?.session) return 'BLOCKED · selected history is not the exact managed native target';
   if (b.activity !== 'idle-candidate' || b.arm !== 'none') return 'BLOCKED · native activity / arm requires revalidation';
   return '';
@@ -1003,6 +1003,7 @@ function renderNativeDelivery() {
   $('native-state').textContent = b ? 'binding ' + b.binding + ' · ownership ' + b.ownership + ' · activity ' + b.activity +
     ' · arm ' + b.arm + ' · delivery ' + b.delivery + ' · control ' + b.control : 'binding unbound · ownership released · activity unknown · arm none';
   $('native-state').title = b?.reason || state.nativeReadError;
+  if (b?.capabilities?.qualificationScope === 'isolated-N3-attempt') $('native-state').textContent = 'ISOLATED N3 TEST ONLY · ' + $('native-state').textContent;
   $('native-delivery').textContent = r ? 'Delivery ' + r.deliveryId + ' · ' + r.state + ' · original target ' + r.target.uuid +
     (r.reason ? ' · ' + r.reason : '') + (r.runtimeError ? ' · ' + r.runtimeError : '') :
     (b?.unresolved ? 'Unresolved native operation ' + (b.unresolved.deliveryId || b.unresolved.requestId) + ' · inspect / wait / release; no new input' : 'No native delivery receipt');
@@ -1195,7 +1196,7 @@ function nativePersistence(kind, value) {
 }
 function nativeControlSupported(kind, value) {
   const cap = state.nativeBinding?.capabilities;
-  return nativeControlValue(kind,value) && cap?.nativeInput === true && cap.productionQualified === true &&
+  return nativeControlValue(kind,value) && cap?.nativeInput === true && (cap.productionQualified === true || cap.qualificationScope === 'isolated-N3-attempt') &&
     Array.isArray(cap.nativeControls?.[kind]) && cap.nativeControls[kind].includes(value) &&
     (value !== 'max' || typeof cap.maxPersistence === 'string' && !!cap.maxPersistence);
 }
@@ -1321,7 +1322,7 @@ async function sendNative() {
     const hash = await nativeHash(text);
     const b = await nativeJSON('binding'); state.nativeBinding = b; state.nativeReadError = '';
     // Busy here is ours; all other gate/identity/activity conditions still apply.
-    if (!b.capabilities?.nativeInput || !b.capabilities.productionQualified || b.binding !== 'valid' || b.unresolved ||
+    if (!b.capabilities?.nativeInput || (!b.capabilities.productionQualified && b.capabilities.qualificationScope !== 'isolated-N3-attempt') || b.binding !== 'valid' || b.unresolved ||
         b.identity?.session !== t.uuid || b.activity !== 'idle-candidate' || b.arm !== 'none' || !b.bindingRef ||
         !Number.isInteger(b.activityRevision) || !Number.isInteger(b.controlRevision)) throw new Error('Claude Send unavailable: qualified exact empty-prompt candidate absent');
     const actual = await fetchClaudeTarget(t.targetRef);

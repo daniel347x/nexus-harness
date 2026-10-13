@@ -333,6 +333,7 @@ class ClaudeReader:
         self.scan_bytes, self.index_files, self.index_records = scan_bytes, index_files, index_records
         self.summary_limit = summary_limit
         self.probe_version = probe_version  # narrow opt-in candidate evidence, not general fixture support
+        self.qualified_sources = {}  # exact controller-qualified native source/epoch, never global version support
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
         self.discovery = None
@@ -592,7 +593,8 @@ class ClaudeReader:
             trace = "subagents" in index.path.relative_to(index.root).parts
             record.scope = ("agent:" + (agent or index.path.stem)) if trace or agent else "sidechain" if side else "main"
             version = scalar(fields, "version", "string")
-            if version not in (None, *SUPPORTED_VERSIONS):
+            if version not in (None, *SUPPORTED_VERSIONS) and self.qualified_sources.get(
+                    (index.store, index.path, index.epoch)) != version:
                 record.reason = "unsupported-version:" + version
             if uuid:
                 key = (record.scope, uuid)
@@ -978,6 +980,46 @@ class ClaudeReader:
     #   kind=ast,
     #   comment=Controller-only production acceptance witness: exact native main path/epoch and logical prefix plus full genuine human hashes; long history and large prose use reader limits, not the small smoke checkpoint.,
     # ]
+    # @beacon[
+    #   id=opc-pane@qualify_native_source,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Controller-only observed-version promotion for one exact native source/epoch/logical prefix; preserve parser/layout refusals and general operation bounds, never global version support or an HTTP flag.,
+    # ]
+    def qualify_native_source(self, previous, version):
+        """Controller-only observed-layout promotion, scoped to original incarnation.
+
+        No HTTP root/version flag; a replacement or evicted epoch loses promotion.
+        Source witnesses are rechecked through the existing native reader before
+        changing ONLY unsupported-version diagnostics in that exact cached source.
+        """
+        with self.lock:
+            matches = [(sid, c) for sid, c in self.stores.items() if c.get("native") and
+                       c["root"] in Path(previous["transcript"]).resolve().parents]
+            if len(matches) != 1:
+                raise ReaderError(409, "ambiguous", "qualified native index unavailable")
+            sid, config = matches[0]
+            path = Path(previous["transcript"])
+            if path.stem != previous["session"] or self.probe_version != version:
+                raise ReaderError(409, "identity", "qualified native source identity unavailable")
+            index = self._index(sid, path)
+            selected, choices = self._path(index, "main")
+            if (index.epoch != previous["fileEpoch"] or index.status != "complete" or not selected or
+                    len(choices) != 1 or len(selected) < previous["count"] or
+                    any(r.reason and r.reason != "unsupported-version:" + version for r in selected)):
+                raise ReaderError(409, "stale-epoch", "qualified native source incarnation/layout unavailable")
+            prefix = digest(json.dumps([[r.uuid, r.hash] for r in selected][:previous["count"]],
+                                       separators=(",", ":")).encode())
+            if prefix != previous["chainHash"]:
+                raise ReaderError(409, "stale-epoch", "qualified native logical prefix changed")
+            self.qualified_sources = {k: v for k, v in self.qualified_sources.items()
+                                      if k[1] != path and k in {(i.store, i.path, i.epoch) for i in self.files.values()}}
+            self.qualified_sources[(index.store, index.path, index.epoch)] = version
+            for row in index.records:
+                if row.reason == "unsupported-version:" + version:
+                    row.reason = None
+            self._stable(index)
+
     def operation_checkpoint(self, target_ref, transcript, session, previous=None, expected_text=None):
         """Metadata only; never another parser/body store or a browser path route.
 
