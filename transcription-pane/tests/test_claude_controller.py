@@ -2302,6 +2302,12 @@ class StartupRelayTests(unittest.TestCase):
             self.assertTrue(any("\x1b[7mN\x1b[27mo, exit" in line for line in printed), "cursor block drawn at column 3")
             self.assertTrue(any("dim text after ❯ is only a placeholder" in line for line in printed))
 
+    def test_instructions_print_one_sentence_per_line_and_never_split_a_code_span(self):
+        text = ("Step one. Enter this: `type Do it now. Then stop.` Then `enter`. Pick 1. Yes / 3. No. Done.")
+        self.assertEqual(ct.readable(text).splitlines(),
+                         ["Step one.", "Enter this:", "`type Do it now. Then stop.`", "Then `enter`.",
+                          "Pick 1. Yes / 3. No.", "Done."])
+
     def test_cursor_block_skips_colour_codes_and_counts_wide_characters(self):
         self.assertEqual(ct.mark_cursor("❯ \x1b[2mTry\x1b[0m", 2), "❯ \x1b[2m\x1b[7mT\x1b[27mry\x1b[0m")
         self.assertEqual(ct.mark_cursor("宽x", 2), "宽\x1b[7mx\x1b[27m")

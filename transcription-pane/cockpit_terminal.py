@@ -8,6 +8,7 @@ a re-qualification.
 """
 import re
 import subprocess
+import textwrap
 import time
 import unicodedata
 from pathlib import Path
@@ -26,8 +27,26 @@ RELAY_HELP = ("keys for Claude Code: enter · down · up · left · right (or yo
               "just refreshes the screen")
 LEAVE_TMUX = "leave this window: Ctrl+B, then D"
 READING_HINT = ("(The highlighted block is Claude Code's cursor, where typing goes; dim text after ❯ is only "
-                "a placeholder. Watching in a second window? Leave it with Ctrl+B, then D.)")
+                "a placeholder.)\n(Watching in a second window? Leave it with Ctrl+B, then D.)")
+FRAME = "=" * 78
+# A sentence ends at . ? ! : or ) followed by spaces and a capital, backtick, quote or bracket
+# (never after a list number, "1. Yes"), or at a closing backtick followed by a capital or
+# backtick. Spaces only (never \s): code spans are protected with no-break spaces, which \s
+# would match.
+SENTENCE = re.compile(r"(?<=[.?!:)])(?<![0-9]\.)[ ]+(?=[A-Z`(\"'])|(?<=`)[ ]+(?=[A-Z`])")
+CODE = re.compile(r"`[^`]*`")
 SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def readable(text, width=88):
+    """A long one-line instruction as one sentence per line, wrapped. A `code span` (keys or text
+    to type) is never split or wrapped, so it can be read and copied whole."""
+    text = CODE.sub(lambda m: m.group().replace(" ", "\u00a0"), " ".join(text.split()))
+    lines = []
+    for sentence in SENTENCE.split(text):
+        lines.append(textwrap.fill(sentence, width=width, subsequent_indent="  ",
+                                   break_long_words=False, break_on_hyphens=False))
+    return "\n".join(lines).replace("\u00a0", " ")
 
 
 def run_tmux(argv):
@@ -89,9 +108,9 @@ def show_native_screen(meta, *, run=None, out=None, title="Claude Code's screen 
             lines[int(y) - first] = mark_cursor(lines[int(y) - first], int(x))
     except (OSError, subprocess.SubprocessError, ValueError):
         pass  # the screen without a cursor is still the screen
-    out("\n--- " + title + " " + "-" * max(4, 66 - len(title)))
+    out("\n" + FRAME + "\n==== START: " + title + "\n" + FRAME)
     out("\n".join(lines) + "\x1b[0m")
-    out("-" * 72)
+    out(FRAME + "\n==== END: " + title + "\n" + FRAME + "\n")
     return "\n".join(lines)
 
 
@@ -163,9 +182,11 @@ def attended_ask(meta, instruction, assertion, *, run=None, ask=None, out=None, 
     out, ask, sleep = out or print, ask or input, sleep or time.sleep
     while True:
         show_native_screen(meta, run=run, out=out)
-        out(READING_HINT)
-        out(instruction)
-        answer = ask("Type exactly " + assertion + " when true; 'decline' to stop; or " + RELAY_HELP + ": ").strip()
+        out(READING_HINT + "\n")
+        out(readable(instruction) + "\n")
+        out("Your answer, one per line:\n  • " + assertion + "   once the step above is true\n  • decline   to stop\n  • "
+            + readable(RELAY_HELP, width=84).replace("\n", "\n    "))
+        answer = ask("> ").strip()
         if answer == assertion:
             return True
         if answer.lower() == "decline":
