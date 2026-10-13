@@ -50,17 +50,15 @@ AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery",
 AUTHORITY_FIELDS += ("session", "conversation_revision", "session_start", "status_line", "transition", "managed_boundary")
 OPERATION_LIMIT = 32 * 1024 * 1024
 CONFIRMATION_SECONDS = 120
-QUALIFICATION_FILES = (
-    "transcription-pane/claude_controller.py", "transcription-pane/claude_reader.py",
-    "transcription-pane/server.py", "transcription-pane/tools/claude-preflight.py",
-    "transcription-pane/static/app.js", "transcription-pane/static/index.html",
-    "transcription-pane/static/style.css", "transcription-pane/static/sessions.js",
-    "transcription-pane/static/sessions.html", "transcription-pane/static/sessions.css", "transcription-pane/start.sh",
-    "transcription-pane/static/tool-inspector.js", "transcription-pane/static/refine-defaults.js",
-    "chrome-extension/codenomad-session-watcher/tool-preview-core.js",
-    "chrome-extension/codenomad-session-watcher/tool-record-text.js",
-    "chrome-extension/codenomad-session-watcher/manifest.json", "agents/agent/manager.md")
-QUALIFICATION_SECONDARY = ("claude/claude-runtime-wsl.md", "claude/start-manager-wsl.sh")
+# The build receipt covers only the code that touches native Claude Code: tmux
+# input, prompt/modal detection, transcript and telemetry reading, launch
+# arguments and hooks. That is what the attended N1-N3 run proves against the
+# native build. The pane UI, the pane server, the preflight harness, the CodeNomad
+# extension and the Manager prompt never touch the native process, are covered
+# by offline tests, and must not force a paid attended re-qualification
+# (Dan's ruling, Manager-Session-178).
+QUALIFICATION_FILES = ("transcription-pane/claude_controller.py", "transcription-pane/claude_reader.py")
+QUALIFICATION_SECONDARY = ()
 
 
 class ControllerError(Exception):
@@ -224,6 +222,8 @@ def qualification_source(expected=None):
     result = {}
     for label, root, paths in (("companion", COMPANION, QUALIFICATION_FILES),
                                ("secondary", SECONDARY, QUALIFICATION_SECONDARY)):
+        if not paths:
+            continue
         def git(*args):
             return fixed_run(["git", "-C", str(root), *args]).stdout
         commit = git("rev-parse", "HEAD").decode().strip()

@@ -43,10 +43,14 @@ source/configuration changes or writer-lock loss still withdraw input.
 
 Same-major Claude Code updates/reinstalls are trusted after the self-check: a
 receipt for X.y.z covers X.*.*. Each launch records its **actual** version/build.
-Major changes, changed consequential cockpit/runtime source bytes or changed model
+Major changes, changed committed bytes of the two native-facing files
+(`claude_controller.py`, `claude_reader.py`) or changed model
 family/permission/hooks-statusLine configuration require one new qualification.
-Unrelated commits/documentation edits do not change the content-addressed source
-tree. Refusal explains the mismatch and prints the single re-qualification command.
+Everything else (the pane's server and browser files, the preflight harness, the
+CodeNomad extension, the Manager prompt, the launcher scripts, other commits and
+documentation) is outside the content-addressed source tree, so changing it never
+demands a new qualification. A new machine or a deleted private state folder needs
+one, because the receipt is local and never copied. Refusal explains the mismatch and prints the single re-qualification command.
 No login, folder trust or permission approval is auto-answered or rewritten.
 
 ### Once per build: attended N1–N3

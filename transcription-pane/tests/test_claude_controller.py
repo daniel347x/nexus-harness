@@ -1309,6 +1309,11 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(self.f.commands,[])
         self.assertIsNone(self.c.qualification_attempt)
 
+    def test_build_receipt_covers_only_native_facing_code(self):
+        # Pane UI/server, harness, extension and Manager prompt edits must not demand re-qualification.
+        self.assertEqual(cc.QUALIFICATION_FILES,("transcription-pane/claude_controller.py","transcription-pane/claude_reader.py"))
+        self.assertEqual(cc.QUALIFICATION_SECONDARY,())
+
     def test_qualification_source_checks_real_committed_blobs_not_only_head(self):
         self.source_patch.stop()
         self.source_patch=patch.object(cc,"qualification_source",wraps=cc.qualification_source)
@@ -1316,6 +1321,7 @@ class QualificationTests(unittest.TestCase):
         repo=self.c.directory/"source-repo";repo.mkdir()
         secondary=self.c.directory/"runtime-repo";secondary.mkdir()
         for root,paths in ((repo,cc.QUALIFICATION_FILES),(secondary,cc.QUALIFICATION_SECONDARY)):
+            if not paths:continue
             for path in paths:
                 file=root/path;file.parent.mkdir(parents=True,exist_ok=True);file.write_text("offline source "+path)
             subprocess.run(["git","init","-q",str(root)],check=True,timeout=10)
