@@ -1,5 +1,56 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## U3 Continuation 4: browser receipt / attended Send increment; controls and N3 still owed
+
+The existing editor now has **Arm & Send this one draft**, **Release input for
+terminal approval**, **Read status (never resend)** and a distinct global delivery
+receipt. Production input remains **BLOCKED: N1/N2/N3 NOT RUN**. These controls
+consume the same controller's qualification, identity, ownership and acceptance
+journal; they cannot enable it. History-only targets may Refine but cannot Send.
+Requested/effective model-effort presentation and the actual N3 qualification seam
+are still original unfinished U3 work, not delivered by this increment.
+
+For each qualified Send, the pane shows the exact UUID and complete intended text
+and asks for the attended normal **EMPTY** official prompt / sole-input assertion.
+It validates the full untrimmed original BEFORE trim (reserved `/`/`!`, terminal
+controls and invalid Unicode are refused), verifies its original backup, and writes
+and reads back `pane_claude_receipt_v1` BEFORE Arm/Send. The new receipt retains full
+original/intended text, SHA256, target identity, binding generation, draft/target/page
+revisions and delivery ID; old keys/defaults remain unchanged. Receipt storage is
+bounded to4MiB serialized UTF-16 and fail-closed, not a cropped backup. No live arm
+is persisted. HTML textarea itself normalizes CR to LF before script receives it;
+raw programmatic CR strings are refused by the validation policy, not trimmed away.
+
+HTTP200/pending, lost HTTP, deadline or uncertainty never clear the box or update
+last-sent. No automatic Arm/Send/control POST retry, queue or new-ID workaround is
+offered. Read-only state/receipt polling (12s read deadline,2s minimum/3–15s outage
+backoff, one in-flight poll) survives backend/target changes and reload. Missing or
+corrupt receipts/outages cannot free possible input. Pending native input releases
+the short transport lock so independent Refine/browsing/inspection remains usable.
+
+Only the exact identity/hash/revision/generation receipt with NEW record and prompt
+provenance can save accepted last-sent. Clearing additionally checks **untrimmed
+full equality**, DraftRevision, TargetRevision, page epoch and active submission
+after the clipboard await. Edited/restored/retargeted/reloaded equal text is retained;
+late acceptance never focuses the editor. Accepted status is persisted/idempotent
+before applying recovery effects. Clipboard/last-sent/clear-save failures are visible;
+failed clear persistence warns reload can restore already-sent text. Native API
+response failure AFTER acceptance is separate, not a safely retryable delivery.
+
+Release disarms/relinquishes input but never abandons an unresolved operation. Use
+the official terminal for approvals/menus/picker, then explicitly revalidate and Arm
+anew. Stop/TTL/heartbeat is not readiness. Naturally appearing modals remain a live
+qualification risk, not solved by the assertion. Restore native original only
+restores text, never resends. For unresolved text: inspect exact transcript/official
+terminal, wait/read status or release; manual abandonment/resend needs Dan/Conductor's
+explicit duplicate-warning recovery decision. No automatic abandonment route exists.
+
+Offline Node and real isolated Chrome tests use qualified STATE/transport doubles,
+never a native consent or qualification grant. Same origin/profile and one editor
+remain required; save important unsaved text externally before any future authorized
+reload. This is a tested increment, **not activated or complete U3**. Native controls,
+N3 opt-in/capability integration and final whole-unit matrices/manifest handoff remain.
+
 ## U3 Continuation 2: durable native operation engine delivered offline; UI/N3 still owed
 
 The SAME controller now executes the closed Arm/Release/Send/Delivery/Control

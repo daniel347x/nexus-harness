@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {webcrypto} = require('node:crypto');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
@@ -54,7 +55,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   };
   let failWrite = false;
   const ctx = {
-    document: { getElementById: el, addEventListener() {} }, TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams,
+    document: { getElementById: el, addEventListener() {} }, TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto:webcrypto,
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => {
       if (failWrite) throw new Error('fixture quota exceeded'); storage.set(k, v);
     }, removeItem: k => storage.delete(k) },
@@ -73,7 +74,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire};', ctx);
+   vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, sendNative, nativeHash, nativeProse, nativeSendBlocked, pollNativeDelivery, initializeNativeDelivery, applyNativeDelivery, releaseNativeInput};', ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage, failWrites: () => { failWrite = true; } };
 }
 module.exports = { pane, sseFrame, messageEvents, streamResponse };

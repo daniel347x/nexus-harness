@@ -49,6 +49,20 @@
     <span id="cost-info" class="dim small"></span>
   </section>
 
+  <details id="native-input" hidden>
+    <summary>Claude native input · attended ownership & delivery</summary>
+    <div id="native-state" class="small" role="status">binding unbound · ownership released · activity unknown · arm none</div>
+    <div id="native-blocked" class="small">BLOCKED · attended N1–N3 qualification absent</div>
+    <div class="row native-actions">
+      <button id="native-arm-send" class="mini" disabled>Arm & Send this one draft</button>
+      <button id="native-release" class="mini" disabled>Release input for terminal approval</button>
+      <button id="native-read-status" class="mini">Read status (never resend)</button>
+      <button id="native-recover-text" class="mini" disabled>Restore native original (not resend)</button>
+    </div>
+    <div id="native-delivery" class="small" role="status">No native delivery receipt</div>
+    <p class="small dim">Observe the exact official terminal at a normal EMPTY prompt with sole controller input ownership. Arm is one-shot, not atomic modal detection. Busy/dialog/permission/unknown blocks. Release for official approvals, then revalidate and Arm anew. Pending/uncertain retains text globally; inspect the exact transcript, wait/read status or release. Manual abandonment/resend needs an explicit duplicate-warning recovery decision through Dan/Conductor.</p>
+  </details>
+
   </section>
   <div id="inspector-outer-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize dictation and tool inspector" aria-orientation="horizontal" hidden></div>
   <section id="tool-inspector" aria-label="Selected tool call" hidden>

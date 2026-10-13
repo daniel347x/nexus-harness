@@ -158,3 +158,194 @@ test('native Refine status timer restores capability rather than old U2 uncondit
   f.box.value='original'; await f.api.refine();assert.equal(callbacks.length,1);callbacks[0]();
   assert.equal(f.el('refine-btn').disabled,false);assert.equal(f.el('send-btn').disabled,true);
 });
+
+// These are isolated qualified STATE doubles, never a production capability grant.
+function delivery(options={}) {
+  const f=native(options); f.t.source='native';
+  const binding={schemaVersion:1,backend:'claude',binding:'valid',bindingRef:'generation-A',identity:{session:f.t.uuid},
+    ownership:'released',activity:'idle-candidate',arm:'none',delivery:'none',control:'none',activityRevision:7,controlRevision:2,
+    capabilities:{nativeInput:true,productionQualified:true},unresolved:null};
+  const posts=[]; let sendHook=null, armHook=null, readHook=null, outcome=null;
+  const response=data=>({ok:true,text:async()=>JSON.stringify(data)});
+  const result=(body,state='pending',extra={})=>({schemaVersion:1,backend:'claude',deliveryId:body.deliveryId,
+    operationHash:body.operationHash,generation:body.bindingRef,state,reason:'fixture '+state,
+    identity:{storeRef:f.t.storeRef,sessionRef:f.t.sessionRef,targetRef:f.t.targetRef,fileEpoch:f.t.fileEpoch,
+      session:f.t.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},
+    evidence:state==='confirmed'?{recordRef:'new-record',uuid:'new-uuid',offset:42,hash:'a'.repeat(64),textHash:body.operationHash,
+      fileEpoch:f.t.fileEpoch,generation:body.bindingRef,promptSequence:8}:null,...extra});
+  f.setRead(async(url,opts)=>{
+    if(url==='/api/claude/binding') return response(binding);
+    if(url.startsWith('/api/claude/events?')) return response({...f.t,status:'complete',targetInfo:f.t});
+    if(url.startsWith('/api/claude/delivery?')) {
+      if(readHook)return readHook(url); if(!outcome)throw new Error('lost journal / outage'); return response(outcome);
+    }
+    const body=JSON.parse(opts.body); posts.push({url,body});
+    if(url==='/api/claude/arm') {
+      if(armHook)await armHook(body);
+      return response({schemaVersion:1,backend:'claude',...body,armId:'one-arm',activityRevision:8,
+        state:{...binding,ownership:'owned',activityRevision:8},operation:body.operation});
+    }
+    if(url==='/api/claude/release') {binding.ownership='released';return response(binding);}
+    if(url==='/api/claude/send') {
+      if(sendHook)return sendHook(body,result);
+      outcome=result(body); binding.unresolved=outcome; return response(outcome);
+    }
+    throw new Error('no arbitrary route '+url);
+  });
+  f.api.state.nativeBinding=binding;
+  return {...f,binding,posts,result,response,setSend(fn){sendHook=fn;},setArm(fn){armHook=fn;},setReadStatus(fn){readHook=fn;},
+    accept(extra={}){const body=posts.find(p=>p.url==='/api/claude/send').body;outcome=result(body,'confirmed',extra);binding.unresolved=null;return outcome;},
+    setOutcome(data){outcome=data;}};
+}
+const turn = async predicate=>{for(let i=0;i<100&&!predicate();i++)await new Promise(setImmediate);assert.ok(predicate());};
+
+test('native Arm&Send persists full original/receipt before input; HTTP200 pending never clears or changes last-sent',async()=>{
+  const f=delivery();f.box.value='  prose 😀\n\n$ `quote` ; tail  ';f.storage.set('pane_last_sent','previous');
+  let checked=false;f.setSend(async(body,result)=>{
+    const saved=JSON.parse(f.storage.get('pane_claude_receipt_v1'));
+    assert.equal(saved.full,f.box.value);assert.equal(saved.state,'pending');assert.equal(saved.deliveryId,body.deliveryId);
+    assert.equal(f.api.readOriginals()[0].text,f.box.value);checked=true;return f.response(result(body));
+  });
+  await f.api.send();assert.ok(checked);assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,1);
+  assert.equal(f.box.value,'  prose 😀\n\n$ `quote` ; tail  ');assert.equal(f.storage.get('pane_last_sent'),'previous');
+  assert.equal(f.api.state.sending,false);assert.equal(f.api.state.nativeReceipt.state,'pending');
+  assert.equal(f.posts[0].body.operation.kind,'send');assert.equal(f.posts[1].body.activityRevision,8);
+  assert.match(f.el('status').textContent,/pending/);
+});
+
+test('only NEW provenance-bearing identity-matched confirmed receipt clears exact unchanged draft and saves intended last-sent',async()=>{
+  const f=delivery();f.box.value='  original\n\n😀tail  ';await f.api.send();f.accept();await f.api.pollNativeDelivery(true);
+  assert.equal(f.box.value,'');assert.equal(f.storage.get('pane_draft'),'');assert.equal(f.storage.get('pane_last_sent'),'original\n\n😀tail');
+  assert.equal(f.api.readOriginals()[0].text,'  original\n\n😀tail  ');assert.equal(f.api.state.nativeReceipt.handled,true);
+  assert.match(f.el('status').textContent,/accepted.*unchanged draft cleared/);
+});
+
+test('confirmation inside edit-away/back, whitespace-only edit, restore, retarget-away/back, page and active-submission windows keeps current draft',async()=>{
+  for(const mode of ['draft','trim','restore','target','page','active']){
+    const f=delivery();f.box.value=' original ';await f.api.send();let resolve;
+    f.setReadStatus(()=>new Promise(r=>resolve=r));const pending=f.api.pollNativeDelivery(true);await turn(()=>resolve);
+    if(mode==='draft'||mode==='restore'){f.box.value='other';f.api.draftChanged();f.box.value=' original ';f.api.draftChanged();}
+    if(mode==='trim')f.box.value='original';
+    if(mode==='target'){f.api.invalidateTarget();f.api.invalidateTarget();}
+    if(mode==='page')f.api.state.pageEpoch='new-page';if(mode==='active')f.api.state.activeNativeSubmission='new-operation';
+    const current=f.box.value;resolve(f.response(f.accept()));await pending;
+    assert.equal(f.box.value,current,mode);assert.equal(f.storage.get('pane_last_sent'),'original',mode);
+    assert.match(f.el('status').textContent,/current draft retained/,mode);
+  }
+});
+
+test('native confirmation versus result-clipboard await rechecks all clear guards and never steals focus',async()=>{
+  const f=delivery();f.box.value='draft';await f.api.send();let release,focused=0;
+  f.box.focus=()=>focused++;f.ctx.navigator.clipboard.writeText=()=>new Promise(r=>release=r);
+  f.accept();const pending=f.api.pollNativeDelivery(true);await turn(()=>release);
+  f.box.value='changed while copying';f.api.draftChanged();release();await pending;
+  assert.equal(f.box.value,'changed while copying');assert.equal(focused,0);assert.match(f.el('status').textContent,/retained/);
+});
+
+test('lost native POST/confirmation outage survives reload as uncertainty; status is GET-only and new IDs globally blocked across backend/target',async()=>{
+  const storage=new Map(),f=delivery({storage});f.box.value='original';
+  f.setSend(()=>{throw new Error('HTTP lost after possible input');});await f.api.send();
+  assert.equal(f.api.state.nativeReceipt.state,'uncertain');const id=f.api.state.nativeReceipt.deliveryId;
+  f.api.state.backend='opencode';f.api.invalidateTarget();f.api.state.backend='claude';await f.api.send();
+  assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,1);assert.equal(f.api.state.nativeReceipt.deliveryId,id);
+  const reload=delivery({storage});reload.box.value='original';await reload.api.initializeNativeDelivery();
+  assert.equal(reload.api.state.nativeReceipt.state,'uncertain');assert.equal(reload.api.state.activeNativeSubmission,null);
+  assert.equal(reload.posts.length,0);assert.equal(reload.box.value,'original');await reload.api.send();assert.equal(reload.posts.length,0);
+});
+
+test('reload late confirmed receipt saves last-sent but cannot clear the reloaded equal-byte draft or replay POST',async()=>{
+  const storage=new Map(),f=delivery({storage});f.box.value='original';await f.api.send();const outcome=f.accept();
+  const reload=delivery({storage});reload.box.value='original';reload.setOutcome(outcome);await reload.api.initializeNativeDelivery();
+  assert.equal(reload.box.value,'original');assert.equal(reload.storage.get('pane_last_sent'),'original');assert.equal(reload.posts.length,0);
+});
+
+test('wrong generation/path/epoch/hash/target revision and missing record/provenance cannot acknowledge native input',async()=>{
+  for(const mode of ['generation','epoch','hash','target','evidence','watermark']){
+    const f=delivery();f.box.value='original';await f.api.send();const outcome=f.accept();
+    if(mode==='generation')outcome.generation='other';if(mode==='epoch')outcome.identity.fileEpoch=ref('X');
+    if(mode==='hash')outcome.operationHash='b'.repeat(64);if(mode==='target')outcome.identity.targetRevision++;
+    if(mode==='evidence')outcome.evidence=null;if(mode==='watermark')outcome.evidence.promptSequence=0;
+    await f.api.pollNativeDelivery(true);assert.equal(f.box.value,'original',mode);
+    assert.equal(f.storage.get('pane_last_sent'),undefined,mode);assert.equal(f.api.state.nativeReceipt.state,'pending',mode);
+    assert.match(f.api.state.nativeReadError,/mismatch|evidence/);
+  }
+});
+
+test('native untrimmed reserved/control/invalid-Unicode prose is refused before storage/hash/network; shell metacharacters and large multiline tail stay literal',async()=>{
+  for(const text of [' /command',' !shell','\rvalid','valid\r','\x1b valid','valid\x00','\x85valid','bad\ud800']){
+    const f=delivery();f.box.value=text;await f.api.send();assert.equal(f.posts.length,0);assert.equal(f.local.length,0);
+    assert.equal(f.box.value,text);assert.equal(f.storage.get('pane_originals_v1'),undefined);
+  }
+  for(const size of [25000,200000]){
+    const f=delivery(),text=' 😀\n\n$ ` ; quote '.repeat(Math.ceil(size/16))+'TAIL';f.box.value=text;
+    await f.api.send();const body=f.posts.find(p=>p.url.endsWith('/send')).body;
+    assert.equal(body.text,text.trim());assert.equal(body.operationHash,await f.api.nativeHash(text.trim()));
+    assert.equal(f.api.readOriginals()[0].text,text);
+  }
+});
+
+test('native original/receipt quota and failed readback blocks operation creation; corrupt receipt blocks recovery without freeing identity',async()=>{
+  for(const key of ['pane_originals_v1','pane_claude_receipt_v1']){
+    const f=delivery();f.box.value='original';const save=f.ctx.localStorage.setItem;
+    f.ctx.localStorage.setItem=(k,v)=>{if(k===key)throw new Error('quota');save(k,v);};await f.api.send();
+    assert.equal(f.posts.length,0);assert.equal(f.box.value,'original');
+  }
+  const bad=delivery();bad.storage.set('pane_claude_receipt_v1','{broken');await bad.api.initializeNativeDelivery();
+  bad.box.value='retained';await bad.api.send();assert.equal(bad.posts.length,0);assert.ok(bad.api.state.nativeStorageError);
+  const verify=delivery();verify.box.value='original';const get=verify.ctx.localStorage.getItem;
+  verify.ctx.localStorage.getItem=k=>k==='pane_claude_receipt_v1'?null:get(k);await verify.api.send();assert.equal(verify.posts.length,0);
+});
+
+test('draft/target activity inside Arm await consumes local authority and releases without native Send or stored live arm',async()=>{
+  const f=delivery();f.box.value='original';let release;f.setArm(()=>new Promise(r=>release=r));
+  const pending=f.api.send();await turn(()=>release);f.api.draftChanged();f.api.draftChanged();release();await pending;
+  assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,0);assert.equal(f.posts.filter(p=>p.url.endsWith('/release')).length,1);
+  assert.equal(f.api.state.nativeArm,null);assert.equal(JSON.parse(f.storage.get('pane_claude_receipt_v1')).armId,undefined);
+});
+
+test('pending native Send permits independent Refine/recovery and late runtime failure remains accepted, never retryable',async()=>{
+  const f=delivery();f.box.value='original';await f.api.send();assert.equal(f.api.state.sending,false);
+  // Explicit no-context keeps this independence proof on the existing inert provider.
+  f.storage.set('pane_claude_no_context_v1','true');await f.api.refine();assert.equal(f.box.value,'cleaned dictation');
+  f.accept({runtimeError:'native API failed after accepted record'});await f.api.pollNativeDelivery(true);
+  assert.equal(f.box.value,'cleaned dictation');assert.equal(f.api.state.nativeReceipt.state,'confirmed');
+  assert.match(f.el('status').textContent,/accepted.*API failed/);assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,1);
+});
+
+test('native clear persistence/clipboard failure warns without undoing accepted receipt or duplicating application',async()=>{
+  const f=delivery({clipboardFails:true});f.box.value='original';await f.api.send();const save=f.ctx.localStorage.setItem;
+  f.ctx.localStorage.setItem=(k,v)=>{if(k==='pane_draft')throw new Error('quota');save(k,v);};f.accept();await f.api.pollNativeDelivery(true);
+  assert.equal(f.box.value,'');assert.equal(f.api.state.nativeReceipt.state,'confirmed');assert.equal(f.api.state.nativeReceipt.handled,true);
+  assert.match(f.el('status').textContent,/clipboard unavailable.*reload may restore/);
+  f.box.value='new draft';await f.api.pollNativeDelivery(true);assert.equal(f.box.value,'new draft');
+});
+
+test('known not-sent retains original and permits ONLY a deliberate fresh operation; server-global operation blocks a browser with no local receipt',async()=>{
+  const f=delivery();f.box.value='original';f.setSend((body,result)=>f.response(result(body,'not-sent')));await f.api.send();
+  const first=f.api.state.nativeReceipt.deliveryId;assert.equal(f.box.value,'original');assert.equal(f.storage.get('pane_last_sent'),undefined);
+  await f.api.send();assert.notEqual(f.api.state.nativeReceipt.deliveryId,first);assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,2);
+  const other=delivery();other.box.value='another draft';other.binding.unresolved={requestId:'control-pending',status:'pending'};
+  other.api.renderTarget();assert.equal(other.el('send-btn').disabled,true);await other.api.send();assert.equal(other.posts.length,0);
+});
+
+test('native release disarms but never abandons receipt; overlapping release/status reads cannot repeat input',async()=>{
+  const f=delivery();f.box.value='original';await f.api.send();const id=f.api.state.nativeReceipt.deliveryId;
+  await f.api.releaseNativeInput();assert.equal(f.api.state.nativeReceipt.deliveryId,id);assert.equal(f.api.state.nativeReceipt.state,'pending');
+  assert.equal(f.posts.filter(p=>p.url.endsWith('/release')).length,1);assert.equal(f.api.state.nativeBinding.ownership,'released');
+  let resolve;f.setReadStatus(()=>new Promise(r=>resolve=r));const one=f.api.pollNativeDelivery(true);await turn(()=>resolve);
+  const before=f.local.length;await f.api.pollNativeDelivery(true);assert.equal(f.local.length,before);
+  resolve(f.response(f.result(f.posts.find(p=>p.url.endsWith('/send')).body)));await one;
+  assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,1);assert.equal(f.box.value,'original');
+});
+
+test('native known blocked or unqualified state cannot be overridden by Send/attended assertion; canceled assertion has zero input',async()=>{
+  for(const mode of ['gate','permission','dialog','busy','unknown','dead','identity','cancel']){
+    const f=delivery();f.box.value='retained';
+    if(mode==='gate')f.binding.capabilities.productionQualified=false;
+    else if(mode==='identity')f.binding.identity.session='other-UUID';
+    else if(mode==='cancel')f.ctx.confirm=()=>false;
+    else f.binding.activity=mode;
+    await f.api.send();assert.equal(f.posts.length,0,mode);assert.equal(f.box.value,'retained',mode);
+    assert.equal(f.storage.get('pane_originals_v1'),undefined,mode);
+  }
+});

@@ -32,6 +32,7 @@ const K = {
   backend: 'pane_backend_v1',
   claudeTarget: 'pane_claude_target_v1',
   nativeNoContext: 'pane_claude_no_context_v1',
+  nativeReceipt: 'pane_claude_receipt_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -157,6 +158,9 @@ const state = {
   claudeTarget: null, bindingRef: null, nativeArm: null,
   nativeTargetStatus: 'no target', targetValidation: 0, targetValidationAbort: null,
   targetChannel: null, editorId: null, targetActions: new Map(),
+  nativeBinding: null, nativeReceipt: null, nativeBusy: false, nativePolling: false,
+  nativeStorageError: '', nativeReadError: '', nativePollAfter: 0, nativeBackoff: 2000,
+  activeNativeSubmission: null,
 };
 
 // @beacon[
@@ -404,11 +408,12 @@ function renderTarget() {
   const native = state.backend === 'claude';
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
-  $('send-btn').disabled = native || !!state.sending || !!state.refineAbort;
+  $('send-btn').disabled = (native && !!nativeSendBlocked()) || !!state.sending || !!state.refineAbort;
   if (!state.refineAbort) $('refine-btn').disabled = native && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
-  $('backend-status').textContent = native ? 'Claude history Refine · native Send/control BLOCKED · N1–N3 NOT RUN' : 'OpenCode / CodeNomad';
+  $('backend-status').textContent = native ? 'Claude history Refine · native input ' + (nativeSendBlocked() || 'attended one-shot only') : 'OpenCode / CodeNomad';
+  renderNativeDelivery();
   const pill = $('target-pill');
   if (native) {
     const t = state.claudeTarget;
@@ -974,6 +979,254 @@ function showCost(cost, estimated, ms) {
   $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's   total: $' + total.toFixed(2);
 }
 
+// ---------------------------------------------------------------- Native receipt (acceptance, NEVER transport success)
+function nativeUnresolved() {
+  return !!state.nativeBinding?.unresolved || !!(state.nativeReceipt && !['confirmed','not-sent'].includes(state.nativeReceipt.state));
+}
+function nativeSendBlocked() {
+  const b = state.nativeBinding, t = state.claudeTarget;
+  if (state.nativeStorageError) return 'BLOCKED · ' + state.nativeStorageError;
+  if (state.nativeBusy) return 'BLOCKED · native operation in flight';
+  if (nativeUnresolved()) return 'BLOCKED · unresolved native operation globally; wait / inspect / release, never resend';
+  if (state.nativeReadError) return 'BLOCKED · native state unavailable';
+  if (!b?.capabilities?.nativeInput || !b.capabilities.productionQualified) return 'BLOCKED · attended N1–N3 qualification absent';
+  if (b.binding !== 'valid' || !t || t.source !== 'native' || t.uuid !== b.identity?.session) return 'BLOCKED · selected history is not the exact managed native target';
+  if (b.activity !== 'idle-candidate' || b.arm !== 'none') return 'BLOCKED · native activity / arm requires revalidation';
+  return '';
+}
+function renderNativeDelivery() {
+  const b = state.nativeBinding, r = state.nativeReceipt;
+  $('native-input').hidden = state.backend !== 'claude' && !nativeUnresolved();
+  $('native-state').textContent = b ? 'binding ' + b.binding + ' · ownership ' + b.ownership + ' · activity ' + b.activity +
+    ' · arm ' + b.arm + ' · delivery ' + b.delivery + ' · control ' + b.control : 'binding unbound · ownership released · activity unknown · arm none';
+  $('native-state').title = b?.reason || state.nativeReadError;
+  $('native-delivery').textContent = r ? 'Delivery ' + r.deliveryId + ' · ' + r.state + ' · original target ' + r.target.uuid +
+    (r.reason ? ' · ' + r.reason : '') + (r.runtimeError ? ' · ' + r.runtimeError : '') :
+    (b?.unresolved ? 'Unresolved native operation ' + (b.unresolved.deliveryId || b.unresolved.requestId) + ' · inspect / wait / release; no new input' : 'No native delivery receipt');
+  $('native-arm-send').disabled = state.backend !== 'claude' || !!nativeSendBlocked() || !!state.refineAbort;
+  $('native-release').disabled = !b?.bindingRef || state.nativeBusy;
+  $('native-read-status').disabled = state.nativePolling || state.nativeBusy;
+  $('native-recover-text').disabled = !r || !r.full || !!state.sending || !!state.refineAbort;
+  $('native-blocked').textContent = nativeSendBlocked() || 'Observe exact official terminal: empty normal prompt, sole input owner. Arm & Send is a one-shot assertion, not atomic modal detection.';
+}
+function nativeProse(text) {
+  // Validate BEFORE trim: a boundary CR/ESC must not disappear silently.
+  if (typeof text !== 'string' || /^[\s]*[\/!]/u.test(text) || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text)) {
+    throw new Error('native prose refuses / or ! prefixes and terminal controls (tab/LF allowed); text retained');
+  }
+  for (let i = 0; i < text.length; i++) {
+    const n = text.charCodeAt(i);
+    if (n >= 0xd800 && n <= 0xdbff) {
+      const next = text.charCodeAt(++i);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new Error('invalid UTF-8 prose: unpaired surrogate');
+    } else if (n >= 0xdc00 && n <= 0xdfff) throw new Error('invalid UTF-8 prose: unpaired surrogate');
+  }
+  return text;
+}
+async function nativeHash(text) {
+  if (!globalThis.crypto?.subtle) throw new Error('secure browser SHA256 unavailable; native input blocked');
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+}
+async function nativeJSON(action, body) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const resp = await fetch('/api/claude/' + action, {method: body === undefined ? 'GET' : 'POST', signal:ctrl.signal,
+      headers:body === undefined ? {} : {'Content-Type':'application/json'}, body:body === undefined ? undefined : JSON.stringify(body)});
+    const raw = await resp.text();
+    if (utf8len(raw) > 8 * 1024 * 1024) throw new Error('native response exceeds 8 MiB; no cropped status');
+    const data = JSON.parse(raw);
+    if (!resp.ok) throw new Error(data.error || 'native HTTP ' + resp.status);
+    if (data?.schemaVersion !== 1 || data.backend !== 'claude') throw new Error('native status schema mismatch');
+    return data;
+  } finally { clearTimeout(timer); }
+}
+function saveNativeReceipt(receipt) {
+  try {
+    const raw = JSON.stringify(receipt);
+    if (raw.length * 2 > 4 * 1024 * 1024) throw new Error('native receipt exceeds local recovery bound; save externally');
+    ls.set(K.nativeReceipt, raw);
+    if (ls.get(K.nativeReceipt) !== raw) throw new Error('native receipt write not verified');
+    state.nativeReceipt = receipt; state.nativeStorageError = ''; return true;
+  } catch (e) {
+    state.nativeReceipt = receipt; state.nativeStorageError = 'receipt NOT saved: ' + e.message;
+    status(state.nativeStorageError + ' · text retained; keep page open', 'err'); return false;
+  }
+}
+function sameNativeSubmission(r) {
+  const t = state.claudeTarget;
+  return state.backend === 'claude' && state.pageEpoch === r.pageEpoch && state.draftRevision === r.draftRevision &&
+    state.targetRevision === r.targetRevision && state.activeNativeSubmission === r.deliveryId &&
+    $('transcript').value === r.full && t &&
+    ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k => t[k] === r.target[k]);
+}
+function checkedNativeOutcome(data, r) {
+  const i = data.identity;
+  if (data.deliveryId !== r.deliveryId || data.operationHash !== r.operationHash || data.generation !== r.bindingRef ||
+      !['not-sent','pending','confirmed','uncertain'].includes(data.state) || !i || i.bindingRef !== r.bindingRef ||
+      i.targetRevision !== r.targetRevision || i.scope !== 'main' || i.session !== r.target.uuid ||
+      ['storeRef','sessionRef','targetRef','fileEpoch'].some(k => i[k] !== r.target[k])) throw new Error('native receipt identity/hash/revision mismatch; no acceptance');
+  if (data.state === 'confirmed') {
+    const e = data.evidence;
+    if (!e || e.generation !== r.bindingRef || e.fileEpoch !== r.target.fileEpoch || e.textHash !== r.operationHash ||
+        typeof e.recordRef !== 'string' || !e.recordRef || typeof e.uuid !== 'string' || !e.uuid ||
+        !Number.isInteger(e.offset) || e.offset < 0 || !/^[a-f0-9]{64}$/.test(e.hash) ||
+        !Number.isInteger(e.promptSequence) || e.promptSequence < 1) throw new Error('native confirmation lacks NEW record/provenance evidence');
+  }
+  return data;
+}
+// @beacon[
+//   id=opc-pane@applyNativeDelivery,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Apply ONLY identity-checked accepted receipts; pending keeps text, late confirmation preserves changed draft/page/target and never retries input or steals focus.,
+// ]
+async function applyNativeDelivery(data) {
+  const old = state.nativeReceipt;
+  checkedNativeOutcome(data, old);
+  // Confirmed acceptance is durable even when a later status/response fails.
+  if (old.state === 'confirmed' && data.state !== 'confirmed') throw new Error('accepted delivery cannot regress to retryable state');
+  const r = {...old,state:data.state,reason:data.reason || '',evidence:data.evidence,runtimeError:data.runtimeError || null};
+  if (!saveNativeReceipt(r)) return;
+  if (r.state !== 'confirmed' || r.handled) { renderTarget(); return; }
+  // Persist idempotent application BEFORE awaits/clear: reload must never reuse page authority.
+  r.handled = true;
+  if (!saveNativeReceipt(r)) return;
+  let lastSaved = true;
+  try { ls.set(K.lastSent, r.text); if (ls.get(K.lastSent) !== r.text) throw new Error('last-sent not verified'); }
+  catch (_) { lastSaved = false; }
+  const copied = await copyText(r.text);
+  let draftSaved = true, cleared = false;
+  if (sameNativeSubmission(r)) {
+    $('transcript').value = ''; draftChanged(); cleared = true; draftSaved = saveDraft();
+    try { if (ls.get(K.draft) !== '') draftSaved = false; } catch (_) { draftSaved = false; }
+  }
+  status('Claude accepted in original target ' + r.target.uuid + (cleared ? ' · unchanged draft cleared' : ' · current draft retained') +
+    ' · original in recovery' + (lastSaved ? '' : ' · last-sent NOT saved') + (copied ? '' : ' · clipboard unavailable') +
+    (draftSaved ? '' : ' · cleared draft NOT saved; reload may restore already-sent text') + (r.runtimeError ? ' · ' + r.runtimeError : ''), draftSaved ? 'ok' : 'err');
+  renderTarget();
+}
+// @beacon[
+//   id=opc-pane@pollNativeDelivery,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Read-only global native state/receipt reconciliation after reload or lost HTTP; bounded polling never repeats Arm/Send/control, even across backend/target changes.,
+// ]
+async function pollNativeDelivery(force = false) {
+  if (state.nativePolling || state.nativeBusy || (!force && Date.now() < state.nativePollAfter)) return;
+  state.nativePolling = true;
+  try {
+    const b = await nativeJSON('binding');
+    if (!['valid','invalid','unbound'].includes(b.binding)) throw new Error('native binding state invalid');
+    state.nativeBinding = b; state.nativeReadError = '';
+    const r = state.nativeReceipt;
+    if (r && r.state !== 'not-sent' && (!r.handled || force || b.activity === 'error' || ['pending','uncertain'].includes(r.state))) {
+      const outcome = await nativeJSON('delivery?deliveryId=' + encodeURIComponent(r.deliveryId));
+      await applyNativeDelivery(outcome);
+    }
+    state.nativeBackoff = 2000;
+  } catch (e) {
+    state.nativeReadError = e.message; state.nativeBackoff = Math.min(15000, Math.max(3000, state.nativeBackoff * 2));
+    // HTTP loss/404 cannot free a possible submission or invent not-sent/accepted.
+  } finally {
+    state.nativePolling = false; state.nativePollAfter = Date.now() + state.nativeBackoff; renderTarget();
+  }
+}
+async function initializeNativeDelivery() {
+  try {
+    const raw = ls.get(K.nativeReceipt);
+    if (raw) {
+      if (raw.length * 2 > 4 * 1024 * 1024) throw new Error('native receipt exceeds local recovery bound');
+      const r = JSON.parse(raw);
+      if (r?.schemaVersion !== 1 || !/^[A-Za-z0-9_-]{1,256}$/.test(r.deliveryId) || !r.target || r.target.scope !== 'main' ||
+          typeof r.bindingRef !== 'string' || !r.bindingRef || typeof r.pageEpoch !== 'string' ||
+          !Number.isInteger(r.draftRevision) || !Number.isInteger(r.targetRevision) || r.draftRevision < 0 || r.targetRevision < 0 ||
+          ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid'].some(k => typeof r.target[k] !== 'string' || !r.target[k]) ||
+          typeof r.full !== 'string' || typeof r.text !== 'string' || nativeProse(r.full).trim() !== r.text ||
+          !['prepared','pending','uncertain','not-sent','confirmed'].includes(r.state) || typeof r.handled !== 'boolean' ||
+          (r.handled && r.state !== 'confirmed') || await nativeHash(r.text) !== r.operationHash) throw new Error('native receipt corrupt; export before any recovery decision');
+      state.nativeReceipt = r; // NEVER restore activeNativeSubmission, page epoch or live arm
+    }
+  } catch (e) { state.nativeStorageError = e.message; }
+  await pollNativeDelivery(true);
+}
+async function releaseNativeInput(armed = state.nativeArm) {
+  const b = armed?.state || state.nativeBinding;
+  state.nativeArm = null;
+  if (!b?.bindingRef) return;
+  const wasBusy = state.nativeBusy; state.nativeBusy = true; renderTarget();
+  try {
+    state.nativeBinding = await nativeJSON('release',{schemaVersion:1,bindingRef:b.bindingRef,
+      activityRevision:b.activityRevision,controlRevision:b.controlRevision,operationHash:armed?.operation?.operationHash || null});
+    status('Input released; official terminal approval/picker only. Revalidate and Arm anew; no unresolved operation abandoned', '');
+  } catch (e) {
+    state.nativeReadError = 'release not established: ' + e.message;
+    status(state.nativeReadError + ' · refreshing actual ownership; do not assume it', 'err');
+    try { state.nativeBinding = await nativeJSON('binding'); } catch (_) { /* keep visibly unavailable */ }
+  }
+  finally { state.nativeBusy = wasBusy; renderTarget(); }
+}
+// @beacon[
+//   id=opc-pane@sendNative,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Existing editor native attended Arm&Send: validate untrimmed prose, verify full original and receipt before input, freeze every identity/revision; loss stays uncertain, no POST retry.,
+// ]
+async function sendNative() {
+  if (state.nativeBusy || state.sending || state.refineAbort || nativeUnresolved() || state.nativeStorageError) {
+    return status('Claude input unavailable / unresolved; text retained. Wait, inspect or release; never resend blindly', 'err');
+  }
+  const full = $('transcript').value, t = state.claudeTarget && {...state.claudeTarget};
+  const capture = {pageEpoch:state.pageEpoch,draftRevision:state.draftRevision,targetRevision:state.targetRevision,target:t,full};
+  let r = null, armed = null, attempted = false, armAttempted = false;
+  try {
+    nativeProse(full); const text = full.trim(); if (!text) throw new Error('nothing to send');
+    if (!t || t.source !== 'native') throw new Error('Claude Send unavailable: history-only / no managed native target');
+    state.nativeBusy = true; state.sending = true; renderTarget();
+    const hash = await nativeHash(text);
+    const b = await nativeJSON('binding'); state.nativeBinding = b; state.nativeReadError = '';
+    // Busy here is ours; all other gate/identity/activity conditions still apply.
+    if (!b.capabilities?.nativeInput || !b.capabilities.productionQualified || b.binding !== 'valid' || b.unresolved ||
+        b.identity?.session !== t.uuid || b.activity !== 'idle-candidate' || b.arm !== 'none' || !b.bindingRef ||
+        !Number.isInteger(b.activityRevision) || !Number.isInteger(b.controlRevision)) throw new Error('Claude Send unavailable: qualified exact empty-prompt candidate absent');
+    const actual = await fetchClaudeTarget(t.targetRef);
+    if (['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].some(k => actual[k] !== t[k])) throw new Error('native source/path/epoch changed');
+    r = {schemaVersion:1,deliveryId:crypto.randomUUID(),operationHash:hash,bindingRef:b.bindingRef,...capture,
+      text,state:'prepared',handled:false,reason:'prepared locally; no accepted record yet'};
+    state.activeNativeSubmission = r.deliveryId;
+    if (!sameNativeSubmission(r)) throw new Error('draft/page/target changed before arm');
+    if (!confirm('Arm & Send THIS ONE operation to Claude ' + t.uuid + '?\n\n' + text +
+      '\n\nI am attending the exact official terminal: NORMAL EMPTY prose prompt, no dialog/menu, sole controller input owner (read-only observer). A modal can still appear; this assertion is NOT atomic readiness. Release for approvals.')) return;
+    if (!sameNativeSubmission(r)) throw new Error('draft/page/target changed during assertion');
+    if (!retainOriginal(full, 'Claude Send')) return;
+    if (!saveNativeReceipt(r)) return; // before Arm and before Send; no clipboard-only recovery
+    armAttempted = true;
+    armed = await nativeJSON('arm',{schemaVersion:1,bindingRef:b.bindingRef,targetRef:t.targetRef,targetRevision:r.targetRevision,
+      activityRevision:b.activityRevision,controlRevision:b.controlRevision,operation:{kind:'send',operationId:r.deliveryId,operationHash:hash},attendedEmptyPrompt:true});
+    const op = armed.operation;
+    if (!armed.armId || op?.kind !== 'send' || op.operationId !== r.deliveryId || op.operationHash !== hash ||
+        armed.bindingRef !== b.bindingRef || armed.targetRef !== t.targetRef || armed.targetRevision !== r.targetRevision ||
+        !Number.isInteger(armed.activityRevision) || armed.controlRevision !== b.controlRevision) throw new Error('native Arm echo mismatch');
+    state.nativeArm = armed;
+    if (!sameNativeSubmission(r)) throw new Error('draft/page/target changed after Arm; arm invalidated');
+    const body = {schemaVersion:1,deliveryId:r.deliveryId,bindingRef:b.bindingRef,targetRef:t.targetRef,targetRevision:r.targetRevision,
+      activityRevision:armed.activityRevision,controlRevision:armed.controlRevision,armId:armed.armId,operationHash:hash,text};
+    if (utf8len(JSON.stringify(body)) > 4 * 1024 * 1024) throw new Error('native Send JSON exceeds 4 MiB; zero input');
+    r = {...r,state:'pending',reason:'submission may reach native; waiting for NEW accepted record'};
+    if (!saveNativeReceipt(r)) return;
+    attempted = true; state.nativeArm = null;
+    await applyNativeDelivery(await nativeJSON('send',body)); // ONE POST, never a retry
+    if (state.nativeReceipt.state !== 'confirmed') status('Claude ' + state.nativeReceipt.state + ' · full text retained; read status / inspect / release, never resend', '');
+  } catch (e) {
+    if (r && state.nativeReceipt?.deliveryId === r.deliveryId && state.nativeReceipt.state !== 'confirmed') {
+      saveNativeReceipt({...state.nativeReceipt,state:attempted ? 'uncertain' : 'not-sent',reason:e.message});
+    }
+    status('Claude ' + (attempted ? 'uncertain' : 'not sent') + ': ' + e.message + ' · text retained; no automatic retry', 'err');
+  } finally {
+    if (armAttempted && !attempted) await releaseNativeInput(armed || {state:state.nativeBinding,operation:{operationHash:r.operationHash}});
+    state.nativeArm = null; state.nativeBusy = false; state.sending = false; renderTarget();
+  }
+}
 // ---------------------------------------------------------------- Send (straight to OpenCode)
 // @beacon[
 //   id=opc-pane@send,
@@ -983,7 +1236,7 @@ function showCost(cost, estimated, ms) {
 // ]
 async function send() {
   if (state.sending) return;
-  if (state.backend === 'claude') return status('Claude Send unavailable until U3/native gates; text retained', 'err');
+  if (state.backend === 'claude') return sendNative();
   const targetRevision = state.targetRevision;
   const box = $('transcript');
   const full = box.value, text = full.trim();
@@ -1147,6 +1400,17 @@ function wire() {
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
+  $('native-arm-send').onclick = sendNative;
+  $('native-release').onclick = () => { if (!state.nativeBusy) releaseNativeInput(); };
+  $('native-read-status').onclick = () => pollNativeDelivery(true);
+  $('native-recover-text').onclick = () => {
+    const r = state.nativeReceipt, box = $('transcript');
+    if (!r || state.sending || state.refineAbort) return;
+    if (box.value && !confirm('Restore the original native submission text? This does NOT resend or abandon its receipt.')) return;
+    if (box.value && !retainOriginal(box.value, 'native receipt restore')) return;
+    box.value = r.full; draftChanged(); saveDraft(); box.focus();
+    status('Native original restored; receipt unchanged. Do not resend uncertain text', '');
+  };
   $('restore-btn').onclick = () => {
     if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
     const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
@@ -1194,11 +1458,13 @@ function wire() {
 async function main() {
   wire();
   await initializeTargetState();
+  await initializeNativeDelivery();
   await loadSessions();
   await pollWatcher();
   status('ready', 'ok');
   setInterval(pollWatcher, 700);
   setInterval(loadSessions, 60000);
+  setInterval(() => pollNativeDelivery(), 2000);
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
   $('transcript').focus();
 }

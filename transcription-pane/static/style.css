@@ -85,3 +85,8 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 #native-context-choice { padding: 4px 12px; overflow-wrap: anywhere; }
 #native-context-choice label { display: inline-flex; align-items: center; gap: 5px; }
 #native-context-choice[hidden] { display: none; }
+#native-input { flex: 0 0 auto; max-width: 100%; margin: 4px 0; padding: 6px; border: 1px solid #626975; border-radius: 5px; }
+#native-input summary { cursor: pointer; }
+#native-state, #native-blocked, #native-delivery { white-space: pre-wrap; overflow-wrap: anywhere; }
+.native-actions { flex-wrap: wrap; gap: 5px; }
+.native-actions button { white-space: normal; }

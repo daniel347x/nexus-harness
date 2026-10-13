@@ -15,10 +15,13 @@
       window.fixture={providers:[],contextReads:0,targetReads:0,copied:[],errors:[],failContext:false,replaceSource:false,defer:false,release:null};
       addEventListener('error',e=>fixture.errors.push(e.message));
       const store=new Map([['refine_provider','anthropic'],['refine_anthropic_api_key','INERT-NOT-A-KEY']]);
+      fixture.store=store;fixture.nativePosts=[];fixture.nativeOutcome=null;fixture.nativeSendWait=false;fixture.releaseSend=null;
       Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>fixture.copied.push(t)},configurable:true});
       const ref=c=>c.repeat(32);
       fixture.target={schemaVersion:1,backend:'claude',targetRef:ref('A'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),scope:'main',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:'22222222-2222-4222-8222-222222222222',title:'Synthetic main history',source:'windows-history',bindingRef:null};
+      fixture.binding={schemaVersion:1,backend:'claude',binding:'valid',bindingRef:'generation-fixture',identity:{session:fixture.target.uuid},ownership:'released',activity:'idle-candidate',arm:'none',delivery:'none',control:'none',activityRevision:7,controlRevision:2,capabilities:{nativeInput:false,productionQualified:false},unresolved:null};
+      fixture.outcome=(body,state='pending')=>({schemaVersion:1,backend:'claude',deliveryId:body.deliveryId,operationHash:body.operationHash,generation:body.bindingRef,state,reason:'synthetic '+state,identity:{storeRef:fixture.target.storeRef,sessionRef:fixture.target.sessionRef,targetRef:fixture.target.targetRef,fileEpoch:fixture.target.fileEpoch,session:fixture.target.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},evidence:state==='confirmed'?{recordRef:'record-new',uuid:'uuid-new',offset:30,hash:'a'.repeat(64),textHash:body.operationHash,fileEpoch:fixture.target.fileEpoch,generation:body.bindingRef,promptSequence:8}:null});
       fixture.context='[USER]\\nload_rows [ap:ABC123]\\n\\n---\\n\\n[ASSISTANT]\\nGenuine prose 😀';
       fixture.result='cleaned words 😀';
       fixture.stream=()=>new Response([
@@ -29,6 +32,16 @@
         {type:'message_stop'}
       ].map(e=>'event: '+e.type+'\\ndata: '+JSON.stringify(e)+'\\n\\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
       window.fetch=async(url,opts)=>{
+        if(url==='/api/claude/binding')return new Response(JSON.stringify(fixture.binding));
+        if(url.startsWith('/api/claude/delivery?'))return new Response(JSON.stringify(fixture.nativeOutcome));
+        if(['/api/claude/arm','/api/claude/send','/api/claude/release'].includes(url)){
+          const body=JSON.parse(opts.body);fixture.nativePosts.push({url,body});
+          if(url.endsWith('/release'))return new Response(JSON.stringify({...fixture.binding,ownership:'released'}));
+          if(url.endsWith('/arm'))return new Response(JSON.stringify({schemaVersion:1,backend:'claude',...body,armId:'arm-one',activityRevision:8,state:{...fixture.binding,activityRevision:8}}));
+          fixture.nativeOutcome=fixture.outcome(body);fixture.binding.unresolved=fixture.nativeOutcome;
+          if(fixture.nativeSendWait)await new Promise(r=>fixture.releaseSend=r);
+          return new Response(JSON.stringify(fixture.nativeOutcome));
+        }
         if(url==='/api/tool-selection')return new Response(JSON.stringify({epoch:'inert-mailbox',revision:0,selection:null}));
         if(url.startsWith('/api/claude/context?')){
           fixture.contextReads++;
@@ -51,7 +64,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext,pollNativeDelivery,initializeNativeDelivery}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
@@ -93,6 +106,26 @@
     check('narrow controls stay inside page and dictation readable',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-context-choice').getBoundingClientRect().right<=frame.clientWidth);
     check('held inspection remains independent and not opened by Refine',el('tool-inspector').hidden);
     check('no actual native/live network or runtime qualification was exercised',f.errors.length===0&&el('send-btn').disabled);
+    check('real native ownership/receipt controls are labeled separately, no permanent green ready',el('native-arm-send').disabled&&/ownership/.test(el('native-state').textContent)&&/atomic/.test(el('native-input').textContent));
+    // Qualified transport STATE doubles are isolated to THIS fixture; no controller/native grant.
+    f.target.source='native';f.api.state.claudeTarget={...f.target};f.binding.capabilities={nativeInput:true,productionQualified:true};
+    f.api.state.nativeBinding=f.binding;w.confirm=()=>true;f.api.renderTarget();box.value='  native original 😀\n\ntail  ';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    box.focus();el('native-arm-send').click();await sleep(80);
+    check('real Arm&Send button uses exact one-shot identity/hash and ONE native POST',f.nativePosts.filter(p=>p.url.endsWith('/send')).length===1&&f.nativePosts[0].body.attendedEmptyPrompt===true&&f.nativePosts[1].body.text==='native original 😀\n\ntail');
+    check('HTTP200 pending retains full draft and verified original/receipt',box.value==='  native original 😀\n\ntail  '&&f.api.readOriginals()[0].text===box.value&&JSON.parse(f.store.get('pane_claude_receipt_v1')).state==='pending');
+    check('pending Send releases short transport lock, independent Refine/browsing not held forever',f.api.state.sending===false&&!el('refine-btn').disabled&&el('send-btn').disabled);
+    const submitted=f.nativePosts.find(p=>p.url.endsWith('/send')).body;
+    box.value='edited after pending';box.dispatchEvent(new w.Event('input',{bubbles:true}));box.focus();
+    f.nativeOutcome=f.outcome(submitted,'confirmed');f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
+    check('late confirmed exact record preserves edited current draft/focus, saves accepted last-sent',box.value==='edited after pending'&&d.activeElement===box&&f.store.get('pane_last_sent')==='native original 😀\n\ntail'&&/current draft retained/.test(el('status').textContent));
+    box.value='  unchanged second 😀  ';box.dispatchEvent(new w.Event('input',{bubbles:true}));await f.api.send();
+    const second=f.nativePosts.filter(p=>p.url.endsWith('/send'))[1].body;f.nativeOutcome=f.outcome(second,'confirmed');f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
+    check('unchanged confirmed clears real textarea and verifies draft storage only after acceptance',box.value===''&&f.store.get('pane_draft')===''&&/unchanged draft cleared/.test(el('status').textContent));
+    // HTML textarea normalizes assigned CR to LF; the unit test covers the raw CR policy.
+    box.value='\x1boriginal';const count=f.nativePosts.length;await f.api.send();
+    check('boundary ESC refused before trim with full text retained and zero native POST',box.value==='\x1boriginal'&&f.nativePosts.length===count);
+    check('native expanded controls wrap at420px without stealing inspector/dictation layout',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-arm-send').getBoundingClientRect().right<=frame.clientWidth);
+    check('all native operations above used only inert mocked responses, no real qualification',f.errors.length===0&&el('tool-inspector').hidden);
   }catch(e){rows.push({name:'fixture error: '+e.message,passed:false});}
   const failed=rows.filter(r=>!r.passed).length;
   window.testResults={passed:rows.length-failed,failed,results:rows};document.body.dataset.testPassed=String(failed===0);
