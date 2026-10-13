@@ -287,6 +287,7 @@ class Record:
     scope: str = "main"
     kind: str = "diagnostic"
     reason: str | None = None
+    version: str | None = None
     calls: list = field(default_factory=list)
     results: list = field(default_factory=list)
     prose_bytes: int = 0
@@ -334,6 +335,7 @@ class ClaudeReader:
         self.summary_limit = summary_limit
         self.probe_version = probe_version  # narrow opt-in candidate evidence, not general fixture support
         self.qualified_sources = {}  # exact controller-qualified native source/epoch, never global version support
+        self.owned_scope = None  # isolated coordinator restriction only, not a browser path selector
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
         self.discovery = None
@@ -367,6 +369,9 @@ class ClaudeReader:
         return value[1]
 
     def _walk(self):
+        if self.owned_scope is not None:
+            yield ("file", self.owned_scope)
+            return
         for sid, config in self.stores.items():
             root = config["root"]
             if not root.is_dir():
@@ -436,6 +441,8 @@ class ClaudeReader:
         return diagnostics, complete
 
     def _index(self, sid, path):
+        if self.owned_scope is not None and (sid, Path(path)) != self.owned_scope:
+            raise ReaderError(403, "contained", "isolated qualification reads only its exact owned transcript")
         key = (sid, path)
         if key not in self.files:
             self.files[key] = FileIndex(path, self.stores[sid]["root"], self.inventory[key]["session"], sid)
@@ -593,6 +600,7 @@ class ClaudeReader:
             trace = "subagents" in index.path.relative_to(index.root).parts
             record.scope = ("agent:" + (agent or index.path.stem)) if trace or agent else "sidechain" if side else "main"
             version = scalar(fields, "version", "string")
+            record.version = version
             if version not in (None, *SUPPORTED_VERSIONS) and self.qualified_sources.get(
                     (index.store, index.path, index.epoch)) != version:
                 record.reason = "unsupported-version:" + version
@@ -1006,6 +1014,7 @@ class ClaudeReader:
             selected, choices = self._path(index, "main")
             if (index.epoch != previous["fileEpoch"] or index.status != "complete" or not selected or
                     len(choices) != 1 or len(selected) < previous["count"] or
+                    any(r.kind in ("user", "assistant") and r.version != version for r in selected) or
                     any(r.reason and r.reason != "unsupported-version:" + version for r in selected)):
                 raise ReaderError(409, "stale-epoch", "qualified native source incarnation/layout unavailable")
             prefix = digest(json.dumps([[r.uuid, r.hash] for r in selected][:previous["count"]],
@@ -1019,6 +1028,25 @@ class ClaudeReader:
                 if row.reason == "unsupported-version:" + version:
                     row.reason = None
             self._stable(index)
+
+    def restrict_owned_scope(self, transcript, session):
+        """Isolated coordinator: discovery and indexed reads see only its bound UUID.
+
+        Never an HTTP/config root option. Normal reader behavior is unchanged.
+        Return the previous restriction so the owned ephemeral server can restore
+        it when closed; the transcript itself is never copied or modified.
+        """
+        with self.lock:
+            path = Path(transcript)
+            matches = [(sid, c) for sid, c in self.stores.items() if c.get("native") and
+                       c["root"] in path.resolve().parents]
+            if len(matches) != 1 or path.stem != session:
+                raise ReaderError(403, "contained", "exact managed native source required")
+            with open_contained(matches[0][1]["root"], path):
+                pass
+            previous = self.owned_scope
+            self.owned_scope = (matches[0][0], path)
+            return previous
 
     def operation_checkpoint(self, target_ref, transcript, session, previous=None, expected_text=None):
         """Metadata only; never another parser/body store or a browser path route.

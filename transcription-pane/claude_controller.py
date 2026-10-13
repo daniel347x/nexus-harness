@@ -1924,18 +1924,33 @@ class PreflightCoordinator:
     def cockpit(self):
         # Same production Handler/assets/controller, fresh ephemeral listener and
         # fresh human browser profile only. Never 9911/9899, never the used cockpit.
-        import server
+        # Do not import an unrelated configured live controller from the caller's
+        # environment. Only the explicitly owned controller is attached below.
+        prior_run = os.environ.pop("CLAUDE_CONTROLLER_RUN", None)
+        try:
+            import server
+        finally:
+            if prior_run is not None:
+                os.environ["CLAUDE_CONTROLLER_RUN"] = prior_run
         from http.server import ThreadingHTTPServer
         old_reader, old_controller, old_mailbox = server._claude_reader, server._claude_controller, server._tools
-        server._claude_reader, server._claude_controller = self.controller.reader, self.controller
-        server._tools = server.ToolMailbox()
-        http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        thread = threading.Thread(target=http.serve_forever, daemon=True)
-        thread.start()
+        previous_scope = self.controller.reader.restrict_owned_scope(self.controller.identity, self.controller.meta["session"])
+        http, thread = None, None
         try:
+            server._claude_reader, server._claude_controller = self.controller.reader, self.controller
+            server._tools = server.ToolMailbox()
+            http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            http.nativeQualificationOnly = True  # restriction, NEVER an input capability
+            thread = threading.Thread(target=http.serve_forever, daemon=True)
+            thread.start()
             yield "http://127.0.0.1:" + str(http.server_address[1])
         finally:
-            http.shutdown(); http.server_close(); thread.join(timeout=5)
+            if thread is not None:
+                http.shutdown(); thread.join(timeout=5)
+            if http is not None:
+                http.server_close()
+            with self.controller.reader.lock:
+                self.controller.reader.owned_scope = previous_scope
             server._claude_reader, server._claude_controller, server._tools = old_reader, old_controller, old_mailbox
 
 

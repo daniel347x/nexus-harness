@@ -48,6 +48,15 @@ class ReaderTests(unittest.TestCase):
         replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());replacement.replace(self.path)
         with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
 
+    def test_qualified_native_build_cannot_promote_a_different_supported_record_version(self):
+        import claude_reader as cr
+        rows=[record(1,content="old supported native format",cwd=str(self.root))]
+        rows[0]["version"]="2.1.185"
+        self.write(rows)
+        reader=cr.ClaudeReader([{"id":"native","root":str(self.root),"native":True}],probe_version="2.1.296")
+        cp=reader.native_checkpoint(str(self.path),SESSION,None)
+        with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
+
     def test_operation_checkpoint_full_new_prose_logical_prefix_and_private_recovery(self):
         self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
         rows=[record(1,content="old"),record(2,1,"assistant",[{"type":"text","text":"answer"}])]

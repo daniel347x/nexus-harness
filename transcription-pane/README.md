@@ -24,7 +24,11 @@ receipt is not that proof.
 
 The isolated N3 cockpit uses the production Handler/assets/controller on a NEW
 ephemeral loopback listener and a fresh browser profile, never the used9911/9899
-pages. Before its input capability appears, N1's actual Manager/Workflowy/record/
+pages. Discovery/indexed reads are restricted to the exact owned native UUID/path;
+OpenCode proxy/Send/watcher routes are refused in this test listener. Other native
+histories are not scanned. Normal served reader/OpenCode behavior is unchanged.
+Large stored-call fixtures remain OFFLINE evidence, not extra paid native probes.
+Before its input capability appears, N1's actual Manager/Workflowy/record/
 effective evidence and N2's actual busy refusal and detected after-arm modal /
 release/revalidation must be observed. Missing/undetectable modal evidence blocks
 N2 for Conductor/Dan's consequential choice; TTL/Stop/assertions never solve it.

@@ -671,7 +671,16 @@ class QualificationTests(unittest.TestCase):
             with urllib.request.urlopen(origin+"/sessions",timeout=5) as response:
                 self.assertIn(b"sessions.js",response.read())
             self.assertIs(server._claude_controller,self.c)
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(origin+"/oc/api/session",timeout=5)
+            self.assertEqual(denied.exception.code,403)
+            foreign=self.f.root/(uid(99)+".jsonl")
+            foreign.write_text("PRIVATE FOREIGN HISTORY MUST NOT BE READ")
+            self.assertEqual(list(self.c.reader._walk()),[("file",self.c.reader.owned_scope)])
+            self.c.reader.inventory[("native",foreign)]={"session":uid(99),"sequence":0,"cwd":"unknown","title":"foreign","status":"indexing"}
+            with self.assertRaises(cc.ReaderError):self.c.reader._index("native",foreign)
         self.assertEqual(old,(server._claude_reader,server._claude_controller,server._tools))
+        self.assertIsNone(self.c.reader.owned_scope)
 
     def test_full_n3_coordinator_real_reader_engine_proofs_with_explicit_native_and_cockpit_doubles(self):
         co=cc.PreflightCoordinator(self.c)

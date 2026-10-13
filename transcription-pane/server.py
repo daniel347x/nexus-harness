@@ -911,6 +911,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
     def _route(self):
         parsed = urlsplit(self.path)
+        if getattr(self.server, "nativeQualificationOnly", False) and (parsed.path.startswith("/oc/") or
+                parsed.path in ("/api/send", "/api/active-session")):
+            return self._json(403, {"error": "isolated native qualification never accesses or controls OpenCode"})
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
