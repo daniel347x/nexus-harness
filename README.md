@@ -98,16 +98,25 @@ registry/explicit metadata establishes program ownership. Unclassified/conflicti
 Recent makes only bounded small-root identity/registry checks (up to four roots); `--no-workflowy` skips
 even those. It does not load reports, program state or push a modal unless program roots are explicitly named.
 
-Compact program groups show numbered conductors ascending: current/newest gets up to 10 first-line messages,
-older ones 3 (5 with just two conductors), including the first purpose/ignition line within that budget.
-Each entire conductor subsection (divider included) is indented beneath its group, with no header-to-first-session
-blank line; remaining workers/helpers and Manager-direct job leads are nested beneath their headings too.
-At most the first and latest five conductors get summaries, plus any active conductors; omitted counts are explicit.
-Worker/helper lists show active rows plus up to six recent rows, with links and omitted counts, not their histories.
-`--lines N` explicitly uses N recent messages for each displayed conductor/job (no purpose insertion);
-`--full` lifts the conductor summary cap and requests `--bytes` tails for every owned session, excluding parked bases.
-`--workers current|all|N` controls the slim roster. `--sid` still selects exactly the requested session, children included.
-`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger/report pointers and the modal;
+Running and recent share a lean entry header and one line per selected session: SID, live status,
+role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
+up to two newest workers when none are active. It fetches no histories. Program headers use the
+same ownership/verification grammar in every mode; unavailable evidence stays unverified.
+`oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
+the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
+An older conductor's final is the last assistant text of the turn spanning successor creation:
+the last assistant text before the first later incoming non-assistant message (a return or steer).
+If the conductor was already idle when the successor was created, it falls back to the last
+pre-creation assistant text; missing evidence says UNKNOWN. Later wake-ups collapse into one line.
+Human report accounts retain both ends, cropping the middle.
+The current conductor shows ten recent first-line messages (`--lines N`). Workers are program-wide:
+five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
+fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
+Report/account reads are guarded and count/byte/deadline bounded; unavailable reads use visible fallbacks.
+`--workers current|all|N` changes the recent worker selection (live workers remain included).
+`--detail` restores compact conductor blocks, linked rosters and message summaries for recent/named views.
+`--full` requests `--bytes` tails for every owned session, excluding parked bases.
+`--sid` still selects exactly the requested session, children included;
 `--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].

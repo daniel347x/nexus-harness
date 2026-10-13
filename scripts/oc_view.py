@@ -23,40 +23,44 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
 Usage:
     oc.sh view                                  # server-wide running sessions, one line each; no histories or modal
     oc.sh view --running                        # same; --verify-programs optionally verifies small program roots
-    python oc_view.py "[ap:PROG]"                 # COMPACT (default, ~5-15 KB): state + pointers + recent message lines + modal
-    python oc_view.py "[ap:PROG]" --full          # the old large boom: a 5000-byte tail for EVERY session, seats included
-    python oc_view.py "[ap:PROG]" --lines 20      # compact, with the first line of each conductor's last 20 messages
-    python oc_view.py "[ap:A]" "[ap:B]" "[ap:C]"   # several programs: section break each; one chronological modal
-    python oc_view.py "[ap:PROG]" --modal human      # every human account, not just the Navigator's
-    python oc_view.py "[ap:PROG]" --no-modal
-    python oc_view.py --title "Onboarding"        # any sessions whose title contains this (repeatable)
-    python oc_view.py --sid ses_abc123            # explicit OpenCode session id (repeatable)
+    oc.sh view "[ap:PROG]"                      # state + last three conductors/reports + newest finished/live workers + modal
+    oc.sh view "[ap:PROG]" --conductors 2 --finished 3
+    oc.sh view --recent 5 --detail               # restore detailed compact blocks/rosters/messages
+    oc.sh view "[ap:PROG]" --full                # a 5000-byte tail for EVERY owned session, workers included
+    oc.sh view "[ap:PROG]" --lines 20            # current conductor's last 20 first-line messages
+    oc.sh view "[ap:A]" "[ap:B]" "[ap:C]"         # several programs: section break each; one chronological modal
+    oc.sh view "[ap:PROG]" --modal human         # every human account, not just the Navigator's
+    oc.sh view "[ap:PROG]" --no-modal
+    oc.sh view --title "Onboarding"             # any sessions whose title contains this (repeatable)
+    oc.sh view --sid ses_abc123                  # explicit OpenCode session id (repeatable)
     oc.sh view --recent 5 --no-workflowy          # 5 logical jobs/groups, by observed update/activity (not creation)
-    python oc_view.py "[ap:PROG]" --modal all         # everything under the program root, raw
-    python oc_view.py "[ap:PROG]" --tags prog-navigator prog-report   # a tag subset (implies --modal tags)
-    python oc_view.py "[ap:PROG]" --bytes 3000 --tab BOOM
-    python oc_view.py "[ap:PROG]" --workers current   # + one lean line for the Conductor's current worker (sid8 for oc_peek)
-    python oc_view.py "[ap:PROG]" --workers all       # … for every worker · --workers 3 = the 3 most recent
+    oc.sh view "[ap:PROG]" --modal all            # everything under the program root, raw
+    oc.sh view "[ap:PROG]" --tags prog-navigator prog-report   # a tag subset (implies --modal tags)
+    oc.sh view "[ap:PROG]" --full --bytes 3000 --tab BOOM
+    oc.sh view "[ap:PROG]" --workers current      # all live workers plus the newest finished/idle worker
+    oc.sh view "[ap:PROG]" --workers all          # every worker · --workers 3 = live + 3 newest finished/idle
 
-Compact mode for explicit selectors (default since Manager-Session-133; Dan: the boom must be usable, not 100 KB+):
-    ConductorState's key fields in full (stage, pending_halt, next_step, last_decision, cost_so_far), the
-    registry, the Ledger's item count and how many are still open, POINTERS (handle + title, and the parent
-    that says who wrote it) to the newest Conductor Report and the 6 newest-created 'For the human' accounts,
-    the FIRST LINE of each conductor's last --lines messages (user messages too, so a steer shows), and the
-    program's workers/helpers as lean linked rows for the busy ones + up to 6 recent (the rest counted).
-    Read what the pointers name with node.read; read a session with oc_peek.py.
+Running/recent share lean headers and session rows; recent shows active sessions or the newest
+    conductor/lead and up to two newest workers. Named programs retain ConductorState, registry and Ledger
+    counts, then the last --conductors registry rows: older conductors' handoff-turn final text and human
+    reports, current conductor's recent first-line messages (no ignition). Post-handoff wake-ups collapse
+    into one line. Program-wide --finished workers plus every live worker show human accounts or last
+    assistant text. Excerpts preserve both ends; account lookups are guarded and deadline/count/byte bounded.
+    --detail restores compact blocks, rosters and pointers. --full retains exhaustive session tails.
 
 Options:
     --running        server-wide active sessions (also the bare-command default); no histories or modal
     --verify-programs  running only: optional bounded small-root registry/name verification
     --full           the old output: a --bytes tail per session, every seat and helper included
-    --lines N        compact: explicit recent messages per displayed conductor/job; default current 10, older 3/5
+    --detail         detailed compact blocks/rosters/messages for recent or named programs
+    --conductors N   named program: last N registry conductors (default 3)
+    --finished K     named program: K newest finished/idle workers, plus every live one (default 5)
+    --lines N        current conductor's recent first-line messages (default 10); --detail: each block
     --bytes N        --full: tail budget per session, message text only (default 5000)
     --tab NAME       target tab for the modal push (default BOOM, the dedicated boom tab)
     --modal MODE     navigator (default) | human | all | tags — what the modal shows (see above)
     --tags T [T...]  tag families for --modal tags (default: prog); giving --tags implies --modal tags
-    --workers W      current | all | N — beneath each session block, linked worker/helper rows:
-                     `sid · status · ago · role/agent · title · parent`. Full turn bodies are oc_peek.py's job
+    --workers W      current | all | N — recent worker selection (live always included), or --detail roster
     --no-modal       skip the modal push
     --no-workflowy   skip Workflowy entirely (OpenCode-only view)
     --show-tools     include one-line tool-call markers in the tails
@@ -224,7 +228,7 @@ def _mcp_url() -> str:
 
 
 def _result_text(res: Any) -> str:
-    """Flatten a fastmcp CallToolResult to text (tools here return text or JSON)."""
+    """Flatten an MCP CallToolResult to text (tools here return text or JSON)."""
     data = getattr(res, "data", None)
     if isinstance(data, (dict, list)):
         return json.dumps(data)
@@ -259,22 +263,55 @@ def _is_forbidden_parameter(txt: str) -> bool:
 #   kind=ast,
 # ]
 class Workflowy:
-    def __init__(self) -> None:
-        from fastmcp import Client  # local import: keep OpenCode-only mode dependency-free
-
+    def __init__(self, lightweight: bool = False) -> None:
         tok = _token()
         if not tok:
             raise RuntimeError("no Workflowy MCP bearer token found (WORKFLOWY_BROKER_TOKEN / token file)")
-        self._client = Client(_mcp_url(), auth=tok)
+        self._auth_headers = {"Authorization": f"Bearer {tok}"}
+        self._lightweight = lightweight
+        if not lightweight:
+            from fastmcp import Client
+            self._client = Client(_mcp_url(), auth=tok)
+        self.calls = 0
 
     async def __aenter__(self) -> "Workflowy":
-        await self._client.__aenter__()
+        # The SDK's read-only client avoids importing FastMCP's server/tool machinery on every boom.
+        # Keep dependencies lazy: running and --no-workflowy still need only the standard library.
+        if not self._lightweight:
+            await self._client.__aenter__()
+            return self
+        try:
+            from contextlib import AsyncExitStack
+            from mcp import ClientSession
+            from mcp.client.streamable_http import streamable_http_client
+            from mcp.shared._httpx_utils import create_mcp_http_client
+        except ImportError:
+            # Older SDKs on Windows may expose only FastMCP's established adapter.
+            from fastmcp import Client
+            self._client = Client(_mcp_url(), auth=self._auth_headers["Authorization"][7:])
+            self._lightweight = False
+            await self._client.__aenter__()
+            return self
+
+        self._stack = AsyncExitStack()
+        try:
+            http = await self._stack.enter_async_context(create_mcp_http_client(headers=self._auth_headers))
+            streams = await self._stack.enter_async_context(streamable_http_client(_mcp_url(), http_client=http))
+            self._client = await self._stack.enter_async_context(ClientSession(streams[0], streams[1]))
+            await self._client.initialize()
+        except BaseException:
+            await self._stack.aclose()
+            raise
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        await self._client.__aexit__(*exc)
+        if self._lightweight:
+            await self._stack.__aexit__(*exc)
+        else:
+            await self._client.__aexit__(*exc)
 
     async def call(self, family: str, verb: str, params: dict | None = None) -> str:
+        self.calls = getattr(self, "calls", 0) + 1
         res = await self._client.call_tool(family, {"verb": verb, "params": params or {}})
         return _result_text(res)
 
@@ -459,7 +496,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-async def load_program(wf: Workflowy, program: str, compact: bool = False) -> dict[str, Any]:
+async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + ConductorState for one program root (+ in compact mode the pointers). Never pushes the modal."""
     info: dict[str, Any] = {
         "handle": program,
@@ -473,6 +510,9 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False) -> di
     try:
         root_name, root_note = await wf.read_note(program)
         info["root_name"] = root_name
+        root_ap = AP_RE.search(root_name)
+        if root_ap:
+            info["ap_core"] = root_ap[1]
         pi = extract_yaml_block(root_note, "program_interface")
         if pi:
             iface = pi.get("program_interface") or {}
@@ -493,6 +533,7 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False) -> di
         qb = extract_yaml_block(root_note, "policy") or {}
         qpol = qb.get("policy") if isinstance(qb.get("policy"), dict) else None
         quick = bool(qpol) and str(qpol.get("profile") or "").strip() == "quick"
+        info["quick"] = quick
         if quick:
             qs = qb.get("quick_state") if isinstance(qb.get("quick_state"), dict) else {}
             info["state_lines"].append(
@@ -522,7 +563,7 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False) -> di
                                             f"{total} items, {still} still open (no fate yet, or on hold)")
         except Exception as e:  # noqa: BLE001
             info["state_lines"].append(f"ConductorState: lookup failed ({str(e)[:120]})")
-        if compact:
+        if compact and pointers:
             for tag, want, excl, n, label in (("prog-report", "Conductor Report", "For the human", 1, "newest Conductor Report"),
                                               ("prog-human", "For the human", "", 6, "newest 'For the human' accounts (newest first)")):
                 try:
@@ -662,31 +703,52 @@ async def push_modal(wf: Workflowy, handles: list[str], tags: list[str], tab: st
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The boom: job-only running/recent defaults and nested grouped summaries; explicit program state/pointers/modal and Manager/SID history remain available.,
+#   comment=Lean running/recent jobs and named-program conductors/reports; detail restores nested blocks and full retains exhaustive histories; modal unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     if getattr(args, "running", False):
         from oc_running import run_running
         return await run_running(no_workflowy=args.no_workflowy, verify_programs=getattr(args, "verify_programs", False))
+    from contextlib import AsyncExitStack
+    async with AsyncExitStack() as stack:
+        wf, error = None, ""
+        if args.program and not args.no_workflowy:
+            try:
+                wf = await stack.enter_async_context(Workflowy(lightweight=True))
+            except Exception:  # noqa: BLE001
+                error = "Workflowy unavailable; program state/accounts UNKNOWN"
+        return await run_selected(args, wf, error)
+
+
+# @beacon[
+#   id=oc-view@run_selected,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics.,
+# ]
+async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     programs: list[str] = list(args.program or [])
     modal_note = ""
-    workflowy_err = ""
     program_infos: list[dict[str, Any]] = []
+    header_calls = 0
 
-    if programs and not args.no_workflowy:
+    if programs and wf is not None:
         try:
-            async with Workflowy() as wf:
-                for handle in programs:
+            for handle in programs:
+                if getattr(args, "detail", False) or args.full:
                     program_infos.append(await load_program(wf, handle, compact=not args.full))
-                if not args.no_modal:
-                    ok_handles = [p["handle"] for p in program_infos if not p.get("error")]
-                    if ok_handles:
-                        try:
-                            modal_note = await push_modal(wf, ok_handles, args.tags or ["prog"], args.tab, args.modal)
-                        except Exception as e:  # noqa: BLE001
-                            modal_note = f"modal push FAILED: {str(e)[:200]}"
-                    else:
-                        modal_note = "modal skipped: no program root readable"
+                else:
+                    program_infos.append(await load_program(wf, handle, compact=True, pointers=False))
+            if not args.no_modal:
+                ok_handles = [p["handle"] for p in program_infos if not p.get("error")]
+                if ok_handles:
+                    try:
+                        modal_note = await push_modal(wf, ok_handles, args.tags or ["prog"], args.tab, args.modal)
+                    except Exception as e:  # noqa: BLE001
+                        modal_note = f"modal push FAILED: {str(e)[:200]}"
+                else:
+                    modal_note = "modal skipped: no program root readable"
+            header_calls = getattr(wf, "calls", 0)
         except Exception as e:  # noqa: BLE001
             workflowy_err = f"Workflowy unavailable: {str(e)[:200]}"
 
@@ -698,12 +760,13 @@ async def run(args: argparse.Namespace) -> int:
         return 2
     status_ok, status = oc_status()
 
-    from oc_running import brief, metadata, program_handle, verify_running_roots
+    from oc_running import Owner, brief, metadata, program_handle, verify_running_roots
     from oc_view_entries import ViewEntries, activity, links
     roots = {}
     for info in program_infos:
         h = program_handle(info.get("ap_core")) or program_handle(info["handle"]) or info["handle"]
         roots[info["handle"]] = {"canonical": h, "validated": bool(info.get("registry")) and not info.get("error"),
+                                 "quick": info.get("quick", False),
                                  "name": _clean_title(re.sub(r"^\[name:[^\]]*\]\s*(?:\[ap:[^\]]*\]\s*)?", "", info.get("root_name") or "")),
                                  "registry_rows": info.get("registry") or [],
                                  "registry": [r.get("opencode_session_id") for r in info.get("registry") or [] if isinstance(r, dict) and r.get("opencode_session_id")]}
@@ -863,12 +926,20 @@ async def run(args: argparse.Namespace) -> int:
         print(workflowy_err)
     if modal_note:
         print(modal_note)
+    if programs and not args.no_workflowy:
+        print(f"Workflowy header/modal: {header_calls} calls; selected report/account reads counted below.")
     print(RULE)
 
     for key, why in selected.items():
         e = inventory.groups.get(key)
         info = info_by_key.get(key)
-        print(e.label if e else f"Group {key[-1]} · no matching observed sessions")
+        if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
+            from oc_running import render_lean_entry
+            for line in render_lean_entry(inventory, e, status_ok, status):
+                print(line)
+            print(RULE)
+            continue
+        print(e.label if e else inventory.owners.label(Owner("program", key[-1], "selector")))
         if e:
             print(f"  {len(e.members)} observed sessions · latest activity {ago(e.updated)} · [{why}]")
         if info:
@@ -880,8 +951,18 @@ async def run(args: argparse.Namespace) -> int:
             for l in info.get("pointers") or []:
                 print(l)
         if not e:
+            print("  No matching observed sessions.")
             print(RULE)
             continue
+        if key in info_by_key or why == "explicit program":
+            if not args.full and not getattr(args, "detail", False):
+                from oc_view_reports import program_reports, report_messages
+                lines, emitted = await program_reports(inventory, e, info, args, status_ok, status, report_messages, ago, wf=wf)
+                emitted_histories.update(emitted)
+                for line in lines:
+                    print(line)
+                print(RULE)
+                continue
         if e.conductors:
             rows = e.conductors
             # Keep ignition/current context and make all omissions explicit; --full is exhaustive.
@@ -933,33 +1014,37 @@ async def run(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
-    ap = argparse.ArgumentParser(description="one boom: running sessions, or selected program state + session tails + modal push")
+    ap = argparse.ArgumentParser(description="one boom: lean running/recent jobs; named-program conductors and reports + unchanged modal push")
     ap.add_argument("--running", action="store_true", help="server-wide one-line active-job inventory (also the bare-command default); identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
     ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
-    ap.add_argument("--recent", "--r", type=int, default=0, help="select N logical jobs/groups by latest observed update/activity, NOT creation; group all conductors/owned workers and exclude Manager conversations before limiting; Manager-direct jobs count separately; --title/--sid can explicitly select Managers")
+    ap.add_argument("--recent", "--r", type=int, default=0, help="lean N logical entries by update/activity, NOT creation: active sessions or newest conductor/lead + up to two workers; grouping and Manager exclusion precede limiting; --detail restores blocks")
     ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
     ap.add_argument("--full", action="store_true",
                     help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "
-                         "Default is compact (~5-15 KB): ConductorState, Ledger count, pointers to the newest Conductor Report and "
-                          "'For the human' accounts for explicitly named programs, bounded conductor/job summaries and linked worker lists")
-    ap.add_argument("--lines", type=int, default=10, help="compact: explicit N recent first-line messages per displayed conductor/job; default current 10, older 3 (5 with two conductors), including purpose; at most first + latest 5 conductor summaries unless --full")
+                          "Default named programs show state, last three conductors with handoff-turn finals/reports and five recent workers; recent is lean")
+    ap.add_argument("--detail", action="store_true", help="restore detailed compact conductor blocks, linked rosters and first-line summaries for recent/named programs; --full remains exhaustive")
+    ap.add_argument("--conductors", type=int, default=3, help="named-program default view: last N registry conductors (default 3); no always-shown -001")
+    ap.add_argument("--finished", type=int, default=5, help="named-program default view: K newest finished/idle workers across the program plus every live worker (default 5)")
+    ap.add_argument("--lines", type=int, default=10, help="current conductor's recent first-line messages (default 10, no ignition); --detail: N per displayed conductor/job; no effect on lean recent")
     ap.add_argument("--tab", default="BOOM", help="target tab for the modal push (default BOOM, the dedicated boom tab)")
     ap.add_argument("--modal", choices=["navigator", "human", "all", "tags"], default="navigator",
                     help="what the modal shows: navigator (default; only the Navigator's human accounts — falls back to every human account, with a notice, when there is none yet) | human (every 🗣️ For the human node, #prog-human) | all (raw GLIMPSE of the program root, Docks descended) | tags (the --tags family slice). All but `all` are chronological (created, ascending)")
     ap.add_argument("--tags", nargs="+", default=None, help="tag families for --modal tags (default: prog); giving --tags implies --modal tags")
     ap.add_argument("--workers", metavar="current|all|N", default=None,
-                    help="control the linked worker/helper roster: current | all | N; lean SID/status/activity/role/title/parent rows, no worker histories in compact mode")
+                    help="current | all | N: named report view's recent worker selection (live always included), or --detail linked roster; no effect on lean recent")
     ap.add_argument("--no-modal", action="store_true")
     ap.add_argument("--no-workflowy", action="store_true")
     ap.add_argument("--show-tools", action="store_true")
     args = ap.parse_args(argv)
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
-    if args.recent < 0 or args.lines < 1:
-        ap.error("--recent must be nonnegative and --lines must be positive")
+    if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
+        ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
+    if args.workers not in (None, "current", "all") and not (args.workers.isdigit()):
+        ap.error("--workers expects current | all | nonnegative N")
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
     selected = bool(args.program or args.title or args.sid or args.recent)
