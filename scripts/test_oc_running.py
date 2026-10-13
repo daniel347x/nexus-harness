@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_client as C
 import oc_running as R
 import oc_view as V
+from oc_view_entries import ViewEntries
 
 
 def session(sid, title="task", parent=None, md=None, agent="sol", directory="/somewhere"):
@@ -32,7 +33,7 @@ class Ownership(unittest.TestCase):
         roots = {"[ap:FULL01]": facts("full"), "[ap:QUICK1]": facts("quick", quick=True)}
         owners = R.RunningOwners(sessions, roots)
         self.assertEqual(owners.owner("nested").identity, "[ap:FULL01]")
-        self.assertIn("Quick program", owners.label(owners.owner("quick")))
+        self.assertIn("Program [ap:QUICK1]", owners.label(owners.owner("quick")))
         self.assertEqual(owners.owner("full").evidence, "registry")
 
     def test_manager_native_lead_and_top_level_helper_with_null_program(self):
@@ -184,6 +185,86 @@ class Output(unittest.TestCase):
         self.assertNotIn("\x1b", out)
         self.assertNotIn("old/stale", out)
         self.assertIn("openai/sol#high", out)
+
+
+class Lean(unittest.TestCase):
+    def rows(self, lines):
+        return [line.split(" · ")[0].strip() for line in lines[1:]]
+
+    def test_shared_program_header_grammar_registry_metadata_title(self):
+        title = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")])
+        self.assertEqual(title.label(title.owner("c")), "Group [ap:PROG01] · A name (title-derived, unverified)")
+        meta = R.RunningOwners([session("seat", md={"program": "PROG01"})])
+        self.assertEqual(meta.label(meta.owner("seat")),
+                         "Program [ap:PROG01] · name unavailable (metadata ownership; name unverified)")
+        verified = R.RunningOwners([session("c", "[ap:PROG01]-001 · A name", agent="conductor")],
+                                   {"[ap:PROG01]": facts("c", name="Real name")})
+        self.assertEqual(verified.label(verified.owner("c")), "Program [ap:PROG01] · Real name (registry verified)")
+
+    def test_running_recent_and_named_share_one_program_header(self):
+        sessions = [session("c", "[ap:PROG01]-001 · A name", agent="conductor")]
+        roots = {"[ap:PROG01]": facts("c", name="Real name")}
+        label = ViewEntries(sessions, roots).recent[0].label
+        self.assertEqual(label, "Program [ap:PROG01] · Real name (registry verified)")
+        self.assertIn(label, R.render_running({"c": {"type": "running"}}, sessions, roots))
+
+    def test_render_running_groups_independent_manager_jobs_separately(self):
+        sessions = [session("m", "Manager-Session-169", agent="manager"),
+                    session("j1", "Job one", parent="m", agent="manager-quick"),
+                    session("j2", "Job two", parent="m", agent="manager-quick")]
+        out = R.render_running({s["id"]: {"type": "running"} for s in sessions}, sessions)
+        self.assertIn("2 active sessions", out)
+        self.assertIn("1 active Manager conversation(s) omitted", out)
+        self.assertTrue(any(line == "Quick job · Job one · under Manager-Session-169" for line in out.splitlines()))
+        self.assertTrue(any(line == "Quick job · Job two · under Manager-Session-169" for line in out.splitlines()))
+        self.assertNotIn(" · conversation", out)
+        self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 2)
+        self.assertTrue(all(" running " in line for line in out.splitlines() if line.startswith("  ")))
+
+    def test_running_short_ids_extend_across_the_whole_inventory(self):
+        active, idle = "ses_12345678aaaa", "ses_12345678bbbb"
+        out = R.render_running({active: {"type": "running"}}, [session(active), session(idle)])
+        self.assertIn("  ses_12345678a ·", out)
+
+    def test_running_with_inventory_absent_keeps_rows_with_unknown_headers(self):
+        out = R.render_running({"a": {}, "b": {}}, [])
+        self.assertIn("2 active sessions", out)
+        self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 2)
+        self.assertEqual(sum(line.startswith("Session ") for line in out.splitlines()), 2)
+        self.assertIn("ownership UNKNOWN", out)
+
+    def test_active_warm_is_retained_but_not_a_recent_job(self):
+        rows = [session("c", "[ap:PROG01]-001", agent="conductor"),
+                session("warm", md={"program": "PROG01", "kind": "warm"})]
+        out = R.render_running({"c": {}, "warm": {}}, rows)
+        self.assertIn("2 active sessions", out)
+        self.assertIn("  warm ·", out)
+        view = ViewEntries(rows)
+        self.assertEqual([s["id"] for s in view.job_recent[0].members], ["c"])
+        self.assertIn("  warm ·", R.render_running({"warm": {}}, rows[1:]))
+
+    def test_lean_entry_recent_live_else_current_conductor_plus_two_workers(self):
+        sessions = [session("c1", "[ap:PROG01]-001 · A name", agent="conductor"),
+                    session("c2", "[ap:PROG01]-002 · A name", agent="conductor"),
+                    *[session(f"w{i}", parent="c2") for i in range(4)]]
+        newest = session("wx", parent="c1")
+        newest["time"] = {"updated": 99}
+        sessions.append(newest)
+        view = ViewEntries(sessions)
+        program = view.groups[("program", "[ap:PROG01]")]
+        self.assertTrue(R.render_lean_entry(view, program, True, {})[0].startswith("Group [ap:PROG01]"))
+        # No live session: the current conductor plus the entry's newest up to two workers
+        # program-wide (wx sits under the older conductor c1).
+        self.assertEqual(self.rows(R.render_lean_entry(view, program, True, {})), ["c2", "wx", "w0"])
+        self.assertEqual(self.rows(R.render_lean_entry(view, program, True, {"w3": "busy"})), ["w3"])
+        self.assertEqual(self.rows(R.render_lean_entry(view, program, True, {"c2": "busy", "w0": "busy", "w3": "busy"})),
+                         ["c2", "w0", "w3"])
+        running = R.render_lean_entry(view, program, True, {"c2": "running", "w3": "running"}, active_only=True)
+        self.assertEqual(self.rows(running), ["c2", "w3"])
+        self.assertIn(" running ", running[1])
+        unknown = R.render_lean_entry(view, program, False, {})
+        self.assertEqual(self.rows(unknown), ["c2", "wx", "w0"])
+        self.assertIn(" UNKNOWN ", unknown[1])
 
 
 class Reads(unittest.TestCase):

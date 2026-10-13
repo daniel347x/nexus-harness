@@ -194,11 +194,23 @@ class RunningOwners:
         return sorted(handles)
 
     def label(self, owner):
+        """The one shared program header: `Program|Group <handle> · <name> (<evidence>)` at 110 columns.
+
+        Running, recent and named views all render through this, and the evidence suffix never claims
+        more than it has: registry verified · metadata ownership; name unverified · title-derived, unverified.
+        """
         if owner.kind == "program":
             facts = self.roots.get(owner.identity, {})
+            validated = bool(facts.get("validated"))
+            evidenced = owner.evidence in ("registry", "metadata")
+            prefix = "Program" if validated or evidenced else "Group"
             name = facts.get("name") or self.program_names.get(owner.identity)
-            prefix = "Quick program" if facts.get("quick") else ("Group" if owner.evidence == "title" and not facts.get("validated") else "Program")
-            return f"{prefix} {owner.identity}" + (f" · {brief(name, 70)}" if name else "") + ("" if facts.get("validated") else " (unverified)")
+            text = f"{prefix} {owner.identity} · " + (brief(name, 110) if name else "name unavailable")
+            if validated:
+                return text + " (registry verified)"
+            if owner.evidence == "selector":
+                return text + " (explicit selector; ownership unverified)"
+            return text + (" (metadata ownership; name unverified)" if evidenced else " (title-derived, unverified)")
         if owner.kind == "manager":
             s = self.by_id.get(owner.identity, {})
             m = MANAGER_RE.match(str(s.get("title") or ""))
@@ -309,53 +321,117 @@ def short_ids(sids):
     return result
 
 
+def live_children(inventory, active_ids):
+    """Direct parent/parent-seat links among active sessions only: the +N child/helper evidence, no walking."""
+    children = {}
+    for sid in active_ids:
+        s = inventory.by_id.get(sid)
+        if not isinstance(s, dict):
+            continue
+        for parent in {p for p in (s.get("parentID"), metadata(s).get("parent_seat")) if isinstance(p, str)}:
+            if parent in active_ids and parent != sid:
+                children.setdefault(parent, set()).add(sid)
+    return children
+
+
+def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=None):
+    """The shared running/recent row: sid · status · role/agent · model#variant · title + socket + active child/helper.
+
+    Running passes the active API's own status values; recent passes oc_status, where absence is idle.
+    """
+    owners = inventory.owners
+    s = session if isinstance(session, dict) else {}
+    md = metadata(s)
+    state = status.get(sid) if isinstance(status, dict) else None
+    st = (state or "idle") if status_ok else "UNKNOWN"
+    role = "conductor" if sid in owners.bindings or (s.get("agent") == "conductor" and not s.get("parentID")) else md.get("kind") or ("worker" if s.get("parentID") else "session")
+    if md.get("quick") and role in ("seat", "helper"):
+        role = "quick-helper" if role == "helper" else "quick-worker"
+    model = s.get("model") or md.get("model")
+    if not s.get("model") and isinstance(model, str) and "#" not in model and md.get("variant"):
+        model += "#" + str(md["variant"])
+    parts = [ids.get(sid, sid[:12]), brief(st, 20), brief(f"{role}/{s.get('agent') or md.get('agent') or '?'}", 45),
+             brief(model_ref_str(model), 70), brief(s.get("title") or "(session details unavailable)")]
+    if md.get("socket"):
+        parts.append("socket " + brief(md["socket"], 48))
+    if children.get(sid):
+        parts.append(f"+{len(children[sid])} active child/helper")
+    retry = (proxy or {}).get(sid)
+    if isinstance(retry, dict) and retry.get("phase") == "backoff":
+        parts.append(f"proxy backoff {brief(retry.get('attempt'), 6)}/{brief(retry.get('max_retries'), 6)} · next {brief(retry.get('next_in_s'), 8)}s")
+    problem = owners.owner(sid).problem
+    if problem:
+        parts.append("! " + brief(problem, 100))
+    return "  " + " · ".join(parts)
+
+
+# @beacon[
+#   id=oc-running@render_lean_entry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One shared lean block for running and recent: the entry's header then session rows — live sessions, or the newest conductor/lead plus up to two workers; no histories.,
+# ]
+def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_only=False):
+    """The entry's header followed by its session rows, shared by running and recent.
+
+    active_only=True renders exactly the active SIDs in `status` (running, whose status values are the
+    active API's own). Otherwise every live session in the entry is shown; when none is live, the
+    newest/current conductor (or newest lead) plus the entry's newest up to two workers. No history calls.
+    """
+    status = status if isinstance(status, dict) else {}
+    ids = short_ids(set(inventory.by_id) | set(status))
+    if active_only:
+        active_ids = set(status)
+        # Recent excludes parked warm material; a positively active warm execution must still be
+        # retained in running, which omits only identified Manager conversations.
+        chosen = sorted((s for sid, s in inventory.by_id.items()
+                         if sid in status and inventory.keys.get(sid) == entry.key), key=lambda s: s["id"])
+    else:
+        active_ids = ({sid for sid, st in status.items() if st not in ("idle", "idle?", None)} if status_ok else set())
+        chosen = [s for s in entry.members if s["id"] in active_ids]
+        if not chosen:
+            head = entry.conductors[-1] if entry.conductors else (entry.leads[0] if entry.leads else (entry.members[0] if entry.members else None))
+            # Entry-wide newest workers, not only those beneath the head: a program's newest worker
+            # may sit under an older conductor.
+            workers = sorted((w for w in inventory.workers(entry) if not head or w["id"] != head["id"]),
+                             key=lambda s: (-((s.get("time") or {}).get("updated") or 0), s["id"]))
+            chosen = ([head] if head else []) + workers[:2]
+    children = live_children(inventory, active_ids)
+    return [entry.label] + [lean_row(inventory, s["id"], s, status, status_ok, ids, children, proxy) for s in chosen]
+
+
 def render_running(active, sessions, roots=None, proxy=None, notes=()):
-    owners = RunningOwners(sessions, roots)
+    from oc_view_entries import ViewEntries  # local import: oc_view_entries imports this module
+
+    inventory = ViewEntries(sessions, roots)
+    owners = inventory.owners
     omitted = sum(owners.is_manager_conversation(sid) for sid in active)
     active = {sid: state for sid, state in active.items() if not owners.is_manager_conversation(sid)}
+    # Running status is the active API's own value; never overwritten with oc_status busy/idle.
+    status = {sid: (state.get("type") if isinstance(state, dict) and state.get("type") else "active") for sid, state in active.items()}
     groups = {}
-    unknown = 0
-    for sid in active:
-        owner = owners.owner(sid)
-        unknown += owner.kind == "unknown"
-        groups.setdefault((owner.kind, owner.identity), []).append((sid, owner))
-    lines = [f"RUNNING · {len(active)} active sessions · {len(groups)} groups · {unknown} unknown ownership"]
+    for sid in status:
+        groups.setdefault(inventory.keys.get(sid, ("session", sid)), []).append(sid)
+    unknown = sum(owners.owner(sid).kind == "unknown" for sid in status)
+    lines = [f"RUNNING · {len(status)} active sessions · {len(groups)} groups · {unknown} unknown ownership"]
     if omitted:
         lines.append(f"{omitted} active Manager conversation(s) omitted; their jobs remain eligible.")
     lines.extend(f"note: {brief(note, 200)}" for note in notes)
-    ids = short_ids(active)
-    children = {}
-    for sid in active:
-        s = owners.by_id.get(sid, {})
-        for parent in {p for p in (s.get("parentID"), metadata(s).get("parent_seat")) if isinstance(p, str)}:
-            if isinstance(parent, str) and parent in active and parent != sid:
-                children.setdefault(parent, set()).add(sid)
-    for key, rows in sorted(groups.items(), key=lambda item: (item[0][0] == "unknown", item[0])):
-        lines.append(owners.label(rows[0][1]))
-        for sid, owner in sorted(rows):
-            s = owners.by_id.get(sid, {})
-            md = metadata(s)
-            state = active[sid]
-            status = state.get("type", "active") if isinstance(state, dict) else "active"
-            role = "conductor" if sid in owners.bindings or (s.get("agent") == "conductor" and not s.get("parentID")) else md.get("kind") or ("worker" if s.get("parentID") else "session")
-            if md.get("quick") and role in ("seat", "helper"):
-                role = "quick-helper" if role == "helper" else "quick-worker"
-            model = s.get("model") or md.get("model")
-            if not s.get("model") and isinstance(model, str) and "#" not in model and md.get("variant"):
-                model += "#" + str(md["variant"])
-            parts = [ids[sid], brief(status, 20), brief(f"{role}/{s.get('agent') or md.get('agent') or '?'}", 45),
-                     brief(model_ref_str(model), 70), brief(s.get("title") or "(session details unavailable)")]
-            if md.get("socket"):
-                parts.append("socket " + brief(md["socket"], 48))
-            if children.get(sid):
-                parts.append(f"+{len(children[sid])} active child/helper")
-            retry = (proxy or {}).get(sid)
-            if isinstance(retry, dict) and retry.get("phase") == "backoff":
-                parts.append(f"proxy backoff {brief(retry.get('attempt'), 6)}/{brief(retry.get('max_retries'), 6)} · next {brief(retry.get('next_in_s'), 8)}s")
-            if owner.problem:
-                parts.append("! " + brief(owner.problem, 100))
-            lines.append("  " + " · ".join(parts))
-    if not active:
+    ids = short_ids(set(inventory.by_id) | set(status))
+    children = live_children(inventory, set(status))
+    for key, sids in sorted(groups.items(), key=lambda item: (item[0][0] == "unknown", item[0])):
+        entry = inventory.groups.get(key)
+        if entry is None:
+            # Inventory absent: each retained active SID remains an honest unresolved logical entry.
+            for sid in sorted(sids):
+                if owners.owner(sid).kind == "program":
+                    lines.append(owners.label(owners.owner(sid)))
+                else:
+                    lines.append(f"Session {ids[sid]} · {brief(owners.by_id.get(sid, {}).get('title') or 'session details unavailable')} (ownership UNKNOWN)")
+                lines.append(lean_row(inventory, sid, owners.by_id.get(sid, {}), status, True, ids, children, proxy))
+            continue
+        lines.extend(render_lean_entry(inventory, entry, True, status, proxy=proxy, active_only=True))
+    if not status:
         lines.append("No jobs running (Manager conversations omitted)." if omitted else "No sessions running.")
     else:
         lines.append("Peek a session: oc.sh peek --sid <sid> --turns 3")

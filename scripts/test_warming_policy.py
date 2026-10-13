@@ -1,13 +1,20 @@
 """Keep automatic cache warming disabled globally and in the Manager folder."""
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 
 REPO = Path(__file__).resolve().parents[1]
-MANAGER_CONFIG = REPO.parent / "manager-sessions" / "opencode.json"
+# A worktree is not beside manager-sessions; the common Git directory still identifies that sibling.
+COMMON_GIT = Path(subprocess.check_output(
+    ["git", "rev-parse", "--git-common-dir"], cwd=REPO, text=True, timeout=5,
+).strip())
+if not COMMON_GIT.is_absolute():
+    COMMON_GIT = REPO / COMMON_GIT
+MANAGER_CONFIG = COMMON_GIT.resolve().parent.parent / "manager-sessions" / "opencode.json"
 
 
 @pytest.mark.parametrize(

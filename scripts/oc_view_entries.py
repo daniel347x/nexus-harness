@@ -1,7 +1,7 @@
 """Observational job selection for the boom; no I/O, caches or program creation."""
 from dataclasses import dataclass, field
 
-from oc_running import CONDUCTOR_RE, RunningOwners, brief, metadata, program_handle
+from oc_running import CONDUCTOR_RE, Owner, RunningOwners, brief, metadata, program_handle
 
 
 def activity(session):
@@ -130,12 +130,12 @@ class ViewEntries:
                     except (TypeError, ValueError):
                         e.numbers[s["id"]] = None
             e.conductors.sort(key=lambda s: (e.numbers[s["id"]] is None, e.numbers[s["id"]] or activity(s), s["id"]))
-            confirmed = facts.get("validated") or any(self.owners.owner(s["id"]).evidence in ("registry", "metadata") for s in e.members)
-            name = facts.get("name") or self.owners.program_names.get(handle)
-            e.label = ("Program " if confirmed else "Group ") + handle
-            e.label += " · " + brief(name or "name unavailable", 110)
-            if not facts.get("validated"):
-                e.label += " (metadata ownership; name unverified)" if confirmed else " (title-derived, unverified)"
+            # One shared header: RunningOwners.label owns the Program/Group grammar and the honesty
+            # suffix, fed with the aggregate evidence (registry/metadata preferred to title).
+            evidences = {self.owners.owner(s["id"]).evidence for s in e.members
+                         if self.owners.owner(s["id"]).kind == "program" and self.owners.owner(s["id"]).identity == handle}
+            evidence = "registry" if facts.get("validated") or "registry" in evidences else ("metadata" if "metadata" in evidences else "title")
+            e.label = self.owners.label(Owner("program", handle, evidence))
         elif e.key[0] == "job":
             # Only direct roots are candidates for the job's own message summary.
             e.leads = [s for s in e.members if not any(self.keys.get(p) == e.key for p in links(s))]

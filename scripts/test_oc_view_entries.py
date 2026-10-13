@@ -166,7 +166,7 @@ class Rendering(unittest.TestCase):
     def render(self, sessions, **kwargs):
         args = argparse.Namespace(running=False, program=[], no_workflowy=True, no_modal=True,
                                   full=False, title=[], sid=[], recent=10, lines=10, lines_explicit=False,
-                                  workers=None, bytes=5000, show_tools=False, tags=None, tab="BOOM", modal="navigator")
+                                  workers=None, bytes=5000, show_tools=False, tags=None, tab="BOOM", modal="navigator", detail=True)
         for k, v in kwargs.items():
             setattr(args, k, v)
         buf = io.StringIO()
@@ -344,6 +344,7 @@ class Rendering(unittest.TestCase):
     def test_explicit_multi_program_state_pointers_registry_and_modal_preserved(self):
         a, b = conductor(1), conductor(1, "OTHER1")
         class WF:
+            def __init__(self, **kwargs): pass
             async def __aenter__(self): return self
             async def __aexit__(self, *args): pass
         async def load(wf, handle, compact):
