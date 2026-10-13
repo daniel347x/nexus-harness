@@ -165,6 +165,21 @@ def private_directory(path, *, create=False):
     return path.resolve()
 
 
+def socket_path(directory):
+    """The run's private tmux socket. Kept short and outside the run directory: a Unix
+    socket path may not exceed 107 bytes, and a per-run state path plus `tmux.sock`
+    does (the default run name with `-exit` reaches 115)."""
+    sockets = PRIVATE_ROOT.resolve() / "sk"
+    sockets.mkdir(mode=0o700, exist_ok=True)
+    st = sockets.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077 or sockets.is_symlink():
+        raise ControllerError("private socket directory owner/permissions invalid")
+    path = sockets / (hashlib.sha256(str(Path(directory).resolve()).encode()).hexdigest()[:16] + ".sock")
+    if len(os.fsencode(str(path))) > 107:
+        raise ControllerError("tmux socket path exceeds the Unix socket limit")
+    return str(path)
+
+
 def write_private(path, value):
     temp = path.with_name(path.name + "." + secrets.token_hex(8))
     raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -2007,7 +2022,7 @@ def launch_managed(args, *, coordinator=None):
                 "--mcp-config", str(directory / "mcp.json"), "--strict-mcp-config", "--settings", str(directory / "settings.json")]
         meta = {"schemaVersion": 1, "generation": secrets.token_urlsafe(24), "session": session,
                 "root": root, "cwd": cwd, "model": args.model, "effort": args.effort, "permission": args.permission,
-                 "socket": str(directory / "tmux.sock"), "argv": argv, "remoteControl": False,
+                 "socket": socket_path(directory), "argv": argv, "remoteControl": False,
                  "cliVersion": version[1],
                  "production": production, "supervisor": process_identity(os.getpid()),
                  "resumePromptSnapshot": "unverified" if args.resume else "fresh-session"}
@@ -2077,7 +2092,7 @@ def launch_managed(args, *, coordinator=None):
         if started:
             try:
                 if process_identity(server) == tuple(meta.get("server") or ()):
-                    fixed_run(["tmux", "-S", str(directory / "tmux.sock"), "kill-server"])
+                    fixed_run(["tmux", "-S", meta["socket"], "kill-server"])
             except (OSError, subprocess.SubprocessError):
                 pass
         (directory / "mcp.json").unlink(missing_ok=True)
@@ -2578,9 +2593,14 @@ def main(argv=None):
     except QualificationMismatch as e:
         print("BLOCKED: " + str(e), file=sys.stderr)
         return 2
-    except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, ValueError):
-        # No exception text from native stderr/config/token-bearing paths.
-        print("BLOCKED: managed native operation unavailable; preserve original and inspect safe state", file=sys.stderr)
+    except ControllerError as e:
+        # Our own authored diagnostics; never native stderr/config/token text.
+        print("BLOCKED: " + str(e) + "; preserve original and inspect safe state", file=sys.stderr)
+        return 2
+    except (ReaderError, OSError, subprocess.SubprocessError, ValueError) as e:
+        # No exception text from native stderr/config/token-bearing paths; the class name only.
+        print("BLOCKED: managed native operation unavailable (" + type(e).__name__ + "); preserve original and inspect safe state",
+              file=sys.stderr)
         return 2
 
 

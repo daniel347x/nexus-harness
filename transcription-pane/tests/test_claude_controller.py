@@ -2117,6 +2117,21 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(result["nativeInput"])
 
 
+class SocketPathTests(unittest.TestCase):
+    def test_default_run_names_get_a_short_private_socket_tmux_accepts(self):
+        directory = cc.PRIVATE_ROOT / "Manager-20261013-152314-a05e2f-exit"  # the real name that hit 115 bytes
+        path = cc.socket_path(directory)
+        self.assertLessEqual(len(os.fsencode(path)), 107)
+        self.assertNotEqual(path, cc.socket_path(cc.PRIVATE_ROOT / "Manager-20261013-152314-a05e2f"))
+        self.assertEqual(Path(path).parent.stat().st_mode & 0o077, 0)
+        result = subprocess.run(["tmux", "-S", path, "-f", "/dev/null", "new-session", "-d", "-s", "t", "sleep", "2"],
+                                capture_output=True, timeout=10)
+        try:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            subprocess.run(["tmux", "-S", path, "kill-server"], capture_output=True, timeout=10)
+
+
 class AutoUpdateTests(unittest.TestCase):
     """A background Claude Code auto-update repoints the `claude` link and may remove the
     old version file; the running process, and its qualification, must be unaffected."""
