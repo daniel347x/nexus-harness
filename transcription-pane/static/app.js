@@ -31,6 +31,7 @@ const K = {
   outputTokens: 'pane_refine_output_tokens',
   backend: 'pane_backend_v1',
   claudeTarget: 'pane_claude_target_v1',
+  nativeNoContext: 'pane_claude_no_context_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -120,7 +121,7 @@ function showRecovery() {
         if (!confirm('Restore this original? The current box will also be saved in recovery.')) return;
         if (!retainOriginal(box.value, 'restore')) return;
       }
-      box.value = text; const saved = saveDraft(); box.focus(); $('recovery-dialog').close();
+      box.value = text; draftChanged(); const saved = saveDraft(); box.focus(); $('recovery-dialog').close();
       status('original restored from browser-local recovery' + (saved ? '' : ' · draft NOT saved; keep page open/save externally'), saved ? 'ok' : 'err');
     };
     $('recovery-dialog').showModal();
@@ -152,6 +153,7 @@ const state = {
   ctx: null,             // { sid, text, bytes, turns, at }
   refineAbort: null, refineTimeoutEnd: null,
   backend: 'opencode', targetRevision: 0,
+  draftRevision: 0, pageEpoch: globalThis.crypto?.randomUUID?.() || String(Date.now()) + '-' + Math.random(),
   claudeTarget: null, bindingRef: null, nativeArm: null,
   nativeTargetStatus: 'no target', targetValidation: 0, targetValidationAbort: null,
   targetChannel: null, editorId: null, targetActions: new Map(),
@@ -170,6 +172,46 @@ function invalidateTarget() {
   state.ctx = null; state.bindingRef = null; state.nativeArm = null;
   if (state.refineAbort) { state.refineAbort.reason_ = 'target'; state.refineAbort.abort(); }
   $('ctx-info').textContent = '—'; $('cache-info').textContent = '—';
+}
+
+function draftChanged() {
+  state.draftRevision++;
+  state.nativeArm = null;
+}
+
+// @beacon[
+//   id=opc-pane@freezeRefineTarget,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Freeze backend/full native main identity and target/page/draft revisions before awaits; context outages never imply deliberate no-context.,
+// ]
+function freezeRefineTarget() {
+  return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
+    draftRevision: state.draftRevision, pageEpoch: state.pageEpoch,
+    noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
+    target: state.backend === 'claude' ? (state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null) :
+      (state.target ? Object.freeze({...state.target}) : null)});
+}
+
+function sameRefineTarget(frozen, draft = false) {
+  if (state.backend !== frozen.backend || state.targetRevision !== frozen.targetRevision ||
+      state.pageEpoch !== frozen.pageEpoch || (draft && state.draftRevision !== frozen.draftRevision)) return false;
+  if (frozen.backend !== 'claude') return (state.target?.id || null) === (frozen.target?.id || null);
+  if ((ls.get(K.nativeNoContext, 'false') === 'true') !== frozen.noContext) return false;
+  const current = state.claudeTarget, original = frozen.target;
+  if (!original || !current) return original === current;
+  return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k=>current[k] === original[k]);
+}
+
+async function revalidateRefineTarget(frozen, signal) {
+  if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
+  if (frozen.backend === 'claude' && frozen.target) {
+    const actual = await fetchClaudeTarget(frozen.target.targetRef, signal);
+    if (!['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k=>actual[k] === frozen.target[k])) {
+      throw new Error('Claude source/path/epoch changed; original retained');
+    }
+  }
+  if (!sameRefineTarget(frozen, true) || signal?.aborted) throw new Error('Refine canceled or target/draft changed; original retained');
 }
 function setBackend(backend) {
   if (!['opencode', 'claude'].includes(backend)) return;
@@ -363,15 +405,19 @@ function renderTarget() {
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
   $('send-btn').disabled = native || !!state.sending || !!state.refineAbort;
-  if (!state.refineAbort) $('refine-btn').disabled = native;
-  $('backend-status').textContent = native ? 'Claude Refine / Send unavailable until U3 · N1/N2 NOT RUN' : 'OpenCode / CodeNomad';
+  if (!state.refineAbort) $('refine-btn').disabled = native && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
+  $('native-context-choice').hidden = !native;
+  $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
+  $('backend-status').textContent = native ? 'Claude history Refine · native Send/control BLOCKED · N1–N3 NOT RUN' : 'OpenCode / CodeNomad';
   const pill = $('target-pill');
   if (native) {
     const t = state.claudeTarget;
     pill.className = 'pill pill-manual';
     pill.textContent = 'Claude · ' + (t ? t.title + ' · ' + t.uuid + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
     pill.title = t ? [t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
-    $('ctx-info').textContent = '— · native context unavailable until U3'; $('cache-info').textContent = '— · native metric unavailable';
+    if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
+    else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main history target / refresh context';
+    $('cache-info').textContent = '— · native metric unavailable';
     return;
   }
   const t = state.target;
@@ -400,9 +446,38 @@ function messageText(m) {
 //   id=opc-pane@buildContext,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine's context straight from the OpenCode conversation: newest messages first up to the KB budget; only user text and assistant prose (never tool calls). Replaces the widget's ten hand-filled context slots.,
+//   comment=Source-discriminated Refine context: native reader main prose with exact identity/epoch echo or preserved OpenCode budgeted prose; required native read failure never falls back to empty.,
 // ]
-async function buildContext(sid) {
+async function buildContext(sid, signal) {
+  if (sid && typeof sid === 'object' && sid.backend === 'claude') {
+    const frozen = sid, t = frozen.target;
+    if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
+    const saved = ls.get(K.ctxKb, '50');
+    if (!/^\d+$/.test(saved) || Number(saved) < 5 || Number(saved) > 400) throw new Error('Claude context budget must be 5–400 KiB; saved value not changed');
+    const ctrl = new AbortController(), timeout = setTimeout(()=>ctrl.abort(),12000);
+    const cancel = () => ctrl.abort();
+    signal?.addEventListener('abort', cancel, {once:true});
+    if (signal?.aborted) ctrl.abort();
+    try {
+      const query = new URLSearchParams({targetRef:t.targetRef,targetRevision:String(frozen.targetRevision),budgetBytes:String(Number(saved)*1024)});
+      const resp = await fetch('/api/claude/context?' + query, {signal:ctrl.signal,cache:'no-store'});
+      const wire = await resp.text();
+      if (ctrl.signal.aborted) throw new Error('Claude context read timed out');
+      if (utf8len(wire) > 8*1024*1024) throw new Error('Claude context response exceeds limit; not cropped');
+      const ctx = JSON.parse(wire);
+      if (!resp.ok) throw new Error(ctx.error || 'Claude context HTTP ' + resp.status);
+      if (ctx.schemaVersion !== 1 || ctx.backend !== 'claude' || ctx.status !== 'stored' ||
+          ctx.targetRevision !== frozen.targetRevision || typeof ctx.text !== 'string' ||
+          ctx.bytes !== utf8len(ctx.text) || ctx.bytes > Number(saved)*1024 ||
+          !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','leafUuid'].every(k=>ctx[k] === t[k]) ||
+          !Number.isSafeInteger(ctx.turns) || ctx.turns < 0 || !Number.isSafeInteger(ctx.users) || ctx.users < 0 || ctx.users > ctx.turns ||
+          !Number.isSafeInteger(ctx.readAt) || ctx.readAt < 0) {
+        throw new Error('Claude context identity/epoch/schema mismatch; original retained');
+      }
+      if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed; original retained');
+      return {...ctx, at:new Date(ctx.readAt), lastTokens:[]};
+    } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
+  }
   const budget = Math.max(5, parseInt(ls.get(K.ctxKb, '50'), 10) || 50) * 1024;
   const blocks = []; let used = 0, turns = 0, users = 0, lastTokens = [];
   let path = '/api/session/' + encodeURIComponent(sid) + '/message?order=desc&limit=200';
@@ -444,7 +519,23 @@ function renderCache(msgs) {
 }
 
 async function refreshContext(announce = true) {
-  if (state.backend === 'claude') { renderTarget(); return null; }
+  if (state.backend === 'claude') {
+    const frozen = freezeRefineTarget();
+    if (frozen.noContext) { state.ctx = null; renderTarget(); return null; }
+    try {
+      const ctx = await buildContext(frozen);
+      if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed');
+      state.ctx = ctx;
+      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · read ' + ctx.at.toLocaleTimeString();
+      $('cache-info').textContent = '— · native metric unavailable';
+      if (announce) status('Claude main-path context refreshed', 'ok');
+      return ctx;
+    } catch (e) {
+      if (sameRefineTarget(frozen)) { state.ctx = null; $('ctx-info').textContent = 'Context blocked: ' + e.message; }
+      if (announce) status('Claude context blocked: ' + e.message, 'err');
+      return null; // refresh is display-only; refine calls buildContext directly and requires success
+    }
+  }
   const revision = state.targetRevision;
   const t = state.target;
   if (!t) return null;
@@ -791,7 +882,7 @@ function restoreRefineButton(label) {
   $('refine-slot').innerHTML = '<button id="refine-btn" class="btn btn-refine">' + (label || '✨ Refine') + '</button>';
   const b = $('refine-btn');
   b.onclick = refine;
-  if (label) { b.disabled = true; setTimeout(() => { b.innerHTML = '✨ Refine'; b.disabled = state.backend === 'claude'; }, 2000); }
+  if (label) { b.disabled = true; setTimeout(() => { b.innerHTML = '✨ Refine'; renderTarget(); }, 2000); }
 }
 
 // @beacon[
@@ -803,8 +894,8 @@ function restoreRefineButton(label) {
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
   if (state.sending) return status('a Send is running', 'err');
-  if (state.backend === 'claude') return status('Claude Refine unavailable until U3; text retained', 'err');
-  const targetRevision = state.targetRevision;
+  const frozen = freezeRefineTarget(), targetRevision = frozen.targetRevision;
+  if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
   const full = box.value;
   if (!full.trim()) return status('nothing to refine', 'err');
@@ -827,8 +918,14 @@ async function refine() {
   try {
     await copyText(target);
     status('reading context…', 'info');
-    const ctx = state.target ? (await refreshContext(false)) : null;
-    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
+    if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
+    const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
+      (frozen.target ? (await refreshContext(false)) : null);
+    await revalidateRefineTarget(frozen, ctrl.signal);
+    if (frozen.backend === 'claude' && ctx) {
+      state.ctx = ctx;
+      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · submitted context';
+    }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const context = ctx ? ctx.text : '';
     const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
@@ -836,21 +933,21 @@ async function refine() {
       + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n' + part.finalfence;
     status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
-      + (ctx ? ' · context ' + kb(ctx.bytes) : ' · no context'), 'info');
+      + (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'), 'info');
     const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
-    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
+    await revalidateRefineTarget(frozen, ctrl.signal);
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const copied = await copyText(cleaned);
-    if (state.backend === 'claude' || state.targetRevision !== targetRevision) throw new Error('Refine target changed; original retained');
+    await revalidateRefineTarget(frozen, ctrl.signal);
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0);
     if (box.value !== full) {
       status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable'), 'err');
       doneLabel = '⚠ Selection changed';
     } else {
-      box.value = full.substring(0, a) + cleaned + full.substring(b);
+      box.value = full.substring(0, a) + cleaned + full.substring(b); draftChanged();
       box.focus({ preventScroll: true });
       box.setSelectionRange(a, a + cleaned.length);
       const draftSaved = saveDraft();
@@ -921,7 +1018,7 @@ async function send() {
     try { ls.set(K.lastSent, text); } catch (e) { lastSaved = false; }
     const copied = await copyText(text);
     let draftSaved = true;
-    if (state.backend !== 'claude' && state.targetRevision === targetRevision && box.value.trim() === text) { box.value = ''; draftSaved = saveDraft(); } // retain edits/retarget made during Send
+    if (state.backend !== 'claude' && state.targetRevision === targetRevision && box.value.trim() === text) { box.value = ''; draftChanged(); draftSaved = saveDraft(); } // retain edits/retarget made during Send
     status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking
       + (state.backend === 'claude' || state.targetRevision !== targetRevision ? ' · target changed; current draft retained' : '')
       + ' · original in recovery' + (copied ? '' : ' · clipboard unavailable') + (lastSaved ? '' : ' · last-sent shortcut not saved')
@@ -1046,8 +1143,8 @@ function saveDraft() {
 // ]
 function wire() {
   const box = $('transcript');
-  box.value = ls.get(K.draft, '');
-  box.addEventListener('input', () => { clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
+  box.value = ls.get(K.draft, ''); draftChanged();
+  box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
   $('restore-btn').onclick = () => {
@@ -1055,7 +1152,7 @@ function wire() {
     const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
     if (box.value.trim() && !confirm('Replace what is in the box with the last sent message?')) return;
     if (box.value && !retainOriginal(box.value, 'last-sent restore')) return;
-    box.value = last; saveDraft(); box.focus();
+    box.value = last; draftChanged(); saveDraft(); box.focus();
   };
   $('recovery-btn').onclick = showRecovery;
   $('recovery-close').onclick = () => $('recovery-dialog').close();
@@ -1065,10 +1162,17 @@ function wire() {
     ls.set(K.targetMode, e.target.value); invalidateTarget(); state.target = null; resolveTarget();
   };
   $('ctx-refresh').onclick = () => refreshContext(true);
+  $('native-no-context').onchange = (e) => {
+    try { ls.set(K.nativeNoContext, e.target.checked ? 'true' : 'false'); }
+    catch (_) { e.target.checked = ls.get(K.nativeNoContext, 'false') === 'true'; return status('Context choice not saved; unchanged', 'err'); }
+    state.ctx = null; state.nativeArm = null;
+    if (state.refineAbort) { state.refineAbort.reason_ = 'context'; state.refineAbort.abort(); }
+    renderTarget();
+  };
   $('ctx-view').onclick = async () => {
-    if (state.backend === 'claude') { $('ctx-pre').textContent = 'Native context unavailable until U3'; $('ctx-dialog').showModal(); return; }
-    const ctx = state.ctx || (await refreshContext(false));
-    $('ctx-pre').textContent = ctx ? ctx.text : '(no session)';
+    const ctx = state.backend === 'claude' ? await refreshContext(false) : state.ctx || (await refreshContext(false));
+    $('ctx-pre').textContent = ctx ? ctx.text : state.backend === 'claude' ?
+      (ls.get(K.nativeNoContext, 'false') === 'true' ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
     $('ctx-dialog').showModal();
   };
   $('ctx-close').onclick = () => $('ctx-dialog').close();

@@ -1,11 +1,41 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## U3 in progress: identity-bound Claude history Refine; native input still blocked
+
+The first U3 increment integrates **history-only Refine**, not native Send/control.
+Select a validated main history target. Alt+R uses the one reader's genuine human /
+assistant prose and your existing independent Refine provider/settings. The full
+untrimmed original is saved and read back before any context/provider request.
+Backend, full target/main path/FileEpoch, target/draft/page revisions and selection
+are frozen before awaits; identity is revalidated before provider, after inference
+and after clipboard completion. File replacement or edit/restore/retarget-away-and-
+back cancels application even when final draft bytes happen to match. Nothing
+turns a context outage into an empty-context provider request.
+
+**Refine without conversation context** is a visible, explicit, reload-stable native
+choice (`pane_claude_no_context_v1`, default OFF). It is independent of Send and
+allows deliberate contextless Refine; a failed required read never switches it ON.
+Context view is exact reader text; native cache remains `—`. Native budget values
+outside 5–400 KiB are refused without clamping/changing old OpenCode storage.
+DraftRevision advances for typing, restore, refinement, initial draft load and
+successful OpenCode clear. Native input/arm/control/delivery remains unimplemented
+in this U3 increment, disabled and unqualified: **N1/N2/N3 NOT RUN**. Dan login is
+resolved; no login/attendance/persistence consent is inferred. This is a partial
+offline integration, **not a completed U3 or usable native cockpit**, not activated.
+
+Checks: new `tests/claude-voice.test.cjs` and isolated real markup/CSS/Alt+R fixture
+`tests/claude-voice.html` at16000ms use inert providers/synthetic record envelopes,
+never actual native input or paid provider calls. Existing exact full commands below
+remain the committed-byte acceptance protocol. Current source/tests and partial
+receipt belong to RESULT [ap:08LOTY]; later continuation completes the SAME controller,
+strict input routes, durable acceptance journal, receipt/clearing and native controls.
+
 ## U2 read-only cockpit: history, shared previews and one held inspector
 
 The U2 source is **delivered for Conductor acceptance, tested offline, not activated**.
 `/sessions` is the same-origin right-hand stored-history page; `/` remains the only
 editor. Open one editor tab and one history tab on the SAME origin/profile. Native
-Refine / Send remain unavailable until U3. Login is resolved, N1/N2 NOT RUN; mock
+Send/control remain unavailable; U3 history Refine is described above. Login is resolved, N1/N2 NOT RUN; mock
 browser/HTTP checks are not a native input or physical ergonomics certificate.
 
 Browse a session by recorded workspace (unknown/mixed stays visible), choose its
@@ -43,8 +73,8 @@ after Close (shared trusted-local observation-clock policy); a fresh click is ne
 The existing editor now owns explicit `pane_backend_v1` (OpenCode default) and
 `pane_claude_target_v1` (schema1 opaque target + revalidated identity/labels).
 No draft/provider/recovery key is migrated. Saved native targets are revalidated
-on reload; saved binding/arm is never trusted. Claude Refine and Send are visibly
-disabled until U3, including direct hotkey/function calls; native UUIDs never go
+on reload; saved binding/arm is never trusted. Claude Send remains visibly
+disabled, including direct hotkey/function calls; native UUIDs never go
 through OpenCode Send or provider context. Native cache is `—`, not OpenCode tokens.
 Watcher reports are cached for returning to OpenCode but cannot replace native
 target/context. All four Manager/manager-gpt decisions remain inlined.
@@ -52,8 +82,8 @@ target/context. All four Manager/manager-gpt decisions remain inlined.
 TargetRevision is page-local monotonic; every explicit backend/manual/main-path
 target action invalidates context, native binding/arm and in-flight target-bound
 Refine before application. Draft/original/held inspector remain independent.
-The existing app exposes the cancellation seam for U3; it does not implement U3
-native context/arm/control. The receiver on same-origin `pane-target-v1` accepts
+The existing app exposes the cancellation seam and U3 guarded reader context;
+native arm/control is still pending. The receiver on same-origin `pane-target-v1` accepts
 only version1 metadata: hello(clientId,requestId) -> presence(editorId,targetRevision),
 then target(clientId,editorId,actionId,positive actionRevision,targetRevision,targetRef).
 It validates with `/api/claude/events?targetRef=...` and sends explicit applied/rejected

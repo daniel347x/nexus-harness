@@ -1221,7 +1221,10 @@ class ClaudeReader:
                 blocks.append(block)
                 users += record.kind == "user"
             result = "\n\n---\n\n".join(reversed(blocks))
+            self._stable(index)  # replacement during projection must not publish a usable context witness
             return envelope(targetRef=targetRef, targetRevision=targetRevision,
+                            storeRef=self.stores[index.store]["ref"],
+                            leafRef=self._ref("leaf", (index.store, index.path, scope, selected[-1].uuid, index.epoch)),
                             sessionRef=self._ref("session", (index.store, index.path)),
                             scopeRef=self._scope_ref(index, scope), fileEpoch=index.epoch,
                             leafUuid=selected[-1].uuid, indexRevision=index.revision,

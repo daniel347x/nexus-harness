@@ -71,7 +71,7 @@ test('explicit validated native target has full server identity, ACK, versioned 
   assert.equal(saved.uuid,nativeTarget().targetInfo.uuid); assert.equal(saved.fileEpoch,ref('E'));
   assert.equal(saved.events,undefined); assert.equal(saved.text,undefined); assert.equal(saved.bindingRef,null);
   assert.equal(f.storage.get('pane_backend_v1'),'claude'); assert.equal(f.box.value,'draft remains');
-  assert.equal(f.el('send-btn').disabled,true); assert.equal(f.el('refine-btn').disabled,true);
+  assert.equal(f.el('send-btn').disabled,true); assert.equal(f.el('refine-btn').disabled,false);
   assert.match(f.el('target-pill').textContent,/Claude.*11111111.*windows-history.*read-only/);
   assert.match(f.el('cache-info').textContent,/—/);
 });
@@ -148,7 +148,7 @@ test('CodeNomad heartbeat/context read completing inside Claude mode cannot upda
   f.ctx.fetch = async url => {assert.equal(url,'/api/active-session'); return {json:async()=>({sessionId:'ses_other',title:'other',model:{id:'changed'}})};};
   await f.api.pollWatcher();
   assert.equal(f.api.state.watcher.sessionId,'ses_other');
-  await f.api.resolveTarget(); await f.api.refreshContext();
+  await f.api.resolveTarget(); // explicit native refresh is now a U3 context operation, not a watcher effect
   assert.equal(JSON.stringify(f.api.state.claudeTarget),before); assert.equal(f.api.state.targetRevision,revision);
   assert.equal(f.api.state.target,null); assert.equal(f.api.state.ctx,null); assert.match(f.el('cache-info').textContent,/—/);
   let finish;
@@ -159,7 +159,7 @@ test('CodeNomad heartbeat/context read completing inside Claude mode cannot upda
   finish({sid:'ses_context',text:'old',bytes:3,turns:1,users:1,at:new Date()}); await context;
   assert.equal(f.api.state.ctx,null); assert.match(f.el('cache-info').textContent,/—/);
 });
-test('U2 native Refine and Send have no provider/OpenCode traffic or recovery side effects', async () => {
+test('unselected native required-context Refine and unqualified Send have no provider/OpenCode traffic or recovery side effects', async () => {
   const f = targets(); f.api.state.backend = 'claude'; f.box.value = 'full retained';
   f.ctx.fetch = () => {throw new Error('must not route native UUID to OpenCode/provider');};
   await f.api.refine(); await f.api.send();

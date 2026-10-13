@@ -11,7 +11,7 @@ assert.ok(start >= 0 && end > start);
 function pane({ error, busy = false, confirm = () => true, mode = 'follow', source = 'codenomad', activeHook, sendHook } = {}) {
   const box = { value: 'hello\n\nworld', focus() {} }, button = {};
   const writes = [], confirmations = [], statuses = [], storage = {};
-  const state = { target: { id: 'ses_fixture', title: 'fixture', agent: 'manager' }, targetSource: source, watcher: { revision: 3 } };
+  const state = { draftRevision: 0, target: { id: 'ses_fixture', title: 'fixture', agent: 'manager' }, targetSource: source, watcher: { revision: 3 } };
   let draftSaves = 0;
   const ctx = {
     state, $: id => id === 'transcript' ? box : button,
@@ -33,7 +33,8 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
     retainOriginal: () => true, copyText: async () => true,
     saveDraft: () => { draftSaves++; return true; }, setTimeout: () => {}, refreshContext: () => {},
   };
-  vm.createContext(ctx); vm.runInContext(app.slice(start, end), ctx);
+  const changed = app.indexOf('function draftChanged() {');
+  vm.createContext(ctx); vm.runInContext(app.slice(changed, app.indexOf('\n}', changed)+2)+'\n'+app.slice(start, end), ctx);
   return { ctx, box, button, writes, confirmations, statuses, storage, saves: () => draftSaves };
 }
 
@@ -43,6 +44,7 @@ test('normal Send carries session authority, preserves paragraphs and clears dra
   assert.equal(p.box.value, ''); assert.equal(p.storage.last, 'hello\n\nworld');
   assert.match(p.statuses.at(-1)[0], /thinking xhigh/);
   assert.equal(p.saves(), 1); assert.equal(p.button.disabled, false);
+  assert.equal(p.ctx.state.draftRevision,1);
 });
 test('failed switch retains transcript and lastSent, never falls back to /oc prompt', async () => {
   const p = pane({ error: 'thinking switch failed; prompt NOT sent' }); await p.ctx.send();

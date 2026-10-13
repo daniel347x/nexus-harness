@@ -48,13 +48,13 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     if (!elements.has(id)) elements.set(id, {
       value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {},
       focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
-      add(o) { if (!this.value) this.value = o.value; }, showModal() {}, close() {},
+      add(o) { if (!this.value) this.value = o.value; }, showModal() {}, close() {}, addEventListener(name, fn) { this['on'+name] = fn; },
     });
     return elements.get(id);
   };
   let failWrite = false;
   const ctx = {
-    document: { getElementById: el }, TextEncoder, TextDecoder, AbortController, DOMException,
+    document: { getElementById: el, addEventListener() {} }, TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams,
     localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => {
       if (failWrite) throw new Error('fixture quota exceeded'); storage.set(k, v);
     }, removeItem: k => storage.delete(k) },
@@ -73,7 +73,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings};', ctx);
+  vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire};', ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage, failWrites: () => { failWrite = true; } };
 }
 module.exports = { pane, sseFrame, messageEvents, streamResponse };

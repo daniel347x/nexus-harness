@@ -19,6 +19,10 @@
     <select id="target-select" title="Which session Send and Refine use"></select>
   </section>
   <div id="backend-status" class="small dim" role="status">OpenCode / CodeNomad</div>
+  <div id="native-context-choice" class="small" hidden>
+    <label><input id="native-no-context" type="checkbox"> Refine without conversation context</label>
+    <span class="dim">Explicit choice only. A failed required context read blocks Refine and keeps the full original. Refine uses your independent provider, not native subscription inference.</span>
+  </div>
 
   <section class="row small">
     <span class="label">context</span>

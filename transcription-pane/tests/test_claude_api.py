@@ -17,6 +17,44 @@ from test_claude_reader import SESSION, record, uid
 
 
 class ApiTests(unittest.TestCase):
+    def test_native_refine_context_full_witness_exact_prose_large_transcription_separate(self):
+        path = Path(self.temp.name) / (SESSION + '.jsonl')
+        text = 'native prose 🌈\n\n' * 12000 + 'TAIL'
+        rows = [record(1, content=text),
+                record(2, 1, kind='assistant', content=[{'type':'thinking','thinking':'NEVER THINKING'},
+                    {'type':'text','text':'assistant prose'}, {'type':'tool_use','id':'c','name':'Read','input':{'secret':'NEVER INPUT'}}]),
+                record(3, 2, content=[{'type':'tool_result','tool_use_id':'c','content':'NEVER OUTPUT'}], sourceToolAssistantUUID=uid(2))]
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in rows))
+        self.httpd.claude_reader = ClaudeReader([{'id':'test','root':self.temp.name}])
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        page = self.request('/api/claude/events?'+urlencode({'sessionRef':row['sessionRef'],'scopeRef':row['scopes'][0]['scopeRef']}))[2]
+        code, headers, ctx = self.request('/api/claude/context?'+urlencode({'targetRef':page['targetRef'],'targetRevision':17,'budgetBytes':400*1024}))
+        self.assertEqual(code,200); self.assertEqual(headers['Cache-Control'],'no-store')
+        self.assertEqual(ctx['targetRevision'],17)
+        for key in ('targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','leafUuid'):
+            self.assertEqual(ctx[key],page['targetInfo'][key],key)
+        self.assertEqual(ctx['text'],'[USER]\n'+text+'\n\n---\n\n[ASSISTANT]\nassistant prose')
+        self.assertEqual(ctx['bytes'],len(ctx['text'].encode()))
+        for excluded in ('NEVER THINKING','NEVER INPUT','NEVER OUTPUT'):
+            self.assertNotIn(excluded,ctx['text'])
+        path.write_text(json.dumps(record(1,content='replacement'))+'\n')
+        self.assertEqual(self.request('/api/claude/context?'+urlencode({'targetRef':page['targetRef'],'targetRevision':17}))[0],409)
+
+    def test_context_projection_source_replacement_inside_read_never_returns_old_success(self):
+        row = self.request('/api/claude/sessions')[2]['sessions'][0]
+        page = self.request('/api/claude/events?'+urlencode({'sessionRef':row['sessionRef'],'scopeRef':row['scopes'][0]['scopeRef']}))[2]
+        original = self.httpd.claude_reader._read
+        path = Path(self.temp.name)/(SESSION+'.jsonl')
+        def after_read(index, rec):
+            value = original(index, rec)
+            other = path.with_suffix('.replacement')
+            other.write_text(json.dumps(record(1,content='new source'))+'\n')
+            other.replace(path)
+            return value
+        with patch.object(self.httpd.claude_reader,'_read',side_effect=after_read):
+            code,_,body = self.request('/api/claude/context?'+urlencode({'targetRef':page['targetRef'],'targetRevision':0}))
+        self.assertEqual(code,409); self.assertNotIn('text',body)
+
     def test_fixed_sessions_page_actual_assets_and_origin_no_preflight(self):
         expected = (Path(__file__).resolve().parents[1] / 'static' / 'sessions.html').read_bytes()
         for headers, code in (({}, 200), ({'Host':'foreign.example'},403),

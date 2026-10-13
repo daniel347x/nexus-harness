@@ -16,5 +16,20 @@
     "observed": [],
     "purpose": "Lexical duplicate/number and structured limited-artifact policy. savedArtifact is NOT an observed native format. Generated variants in tests cover branches, joins, malformed lines and limits."
   },
-  "native": {"fixture": null, "N0": "BLOCKED", "N1": "NOT RUN", "N2": "NOT RUN", "observedCliVersion": "2.1.296", "loggedIn": false}
+  "historicalNativeAtU1InitialProbe": {"fixture": null, "N0": "BLOCKED", "N1": "NOT RUN", "N2": "NOT RUN", "observedCliVersion": "2.1.296", "loggedIn": false},
+  "native": {
+    "fixture": null,
+    "N0": "RESOLVED by Dan; inherited MasterSpec rev2 and U3 dispatch, not rechecked here",
+    "N1": "NOT RUN",
+    "N2": "NOT RUN",
+    "N3": "NOT RUN",
+    "qualification": "Production native Send/control disabled; no attendee or persistent-control consent in U3 invocation"
+  },
+  "u3OfflineIncrement": {
+    "status": "PARTIAL",
+    "source": "synthetic policy fixtures, inert provider doubles and real isolated DOM only",
+    "coverage": ["identity-bound main-prose Refine", "required context failure versus deliberate no-context", "source/target/draft/page interleavings", "full-original and provider regression"],
+    "notDelivered": ["production delivery journal/receipt/clearing", "native arm/release/Send/control integration", "attended N1-N3 qualification"],
+    "nativeObservations": []
+  }
 }
