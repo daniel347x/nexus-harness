@@ -1353,6 +1353,8 @@ class QualificationTests(unittest.TestCase):
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
+        trusted = patch.object(cc, "claude_trusts", return_value=True)  # temp cwd; trust tested separately
+        trusted.start(); self.addCleanup(trusted.stop)
         cc.PRIVATE_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.temp = tempfile.TemporaryDirectory(dir=cc.PRIVATE_ROOT)
         self.directory = Path(self.temp.name)
@@ -2123,6 +2125,36 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(sum("paste-buffer" in a for a in commands), 2)
         self.assertTrue((directory / "native-sanitized-fixture.json").exists())
         self.assertFalse(result["nativeInput"])
+
+
+class TrustTests(unittest.TestCase):
+    def test_trust_read_from_claude_json_for_the_folder_or_a_parent(self):
+        with tempfile.TemporaryDirectory() as home:
+            folder = Path(home) / "repos" / "manager-sessions"; folder.mkdir(parents=True)
+            config = Path(home) / ".claude.json"
+            with patch.object(cc.Path, "home", return_value=Path(home)):
+                self.assertTrue(cc.claude_trusts(folder), "no config: let Claude Code decide")
+                config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": False}}}))
+                self.assertFalse(cc.claude_trusts(folder))
+                config.write_text(json.dumps({"projects": {str(Path(home) / "repos"): {"hasTrustDialogAccepted": True}}}))
+                self.assertTrue(cc.claude_trusts(folder))
+                config.write_text(json.dumps({"projects": {str(folder): {"hasTrustDialogAccepted": True}}}))
+                self.assertTrue(cc.claude_trusts(folder))
+
+    def test_untrusted_folder_refused_with_the_one_time_command_before_any_launch(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            args = Namespace(production=False, attended=True, allow_inference=True, resume=None, model="claude-opus-5-5",
+                             effort="high", permission="default", run_name="trust-check", cwd=cwd,
+                             state_dir=str(cc.PRIVATE_ROOT / "trust-check-unused"), root=cwd)
+            def run(argv, **kwargs):
+                out = (b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' if "auth" in argv else
+                       b"--append-system-prompt <prompt>" if "--help" in argv else b"2.1.296 (Claude Code)")
+                return subprocess.CompletedProcess(argv, 0, out, b"")
+            with patch.object(cc, "fixed_run", side_effect=run), patch.object(cc, "claude_trusts", return_value=False):
+                with self.assertRaises(cc.QualificationMismatch) as refused:
+                    cc.launch_managed(args)
+            self.assertIn("Yes, I trust this folder", str(refused.exception))
+            self.assertFalse((cc.PRIVATE_ROOT / "trust-check-unused").exists())
 
 
 class SocketPathTests(unittest.TestCase):

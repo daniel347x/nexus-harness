@@ -28,6 +28,7 @@ class PerBuildTests(unittest.TestCase):
         self.private = Path(self.temp.name) / "state"
         self.private.mkdir(mode=0o700)
         self.stack.enter_context(patch.object(cc, "PRIVATE_ROOT", self.private))
+        self.stack.enter_context(patch.object(cc, "claude_trusts", return_value=True))  # temp cwd; trust tested separately
         original_record = fixture.record
         self.stack.enter_context(patch.object(fixture, "record", side_effect=lambda *a, **kw:
             original_record(*a, **{**kw, "version": kw.get("version", "2.1.296")})))

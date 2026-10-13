@@ -168,6 +168,18 @@ def private_directory(path, *, create=False):
     return path.resolve()
 
 
+def claude_trusts(cwd):
+    """Whether Claude Code has recorded folder trust for cwd or a parent (~/.claude.json).
+    An untrusted folder stops native startup at its trust dialog, before any hook fires."""
+    try:
+        projects = json.loads((Path.home() / ".claude.json").read_text()).get("projects", {})
+    except (OSError, ValueError, AttributeError):
+        return True  # unreadable: let Claude Code decide rather than refuse on a guess
+    path = Path(cwd).resolve()
+    return any(type(projects.get(str(d))) is dict and projects[str(d)].get("hasTrustDialogAccepted") is True
+               for d in (path, *path.parents))
+
+
 def socket_path(directory):
     """The run's private tmux socket. Kept short and outside the run directory: a Unix
     socket path may not exceed 107 bytes, and a per-run state path plus `tmux.sock`
@@ -2009,6 +2021,11 @@ def launch_managed(args, *, coordinator=None):
         raise ControllerError("native version unavailable")
     if "--append-system-prompt " not in help_text and "--append-system-prompt <" not in help_text:
         raise ControllerError("supported native append prompt mechanism unavailable; prompt not omitted")
+    if not claude_trusts(args.cwd):
+        raise QualificationMismatch(
+            "Claude Code has not trusted " + str(args.cwd) + " yet, so it would stop at its trust question. Once, in a WSL "
+            "terminal: cd " + shlex.quote(str(args.cwd)) + " && " + shlex.quote(str(CLAUDE)) + " ; choose 'Yes, I trust this "
+            "folder' (and 'Not now' if it offers the fullscreen renderer), then type /exit. No prompt is sent. Then run this again.")
     directory = private_directory(args.state_dir, create=True)
     cwd = str(Path(args.cwd).resolve(strict=True))
     root = str(Path(args.root).resolve())
