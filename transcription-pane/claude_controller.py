@@ -39,6 +39,9 @@ HOOK_EVENT = 32 * 1024
 TELEMETRY_BYTES = 4 * 1024 * 1024
 LAUNCH_METADATA_LIMIT = 128 * 1024
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
+# Claude Code's own /effort text (2.x): "'max' is session-only and is not written"; its
+# --effort flag sets "Effort level for the current session". Nothing to prove per build.
+MAX_SESSION_ONLY = "max is session-only: Claude Code never writes it as a default"
 MODEL_IDS = {"claude-opus-5-5", "claude-sonnet-5", "claude-haiku-4-5"}  # candidate allowlist, NOT account/build qualification
 PERMISSIONS = {"default", "acceptEdits", "plan"}
 ACTIVITY = {"starting", "idle-candidate", "busy", "permission", "dialog", "error", "unknown", "dead"}
@@ -1061,9 +1064,9 @@ class ClaudeController:
                         evidence["effective"].get("effort") != effort["value"] or
                         evidence["effective"]["effort"] == effort["priorEffective"].get("effort")):
                     return None
-                return {**proof, "controls": {"model": proof["controls"]["model"],
-                    "effort": ["low", "medium", "high", "xhigh"] +
-                              (["max"] if "max" in proof["controls"]["effort"] else [])}}
+                return {**proof, "maxPersistence": proof["maxPersistence"] or MAX_SESSION_ONLY,
+                        "controls": {"model": proof["controls"]["model"],
+                                     "effort": ["low", "medium", "high", "xhigh", "max"]}}
             return proof
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError,
                 AttributeError, UnicodeError, RecursionError):
@@ -1263,9 +1266,7 @@ class ClaudeController:
         # substitute this seam. Production never falls back to candidate lists.
         if not proof or value not in proof["controls"].get(kind, []):
             raise OperationError(409, "unsupported", "native control value lacks this build/generation proof")
-        if kind == "effort" and value == "max" and not proof["maxPersistence"]:
-            raise OperationError(409, "unsupported", "actual max persistence behavior unqualified")
-        return proof["maxPersistence"] if value == "max" else (
+        return (proof["maxPersistence"] or MAX_SESSION_ONLY) if value == "max" else (
             "user model default may persist" if kind == "model" else "per-model effort default may persist")
 
     def _refuse_effort_noop(self, kind, value):
@@ -1992,9 +1993,7 @@ def launch_managed(args, *, coordinator=None):
     receipt_path = matching_build_receipt(production_source, production_build,
         {"model": args.model, "permission": args.permission, "cwd": args.cwd, "root": args.root}) if production else None
     if production:
-        _, receipt_proof = ClaudeController._verified_build_receipt(receipt_path)
-        if args.effort == "max" and ("max" not in receipt_proof["controls"]["effort"] or not receipt_proof["maxPersistence"]):
-            raise QualificationMismatch("max requires its separate attended behavior/persistence proof; production launch refused")
+        ClaudeController._verified_build_receipt(receipt_path)  # --effort max is session-only, like every level
     auth = json.loads(fixed_run([str(CLAUDE), "auth", "status"]).stdout)
     # Native 2.1.296 reports Dan's retained Max login as claude.ai, not
     # OpenCode's OAuth spelling. Provider and login method are independent;

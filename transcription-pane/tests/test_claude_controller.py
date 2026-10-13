@@ -886,13 +886,14 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(self.c._browser_qualified())
         return final
 
-    def test_final_effort_mechanism_all_nonmax_distinct_production_and_noop_refusal(self):
+    def test_final_effort_mechanism_all_levels_session_only_max_production_and_noop_refusal(self):
         final=self.complete_final_proof()
         self.assertEqual(final["controls"]["effort"],["high"],"proof records exercised command, not inferred observations")
         self.c.release()
         reader,c=self.production_controller();state=c.state()
         self.assertEqual(state["effective"]["effort"],"high")
-        self.assertEqual(state["capabilities"]["nativeControls"]["effort"],["low","medium","high","xhigh"])
+        self.assertEqual(state["capabilities"]["nativeControls"]["effort"],["low","medium","high","xhigh","max"])
+        self.assertEqual(state["capabilities"]["maxPersistence"],cc.MAX_SESSION_ONLY)
         self.assertEqual(state["capabilities"]["nativeControls"]["model"],["claude-opus-5-5"])
         session=reader.sessions()["sessions"][0]
         scope=next(x["scopeRef"] for x in session["scopes"] if x["label"]=="main")
@@ -903,7 +904,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(refused.exception.status,"no-op")
         self.assertFalse(c._operation_path("same").exists());self.assertIsNone(c._active_operation())
         self.assertEqual(len(self.f.commands),before)
-        for value in ("low","medium","xhigh","high"):
+        for value in ("low","medium","xhigh","max","high"):
             request=self.f.arm(kind="effort",value=value,operation_id="ordinary-"+value)
             self.assertEqual(c.browser_request("control",request)["status"],"pending")
             # Prior value, request echo and unchanged timer are NOT acknowledgment.
@@ -914,13 +915,12 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual((applied["status"],applied["effective"]["effort"]),("applied",value))
             self.assertGreater(applied["evidence"]["sequence"],c._read_operation(c._operation_path(request["requestId"]))["telemetryBoundary"])
             self.assertIsNone(c._active_operation())
-        with self.assertRaises(cc.OperationError):self.f.arm(kind="effort",value="max",operation_id="max")
         with self.assertRaises(cc.OperationError):self.f.arm(kind="effort",value="low",consent=False,operation_id="no-consent")
         with self.assertRaises(cc.OperationError):self.f.arm(kind="model",value="claude-sonnet-5",operation_id="model-unproved")
         self.assertIn("armId",c.browser_arm or self.f.controller.browser_request("arm",{
             **browser_body(),"bindingRef":c.meta["generation"],"targetRef":self.f.target,
             "activityRevision":c.revision,"controlRevision":c.control_revision}))
-        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands)-sum("paste-buffer" in argv for argv,_ in self.f.commands[:before]),4)
+        self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands)-sum("paste-buffer" in argv for argv,_ in self.f.commands[:before]),5)
 
     def test_effort_mechanism_needs_new_correlated_direct_receipt_and_generation(self):
         final=self.complete_final_proof()

@@ -108,8 +108,7 @@ class PerBuildTests(unittest.TestCase):
         state = c.state()
         self.assertTrue(state["capabilities"]["productionQualified"])
         self.assertEqual(state["capabilities"]["qualificationScope"], "qualified-build")
-        self.assertEqual(state["capabilities"]["nativeControls"]["effort"], ["low", "medium", "high", "xhigh"])
-        self.assertNotIn("max", state["capabilities"]["nativeControls"]["effort"])
+        self.assertEqual(state["capabilities"]["nativeControls"]["effort"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual(state["activity"], "idle-candidate")
         self.assertIsNone(state["managedTarget"]["leafUuid"])
         self.assertFalse(c._test_path.exists(), "self-check never creates or repairs the native transcript")
@@ -373,14 +372,17 @@ class PerBuildTests(unittest.TestCase):
             second.state()
         self.assertEqual(cc.read_private(self.q.c.journal_root / "active.json")["operationId"], "missing-uncertain-receipt")
 
-    def test_max_launch_still_needs_separate_proof_before_native_auth(self):
+    def test_max_launch_needs_no_separate_proof(self):
+        # --effort is "Effort level for the current session"; max is never written as a default.
         args = Namespace(production=True, attended=False, allow_inference=False, resume=None,
-            model="claude-opus-5-5", effort="max", permission="default", run_name="max-refused",
-            cwd=str(self.f.directory), state_dir=str(self.private / "max-refused"), root=str(self.f.root))
-        with patch.object(cc, "qualification_build", return_value=self.final["build"]), patch.object(cc, "fixed_run") as run:
-            with self.assertRaises(cc.QualificationMismatch) as blocked: cc.launch_managed(args)
-            self.assertIn("separate", str(blocked.exception))
-            run.assert_not_called()
+            model="claude-opus-5-5", effort="max", permission="default", run_name="max-allowed",
+            cwd=str(self.f.directory), state_dir=str(self.private / "max-allowed"), root=str(self.f.root))
+        class Reached(Exception):
+            pass
+        with patch.object(cc, "qualification_build", return_value=self.final["build"]), \
+                patch.object(cc, "fixed_run", side_effect=Reached) as run:
+            with self.assertRaises(Reached): cc.launch_managed(args)  # past the receipt, at native auth
+            self.assertEqual(run.call_args.args[0][1:], ["auth", "status"])
 
     def test_real_n3_coordinator_seals_build_before_default_owned_exit(self):
         q = fixture.QualificationTests()
@@ -393,7 +395,7 @@ class PerBuildTests(unittest.TestCase):
             link = cc.read_private(q.c.directory / "build-receipt.json")
             receipt, proof = cc.ClaudeController._verified_build_receipt(Path(link["path"]))
             self.assertEqual(receipt["key"]["claudeMajor"], 2)
-            self.assertEqual(proof["controls"]["effort"], ["low", "medium", "high", "xhigh"])
+            self.assertEqual(proof["controls"]["effort"], ["low", "medium", "high", "xhigh", "max"])
             raw = cc.read_private(q.c.directory / "build-evidence.json", cc.LAUNCH_METADATA_LIMIT)
             self.assertEqual(raw["controls"]["effort"], ["high"], "durable evidence keeps only the actually exercised value")
         finally:

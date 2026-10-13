@@ -16,8 +16,9 @@ The existing fixed-argv delegate works too:
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions/claude/start-manager-wsl.sh --production
 ```
 
-Defaults are Opus `claude-opus-5-5`, effort `xhigh`, permission `default`, and the
-Manager working folder. Each launch gets a unique run name/private directory;
+Defaults are Opus `claude-opus-5-5`, effort `xhigh` (the manager-sessions launcher
+passes `--effort high`, the everyday level; add `--effort medium`, or any level up
+to `max`, to override), permission `default`, and the Manager working folder. Each launch gets a unique run name/private directory;
 `--model`, `--effort`, `--permission`, `--cwd`, `--root`, `--run-name` and
 `--state-dir` remain explicit overrides. Deliberate startup resume adds
 `--resume UUID`; it uses the same build proof/self-check, not a new qualification.
@@ -94,8 +95,9 @@ data**. A new launch always checks itself; it does not revive the old process.
 **Arm & Send** still requires the exact official terminal at an empty normal prompt
 and sole input ownership. The seamless/automatic per-message Arm proposal is not
 implemented. Fresh model/effort consent is still required for each direct operation;
-one proved effort round trip supports **low, medium, high and xhigh**, models remain
-per-tested value, and **max needs separate actual behavior/persistence proof**.
+one proved effort round trip supports **low, medium, high, xhigh and max**, and models
+remain per-tested value. Max needs no separate proof: Claude Code's own `/effort` text
+says "'max' is session-only and is not written", and `--effort` is a current-session flag.
 Applying the already-effective effort is zero input, no operation/applied receipt.
 
 Every Send needs one exact NEW genuine reader record extending its original
@@ -290,9 +292,8 @@ actually requested/applied tested model values enter final model support; one NE
 consented direct effort round trip qualifies all four non-max mechanism levels. Direct
 model saves may affect the USER default; non-max effort may affect the PER-MODEL
 default. Separate CLI AND attended PERSIST assertions AND per-operation browser
-consent are required. No hidden rollback/settings reads. `max` stays unsupported
-in this bounded initial recipe: there is no actual max-persistence observation or
-disclosure, so no session-only guess. Candidate lists, startup flags and picker
+consent are required. No hidden rollback/settings reads. `max` is supported with the
+disclosure `MAX_SESSION_ONLY` (Claude Code never writes it as a default). Candidate lists, startup flags and picker
 observations alone still do not imply support. The reader admits an observed candidate version only for the exact
 qualified native source/epoch; unknown layouts/replacement still refuse and the
 general reader/200K operation bounds remain, not the small probe's8KiB limit.
@@ -402,8 +403,8 @@ and OpenCode's thinking selection. The three candidate native IDs and five effor
 values are not account/build support. Buttons require the controller's explicit
 fixture-qualified `capabilities.nativeControls.model/effort` value lists for the
 current binding/build, in addition to qualified native input; absent metadata is
-unavailable, not permission to try. `max` additionally requires that binding's actual
-tested `capabilities.maxPersistence` disclosure; no all-effort session-only promise.
+unavailable, not permission to try. `max` carries the `capabilities.maxPersistence`
+disclosure (session-only).
 The N3 seam still owes supplying actual scoped qualification metadata, not a boolean
 bypass or permanent disabled substitute. Current production has NONE of that proof.
 
