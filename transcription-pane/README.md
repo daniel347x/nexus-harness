@@ -60,6 +60,15 @@ demands a new qualification. A new machine or a deleted private state folder nee
 one, because the receipt is local and never copied. Refusal explains the mismatch and prints the single re-qualification command.
 No login, folder trust or permission approval is auto-answered or rewritten.
 
+### Claude Code's startup questions
+
+Until Claude Code reaches its prompt (statusLine telemetry), an interactive launch or
+qualification shows any startup question Claude Code asks (folder trust, first-run
+offers) in the launching terminal, using Claude Code's own screen, and sends exactly the
+key the human types: Enter, `down`, `up`, a number, `esc`, `type TEXT`, or `skip`
+(`relay_startup_dialogs`). Nothing is auto-answered. A non-interactive launch in a folder
+Claude Code has not trusted refuses at once with the one-time command instead.
+
 ### Once per build: attended N1–N3
 
 On the committed installed source, run this in an attended WSL terminal:
