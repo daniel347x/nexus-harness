@@ -235,7 +235,8 @@ function validatedClaudeTarget(data, ref) {
       !['complete', 'incomplete-tail'].includes(data.status) || !t || t.schemaVersion !== 1 || t.backend !== 'claude' ||
       t.targetRef !== ref || refs.some(k => typeof t[k] !== 'string' || !t[k] || t[k].length > 256) ||
       ['sessionRef','scopeRef','leafRef','fileEpoch'].some(k => t[k] !== data[k]) ||
-      !/^[0-9a-f-]{36}$/i.test(t.uuid) || !/^[0-9a-f-]{36}$/i.test(t.leafUuid) ||
+      !/^[0-9a-f-]{36}$/i.test(t.uuid) || (!/^[0-9a-f-]{36}$/i.test(t.leafUuid) &&
+        !(t.leafUuid === null && t.source === 'native' && data.events?.length === 0 && data.branches?.length <= 1 && data.diagnostics?.length === 0)) ||
       t.scope !== 'main' || !['native', 'windows-history'].includes(t.source) || typeof t.title !== 'string' || t.title.length > 4096) {
     throw new Error('native target identity is unavailable/mismatched; reselect');
   }
@@ -307,7 +308,7 @@ async function handleTargetMessage(event) {
   state.targetActions.set(m.clientId, m.actionRevision);
   try {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
-    ack(true, 'read-only target applied; native Refine/Send unavailable until U3');
+    ack(true, 'target applied; native Send requires a qualified managed conversation');
   } catch (e) { ack(false, e.message); }
 }
 async function initializeTargetState() {
@@ -1008,6 +1009,14 @@ function renderNativeDelivery() {
     (r.reason ? ' · ' + r.reason : '') + (r.runtimeError ? ' · ' + r.runtimeError : '') :
     (b?.unresolved ? 'Unresolved native operation ' + (b.unresolved.deliveryId || b.unresolved.requestId) + ' · inspect / wait / release; no new input' : 'No native delivery receipt');
   $('native-arm-send').disabled = state.backend !== 'claude' || !!nativeSendBlocked() || !!state.refineAbort;
+  const currentButton = $('native-current-conversation');
+  if (currentButton) {
+    const current = b?.managedTarget;
+    currentButton.hidden = !b?.capabilities?.productionQualified || !current;
+    currentButton.disabled = state.backend !== 'claude' || state.nativeBusy || state.sending || !!state.refineAbort || nativeUnresolved() ||
+      (state.claudeTarget?.targetRef === current?.targetRef && state.claudeTarget?.fileEpoch === current?.fileEpoch);
+    currentButton.title = current ? 'Select ' + current.uuid + ' · draft retained; no Arm or input' : '';
+  }
   $('native-release').disabled = !b?.bindingRef || state.nativeBusy;
   $('native-read-status').disabled = state.nativePolling || state.nativeBusy;
   $('native-recover-text').disabled = !r || !r.full || !!state.sending || !!state.refineAbort;
@@ -1124,6 +1133,7 @@ async function pollNativeDelivery(force = false) {
   try {
     const b = await nativeJSON('binding');
     if (!['valid','invalid','unbound'].includes(b.binding)) throw new Error('native binding state invalid');
+    noteNativeConversation(b);
     state.nativeBinding = b; state.nativeReadError = '';
     if (state.nativeControlReceipt && b.controlState?.requestId === state.nativeControlReceipt.requestId) applyNativeControl(b.controlState);
     const r = state.nativeReceipt;
@@ -1138,6 +1148,37 @@ async function pollNativeDelivery(force = false) {
   } finally {
     state.nativePolling = false; state.nativePollAfter = Date.now() + state.nativeBackoff; renderTarget();
   }
+}
+
+function noteNativeConversation(binding) {
+  const previous = state.nativeBinding;
+  if (state.backend === 'claude' && previous?.identity?.session && binding.identity?.session &&
+      (previous.identity.session !== binding.identity.session || previous.identity.generation !== binding.identity.generation ||
+       previous.conversationRevision !== binding.conversationRevision)) {
+    // Invalidate, never automatically retarget. A running Refine is cancelled so
+    // old context cannot be applied in a new conversation. Draft/receipts survive.
+    invalidateTarget(); state.claudeTarget = null;
+    try { ls.del(K.claudeTarget); } catch (_) { /* saved old target still must revalidate on reload */ }
+    state.nativeTargetStatus = 'conversation changed · Use current Claude conversation';
+  }
+}
+
+// @beacon[
+//   id=opc-pane@useCurrentClaudeConversation,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=One deliberate click validates the current managed conversation through the reader; preserve draft and operation receipts, cancel old context/arms, never launch, arm, resend or infer control consent.,
+// ]
+async function useCurrentClaudeConversation() {
+  const b = state.nativeBinding, t = b?.managedTarget;
+  if (state.backend !== 'claude' || !b?.capabilities?.productionQualified || !t || state.nativeBusy || state.sending || state.refineAbort || nativeUnresolved()) return;
+  const revision = state.targetRevision, key = [b.identity?.generation,b.identity?.session,b.conversationRevision].join(':');
+  try {
+    await acceptClaudeTarget(t.targetRef, revision, () =>
+      key === [state.nativeBinding?.identity?.generation,state.nativeBinding?.identity?.session,state.nativeBinding?.conversationRevision].join(':'));
+    state.nativeTargetStatus = 'current managed conversation · build qualified';
+    status('Current Claude conversation selected · draft retained', 'ok'); renderTarget();
+  } catch (e) { status('Current Claude conversation not selected: ' + e.message, 'err'); }
 }
 async function initializeNativeDelivery() {
   try {
@@ -1545,6 +1586,7 @@ function wire() {
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
   $('native-arm-send').onclick = sendNative;
+  if ($('native-current-conversation')) $('native-current-conversation').onclick = useCurrentClaudeConversation;
   $('native-release').onclick = () => { if (!state.nativeBusy) releaseNativeInput(); };
   $('native-read-status').onclick = () => pollNativeDelivery(true);
   $('native-model-apply').onclick = () => controlNative('model');

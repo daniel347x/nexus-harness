@@ -693,8 +693,11 @@ class QualificationTests(unittest.TestCase):
         self.c = self.f.controller
         self.c.__dict__.pop("_browser_qualified")
         self.c.__dict__.pop("_control_supported")
-        self.c.meta["cliVersion"] = "synthetic-v1"
-        self.c.reader.probe_version = "synthetic-v1"
+        self.c.meta["cliVersion"] = getattr(self, "native_version", "synthetic-v1")
+        self.c.reader.probe_version = self.c.meta["cliVersion"]
+        if hasattr(self, "native_version"):
+            self.c.reader.qualify_native_source(self.c.reader.native_checkpoint(str(self.f.path), SESSION), self.native_version)
+            self.c._correlate_stop()
         cc.write_private(self.c.directory / "launch.json", self.c.meta)
         self.binary = self.c.directory / "native-build"
         self.binary.write_bytes(b"explicit offline native binary double")
@@ -723,7 +726,7 @@ class QualificationTests(unittest.TestCase):
         self.proof = {"schemaVersion": 1, "scope": "isolated-N3-attempt", "binding": self.c._qualification_binding(),
                       "source": self.copy(self.source), "build": {"path": str(self.binary),
                       "file": [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns],
-                      "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(), "version": "synthetic-v1 (double)"},
+                       "sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(), "version": self.c.meta["cliVersion"] + " (double)"},
                       "boundary": boundary, "controls": {"model": ["claude-opus-5-5"], "effort": ["high"]},
                       "maxPersistence": None, "telemetry": {"offset":len(raw), "prefixHash":hashlib.sha256(raw).hexdigest(),
                       "prompt":prompt, "modal":modal}, "gates": {
@@ -1020,7 +1023,7 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(post("send", request)["state"], "pending")
             self.f.append_user(text, 7, 6)
             c.observe({**self.f.event("UserPromptSubmit"), "sequence": c.seq + 1,
-                       "entryAt": c.entry_at + 100, "promptHash": digest})
+                       "entryAt": max(cc.time.monotonic_ns(), c.entry_at + 1), "promptHash": digest})
             with urllib.request.urlopen(origin + "/api/claude/delivery?deliveryId=production-first", timeout=5) as response:
                 receipt = json.load(response)
             self.assertEqual(receipt["state"], "confirmed")
@@ -1248,8 +1251,13 @@ class QualificationTests(unittest.TestCase):
             self.c._invalidate("synthetic owned exit","dead")
             co.evidence["noShellExit"]="PASS; synthetic owned exit, NOT native"
         co.exit_proof=exit_double
-        result=co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"],
-                         continue_production=continue_production)
+        # This legacy fixture deliberately uses a non-semver synthetic layout;
+        # build publication is exercised with real-shaped semver doubles separately.
+        from contextlib import nullcontext
+        publication = patch.object(cc, "publish_build_qualification") if self.c.meta["cliVersion"] == "synthetic-v1" else nullcontext()
+        with publication:
+            result=co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"],
+                             continue_production=continue_production)
         self.assertTrue(result["N3"].startswith("PASS;"))
         self.assertEqual(len(result["qualification"]["gates"]["N3"]["deliveries"]),2)
         self.assertEqual(len(result["defaultEffects"]),2)
@@ -1353,7 +1361,8 @@ class ControllerTests(unittest.TestCase):
                 self.callback(argv)
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         self.run = run
-        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed, reader=self.reader)
+        self.controller = cc.ClaudeController(self.directory, run=run, probe=lambda: self.observed, reader=self.reader,
+                                             journal_root=self.directory / "journal")
         self.controller.observe(self.event(1, "SessionStart"))
         self.controller.turn = {"hash": self.cp["prose"][0]["textHash"], "sequence": 1, "entryAt": 100, "minimumPosition": 0}
         self.controller.observe(self.event(2, "Stop"))
@@ -1479,7 +1488,7 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(cc.ControllerError):
             self.controller.transport(text)
         self.assertEqual(sum("paste-buffer" in r[0] for r in self.commands), 1)
-        recovered = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed)
+        recovered = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, journal_root=self.directory / "journal")
         self.assertEqual(recovered.delivery, "uncertain")
 
     def test_edited_operation_consumes_arm(self):
@@ -1605,7 +1614,7 @@ class ControllerTests(unittest.TestCase):
         token.read_text.return_value = "FAKE_TEST_TOKEN"
         with patch.object(cc, "fixed_run", run), patch.object(cc, "TOKEN_FILE", token), \
                 patch.object(cc.urllib.request, "urlopen"), \
-                 patch.object(cc, "process_identity", side_effect=[(123, "native"), (124, "server"), None, (124, "server")]):
+                 patch.object(cc, "process_identity", side_effect=[(555, "supervisor"), (123, "native"), (124, "server"), None, (124, "server")]):
             try:
                 cc.launch_managed(args)
             except cc.ControllerError:
@@ -1669,12 +1678,13 @@ class ControllerTests(unittest.TestCase):
                     self.assertFalse(any("kill-server" in a for a in calls))
                     meta = cc.read_private(directory / "launch.json", cc.LAUNCH_METADATA_LIMIT)
                     with self.assertRaises(cc.ControllerError): cc.WriterLock(meta["root"], meta["session"])
-                identities = [(123, "native"), (124, "server")]
+                identities = [(555, "supervisor"), (123, "native"), (124, "server")]
                 identities += [(123, "native"), None] if retention and qualified else []
                 identities += [(124, "server")]
                 with patch.object(cc, "fixed_run", run), patch.object(cc, "TOKEN_FILE", token), \
                         patch.object(cc.urllib.request, "urlopen"), patch.object(cc, "ClaudeController", return_value=controller), \
-                        patch.object(cc, "process_identity", side_effect=identities), patch.object(cc.time, "sleep", side_effect=waiting) as sleep:
+                        patch.object(cc, "process_identity", side_effect=identities), patch.object(cc.time, "sleep", side_effect=waiting) as sleep, \
+                        patch.object(cc, "publish_production_run"):
                     if retention and not qualified:
                         with self.assertRaises(cc.ControllerError): cc.launch_managed(args, coordinator=coordinator)
                     else:
@@ -1748,7 +1758,8 @@ class ControllerTests(unittest.TestCase):
 
     def test_shared_authority_release_prevents_stale_instance_paste(self):
         text = self.armed()
-        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         other.release()
         with self.assertRaises(cc.ControllerError):
             self.controller.transport(text)
@@ -1774,7 +1785,8 @@ class ControllerTests(unittest.TestCase):
     def test_second_instance_cannot_duplicate_possible_input(self):
         text = self.armed()
         self.controller.transport(text)
-        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        other = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         with self.assertRaises(cc.ControllerError):
             other.transport(text)
         self.assertEqual(sum("paste-buffer" in a for a, _ in self.commands), 1)
@@ -1886,7 +1898,8 @@ class ControllerTests(unittest.TestCase):
         (self.directory / "authority.json").unlink(missing_ok=True)
         path = self.directory / "telemetry.jsonl"
         path.write_text("".join(json.dumps(self.event(n, "SessionStart" if n == 1 else "statusLine")) + "\n" for n in range(1, 102)))
-        fresh = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader)
+        fresh = cc.ClaudeController(self.directory, run=self.run, probe=lambda: self.observed, reader=self.reader,
+                                   journal_root=self.directory / "journal")
         state = fresh.state()
         self.assertEqual(state["evidenceSequence"], 100)
         self.assertEqual(state["activity"], "unknown")
@@ -2059,7 +2072,7 @@ class ControllerTests(unittest.TestCase):
                 c.observe(event("Stop", lastAssistantHash=hashlib.sha256(answer["message"]["content"][0]["text"].encode()).hexdigest()))
             output = b"%9\t1\n" if "display-message" in argv else b""
             return subprocess.CompletedProcess(argv, 0, output, b"")
-        c = cc.ClaudeController(directory, run=run, probe=lambda: observed)
+        c = cc.ClaudeController(directory, run=run, probe=lambda: observed, journal_root=directory / "journal")
         c.observe(event("SessionStart", model=meta["model"], effort=meta["effort"]))
         def ask(instruction, assertion):
             if assertion.startswith("SESSION-ONLY high "):
