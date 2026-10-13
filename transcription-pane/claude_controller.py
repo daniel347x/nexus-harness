@@ -51,7 +51,8 @@ HOOK_KINDS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "P
 AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery", "control", "revision", "seq",
                     "telemetry_offset", "telemetry_signature", "identity", "effective", "reason", "turn", "pending_stop", "blocked_position", "entry_at",
                      "control_revision", "control_evidence", "browser_arm_owner", "control_receipt")
-AUTHORITY_FIELDS += ("session", "conversation_revision", "session_start", "status_line", "transition", "managed_boundary")
+AUTHORITY_FIELDS += ("session", "conversation_revision", "session_start", "status_line", "transition", "managed_boundary",
+                     "settled_position")
 OPERATION_LIMIT = 32 * 1024 * 1024
 CONFIRMATION_SECONDS = 120
 # The build receipt covers only the code that touches native Claude Code: tmux
@@ -543,6 +544,9 @@ class ClaudeController:
         self.turn = None
         self.pending_stop = None
         self.blocked_position = None
+        # Transcript position just past the last natively proven turn end (or the empty
+        # startup). A prompt typed in the terminal has no Send boundary; this is its floor.
+        self.settled_position = None
         self.entry_at = 0
         self.identity = None
         self.session = self.meta["session"]
@@ -764,6 +768,8 @@ class ClaudeController:
                     if (journal.get("stage") == "possible-input" and journal.get("hash") == prompt_hash and
                             journal.get("generation") == self.meta["generation"] and self.seq > journal["telemetryBoundary"]):
                         minimum = journal["boundary"]["count"]
+                if minimum is None:
+                    minimum = self.settled_position  # typed in the terminal: newer than the last proven turn end
                 self.turn = {"hash": prompt_hash, "sequence": self.seq, "entryAt": entry, "minimumPosition": minimum}
                 if self.journal_root.exists():
                     active = self._active_operation()
@@ -830,6 +836,7 @@ class ClaudeController:
             if valid:
                 self.activity = "idle-candidate"
                 self.blocked_position = None
+                self.settled_position = matches[0]["position"] + 1
             return valid
         except (ReaderError, ControllerError, TypeError):
             return False
@@ -859,6 +866,7 @@ class ClaudeController:
             if valid:
                 self.activity = "idle-candidate"
                 self.blocked_position = None
+                self.settled_position = end["endPosition"] + 1
                 self.reason = "turn ended by a rejected tool call (native interrupt record); input still requires Arm"
                 self.revision += 1
             return valid
@@ -906,7 +914,7 @@ class ClaudeController:
     def _reset_conversation(self):
         self.binding, self.ownership, self.activity = "unbound", "released", "starting"
         self.arm_state = self.browser_arm = self.browser_arm_owner = None
-        self.turn = self.pending_stop = self.blocked_position = None
+        self.turn = self.pending_stop = self.blocked_position = self.settled_position = None
         self.control_evidence = self.control_receipt = None
         self.effective = {"model": None, "effort": None}
         self.session_start = self.status_line = self.managed_boundary = None
@@ -1236,6 +1244,7 @@ class ClaudeController:
                 self.managed_boundary = boundary  # publish authority only after durable receipt persistence
                 if self.activity == "starting":
                     self.activity = "idle-candidate"  # still requires per-operation attended empty-prompt Arm
+                    self.settled_position = boundary["count"]
                 self.reason = "build proof adopted; current conversation self-check passed"
                 self.revision += 1
             return proof
@@ -1777,6 +1786,7 @@ class ClaudeController:
             if cp["prose"] or cp["calls"] or not self._same_process(self.probe()):
                 raise ControllerError("native startup is not an empty fresh conversation")
             self.activity = "idle-candidate"
+            self.settled_position = cp["count"]
             self.revision += 1
 
     def _guard(self, expected, *, operation_in_hand=False):

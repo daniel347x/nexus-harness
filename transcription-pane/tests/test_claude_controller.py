@@ -1508,6 +1508,32 @@ class ControllerTests(unittest.TestCase):
                         "kind": "assistant", "text": "done", "textHash": "x", "endTurn": True}]
                 self.assertEqual(self.controller.state()["activity"], "permission")
 
+    def typed_turn(self, prompt_position=2):
+        """A prompt typed in the terminal (no Send boundary), answered, then its Stop hook."""
+        typed, answer = hashlib.sha256(b"typed").hexdigest(), hashlib.sha256(b"answer").hexdigest()
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=typed))
+        self.cp = {**self.cp, "count": 4, "lastActivityPosition": 3,
+                   "prose": self.cp["prose"] + [
+                       {"uuid": "typed", "hash": "h", "offset": 200, "position": prompt_position, "kind": "user",
+                        "text": "typed", "textHash": typed, "endTurn": False},
+                       {"uuid": "answer", "hash": "h", "offset": 300, "position": 3, "kind": "assistant",
+                        "text": "answer", "textHash": answer, "endTurn": True}]}
+        self.controller.observe(self.event(4, "Stop", lastAssistantHash=answer))
+        return self.controller.state()["activity"]
+
+    def test_typed_terminal_turn_returns_to_idle(self):
+        self.assertEqual(self.controller.settled_position, 2)  # setUp's correlated Stop ended at position 1
+        self.assertEqual(self.typed_turn(), "idle-candidate")
+        self.assertEqual(self.controller.turn["minimumPosition"], 2)
+        self.assertEqual(self.controller.settled_position, 4)
+
+    def test_typed_turn_never_binds_a_prompt_older_than_the_last_turn_end(self):
+        self.assertNotEqual(self.typed_turn(prompt_position=1), "idle-candidate")
+
+    def test_typed_turn_without_any_proven_turn_end_stays_blocked(self):
+        self.controller.settled_position = None
+        self.assertNotEqual(self.typed_turn(), "idle-candidate")
+
     def test_old_out_of_order_hooks_no_restore(self):
         self.controller.observe(self.event(3, "PermissionRequest"))
         self.assertFalse(self.controller.observe(self.event(2, "Stop")))
