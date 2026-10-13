@@ -1367,7 +1367,7 @@ async function sendNative() {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send full text via validated thinking bridge with durable original before submission/clear; keep edits and failures, preserve queue/manual/stale confirmations and shortcuts.,
+//   comment=Discriminated Send entry: preserve the OpenCode thinking/queue bridge; Claude uses attended one-shot native receipt authority and confirmed-only recovery without POST retry.,
 // ]
 async function send() {
   if (state.sending) return;
