@@ -60,6 +60,15 @@ demands a new qualification. A new machine or a deleted private state folder nee
 one, because the receipt is local and never copied. Refusal explains the mismatch and prints the single re-qualification command.
 No login, folder trust or permission approval is auto-answered or rewritten.
 
+### Claude Code 2.1.2xx transcript format
+
+The reader accepts two changes since 2.1.185. A pasted prompt is stored, and reported by the
+UserPromptSubmit hook, as `<pasted_content id=X>`…`</pasted_content id=X>`; `unwrap_paste` recovers
+the prompt exactly as sent, and only a prompt that is exactly one wrapper is unwrapped. Session
+bookkeeping records with no conversation identity (`agent-name`, `atis-latch`, `cost-state`, and
+any future kinds) are ignored; an unknown record that carries a uuid, parentUuid or message is
+still refused.
+
 ### Claude Code's startup questions
 
 Until Claude Code reaches its prompt (statusLine telemetry), an interactive launch or

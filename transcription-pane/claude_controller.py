@@ -25,7 +25,7 @@ import uuid
 from pathlib import Path
 
 import cockpit_terminal as terminal  # screen display and human key relay; outside the build receipt
-from claude_reader import ClaudeReader, ReaderError, envelope, open_contained
+from claude_reader import ClaudeReader, ReaderError, envelope, open_contained, unwrap_paste
 
 PRIVATE_ROOT = Path.home() / ".local/state/opencode-companion/claude-cockpit-tests"
 COMPANION = Path(__file__).resolve().parents[1]
@@ -1930,7 +1930,7 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
             prompt = value.get("prompt")
             if not isinstance(prompt, str):
                 raise ValueError("missing prompt provenance")
-            event["promptHash"] = hashlib.sha256(prompt.encode()).hexdigest()
+            event["promptHash"] = hashlib.sha256(unwrap_paste(prompt).encode()).hexdigest()
         if kind == "Stop":
             message = value.get("last_assistant_message")
             if not isinstance(message, str):

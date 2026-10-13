@@ -342,8 +342,22 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(len(page["diagnostics"]), 2)
         self.assertIn("duplicate structural", page["diagnostics"][0]["status"])
 
+    def test_claude_code_paste_wrapper_and_new_bookkeeping_records(self):
+        self.assertEqual(cr.unwrap_paste('\n\n<pasted_content id="f0ea">\nline one\n\nTail\n</pasted_content id="f0ea">\n'),
+                         "line one\n\nTail")
+        for unchanged in ("plain prompt", 'see <pasted_content id="a">\nx\n</pasted_content id="a">',
+                          '<pasted_content id="a">\nx\n</pasted_content id="b">'):
+            self.assertEqual(cr.unwrap_paste(unchanged), unchanged)
+        row = record(1, content='\n\n<pasted_content id="f0ea">\nhello\nworld\n</pasted_content id="f0ea">\n')
+        bookkeeping = [{"type": kind, "sessionId": SESSION} for kind in ("agent-name", "atis-latch", "cost-state")]
+        self.path.write_text("".join(json.dumps(r) + "\n" for r in bookkeeping + [row]))
+        page = self.reader.events(**self.address())
+        self.assertEqual(page["diagnostics"], [])
+        self.assertEqual([e.get("text") for e in page["events"] if e.get("kind") == "user"], ["hello\nworld"])
+
     def test_all_diagnostic_boundaries_page_even_without_main_leaf(self):
-        self.path.write_text("not-json\n" * 205 + '{"type":"future-metadata"}\n' * 5)
+        # Unknown kinds that carry conversation identity stay diagnostics (bookkeeping is ignored).
+        self.path.write_text("not-json\n" * 205 + '{"type":"future-metadata","message":{}}\n' * 5)
         address = self.address()
         cursor, seen, pages = None, [], 0
         while True:

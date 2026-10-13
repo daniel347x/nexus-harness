@@ -33,6 +33,15 @@ PREVIEW_DATA_LIMIT = 64 * 1024
 PREVIEW_DATA_NODES = 2048
 PREVIEW_DATA_DEPTH = 32
 SUPPORTED_VERSIONS = {"2.1.185", "synthetic-v1"}
+# Claude Code 2.1.2xx stores a pasted prompt as <pasted_content id=X>\nTEXT\n</pasted_content id=X>
+# (and its UserPromptSubmit hook reports it so); the human's prompt is TEXT.
+PASTE_WRAPPER = re.compile(r'\s*<pasted_content id="([^"\n]{1,64})">\n(.*)\n</pasted_content id="\1">\s*', re.S)
+
+
+def unwrap_paste(text):
+    """The prompt as pasted: unwraps a prompt that is exactly one Claude Code paste wrapper, else unchanged."""
+    match = PASTE_WRAPPER.fullmatch(text) if isinstance(text, str) else None
+    return match.group(2) if match else text
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
 
@@ -685,7 +694,11 @@ class ClaudeReader:
                     elif typ not in ("text", "thinking", "redacted_thinking"):
                         record.reason = "unsupported-block:" + str(typ)
             elif kind not in ("attachment", "system", "ai-title", "custom-title", "last-prompt", "mode",
-                              "permission-mode", "bridge-session", "queue-operation", "file-history-snapshot"):
+                              "permission-mode", "bridge-session", "queue-operation", "file-history-snapshot") and (
+                    uuid is not None or "parentUuid" in fields or "message" in fields):
+                # Unknown kinds carrying conversation identity may be prose: refuse. Pure session
+                # bookkeeping (agent-name, atis-latch, cost-state, ...) cannot be, and every Claude Code
+                # minor release adds some, so it is ignored rather than blocking the reader.
                 record.reason = "unknown-metadata:" + str(kind)
         except (ValueError, KeyError, TypeError, UnicodeError, RecursionError) as e:
             record.kind, record.reason = "diagnostic", "malformed:" + str(e)[:256]
@@ -714,6 +727,8 @@ class ClaudeReader:
             return not value.lstrip().startswith(markers) and not (record.kind == "user" and value.lstrip().startswith(("/", "!")))
         if content.kind == "string":
             prose = content.scalar if permitted(content.scalar) else ""
+            if record.kind == "user":
+                prose = unwrap_paste(prose)
         else:
             pieces = []
             for block in content.children:
@@ -1296,7 +1311,7 @@ class ClaudeReader:
                 full = content.scalar if content.kind == "string" else "\n\n".join(
                     scalar(b.members(), "text", "string", default="") for b in content.children
                     if scalar(b.members(), "type", "string") == "text") if content.kind == "array" else None
-                if not text or not pure or text != full:
+                if not text or not pure or text != (unwrap_paste(full) if record.kind == "user" else full):
                     continue
                 raw = text.encode("utf-8", "strict")
                 if len(raw) > BODY_LIMIT:
@@ -1392,7 +1407,7 @@ class ClaudeReader:
                     full = content.scalar if content.kind == "string" else "\n\n".join(
                         scalar(b.members(), "text", "string", default="") for b in content.children
                         if scalar(b.members(), "type", "string") == "text")
-                    if record.kind == "assistant" or (pure and full == text):
+                    if record.kind == "assistant" or (pure and unwrap_paste(full) == text):
                         prose.append({"uuid": record.uuid, "hash": record.hash, "offset": record.offset,
                                       "position": position, "kind": record.kind, "text": text,
                                       "textHash": digest(text.encode()),
