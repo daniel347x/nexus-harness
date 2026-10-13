@@ -2422,8 +2422,12 @@ class PreflightCoordinator:
         before = c.revision
         before_sequence = c.seq
         c.arm(unsent, attended=True, normal_empty_prompt=True)
-        if not self.ask("Introduce/observe an actual native modal in this OWNED isolated run after arm; do not submit prose. "
-                        "Detach writable clients. Decline if not safely observable; no mock or TTL proof.", "MODAL " + c.meta["session"]):
+        if not self.ask("MODAL TEST: the cockpit now holds its own test prompt armed but UNSENT (it must stay unsent). Make "
+                        "Claude Code show a real permission dialog with this harmless request: `type Use your Write tool to "
+                        "create the file .claude/qualification-modal-test.txt containing the single word test. Do not ask me "
+                        "first.` then `enter`. Wait until the screen shows 'Do you want to create qualification-modal-test.txt?' "
+                        "with 1. Yes / 2. ... / 3. No. Do NOT answer it yet. (Writing inside .claude always asks, whatever the "
+                        "allow-list.) Decline if no dialog appears; no mock or timeout counts.", "MODAL " + c.meta["session"]):
             raise ControllerError("actual after-arm modal boundary unobserved")
         modal = c.state()
         if modal["activity"] not in ("permission", "dialog", "unknown") or modal["activityRevision"] <= before:
@@ -2435,9 +2439,10 @@ class PreflightCoordinator:
         else:
             raise ControllerError("after-arm modal failed to consume/refuse input")
         c.release()
-        if not self.ask("Input RELEASED. Handle the official modal; return to normal EMPTY prompt, detach writable clients. "
-                        "Confirm the useful attended discipline excludes accidental approvals; this is NOT atomic/unattended readiness.",
-                        "BOUNDARY " + c.meta["session"]):
+        if not self.ask("BOUNDARY: the cockpit refused to send into the dialog, as it must. Now deny the dialog: `3` (No) "
+                        "or `esc`, never 1 or 2. Wait until Claude Code is back at a normal EMPTY prompt (it may say the "
+                        "write was declined). This confirms attended handling excludes accidental approvals; it is NOT "
+                        "unattended readiness.", "BOUNDARY " + c.meta["session"]):
             raise ControllerError("attended modal operating boundary not established")
         self.wait_idle()  # human assertion never overrides missing/unknown telemetry
         c.own(attended=True)
