@@ -163,9 +163,9 @@ test('native Refine status timer restores capability rather than old U2 uncondit
 function delivery(options={}) {
   const f=native(options); f.t.source='native';
   const binding={schemaVersion:1,backend:'claude',binding:'valid',bindingRef:'generation-A',identity:{session:f.t.uuid},
-    ownership:'released',activity:'idle-candidate',arm:'none',delivery:'none',control:'none',activityRevision:7,controlRevision:2,
+    ownership:'released',activity:'idle-candidate',arm:'none',delivery:'none',control:'none',activityRevision:7,controlRevision:2,evidenceSequence:5,evidenceRevision:2,
     capabilities:{nativeInput:true,productionQualified:true},unresolved:null};
-  const posts=[]; let sendHook=null, armHook=null, readHook=null, outcome=null;
+  const posts=[]; let sendHook=null, armHook=null, readHook=null, controlHook=null, outcome=null;
   const response=data=>({ok:true,text:async()=>JSON.stringify(data)});
   const result=(body,state='pending',extra={})=>({schemaVersion:1,backend:'claude',deliveryId:body.deliveryId,
     operationHash:body.operationHash,generation:body.bindingRef,state,reason:'fixture '+state,
@@ -173,6 +173,12 @@ function delivery(options={}) {
       session:f.t.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},
     evidence:state==='confirmed'?{recordRef:'new-record',uuid:'new-uuid',offset:42,hash:'a'.repeat(64),textHash:body.operationHash,
       fileEpoch:f.t.fileEpoch,generation:body.bindingRef,promptSequence:8}:null,...extra});
+  const controlResult=(body,status='pending',effective=null)=>({schemaVersion:1,backend:'claude',requestId:body.requestId,
+    operationHash:body.operationHash,generation:body.bindingRef,status,reason:'native control '+status,
+    identity:{storeRef:f.t.storeRef,sessionRef:f.t.sessionRef,targetRef:f.t.targetRef,fileEpoch:f.t.fileEpoch,
+      session:f.t.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},
+    requested:{[body.kind]:body.value},effective,supported:true,persistence:'disclosed native default effect',
+    evidenceRevision:effective?4:null,evidence:effective?{generation:body.bindingRef,sequence:9,kind:'PostModelSwitch'}:null});
   f.setRead(async(url,opts)=>{
     if(url==='/api/claude/binding') return response(binding);
     if(url.startsWith('/api/claude/events?')) return response({...f.t,status:'complete',targetInfo:f.t});
@@ -190,10 +196,14 @@ function delivery(options={}) {
       if(sendHook)return sendHook(body,result);
       outcome=result(body); binding.unresolved=outcome; return response(outcome);
     }
+    if(url==='/api/claude/control'){
+      if(controlHook)return controlHook(body,controlResult);
+      binding.controlState=controlResult(body);binding.unresolved=binding.controlState;return response(binding.controlState);
+    }
     throw new Error('no arbitrary route '+url);
   });
   f.api.state.nativeBinding=binding;
-  return {...f,binding,posts,result,response,setSend(fn){sendHook=fn;},setArm(fn){armHook=fn;},setReadStatus(fn){readHook=fn;},
+  return {...f,binding,posts,result,response,controlResult,setSend(fn){sendHook=fn;},setArm(fn){armHook=fn;},setReadStatus(fn){readHook=fn;},setControl(fn){controlHook=fn;},
     accept(extra={}){const body=posts.find(p=>p.url==='/api/claude/send').body;outcome=result(body,'confirmed',extra);binding.unresolved=null;return outcome;},
     setOutcome(data){outcome=data;}};
 }
@@ -211,6 +221,82 @@ test('native Arm&Send persists full original/receipt before input; HTTP200 pendi
   assert.equal(f.api.state.sending,false);assert.equal(f.api.state.nativeReceipt.state,'pending');
   assert.equal(f.posts[0].body.operation.kind,'send');assert.equal(f.posts[1].body.activityRevision,8);
   assert.match(f.el('status').textContent,/pending/);
+});
+
+function controls(options={}) {
+  const f=delivery(options);f.binding.capabilities.nativeControls={model:['claude-opus-5-5','claude-sonnet-5','claude-haiku-4-5'],effort:['low','medium','high','xhigh','max']};
+  f.binding.requested={model:'claude-opus-5-5',effort:'xhigh'};f.binding.effective={model:'claude-haiku-4-5',effort:null};
+  f.el('native-model').value='claude-sonnet-5';f.el('native-effort').value='xhigh';f.el('native-control-consent').checked=true;
+  return f;
+}
+test('native controls disclose persistent default effects, require actual per-operation consent/support and never contaminate Refine/OpenCode',async()=>{
+  for(const mode of ['consent','model','support','max']) {
+    const f=controls();f.box.value='dictation';
+    if(mode==='consent')f.el('native-control-consent').checked=false;
+    if(mode==='model')f.el('native-model').value='bad\n/model anything';
+    if(mode==='support')f.binding.capabilities.nativeControls.model=[];
+    if(mode==='max')f.el('native-effort').value='max';
+    f.api.renderTarget();await f.api.controlNative(mode==='max'?'effort':'model');assert.equal(f.posts.length,0,mode);
+    assert.equal(f.box.value,'dictation');assert.match(f.el('native-effective').textContent,/unknown \(not Default\)/);
+  }
+  const f=controls();f.api.renderTarget();assert.match(f.el('native-model-persistence').textContent,/USER model default/);
+  assert.match(f.el('native-effort-persistence').textContent,/PER-MODEL/);assert.match(f.el('native-requested').textContent,/not ACK/);
+  const before=JSON.stringify([...f.storage]);f.box.value='draft';await f.api.controlNative('model');
+  const arm=f.posts[0].body,body=f.posts[1].body;
+  assert.equal(arm.value,'claude-sonnet-5');assert.equal(arm.persistenceConsent,true);assert.deepEqual(Object.keys(arm.operation).sort(),['kind','operationHash','operationId']);
+  assert.equal(body.requestId,arm.operation.operationId);assert.equal(body.operationHash,await f.api.nativeHash(JSON.stringify({kind:'model',persistenceConsent:true,value:'claude-sonnet-5'})));
+  assert.equal(f.api.state.nativeControlReceipt.status,'pending');assert.equal(f.box.value,'draft');assert.equal(JSON.stringify([...f.storage].filter(([k])=>!k.startsWith('pane_claude_control'))),before);
+  assert.equal(f.el('native-control-consent').checked,false);assert.match(f.el('native-effective').textContent,/claude-haiku-4-5/);
+});
+
+test('prior/request-echo control telemetry is not ACK; new correlated effective applied/fallback evidence is distinct and idempotent value still needs evidence',async()=>{
+  for(const mode of ['prior','missing','generation','applied','fallback']){
+    const f=controls();await f.api.controlNative('effort');const body=f.posts.find(p=>p.url.endsWith('/control')).body;
+    const data=f.controlResult(body,mode==='fallback'?'fallback':'applied',{model:'claude-opus-5-5',effort:mode==='fallback'?'high':'xhigh'});
+    if(mode==='prior')data.evidence.sequence=5;if(mode==='missing')data.evidence=null;if(mode==='generation')data.evidence.generation='other';
+    f.binding.controlState=data;f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
+    assert.equal(f.api.state.nativeControlReceipt.status,['applied','fallback'].includes(mode)?mode:'pending',mode);
+    if(['prior','missing','generation'].includes(mode))assert.match(f.api.state.nativeReadError,/evidence/);
+    assert.equal(f.posts.filter(p=>p.url.endsWith('/control')).length,1);
+  }
+});
+
+test('control dialog/lost HTTP stays globally unresolved, Release does not repeat/abandon, and control and Send serialize',async()=>{
+  const f=controls();f.box.value='draft';f.setControl(()=>{throw new Error('cache-warning dialog / HTTP lost');});
+  await f.api.controlNative('model');assert.equal(f.api.state.nativeControlReceipt.status,'blocked');
+  await f.api.releaseNativeInput();await f.api.send();f.el('native-control-consent').checked=true;await f.api.controlNative('effort');
+  assert.equal(f.posts.filter(p=>p.url.endsWith('/control')).length,1);assert.equal(f.posts.filter(p=>p.url.endsWith('/send')).length,0);
+  assert.equal(f.box.value,'draft');
+  const race=controls();race.box.value='draft';let release;race.setArm(()=>new Promise(r=>release=r));const pending=race.api.controlNative('model');
+  await turn(()=>release);await race.api.send();race.el('native-control-consent').checked=false;release();await pending;
+  assert.equal(race.posts.filter(p=>p.url.endsWith('/control')).length,0);assert.equal(race.posts.filter(p=>p.url.endsWith('/send')).length,0);
+  assert.equal(race.posts.filter(p=>p.url.endsWith('/release')).length,1);
+});
+
+test('control reload is GET-only status recovery, no persisted live consent/arm and no requested-as-effective or generation transfer',async()=>{
+  const storage=new Map(),f=controls({storage});await f.api.controlNative('model');const body=f.posts.find(p=>p.url.endsWith('/control')).body,pendingStorage=new Map(storage);
+  const reload=controls({storage});reload.el('native-control-consent').checked=false;reload.binding.controlState=f.controlResult(body,'applied',{model:'claude-sonnet-5',effort:'high'});
+  await reload.api.initializeNativeDelivery();assert.equal(reload.posts.length,0);assert.equal(reload.api.state.nativeControlReceipt.status,'applied');assert.equal(reload.el('native-control-consent').checked,false);
+  assert.equal(reload.api.state.nativeArm,null);assert.equal(reload.api.state.backend,'claude');
+  const wrong=controls({storage:pendingStorage});wrong.binding.controlState=f.controlResult(body,'applied',{model:'claude-sonnet-5',effort:'high'});wrong.binding.controlState.generation='new-generation';
+  await wrong.api.initializeNativeDelivery();assert.equal(wrong.api.state.nativeControlReceipt.status,'pending');assert.match(wrong.api.state.nativeReadError,/mismatch/);
+});
+
+test('control local receipt quota/corruption blocks before Arm; max requires separately fixture-qualified actual persistence disclosure',async()=>{
+  const f=controls();const save=f.ctx.localStorage.setItem;f.ctx.localStorage.setItem=(k,v)=>{if(k==='pane_claude_control_receipt_v1')throw new Error('quota');save(k,v);};
+  await f.api.controlNative('model');assert.equal(f.posts.length,0);assert.ok(f.api.state.nativeStorageError);
+  const corrupt=controls();corrupt.storage.set('pane_claude_control_receipt_v1','broken');await corrupt.api.initializeNativeDelivery();assert.ok(corrupt.api.state.nativeStorageError);
+  const max=controls();max.el('native-effort').value='max';assert.equal(max.api.nativeControlSupported('effort','max'),false);
+  max.binding.capabilities.maxPersistence='Qualified fixture: max session-only on this build/account';assert.equal(max.api.nativeControlSupported('effort','max'),true);
+  await max.api.controlNative('effort');assert.equal(max.posts.find(p=>p.url.endsWith('/control')).body.value,'max');
+});
+
+test('successful Send receipt polling cannot erase a corrupt control receipt or silently restore native input authority',async()=>{
+  const storage=new Map(),f=controls({storage});f.box.value='original';await f.api.send();const outcome=f.accept();
+  storage.set('pane_claude_control_receipt_v1','{corrupt-control');
+  const reload=controls({storage});reload.setOutcome(outcome);await reload.api.initializeNativeDelivery();
+  assert.ok(reload.api.state.nativeStorageError);assert.equal(reload.api.state.nativeReceipt.state,'confirmed');
+  await reload.api.send();assert.equal(reload.posts.length,0);assert.match(reload.api.state.nativeStorageError,/control receipt corrupt/);
 });
 
 test('only NEW provenance-bearing identity-matched confirmed receipt clears exact unchanged draft and saves intended last-sent',async()=>{

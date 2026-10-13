@@ -90,3 +90,6 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 #native-state, #native-blocked, #native-delivery { white-space: pre-wrap; overflow-wrap: anywhere; }
 .native-actions { flex-wrap: wrap; gap: 5px; }
 .native-actions button { white-space: normal; }
+#native-controls { min-width: 0; margin: 6px 0; padding: 6px; }
+#native-controls select { max-width: 100%; }
+#native-requested, #native-effective, #native-control-state, #native-controls legend { overflow-wrap: anywhere; }

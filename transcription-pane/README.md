@@ -1,14 +1,15 @@
 # transcription-pane: Transcription Control for OpenCode
 
-## U3 Continuation 4: browser receipt / attended Send increment; controls and N3 still owed
+## U3 Continuation 4: browser receipt / attended Send and control UI; N3 still owed
 
 The existing editor now has **Arm & Send this one draft**, **Release input for
 terminal approval**, **Read status (never resend)** and a distinct global delivery
 receipt. Production input remains **BLOCKED: N1/N2/N3 NOT RUN**. These controls
 consume the same controller's qualification, identity, ownership and acceptance
 journal; they cannot enable it. History-only targets may Refine but cannot Send.
-Requested/effective model-effort presentation and the actual N3 qualification seam
-are still original unfinished U3 work, not delivered by this increment.
+Requested/effective/persistence/consent model-effort presentation is now implemented
+too. The actual N3 qualification seam and final reconciliation are still original
+unfinished U3 work; no production capability is enabled by this UI.
 
 For each qualified Send, the pane shows the exact UUID and complete intended text
 and asks for the attended normal **EMPTY** official prompt / sole-input assertion.
@@ -48,8 +49,38 @@ explicit duplicate-warning recovery decision. No automatic abandonment route exi
 Offline Node and real isolated Chrome tests use qualified STATE/transport doubles,
 never a native consent or qualification grant. Same origin/profile and one editor
 remain required; save important unsaved text externally before any future authorized
-reload. This is a tested increment, **not activated or complete U3**. Native controls,
-N3 opt-in/capability integration and final whole-unit matrices/manifest handoff remain.
+reload. This is a tested increment, **not activated or complete U3**. N3 opt-in/
+capability integration and final whole-unit matrices/manifest handoff remain.
+
+Native model/effort controls are deliberately separate from Refine's provider/model
+and OpenCode's thinking selection. The three candidate native IDs and five effort
+values are not account/build support. Buttons require the controller's explicit
+fixture-qualified `capabilities.nativeControls.model/effort` value lists for the
+current binding/build, in addition to qualified native input; absent metadata is
+unavailable, not permission to try. `max` additionally requires that binding's actual
+tested `capabilities.maxPersistence` disclosure; no all-effort session-only promise.
+The N3 seam still owes supplying actual scoped qualification metadata, not a boolean
+bypass or permanent disabled substitute. Current production has NONE of that proof.
+
+Each direct `/model` or `/effort` request requires a fresh checkbox AND attended
+confirmation of the USER model / PER-MODEL effort default effect. Consent is never
+inferred from launch or saved as a live authorization. One closed Arm with top-level
+value/consent and one Control POST share the same controller/input ownership and
+lock as Send. Canonical sorted compact `{kind,persistenceConsent,value}` SHA256
+matches the engine. Unsupported/absent consent is zero input. A pending/lost/dialog
+control blocks new native operations globally, survives reload via additive
+`pane_claude_control_receipt_v1` (256KiB UTF16 verified bound), and only GET binding
+status is polled; Release never repeats/abandons it. No slash-text field or default
+rollback exists. Official session-only picker remains terminal work after Release.
+
+Requested values are labeled **not ACK**. Observed effective model/effort is separate;
+missing effort says unknown, not Default. Applied/fallback needs matching request /
+target / generation / hash plus NEW post-boundary correlated evidence and revision.
+Prior timer/request echo cannot ACK even an idempotent value. Fallback shows actual
+effective mismatch in the original target; requests affect subsequent turns only.
+Cache/dialog handling is release → official terminal → revalidate/rearm, never extra
+Enter or an automatic repeated command. Offline fixtures exercise the UI and exact
+envelopes; native consent/default effects/control mapping remain **NOT RUN**.
 
 ## U3 Continuation 2: durable native operation engine delivered offline; UI/N3 still owed
 

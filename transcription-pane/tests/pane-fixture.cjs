@@ -74,7 +74,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-   vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, sendNative, nativeHash, nativeProse, nativeSendBlocked, pollNativeDelivery, initializeNativeDelivery, applyNativeDelivery, releaseNativeInput};', ctx);
+   vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, sendNative, nativeHash, nativeProse, nativeSendBlocked, pollNativeDelivery, initializeNativeDelivery, applyNativeDelivery, releaseNativeInput, controlNative, applyNativeControl, nativeControlSupported};', ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage, failWrites: () => { failWrite = true; } };
 }
 module.exports = { pane, sseFrame, messageEvents, streamResponse };

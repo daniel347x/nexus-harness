@@ -33,6 +33,7 @@ const K = {
   claudeTarget: 'pane_claude_target_v1',
   nativeNoContext: 'pane_claude_no_context_v1',
   nativeReceipt: 'pane_claude_receipt_v1',
+  nativeControlReceipt: 'pane_claude_control_receipt_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -161,6 +162,7 @@ const state = {
   nativeBinding: null, nativeReceipt: null, nativeBusy: false, nativePolling: false,
   nativeStorageError: '', nativeReadError: '', nativePollAfter: 0, nativeBackoff: 2000,
   activeNativeSubmission: null,
+  nativeControlReceipt: null,
 };
 
 // @beacon[
@@ -981,7 +983,8 @@ function showCost(cost, estimated, ms) {
 
 // ---------------------------------------------------------------- Native receipt (acceptance, NEVER transport success)
 function nativeUnresolved() {
-  return !!state.nativeBinding?.unresolved || !!(state.nativeReceipt && !['confirmed','not-sent'].includes(state.nativeReceipt.state));
+  return !!state.nativeBinding?.unresolved || !!(state.nativeReceipt && !['confirmed','not-sent'].includes(state.nativeReceipt.state)) ||
+    !!(state.nativeControlReceipt && !['applied','fallback','error'].includes(state.nativeControlReceipt.status));
 }
 function nativeSendBlocked() {
   const b = state.nativeBinding, t = state.claudeTarget;
@@ -1008,6 +1011,7 @@ function renderNativeDelivery() {
   $('native-read-status').disabled = state.nativePolling || state.nativeBusy;
   $('native-recover-text').disabled = !r || !r.full || !!state.sending || !!state.refineAbort;
   $('native-blocked').textContent = nativeSendBlocked() || 'Observe exact official terminal: empty normal prompt, sole input owner. Arm & Send is a one-shot assertion, not atomic modal detection.';
+  renderNativeControls();
 }
 function nativeProse(text) {
   // Validate BEFORE trim: a boundary CR/ESC must not disappear silently.
@@ -1047,7 +1051,7 @@ function saveNativeReceipt(receipt) {
     if (raw.length * 2 > 4 * 1024 * 1024) throw new Error('native receipt exceeds local recovery bound; save externally');
     ls.set(K.nativeReceipt, raw);
     if (ls.get(K.nativeReceipt) !== raw) throw new Error('native receipt write not verified');
-    state.nativeReceipt = receipt; state.nativeStorageError = ''; return true;
+    state.nativeReceipt = receipt; return true; // never erase a different/corrupt control-receipt storage fault
   } catch (e) {
     state.nativeReceipt = receipt; state.nativeStorageError = 'receipt NOT saved: ' + e.message;
     status(state.nativeStorageError + ' · text retained; keep page open', 'err'); return false;
@@ -1119,6 +1123,7 @@ async function pollNativeDelivery(force = false) {
     const b = await nativeJSON('binding');
     if (!['valid','invalid','unbound'].includes(b.binding)) throw new Error('native binding state invalid');
     state.nativeBinding = b; state.nativeReadError = '';
+    if (state.nativeControlReceipt && b.controlState?.requestId === state.nativeControlReceipt.requestId) applyNativeControl(b.controlState);
     const r = state.nativeReceipt;
     if (r && r.state !== 'not-sent' && (!r.handled || force || b.activity === 'error' || ['pending','uncertain'].includes(r.state))) {
       const outcome = await nativeJSON('delivery?deliveryId=' + encodeURIComponent(r.deliveryId));
@@ -1148,6 +1153,19 @@ async function initializeNativeDelivery() {
       state.nativeReceipt = r; // NEVER restore activeNativeSubmission, page epoch or live arm
     }
   } catch (e) { state.nativeStorageError = e.message; }
+  try {
+    const raw = ls.get(K.nativeControlReceipt);
+    if (raw) {
+      if (raw.length * 2 > 256 * 1024) throw new Error('native control receipt too large');
+      const r = JSON.parse(raw);
+      if (r?.schemaVersion !== 1 || !/^[A-Za-z0-9_-]{1,256}$/.test(r.requestId) || !r.target || r.target.scope !== 'main' ||
+          !nativeControlValue(r.kind,r.value) || r.persistenceConsent !== true || !Number.isInteger(r.targetRevision) ||
+          !Number.isInteger(r.evidenceWatermark) || !Number.isInteger(r.controlRevision) ||
+          typeof r.bindingRef !== 'string' || !r.bindingRef || !['prepared','pending','applied','fallback','blocked','error'].includes(r.status) ||
+          await nativeHash(JSON.stringify({kind:r.kind,persistenceConsent:true,value:r.value})) !== r.operationHash) throw new Error('native control receipt corrupt; input blocked');
+      state.nativeControlReceipt = r; // status-only recovery, NEVER restore consent/arm or retype
+    }
+  } catch (e) { state.nativeStorageError = 'native control receipt corrupt/unavailable: ' + e.message; }
   await pollNativeDelivery(true);
 }
 async function releaseNativeInput(armed = state.nativeArm) {
@@ -1165,6 +1183,123 @@ async function releaseNativeInput(armed = state.nativeArm) {
     try { state.nativeBinding = await nativeJSON('binding'); } catch (_) { /* keep visibly unavailable */ }
   }
   finally { state.nativeBusy = wasBusy; renderTarget(); }
+}
+function nativeControlValue(kind, value) {
+  return (kind === 'model' ? ['claude-opus-5-5','claude-sonnet-5','claude-haiku-4-5'] :
+    kind === 'effort' ? ['low','medium','high','xhigh','max'] : []).includes(value);
+}
+function nativePersistence(kind, value) {
+  if (kind === 'model') return 'Direct /model can save the USER model default; affects subsequent requests, not the running turn.';
+  if (value === 'max') return state.nativeBinding?.capabilities?.maxPersistence || 'max native persistence/behavior NOT QUALIFIED; do not assume all efforts session-only.';
+  return 'Direct /effort can save the PER-MODEL effort default; affects subsequent requests, not the running turn.';
+}
+function nativeControlSupported(kind, value) {
+  const cap = state.nativeBinding?.capabilities;
+  return nativeControlValue(kind,value) && cap?.nativeInput === true && cap.productionQualified === true &&
+    Array.isArray(cap.nativeControls?.[kind]) && cap.nativeControls[kind].includes(value) &&
+    (value !== 'max' || typeof cap.maxPersistence === 'string' && !!cap.maxPersistence);
+}
+function renderNativeControls() {
+  const b = state.nativeBinding, r = state.nativeControlReceipt, control = b?.controlState;
+  $('native-requested').textContent = 'Requested (not ACK): model ' + (b?.requested?.model || 'unknown') + ' · effort ' +
+    (b?.requested?.effort || 'unknown') + (r ? ' · direct ' + r.kind + ' ' + r.value + ' · request ' + r.requestId : '');
+  $('native-effective').textContent = 'Effective observed: model ' + (b?.effective?.model || 'unknown') + ' · effort ' +
+    (b?.effective?.effort || 'unknown (not Default)') + ' · generation ' + (b?.identity?.generation || b?.bindingRef || 'unbound') +
+    ' · evidence revision ' + (b?.evidenceRevision ?? 'unknown');
+  $('native-control-state').textContent = r ? 'Direct control ' + r.status + ' · original target ' + r.target.uuid + ' · generation ' + r.bindingRef + ' · ' + (r.reason || '') +
+    (r.effective ? ' · acknowledged effective ' + r.kind + ' ' + (r.effective[r.kind] || 'unknown') : ' · effective NOT acknowledged') :
+    'Control ' + (control?.status || b?.control || 'none') + ' · actual account/model/build support required; candidate choices are not qualification';
+  for (const kind of ['model','effort']) {
+    const value = $('native-'+kind).value;
+    $('native-'+kind+'-apply').disabled = state.backend !== 'claude' || !!nativeSendBlocked() || !!state.refineAbort ||
+      !nativeControlSupported(kind,value) || !$('native-control-consent').checked;
+    $('native-'+kind+'-support').textContent = nativeControlSupported(kind,value) ? 'fixture-qualified for this binding/build' : 'unsupported / unqualified; zero input';
+    $('native-'+kind+'-persistence').textContent = nativePersistence(kind,value);
+  }
+}
+function saveNativeControl(r) {
+  try {
+    const raw = JSON.stringify(r);
+    if (raw.length * 2 > 256 * 1024) throw new Error('native control receipt limit');
+    ls.set(K.nativeControlReceipt,raw);
+    if (ls.get(K.nativeControlReceipt) !== raw) throw new Error('native control receipt not verified');
+    state.nativeControlReceipt = r; return true;
+  } catch (e) {
+    state.nativeControlReceipt = r; state.nativeStorageError = 'control receipt NOT saved: ' + e.message;
+    status(state.nativeStorageError + ' · zero new input / keep page open', 'err'); return false;
+  }
+}
+function applyNativeControl(data) {
+  const r = state.nativeControlReceipt, i = data.identity;
+  if (!r || data.schemaVersion !== 1 || data.backend !== 'claude' || data.requestId !== r.requestId || data.operationHash !== r.operationHash ||
+      data.generation !== r.bindingRef || !['pending','applied','fallback','blocked','error'].includes(data.status) ||
+      data.requested?.[r.kind] !== r.value || !i || i.bindingRef !== r.bindingRef || i.targetRevision !== r.targetRevision ||
+      i.session !== r.target.uuid || i.scope !== 'main' || ['storeRef','sessionRef','targetRef','fileEpoch'].some(k=>i[k]!==r.target[k])) {
+    throw new Error('native control receipt identity/hash/setting mismatch; not acknowledged');
+  }
+  if (['applied','fallback'].includes(data.status) && (!data.evidence || data.evidence.generation !== r.bindingRef ||
+      !Number.isInteger(data.evidence.sequence) || data.evidence.sequence <= r.evidenceWatermark ||
+      !Number.isInteger(data.evidenceRevision) || data.evidenceRevision <= r.controlRevision || !data.effective?.[r.kind] ||
+      (data.status === 'applied') !== (data.effective[r.kind] === r.value))) throw new Error('control requires correlated effective evidence, not request echo');
+  if (['applied','fallback'].includes(r.status) && !['applied','fallback'].includes(data.status)) throw new Error('acknowledged control cannot regress to pending');
+  saveNativeControl({...r,status:data.status,reason:data.reason || '',effective:data.effective || null,
+    evidence:data.evidence,evidenceRevision:data.evidenceRevision,persistence:data.persistence,supported:data.supported});
+}
+// @beacon[
+//   id=opc-pane@controlNative,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Disclosed allowlisted native model/effort requests: explicit per-operation persistence consent, same one-shot owner/arm/serialized authority; requested never becomes effective without correlated receipt.,
+// ]
+async function controlNative(kind) {
+  if (!['model','effort'].includes(kind)) return status('Native control kind refused; zero input', 'err');
+  const value = $('native-'+kind).value, t = state.claudeTarget && {...state.claudeTarget};
+  if (state.backend !== 'claude' || nativeSendBlocked() || state.refineAbort || !nativeControlSupported(kind,value) ||
+      !$('native-control-consent').checked) return status('Native control blocked / persistence consent absent; zero input', 'err');
+  const freeze = {backend:state.backend,pageEpoch:state.pageEpoch,targetRevision:state.targetRevision,draftRevision:state.draftRevision};
+  const current = () => state.backend === freeze.backend && state.pageEpoch === freeze.pageEpoch && state.targetRevision === freeze.targetRevision &&
+    state.draftRevision === freeze.draftRevision && state.claudeTarget && t &&
+    ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k=>state.claudeTarget[k]===t[k]) &&
+    $('native-'+kind).value === value && $('native-control-consent').checked;
+  let r=null,armed=null,attempted=false,armAttempted=false;
+  state.nativeBusy=true;renderTarget();
+  try {
+    const hash = await nativeHash(JSON.stringify({kind,persistenceConsent:true,value}));
+    const b = await nativeJSON('binding');state.nativeBinding=b;state.nativeReadError='';
+    if (!current() || !nativeControlSupported(kind,value) || b.binding !== 'valid' || b.identity?.session !== t.uuid ||
+        t.source !== 'native' || b.activity !== 'idle-candidate' || b.arm !== 'none' || b.unresolved ||
+        !Number.isInteger(b.evidenceSequence) || !Number.isInteger(b.controlRevision)) throw new Error('native control identity/activity/support changed');
+    const actual=await fetchClaudeTarget(t.targetRef);
+    if (!current() || ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].some(k=>actual[k]!==t[k])) throw new Error('native control source/revision changed');
+    if (!confirm('Arm THIS ONE direct /'+kind+' '+value+' in Claude '+t.uuid+'?\n\n'+nativePersistence(kind,value)+
+      '\n\nI consent to that persistent effect and am attending the normal EMPTY prompt with sole controller input ownership. Release for terminal approvals/picker; no automatic warning Enter or rollback.')) return;
+    if (!current()) throw new Error('native control consent/value/target changed');
+    r={schemaVersion:1,requestId:crypto.randomUUID(),kind,value,persistenceConsent:true,operationHash:hash,bindingRef:b.bindingRef,
+      target:t,targetRevision:freeze.targetRevision,evidenceWatermark:b.evidenceSequence,controlRevision:b.controlRevision,
+      status:'prepared',reason:'local request, no effective ACK'};
+    if (!saveNativeControl(r)) return;
+    armAttempted=true;
+    armed=await nativeJSON('arm',{schemaVersion:1,bindingRef:b.bindingRef,targetRef:t.targetRef,targetRevision:r.targetRevision,
+      activityRevision:b.activityRevision,controlRevision:b.controlRevision,operation:{kind,operationId:r.requestId,operationHash:hash},
+      attendedEmptyPrompt:true,value,persistenceConsent:true});
+    if (!current() || armed.operation?.kind!==kind || armed.operation.operationId!==r.requestId || armed.operation.operationHash!==hash ||
+        armed.bindingRef!==b.bindingRef || armed.targetRef!==t.targetRef || armed.targetRevision!==r.targetRevision ||
+        armed.controlRevision!==b.controlRevision || !Number.isInteger(armed.activityRevision) || !armed.armId) throw new Error('native control arm/consent changed');
+    state.nativeArm=armed;
+    if (!saveNativeControl({...r,status:'pending',reason:'command may reach native; requested is not effective'})) return;
+    attempted=true;state.nativeArm=null;
+    applyNativeControl(await nativeJSON('control',{schemaVersion:1,requestId:r.requestId,bindingRef:b.bindingRef,targetRef:t.targetRef,
+      targetRevision:r.targetRevision,activityRevision:armed.activityRevision,controlRevision:armed.controlRevision,armId:armed.armId,
+      operationHash:hash,kind,value,persistenceConsent:true}));
+    status('Native control '+state.nativeControlReceipt.status+' · requested '+kind+' '+value+'; see actual effective evidence / persistence. No automatic repeat', '');
+  } catch (e) {
+    if (r && !['applied','fallback'].includes(state.nativeControlReceipt?.status)) saveNativeControl({...state.nativeControlReceipt,
+      status:attempted?'blocked':'error',reason:e.message+'; no command retry'});
+    status('Native control '+(attempted?'unresolved':'not sent')+': '+e.message+' · release / inspect / read status, never repeat automatically', 'err');
+  } finally {
+    if (armAttempted&&!attempted) await releaseNativeInput(armed || {state:state.nativeBinding,operation:{operationHash:r.operationHash}});
+    $('native-control-consent').checked=false;state.nativeArm=null;state.nativeBusy=false;renderTarget();
+  }
 }
 // @beacon[
 //   id=opc-pane@sendNative,
@@ -1403,6 +1538,11 @@ function wire() {
   $('native-arm-send').onclick = sendNative;
   $('native-release').onclick = () => { if (!state.nativeBusy) releaseNativeInput(); };
   $('native-read-status').onclick = () => pollNativeDelivery(true);
+  $('native-model-apply').onclick = () => controlNative('model');
+  $('native-effort-apply').onclick = () => controlNative('effort');
+  $('native-model').onchange = renderTarget;
+  $('native-effort').onchange = renderTarget;
+  $('native-control-consent').onchange = renderTarget;
   $('native-recover-text').onclick = () => {
     const r = state.nativeReceipt, box = $('transcript');
     if (!r || state.sending || state.refineAbort) return;
