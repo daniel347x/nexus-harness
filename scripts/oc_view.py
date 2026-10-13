@@ -42,7 +42,7 @@ Usage:
 
 Running/recent share lean headers and session rows; recent shows active sessions or the newest
     conductor/lead and up to two newest workers. Named programs retain ConductorState, registry and Ledger
-    counts, then the last --conductors registry rows: older conductors' pre-successor final text and human
+    counts, then the last --conductors registry rows: older conductors' handoff-turn final text and human
     reports, current conductor's recent first-line messages (no ignition). Post-handoff wake-ups collapse
     into one line. Program-wide --finished workers plus every live worker show human accounts or last
     assistant text. Excerpts preserve both ends; account lookups are guarded and deadline/count/byte bounded.
@@ -1025,7 +1025,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")
     ap.add_argument("--full", action="store_true",
                     help="the old, large boom: a --bytes tail for EVERY session, every seat and helper included (often 100 KB+). "
-                          "Default named programs show state, last three conductors with pre-handoff finals/reports and five recent workers; recent is lean")
+                          "Default named programs show state, last three conductors with handoff-turn finals/reports and five recent workers; recent is lean")
     ap.add_argument("--detail", action="store_true", help="restore detailed compact conductor blocks, linked rosters and first-line summaries for recent/named programs; --full remains exhaustive")
     ap.add_argument("--conductors", type=int, default=3, help="named-program default view: last N registry conductors (default 3); no always-shown -001")
     ap.add_argument("--finished", type=int, default=5, help="named-program default view: K newest finished/idle workers across the program plus every live worker (default 5)")

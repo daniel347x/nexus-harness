@@ -18,23 +18,49 @@ ACCOUNT_BYTES = 64 * 1024
 ACCOUNT_SECONDS = 4.5
 
 
-def crop_ends(text, end=500):
+def crop_ends(text, end=500, head=None):
     """Keep both ends, not just the last words; remove terminal controls, retain prose layout."""
     text = "".join(c for c in str(text or "") if c.isprintable() or c in "\n\t").strip()
-    if len(text) <= 2 * end:
+    head = end if head is None else head
+    if len(text) <= head + end:
         return text
-    return text[:end].rstrip() + "\n… [middle cropped] …\n" + text[-end:].lstrip()
+    return text[:head].rstrip() + "\n… [middle cropped] …\n" + text[-end:].lstrip()
 
 
-def final_before_successor(messages, successor_created):
-    """Last assistant TEXT strictly before the next registry session was created, never its wake-up."""
-    if not successor_created:
+def final_of_handoff_turn(messages, successor_created):
+    """Close the turn spanning successor creation, not the later incoming return/steer turn.
+
+    Idle records are lifecycle markers, NOT incoming messages. A known idle state at creation
+    means no turn spans it: use the last pre-creation assistant text instead. Tool-only assistant
+    messages belong to the ongoing turn; they neither close it nor start a wake-up.
+    """
+    if isinstance(successor_created, bool) or not isinstance(successor_created, (int, float)) or successor_created <= 0:
         return "UNKNOWN: successor creation time unavailable; final message not guessed", 0
-    texts = [m for m in messages if msg_type(m) == "assistant" and msg_text(m).strip()]
-    before = [m for m in texts if 0 < msg_created(m) < successor_created]
-    final = max(before, key=msg_created) if before else None
-    after = [m for m in texts if msg_created(m) >= successor_created]
-    return (msg_text(final) if final else "UNKNOWN: no assistant text before successor creation"), len(after)
+    try:
+        ordered = sorted(((msg_created(m), m) for m in messages), key=lambda item: item[0])
+    except (TypeError, ValueError, AttributeError):
+        return "UNKNOWN: message creation time unavailable; handoff turn not guessed", 0
+    if any(created <= 0 for created, _ in ordered):
+        return "UNKNOWN: message creation time unavailable; handoff turn not guessed", 0
+    before = [(created, m) for created, m in ordered if created <= successor_created]
+    if not before:
+        return "UNKNOWN: no turn evidence at successor creation", 0
+    incoming_index = next((i for i, (created, m) in enumerate(ordered)
+                           if created > successor_created and msg_type(m) not in ("assistant", "idle")), len(ordered))
+    last_at_creation = before[-1][1]
+    idle = msg_type(last_at_creation) == "idle"
+    # Some histories expose terminal completion time without a separate idle marker.
+    if msg_type(last_at_creation) == "assistant" and last_at_creation.get("finish") == "stop":
+        try:
+            completed = int((last_at_creation.get("time") or {}).get("completed") or 0)
+        except (TypeError, ValueError):
+            return "UNKNOWN: turn completion time unavailable; handoff turn not guessed", 0
+        idle = idle or 0 < completed <= successor_created
+    closing = [m for created, m in ordered[:incoming_index]
+               if msg_type(m) == "assistant" and msg_text(m).strip()
+               and (not idle or created < successor_created)]
+    wakes = sum(msg_type(m) == "assistant" and bool(msg_text(m).strip()) for _, m in ordered[incoming_index:])
+    return (msg_text(closing[-1]) if closing else "UNKNOWN: no assistant text in handoff turn"), wakes
 
 
 def socket_of_worker(session, messages):
@@ -242,7 +268,7 @@ def report_messages(sid):
 #   id=oc-view@program_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Last registry conductors with pre-successor finals and collapsed wake-ups plus program-wide live/recent workers and durable human accounts.,
+#   comment=Last registry conductors with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts.,
 # ]
 async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None):
     rows = sorted((r for r in (info or {}).get("registry", []) if isinstance(r, dict)),
@@ -285,9 +311,12 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
     # Allocate short excerpts evenly so workers remain readable even after long conductor closeouts.
     end = min(500, max(100, 2200 // max(1, 2 * max(0, len(displayed) - 1) + len(workers))))
 
-    def excerpt(label, text):
+    def excerpt(label, text, opening=False):
         lines.append("    " + label + ":")
-        lines.extend("      " + line for line in crop_ends(text, end).splitlines())
+        # Keep the handoff summary's opening paragraph (bounded) so successor and saved-state
+        # facts survive even when many displayed conductors reduce the normal per-end budget.
+        head = max(end, min(400, len(text.partition("\n")[0]))) if opening else None
+        lines.extend("      " + line for line in crop_ends(text, end, head=head).splitlines())
 
     for row in displayed:
         sid = row.get("opencode_session_id")
@@ -315,8 +344,8 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
             successor = rows[rows.index(row) + 1]
             next_session = inventory.by_id.get(successor.get("opencode_session_id"), {})
             boundary = (next_session.get("time") or {}).get("created")
-            final, wakes = final_before_successor(own_msgs, boundary)
-            excerpt("final before successor", final)
+            final, wakes = final_of_handoff_turn(own_msgs, boundary)
+            excerpt("handoff-turn final", final, opening=True)
             if wakes:
                 next_number = successor.get("number")
                 target = f"-{int(next_number):03d}" if next_number is not None else "successor"

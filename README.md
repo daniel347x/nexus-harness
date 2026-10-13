@@ -104,8 +104,11 @@ up to two newest workers when none are active. It fetches no histories. Program 
 same ownership/verification grammar in every mode; unavailable evidence stays unverified.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
-An older conductor's final is its last assistant text created before its successor session;
-post-handoff wake-ups collapse into one line. Human report accounts retain both ends, cropping the middle.
+An older conductor's final is the last assistant text of the turn spanning successor creation:
+the last assistant text before the first later incoming non-assistant message (a return or steer).
+If the conductor was already idle when the successor was created, it falls back to the last
+pre-creation assistant text; missing evidence says UNKNOWN. Later wake-ups collapse into one line.
+Human report accounts retain both ends, cropping the middle.
 The current conductor shows ten recent first-line messages (`--lines N`). Workers are program-wide:
 five newest finished/idle workers (`--finished K`) plus every live one, with human accounts or last-assistant
 fallbacks, dispatch conductor and activity age. Idle is observation, not proof of accepted completion.
