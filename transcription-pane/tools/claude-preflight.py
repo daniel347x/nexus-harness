@@ -9,10 +9,12 @@ then actual per-operation terminal/browser assertions. Only exact committed-sour
 build, process/generation, native record and integrated effective-control proof
 confers scoped capability. An isolated attempt is never restored after restart.
 This file has no separate transport, reader, server or qualification boolean.
-Default N3 is isolated smoke with owned exit/cleanup. --continue-production adds
-an attended retention assertion only AFTER final proof, keeps the same live
-generation under the foreground writer supervisor, and leaves N4/reselection
-separately authorized. It is not an unlock flag or a new-generation resume.
+Completed N3 seals durable build-level evidence before owned exit/cleanup.
+--qualify-build runs the bounded N1-N2 checkpoint and N3 in one attended command.
+Ordinary launch --production adopts that proof after its own zero-inference
+self-check; same-major updates are trusted. --continue-production optionally
+retains and publishes this live process after the additional attended assertion.
+No per-launch N4 restart or old target/arm inheritance is required or permitted.
 """
 import sys
 from pathlib import Path

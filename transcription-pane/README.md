@@ -1,133 +1,119 @@
 # transcription-pane: Transcription Control for OpenCode
 
-## Chain 2: bounded history prefix and qualified effort mechanism
+## Claude cockpit: ordinary daily flow
 
-Offline repair only: **native N1–N3 and N4 NOT RUN; tested, not activated**.
-The final source/build still needs separately granted attended qualification. Do
-not reuse older source receipts, restart the working pane or change defaults on
-the authority of these instructions.
-
-The index-summary memory estimate is now **256 MiB**, not 16 MiB. If that estimate
-or the unchanged 100,000-record budget is reached, history still pages the indexed
-prefix as whole events with exact stored counts. The browser explicitly says
-**Later history not indexed**, with indexed record/source-byte counts. Exhaustion
-means exhaustion of that prefix, not of the transcript. There is no forward
-window/eviction traversal past this limit in this repair. Complete target/context
-and selected-snapshot validation still refuse an incomplete index; no source/body/
-page cap, lexical raw projection or stale-witness check was relaxed.
-
-### Future attended effort qualification and ordinary use
-
-Use the same N1–N2 checkpoint and N3 commands below on the FINAL repaired committed
-source/build. Start at session-scoped `--effort xhigh`, directly test
-`--control-effort high`, with separate persistence grant, attended PERSIST assertion
-and fresh browser consent. The effort test must CHANGE the observed value and
-receive NEW correlated post-operation **statusLine** evidence; a timer, request
-echo, old value or picker-only observation is not proof. The bounded N3 attempt
-still offers only its chosen direct test value and consumes one effort attempt.
-
-Dan's Chain 2 ruling: that ONE proved direct round trip qualifies the effort
-mechanism for **low, medium, high and xhigh** in the retained SAME generation.
-You need not run four direct commands or buy extra probes during qualification.
-The durable proof keeps the one actually exercised value; the final controller
-derives the non-max capability only after validating its real consented receipt.
-Model support remains per tested value. **max is not inferred**: it still needs
-its existing separately tested persistence proof/disclosure and is unavailable in
-this bounded recipe. These are support rules, never claims of native success.
-
-After separately granted continuation/N4, qualification ordinarily leaves effort
-`high`: select a DIFFERENT supported level for an actual between-turn change,
-consent afresh and Arm once. Applying the already-effective effort is disabled;
-the server also refuses it with **zero input, no operation/unresolved marker, and
-no applied receipt**. A newer observation making it equal before input likewise
-refuses. Other actual controls still require ownership, one-shot arm, unchanged
-generation/revisions and NEW acknowledgment; no hidden default rollback, command
-retry or automatic warning Enter. Release remains terminal handoff, never abandonment.
-
-## Chain 1: qualified native generation → ordinary production cockpit
-
-This repairs the qualification/production seam; it is **offline delivery, NOT an
-actual N1–N3 PASS or N4 activation**. No native process, inference, credentials,
-defaults or working service/browser were touched by this repair. The older U3
-milestones below describe their own pins. Qualification must be performed on the
-FINAL repaired committed source/build, not on the old64f8872 receipt.
-
-There are now TWO deliberate N3 outcomes. Without `--continue-production`, the
-default bounded isolated smoke still exits the owned native process, stops its
-private server and deletes transient MCP config. Its receipt cannot revive that
-generation. With `--continue-production`, complete N3 and an additional exact
-`CONTINUE <UUID>` attended assertion retain ONLY that SAME live generation under
-the foreground supervisor/writer lock. The isolated HTTP listener closes; input is
-RELEASED and disarmed. The supervisor terminal must stay running. The flag itself
-does not qualify anything and is refused outside N3; failed/declined proof or
-consent still cleans up. A new launch/resume/process/start/generation never inherits
-the proof. Closing the supervisor (or native exit) ends the continuation; no shell
-fallback, automatic default rollback or journal deletion occurs.
-
-### Concrete FUTURE Dan/Manager sequence — NOT RUN, separate grants required
-
-1. After repair acceptance, grant bounded native runtime/inference/attendance on
-   the exact committed repaired HEAD and native build. Login is already resolved;
-   do not log in again. First run the existing N1-N2 command in the next section
-   using a NEW `U3-exit-UNIQUE` directory on these final bytes. It yields the owned
-   no-shell exit witness, not production capability. If changed code/build is later
-   installed, obtain new affected qualification, never reuse a stale receipt.
-2. In a dedicated ATTENDED foreground terminal at the companion repository root,
-   after separate direct-default consent and agreed small budget, run:
+Qualify **once per cockpit source tree, Claude Code major version and launch
+configuration**, not once per conversation or process. After that, a new Manager
+conversation needs only this command (from the companion repository):
 
 ```sh
-python3 transcription-pane/tools/claude-preflight.py --phase N3 --attended --allow-inference \
+python3 transcription-pane/claude_controller.py launch --production
+```
+
+The existing fixed-argv delegate works too:
+
+```sh
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions/claude/start-manager-wsl.sh --production
+```
+
+Defaults are Opus `claude-opus-5-5`, effort `xhigh`, permission `default`, and the
+Manager working folder. Each launch gets a unique run name/private directory;
+`--model`, `--effort`, `--permission`, `--cwd`, `--root`, `--run-name` and
+`--state-dir` remain explicit overrides. Deliberate startup resume adds
+`--resume UUID`; it uses the same build proof/self-check, not a new qualification.
+Keep the foreground supervisor running while that native process is in use.
+
+The launch self-check sends **no prompt and uses no inference**. It corroborates
+the private tmux process/server/pane/start identities, kernel-owned writer lock,
+correlated SessionStart/statusLine telemetry, and launch-local hooks/strict MCP
+configuration. Only then is the run published in private `current-production.json`.
+The installed pane follows it on its next binding/status read; **no per-launch N4
+stop/start** is needed. Select Claude, then click **Use current Claude conversation**
+once. Drafts and delivery receipts are retained; old targets/cursors/arms are not
+carried into the new conversation. `CLAUDE_CONTROLLER_RUN` remains an explicit
+fixed-run override; omit/unset it to use automatic production-run following.
+
+For another conversation inside the same native process, Release input and use
+official `/clear` or `/resume` in its terminal. SessionEnd does not itself mean the
+process died. A fresh correlated SessionStart/statusLine and writer self-check
+rebind the new UUID/transcript with a fresh FileEpoch, without N1–N3. Click **Use
+current Claude conversation** again. A cached same-UUID resume also gets fresh
+handles. Process death, changed pane/server/start identity, telemetry corruption,
+source/configuration changes or writer-lock loss still withdraw input.
+
+Same-major Claude Code updates/reinstalls are trusted after the self-check: a
+receipt for X.y.z covers X.*.*. Each launch records its **actual** version/build.
+Major changes, changed consequential cockpit/runtime source bytes or changed model
+family/permission/hooks-statusLine configuration require one new qualification.
+Unrelated commits/documentation edits do not change the content-addressed source
+tree. Refusal explains the mismatch and prints the single re-qualification command.
+No login, folder trust or permission approval is auto-answered or rewritten.
+
+### Once per build: attended N1–N3
+
+On the committed installed source, run this in an attended WSL terminal:
+
+```sh
+python3 transcription-pane/tools/claude-preflight.py --qualify-build --attended --allow-inference \
   --model claude-opus-5-5 --effort xhigh --permission default \
   --control-model claude-opus-5-5 --control-effort high --persistence-consent \
-  --exit-proof /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE \
-  --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
-  --run-name U3-production-UNIQUE \
-  --state-dir /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-production-UNIQUE \
-  --continue-production
+  --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions
 ```
 
-The same small N3 limits, actual busy/modal/NEW-record/control/consent/cockpit
-observations apply. No additional prompt is bought to retain the process. Complete
-the printed isolated-page steps and exact CONTINUE assertion. Keep this terminal
-running; it prints the retained run directory. Until separately authorized N4,
-the normal cockpit is not activated and no operation is authorized by this README.
+This one command runs the bounded N1–N2 owned-exit checkpoint, then fresh N3. Follow
+the printed terminal/browser instructions; the two invocations' small prompt bounds
+are unchanged. Actual busy/modal, full NEW-record delivery, Workflowy tool/result,
+effective startup and consented direct-control/cockpit observations remain required.
+Neither an offline test nor a flag grants input. Existing separate `--phase N1-N2`
+and `--phase N3 --exit-proof DIRECTORY` commands remain available.
 
-3. At a separately granted N4 idle boundary in another terminal, preserve unsaved
-   dictation externally; no Send/Refine/control/pending or uncertain operation may
-   be in flight. Start the ORDINARY pane with the same native root/private run:
+Completed N3 seals `build-evidence.json` plus a content-addressed build receipt
+under private `~/.local/state/opencode-companion/claude-cockpit-tests/qualifications`.
+Its original records, telemetry and operation journals remain evidence and must not
+be deleted. Default N3 closes its test process and transient MCP config; the build
+receipt survives. Optional N3 `--continue-production` retains that live process
+after the exact CONTINUE assertion and publishes it. Qualification/production
+receipts, full intended prose and token-bearing transient MCP config are **never Git
+data**. A new launch always checks itself; it does not revive the old process.
 
-```sh
-bash transcription-pane/start.sh stop
-CLAUDE_HISTORY_ROOT=/home/daniel347x/.claude/projects \
-CLAUDE_CONTROLLER_RUN=/home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-production-UNIQUE \
-bash transcription-pane/start.sh
-```
+### Per-operation safety stays unchanged
 
-This configuration selects a private run, never unlocks input. The ordinary
-configured reader has no candidate-version flag. The controller verifies the full
-source/build/process/server/pane/start/generation, telemetry/gates/receipts and
-original configured native store/UUID/path, file incarnation, complete observed
-byte prefix and logical/accepted-record witnesses BEFORE private layout adoption.
-It issues fresh browser handles/FileEpoch, never imports the old target or cursor.
-Unsupported layouts, replacements/truncation/rewrites, wrong roots/stores/versions,
-missing evidence and unresolved journals remain fail-closed. Large indexes may
-temporarily show indexing/unavailable; read status again, never bypass the check.
+**Arm & Send** still requires the exact official terminal at an empty normal prompt
+and sole input ownership. The seamless/automatic per-message Arm proposal is not
+implemented. Fresh model/effort consent is still required for each direct operation;
+one proved effort round trip supports **low, medium, high and xhigh**, models remain
+per-tested value, and **max needs separate actual behavior/persistence proof**.
+Applying the already-effective effort is zero input, no operation/applied receipt.
 
-4. Reload the SAME `http://127.0.0.1:9911` origin/profile, open `/sessions` on the
-   right, read current binding status, browse/reload the exact retained UUID and
-   deliberately **Use for Refine/Send** again. Old target/cursor/arm is stale, not
-   rearmed. Arm each operation after observing that same official terminal empty
-   with sole ownership; Release for official approvals. Verify actual ergonomics
-   and the separate unchanged OpenCode route. No OpenCode/proxy/Workflowy restart.
+Every Send needs one exact NEW genuine reader record extending its original
+chain/FileEpoch **and** one prompt hook whose helper invocation began strictly
+after the durable operation-start clock boundary. A delayed older identical
+terminal prompt/hook cannot confirm it. HTTP/tmux ACK is pending, not acceptance.
+Uncertainty retains text and blocks new native operations globally; no automatic
+resend, second Enter, permission answer, default rollback or journal abandonment.
+Read status is GET-only. Release hands input to the official terminal, never frees
+an unresolved operation. Refine/provider settings and OpenCode routing are separate.
 
-The foreground supervisor keeps the existing writer lock and private settings/MCP
-configuration through the retained lifetime; native exit/interrupt cleans only its
-owned server/config. Preserve journals/default-effect receipts on exit/rollback;
-source rollback cannot undo accepted messages or authorize uncertain resend. If
-continuation is lost, native input becomes unavailable; new-generation qualification
-is a separately authorized task, not automatic resume. Offline tests exercise the
-real proof/reader/journal/engine, distinct normal initialization and guarded Handler
-operation using explicit source/build/native doubles, NOT actual native readiness.
+Fresh zero-record conversations have a private reader-issued empty root target;
+the cockpit never creates a transcript or invents an accepted record. Refine reads
+that root's uniquely extending main prose; a fork remains blocked, not guessed.
+Reader/source/body/page/record limits and exact lexical snapshots remain unchanged.
+The 256 MiB index-summary / 100,000-record ceilings expose **Later history not
+indexed** for the indexed prefix; complete target/context checks still refuse an
+incomplete index. No forward eviction traversal past those ceilings is implied.
+
+### Installation and offline checks
+
+Install the accepted source and restart the pane **once for this server update**
+at an idle boundary, preserving unsaved dictation and unresolved journals. That is
+software activation, not a per-conversation N4 ritual. Use the same
+`http://127.0.0.1:9911` origin/profile. Never restart OpenCode/proxy/Workflowy for
+this change. Source rollback cannot undo accepted text or persistent defaults.
+
+The implementation is offline-tested; no native qualification, inference, live
+pane restart or physical ergonomics check is claimed by those tests. Full declared
+offline checks are under **Checks** below. The older milestone records below are
+historical delivery evidence, **not current qualification/activation instructions**.
 
 ## U3 final offline delivery — tested, not activated; native N1–N3 NOT RUN
 

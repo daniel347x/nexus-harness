@@ -37,7 +37,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
-from claude_controller import ClaudeController, ControllerError, OperationError, validate_browser_request  # noqa: E402
+from claude_controller import ClaudeController, ControllerError, OperationError, validate_browser_request, published_production_run  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 
@@ -66,7 +66,7 @@ def configured_claude_reader():
 #   id=opc-pane@configured_claude_controller,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Ordinary startup binds the one controller to a distinct configured reader; selecting a private run never unlocks input, final live-generation witnesses privately revalidate qualification.,
+#   comment=Explicit private-run override binds the one controller to the configured reader; otherwise status reads follow the published production run only after full build and launch witness verification.,
 # ]
 def configured_claude_controller(reader):
     # Configuration identifies a private run, never enables it. The controller
@@ -76,6 +76,40 @@ def configured_claude_controller(reader):
 
 _claude_reader = configured_claude_reader()
 _claude_controller = configured_claude_controller(_claude_reader)
+_controller_lock = threading.RLock()
+
+
+# @beacon[
+#   id=opc-pane@production_claude_controller,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Status-read-only adoption of a published private production run; verify the same configured reader and exact generation before replacing/disarming the old controller, keep global unresolved journals and explicit overrides.,
+# ]
+def production_claude_controller(reader):
+    global _claude_controller
+    with _controller_lock:
+        if os.environ.get("CLAUDE_CONTROLLER_RUN"):
+            return _claude_controller
+        try:
+            pointer = published_production_run()
+            if not pointer:
+                return _claude_controller
+            if (_claude_controller is not None and str(_claude_controller.directory) == pointer["directory"] and
+                    _claude_controller.meta["generation"] == pointer["generation"]):
+                return _claude_controller
+            candidate = ClaudeController(pointer["directory"], reader=reader)
+            state = candidate.state()
+            if (not state["capabilities"].get("productionQualified") or state.get("bindingRef") != pointer["generation"] or
+                    state.get("identity", {}).get("generation") != pointer["generation"]):
+                return _claude_controller
+            if _claude_controller is not None:
+                _claude_controller.disarm_browser()
+            _claude_controller = candidate
+        except (ControllerError, ReaderError, OSError, ValueError, KeyError, TypeError):
+            # A bad/expired pointer never enables a candidate or drops the old
+            # delivery journal. Existing state remains independently verified.
+            pass
+        return _claude_controller
 
 
 class ToolError(Exception):
@@ -851,7 +885,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
             if path == "/api/claude/binding":
-                controller = getattr(self.server, "claude_controller", _claude_controller)
+                controller = (getattr(self.server, "claude_controller", _claude_controller)
+                              if hasattr(self.server, "claude_controller") or getattr(self.server, "nativeQualificationOnly", False)
+                              else production_claude_controller(reader))
                 result = controller.state() if controller else envelope(bindingRef=None, binding="unbound", ownership="released", activity="unknown",
                                   arm="none", delivery="none", control="none", capabilities={"nativeInput": False},
                                   diagnostics=[{"status": "unqualified", "gate": "N1/N2/N3"}])
@@ -876,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
                                 "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
                                 "scope": scope,
-                                "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid,
+                                "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid if selected else None,
                                 "title": summary.get("title") or reader._session_uuid(index.store, index.path),
                                 "source": "native" if reader.stores[index.store].get("native") else "windows-history",
                                 "status": "read-only · live-unqualified", "bindingRef": None,

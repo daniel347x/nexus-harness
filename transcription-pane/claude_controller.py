@@ -29,6 +29,8 @@ from claude_reader import ClaudeReader, ReaderError, envelope, open_contained
 PRIVATE_ROOT = Path.home() / ".local/state/opencode-companion/claude-cockpit-tests"
 COMPANION = Path(__file__).resolve().parents[1]
 SECONDARY = COMPANION.parent / "manager-sessions"
+if COMPANION.parent.name == "worktrees" and COMPANION.parent.parent.name == ".codenomad":
+    SECONDARY = COMPANION.parents[2].parent / "manager-sessions"
 CLAUDE = Path.home() / ".local/bin/claude"
 TOKEN_FILE = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
 WORKFLOWY_URL = "http://172.18.176.1:8766/mcp"
@@ -44,7 +46,8 @@ HOOK_KINDS = {"SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "P
               "PermissionRequest", "Stop", "StopFailure", "Notification", "statusLine"}
 AUTHORITY_FIELDS = ("binding", "ownership", "activity", "arm_state", "delivery", "control", "revision", "seq",
                     "telemetry_offset", "telemetry_signature", "identity", "effective", "reason", "turn", "pending_stop", "blocked_position", "entry_at",
-                    "control_revision", "control_evidence", "browser_arm_owner", "control_receipt")
+                     "control_revision", "control_evidence", "browser_arm_owner", "control_receipt")
+AUTHORITY_FIELDS += ("session", "conversation_revision", "session_start", "status_line", "transition", "managed_boundary")
 OPERATION_LIMIT = 32 * 1024 * 1024
 CONFIRMATION_SECONDS = 120
 QUALIFICATION_FILES = (
@@ -61,6 +64,11 @@ QUALIFICATION_SECONDARY = ("claude/claude-runtime-wsl.md", "claude/start-manager
 
 
 class ControllerError(Exception):
+    pass
+
+
+class QualificationMismatch(ControllerError):
+    """Safe, deliberately authored diagnostic; never reflects native stderr/token data."""
     pass
 
 
@@ -175,6 +183,9 @@ def write_private(path, value):
 
 def read_private(path, limit=HOOK_EVENT):
     with open_contained(path.parent, path) as f:
+        st = os.fstat(f.fileno())
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ControllerError("private metadata owner/permissions invalid")
         raw = f.read(limit + 1)
     if len(raw) > limit:
         raise ControllerError("private metadata exceeds bound")
@@ -247,6 +258,116 @@ def qualification_build():
     return {"path": str(path), "file": identity(after), "sha256": digest.hexdigest(), "version": version}
 
 
+def source_tree(source):
+    # A content-addressed tree of consequential controller/cockpit/runtime sources.
+    # Unrelated commits and documentation edits do not demand another paid proof.
+    return hashlib.sha256(json.dumps({k: v["blobs"] for k, v in source.items()},
+                                    sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def version_major(version):
+    match = re.match(r"([0-9]+)\.[0-9]+\.[0-9]+\b", version)
+    if not match:
+        raise QualificationMismatch("Claude Code version is not a supported semantic version")
+    return int(match[1])
+
+
+def build_version_matches(version, expected):
+    return isinstance(version, str) and version.split(" ", 1)[0] == expected
+
+
+def launch_settings(directory):
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "telemetry", "--state-dir", str(directory)])
+    hooks = {kind: [{"hooks": [{"type": "command", "command": command + " --kind " + kind}]}]
+             for kind in sorted(HOOK_KINDS - {"statusLine"})}
+    return {"hooks": hooks, "statusLine": {"type": "command", "command": command + " --kind statusLine"}}
+
+
+def launch_configuration(meta):
+    family = re.match(r"claude-(opus|sonnet|haiku)(?:-|$)", meta["model"])
+    if not family or meta.get("permission", "default") not in PERMISSIONS:
+        raise QualificationMismatch("launch model family or permission mode is unsupported")
+    return {"modelFamily": family[1], "permission": meta.get("permission", "default"),
+            "hooks": sorted(HOOK_KINDS - {"statusLine"}), "statusLine": "command; generation-tagged helper-v1"}
+
+
+def build_key(source, build, configuration):
+    return {"sourceTree": source_tree(source), "claudeMajor": version_major(build["version"]),
+            "configuration": configuration}
+
+
+def qualification_command(meta):
+    return shlex.join([sys.executable, str(COMPANION / "transcription-pane/tools/claude-preflight.py"),
+                      "--qualify-build", "--attended", "--allow-inference", "--model", meta["model"],
+                      "--effort", "xhigh", "--permission", meta.get("permission", "default"),
+                      "--control-model", meta["model"], "--control-effort", "high", "--persistence-consent",
+                      "--cwd", meta["cwd"], "--root", meta["root"]])
+
+
+def matching_build_receipt(source, build, meta):
+    key = build_key(source, build, launch_configuration(meta))
+    directory = PRIVATE_ROOT / "qualifications"
+    if directory.exists():
+        private_directory(directory)
+        paths = list(directory.glob("*.json"))
+        if len(paths) > 128:
+            raise QualificationMismatch("build receipt inventory exceeds its private bound")
+        changed = set()
+        for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            receipt = read_private(path, LAUNCH_METADATA_LIMIT)
+            if receipt.get("key") == key:
+                return path
+            for field, label in (("sourceTree", "cockpit source tree"), ("claudeMajor", "Claude Code major version"),
+                                 ("configuration", "launch model family / permission / hooks-statusLine layout")):
+                if receipt.get("key", {}).get(field) != key[field]:
+                    changed.add(label)
+        reason = ", ".join(sorted(changed)) or "no completed N3 build receipt"
+    else:
+        reason = "no completed N3 build receipt"
+    raise QualificationMismatch("Production refused: " + reason + ". Re-qualify once with:\n" + qualification_command(meta))
+
+
+def writer_lock_path(root, session):
+    key = hashlib.sha256((str(Path(root).resolve()) + "\0" + session).encode()).hexdigest()
+    return PRIVATE_ROOT / "locks" / key
+
+
+def writer_lock_owned(directory, meta, session):
+    """Corroborate the foreground supervisor and its kernel-owned flock, not a flag."""
+    try:
+        witness = read_private(directory / "writer.json")
+        supervisor = meta["supervisor"]
+        if (witness.get("supervisor") != supervisor or witness.get("generation") != meta["generation"] or
+                session not in witness.get("sessions", []) or process_identity(supervisor[0]) != tuple(supervisor)):
+            return False
+        st = writer_lock_path(meta["root"], session).stat()
+        lock_id = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        return any(len(fields := line.split()) >= 6 and fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"] and
+                   fields[4] == str(supervisor[0]) and fields[5] == lock_id
+                   for line in Path("/proc/locks").read_text().splitlines())
+    except (OSError, ControllerError, ReaderError, KeyError, ValueError, TypeError):
+        return False
+
+
+def published_production_run():
+    pointer = PRIVATE_ROOT / "current-production.json"
+    if not pointer.exists():
+        return None
+    value = read_private(pointer)
+    if (type(value) is not dict or set(value) != {"directory", "generation"} or
+            not isinstance(value["generation"], str) or not value["generation"]):
+        raise ControllerError("private production pointer invalid")
+    value["directory"] = str(private_directory(value["directory"]))
+    return value
+
+
+def publish_production_run(controller):
+    if not controller._browser_qualified():
+        raise ControllerError("production run self-check not complete")
+    write_private(PRIVATE_ROOT / "current-production.json", {"directory": str(controller.directory),
+                                                           "generation": controller.meta["generation"]})
+
+
 def qualification_telemetry(controller, prompt_sequence, modal_after, modal_before):
     with open_contained(controller.directory, controller.directory / "telemetry.jsonl") as stream:
         raw = stream.read(TELEMETRY_BYTES + 1)
@@ -264,11 +385,13 @@ def qualification_telemetry(controller, prompt_sequence, modal_after, modal_befo
             "prompt": prompts[0], "modal": modals[-1]}
 
 
-def qualification_exit(directory, source, build):
+def qualification_exit(directory, source, build, *, historical=False):
     """Prior OWNED no-shell exit on the exact same committed source/native build.
 
     N3 input cannot qualify its own future exit while the process is still alive.
     A prior bounded checkpoint provides that evidence, never a launch boolean.
+    Historical build evidence rechecks the sealed exit receipt, not a PID in a
+    different boot; PID/start-number reuse must not force a new attended proof.
     """
     directory = private_directory(directory)
     evidence = read_private(directory / "preflight-evidence.json", LAUNCH_METADATA_LIMIT)
@@ -279,7 +402,7 @@ def qualification_exit(directory, source, build):
             evidence["exitBinding"].get("generation") != evidence.get("generation") or
             evidence["exitBinding"].get("session") != evidence.get("session") or
             type(evidence["exitBinding"].get("native")) is not list or len(evidence["exitBinding"]["native"]) != 2 or
-            process_identity(evidence["exitBinding"]["native"][0]) == tuple(evidence["exitBinding"]["native"])):
+            (not historical and process_identity(evidence["exitBinding"]["native"][0]) == tuple(evidence["exitBinding"]["native"]))):
         raise ControllerError("prior exact-build owned no-shell exit evidence unavailable")
     return {"directory": str(directory), "hash": hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest(),
             "binding": evidence["exitBinding"]}
@@ -302,8 +425,7 @@ class WriterLock:
     def __init__(self, store, session):
         lock_root = PRIVATE_ROOT / "locks"
         lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        key = hashlib.sha256((str(Path(store).resolve()) + "\0" + session).encode()).hexdigest()
-        self.fd = os.open(lock_root / key, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.fd = os.open(writer_lock_path(store, session), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
@@ -320,7 +442,7 @@ class WriterLock:
 #   id=opc-pane@ClaudeController,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Single native authority: exact committed-source/build/generation and recorded native gates qualify scoped capability; OS-serialized durable operations consume authoritative support/consent and one-shot transport, never config booleans.,
+#   comment=Single native authority: attended source-tree/Claude-major/configuration proof plus a per-launch/conversation self-check; OS-serialized durable operations preserve consent, one-shot transport and NEW acceptance, never configuration unlocks.,
 # ]
 class ClaudeController:
     def __init__(self, run_dir, *, run=fixed_run, probe=None, reader=None, journal_root=None):
@@ -359,6 +481,12 @@ class ClaudeController:
         self.blocked_position = None
         self.entry_at = 0
         self.identity = None
+        self.session = self.meta["session"]
+        self.conversation_revision = 0
+        self.session_start = None
+        self.status_line = None
+        self.transition = False
+        self.managed_boundary = None
         self.effective = {"model": None, "effort": None}
         self.reason = "native telemetry not yet corroborated"
         journal = self.directory / "preflight-delivery.json"
@@ -392,7 +520,7 @@ class ClaudeController:
                     raise ControllerError(self.reason)
                 path = self.directory / "authority.json"
                 if path.exists():
-                    value = read_private(path)
+                    value = read_private(path, OPERATION_LIMIT)
                     fingerprint = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
                     if fingerprint != self.authority_hash:
                         if value.get("generation") != self.meta["generation"] or set(value) != {"generation", *AUTHORITY_FIELDS}:
@@ -408,6 +536,8 @@ class ClaudeController:
                     yield
                 finally:
                     value = {"generation": self.meta["generation"], **{k: getattr(self, k) for k in AUTHORITY_FIELDS}}
+                    if len(json.dumps(value, ensure_ascii=False).encode()) > OPERATION_LIMIT:
+                        raise ControllerError("shared authority witness exceeds private bound; input held")
                     write_private(path, value)
                     self.authority_hash = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
                     self.authority_depth = 0
@@ -418,7 +548,7 @@ class ClaudeController:
     def checkpoint(self, previous=None):
         if not self.identity:
             raise ControllerError("actual native transcript not corroborated")
-        checkpoint = self.reader.native_checkpoint(self.identity, self.meta["session"], previous)
+        checkpoint = self.reader.native_checkpoint(self.identity, self.session, previous)
         if (checkpoint["prose"] or checkpoint["calls"]) and checkpoint.get("cwd") != self.meta["cwd"]:
             raise ControllerError("recorded native workspace does not corroborate launch cwd")
         return checkpoint
@@ -478,8 +608,13 @@ class ClaudeController:
                 self._invalidate("late/unordered native hook invocation or unsupported event")
                 return False
             self.entry_at = entry
-            if event.get("session") != self.meta["session"]:
-                self._invalidate("native UUID changed")
+            kind = event.get("kind")
+            session = event.get("session")
+            try:
+                if str(uuid.UUID(session)) != session:
+                    raise ValueError("noncanonical native UUID")
+            except (ValueError, TypeError, AttributeError):
+                self._invalidate("native UUID invalid")
                 return False
             if event.get("cwd") != self.meta["cwd"]:
                 self._invalidate("native cwd not corroborated")
@@ -490,7 +625,7 @@ class ClaudeController:
                 return False
             canonical = Path(path).resolve()
             root = Path(self.meta["root"]).resolve()
-            if root not in canonical.parents or canonical.stem != self.meta["session"]:
+            if root not in canonical.parents or canonical.stem != session or "subagents" in canonical.parts:
                 self._invalidate("native transcript outside configured root or UUID")
                 return False
             # Symlink/special-file and replacement revalidation is also performed by reader on use.
@@ -501,12 +636,6 @@ class ClaudeController:
                 except ReaderError:
                     self._invalidate("native transcript containment")
                     return False
-            if self.identity is not None and str(canonical) != self.identity:
-                self._invalidate("native transcript changed")
-                return False
-            if event.get("kind") == "SessionEnd":
-                self._invalidate("native SessionEnd", "dead")
-                return False
             observed = self.probe()
             if not self._same_process(observed):
                 self._invalidate("process/pane/server/start identity not corroborated", "dead")
@@ -514,10 +643,37 @@ class ClaudeController:
             if self.binding == "invalid":
                 # Invalidated generation is never automatically adopted from a later hook.
                 return False
+            changed = session != self.session or (self.identity is not None and str(canonical) != self.identity)
+            if changed and kind != "SessionStart":
+                self._invalidate("native conversation changed without SessionStart")
+                return False
+            if changed and not (self.directory / "build-receipt.json").exists():
+                self._invalidate("native UUID/transcript changed without build qualification")
+                return False
+            if kind == "SessionEnd":
+                # /clear and /resume end a conversation, not necessarily the native
+                # process. The process identity still wins; no capability until a
+                # fresh correlated SessionStart/statusLine and writer self-check.
+                self._reset_conversation()
+                self.transition = True
+                self.reason = "conversation ended; waiting for zero-inference SessionStart self-check"
+                return True
+            if changed or self.transition:
+                if kind != "SessionStart":
+                    return False
+                self._reset_conversation()
+                self.session = session
+                self.identity = str(canonical)
+                self.transition = False
             if event.get("kind") in ("SessionStart", "statusLine"):
                 self.identity, self.binding = str(canonical), "valid"
                 self.reason = "attended qualification still required"
-            kind = event["kind"]
+            if kind == "SessionStart":
+                self.session_start = dict(event)
+                self.status_line = None
+            elif kind == "statusLine":
+                if self.status_line is None:
+                    self.status_line = dict(event)  # first launch/conversation observation, not a later control timer
             for key in ("model", "effort"):
                 value = event.get(key)
                 if value is not None and (not isinstance(value, str) or not value or len(value) > 256 or
@@ -547,9 +703,15 @@ class ClaudeController:
                 self.turn = {"hash": prompt_hash, "sequence": self.seq, "entryAt": entry, "minimumPosition": minimum}
                 if self.journal_root.exists():
                     active = self._active_operation()
+                    # Only an invocation that genuinely began after this Send's durable
+                    # operation start is this operation's provenance. A late hook from
+                    # the same prose typed in the released terminal (its helper ran
+                    # before this Send) is observed, never bound to it.
                     if (active and active["kind"] == "send" and active["stage"] in ("possible-input", "entered") and
                             active["generation"] == self.meta["generation"] and active["hash"] == prompt_hash and
-                            self.seq > active["telemetryBoundary"]):
+                            self.seq > active["telemetryBoundary"] and
+                            type(active["entryBoundary"]) is int and active["entryBoundary"] > 0 and
+                            entry > active["entryBoundary"]):
                         self.turn.update(minimumPosition=active["boundary"]["count"],
                                          browserTarget=active["identity"]["targetRef"], browserBoundary={
                                              k:v for k,v in active["boundary"].items() if k not in ("eligible", "assistants", "chain")},
@@ -586,7 +748,7 @@ class ClaudeController:
         try:
             if self.turn and self.turn.get("browserTarget"):
                 cp = self.reader.operation_checkpoint(self.turn["browserTarget"], self.identity,
-                        self.meta["session"], self.turn["browserBoundary"])
+                        self.session, self.turn["browserBoundary"])
                 cp = {**cp, "prose": [{**r, "kind": "user"} for r in cp["eligible"]] +
                                      [{**r, "kind": "assistant"} for r in cp["assistants"]],
                       "lastActivityPosition": cp["count"] - 1}
@@ -636,10 +798,23 @@ class ClaudeController:
                 self._invalidate("telemetry unavailable/invalid")
         elif self.seq:
             self._invalidate("native telemetry stream missing")
-        if self.binding == "valid" and not self._same_process(self.probe()):
+        if self.binding != "invalid" and (self.seq or self.meta.get("production")) and not self._same_process(self.probe()):
             self._invalidate("managed native process no longer matches", "dead")
         elif self.binding == "valid" and self.pending_stop:
             self._correlate_stop()  # transcript lag may resolve the SAME witnessed turn, never a newer one
+        if self.binding == "valid" and (self.directory / "build-receipt.json").exists():
+            self._adopt_build_binding()
+
+    def _reset_conversation(self):
+        self.binding, self.ownership, self.activity = "unbound", "released", "starting"
+        self.arm_state = self.browser_arm = self.browser_arm_owner = None
+        self.turn = self.pending_stop = self.blocked_position = None
+        self.control_evidence = self.control_receipt = None
+        self.effective = {"model": None, "effort": None}
+        self.session_start = self.status_line = self.managed_boundary = None
+        self.conversation_revision += 1
+        self.control_revision += 1
+        self.revision += 1
 
     def _same_process(self, observed):
         return bool(observed and observed.get("dead") is False and
@@ -649,8 +824,9 @@ class ClaudeController:
                     observed.get("socket") == self.meta["socket"] and
                     observed.get("generation") == self.meta["generation"] and
                     observed.get("cwd") == self.meta["cwd"] and
-                    observed.get("executable") == str(CLAUDE.resolve()) and
-                    tuple(observed.get("execNative") or ()) == tuple(self.meta["native"]))
+                     observed.get("executable") == str(CLAUDE.resolve()) and
+                     tuple(observed.get("execNative") or ()) == tuple(self.meta["native"]) and
+                     ("supervisor" not in self.meta or writer_lock_owned(self.directory, self.meta, self.meta["session"])))
 
     def state(self):
         # Global lock precedes generation lock everywhere; no AB/BA ordering.
@@ -669,17 +845,19 @@ class ClaudeController:
         qualified = self._qualification()
         enabled = self._browser_qualified()
         return envelope(binding=self.binding, bindingRef=self.meta["generation"] if self.binding == "valid" else None,
-                            identity={"session":self.meta["session"], "transcript":self.identity, "cwd":self.meta["cwd"],
+                            identity={"session":self.session, "transcript":self.identity, "cwd":self.meta["cwd"],
                                       "generation":self.meta["generation"], "pane":self.meta["pane"], "socket":self.meta["socket"],
                                       "native":self.meta["native"], "server":self.meta["server"]},
                             ownership=self.ownership, activity=self.activity,
                             arm="one-shot" if self.arm_state else "none", delivery=self.delivery, control=self.control,
                             revision=self.revision, activityRevision=self.revision, controlRevision=self.control_revision,
-                            evidenceRevision=self.control_revision, evidenceSequence=self.seq, reason=self.reason,
+                             evidenceRevision=self.control_revision, evidenceSequence=self.seq, reason=self.reason,
+                             conversationRevision=self.conversation_revision,
+                             managedTarget=self._managed_target() if qualified and self.managed_boundary else None,
                             unresolved=self._operation_result(active) if active else None,
                             controlState=self.control_receipt,
                             requested={"model": self.meta["model"], "effort": self.meta["effort"]}, effective=dict(self.effective),
-                            capabilities={"nativeInput": enabled, "productionQualified": bool(qualified and qualified["scope"] == "qualified-generation"),
+                             capabilities={"nativeInput": enabled, "productionQualified": bool(qualified and qualified["scope"] in ("qualified-generation", "qualified-build")),
                                           "qualificationScope": qualified.get("scope") if qualified else None,
                                           "nativeControls": qualified.get("controls", {}) if qualified else {},
                                           "maxPersistence": qualified.get("maxPersistence") if qualified else None})
@@ -688,7 +866,7 @@ class ClaudeController:
         return bool(self._qualification())
 
     def _qualification_binding(self):
-        return {"generation": self.meta["generation"], "session": self.meta["session"],
+        return {"generation": self.meta["generation"], "session": self.session,
                 "transcript": self.identity, "root": self.meta["root"], "cwd": self.meta["cwd"],
                 "socket": self.meta["socket"], "pane": self.meta["pane"],
                 "native": list(self.meta["native"]), "server": list(self.meta["server"]),
@@ -698,20 +876,25 @@ class ClaudeController:
     #   id=opc-pane@_qualification,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Revalidate source/build/live generation and durable N3 receipts; effort proof requires helper entry strictly after its durable operation start and qualifies non-max mechanism levels, never max persistence or model values by inference.,
+    #   comment=Revalidate attended evidence or a build receipt plus zero-inference live self-check; source tree/configuration and Claude major remain pinned, NEW Send/control receipts and separately proved max remain mandatory.,
     # ]
-    def _qualification(self):
+    def _qualification(self, *, evidence_only=False, evidence_proof=None):
         """Revalidate proof on every input stage. No boolean/env/HTTP enablement.
 
         During N3 only THIS coordinator/HTTP instance may use a nonpersistent
-        attempt. A final proof is reusable solely in its original live generation.
+        attempt. A final attended proof can seal a build receipt; a new launch or
+        conversation still requires its own zero-inference self-check. evidence_only
+        validates historical evidence, NEVER enables that historical controller.
         Same-user malicious forgery is outside the declared threat model; private
         files still require actual source, process, record and gate witnesses.
         """
         if not hasattr(self, "directory"):
             return None
         try:
-            proof = self.qualification_attempt
+            if not evidence_only and (self.meta.get("production") or self.session != self.meta["session"] or
+                                      self.managed_boundary is not None):
+                return self._build_qualification()
+            proof = evidence_proof if evidence_only else self.qualification_attempt
             if proof is None:
                 path = self.directory / "qualification.json"
                 if not path.exists():
@@ -720,26 +903,30 @@ class ClaudeController:
             if (type(proof) is not dict or set(proof) != {"schemaVersion", "scope", "binding", "source", "build",
                     "boundary", "gates", "controls", "maxPersistence", "telemetry", "exitWitness"} or proof["schemaVersion"] != 1 or
                     proof["scope"] not in ("isolated-N3-attempt", "qualified-generation") or
-                    proof["binding"] != self._qualification_binding() or self.binding != "valid" or
+                    proof["binding"] != self._qualification_binding() or
+                    (not evidence_only and self.binding != "valid") or
                     proof["boundary"]["transcript"] != self.identity or
                     proof["boundary"]["session"] != self.meta["session"] or
                     proof["boundary"].get("storeRoot", self.meta["root"]) != self.meta["root"] or
-                    not self._same_process(self.probe()) or proof["source"] != qualification_source(proof["source"])):
+                    (not evidence_only and (not self._same_process(self.probe()) or
+                                            proof["source"] != qualification_source(proof["source"])))):
                 return None
-            observed = self.probe()
-            if observed.get("bracketed") is not True or observed.get("writableClients") or observed.get("paneMode"):
+            observed = self.probe() if not evidence_only else None
+            if not evidence_only and (observed.get("bracketed") is not True or observed.get("writableClients") or observed.get("paneMode")):
+                return None
+            if evidence_only and proof["scope"] != "qualified-generation":
                 return None
             if proof["scope"] == "isolated-N3-attempt" and proof is not self.qualification_attempt:
                 return None  # a persisted attempt, including after restart, never grants input
             build = proof["build"]
-            st = CLAUDE.resolve(strict=True).stat()
-            if (build["path"] != str(CLAUDE.resolve()) or build["file"] !=
-                    [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] or
-                    not re.fullmatch(r"[0-9a-f]{64}", build["sha256"]) or
-                    not build["version"].startswith(self.meta["cliVersion"] + " ")):
+            st = CLAUDE.resolve(strict=True).stat() if not evidence_only else None
+            if (not re.fullmatch(r"[0-9a-f]{64}", build["sha256"]) or
+                    not build_version_matches(build["version"], self.meta["cliVersion"]) or
+                    (not evidence_only and (build["path"] != str(CLAUDE.resolve()) or build["file"] !=
+                                           [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]))):
                 return None
             gates = proof["gates"]
-            if (qualification_exit(proof["exitWitness"]["directory"], proof["source"], proof["build"]) != proof["exitWitness"] or
+            if (qualification_exit(proof["exitWitness"]["directory"], proof["source"], proof["build"], historical=evidence_only) != proof["exitWitness"] or
                     proof["exitWitness"]["binding"]["generation"] == self.meta["generation"]):
                 return None
             if not self._qualification_gates(gates, final=proof["scope"] == "qualified-generation"):
@@ -799,7 +986,12 @@ class ClaudeController:
                     return None  # consistent original private epoch, never assigned to the new reader
                 for record in verified[:2]:
                     if not any(all(row.get(k) == record["evidence"].get(k)
-                                   for k in ("uuid", "hash", "offset", "position", "textHash")) for row in cp["eligible"]):
+                                    for k in ("uuid", "hash", "offset", "position", "textHash")) for row in cp["eligible"]):
+                        return None
+                    if (type(record["entryBoundary"]) is not int or record["entryBoundary"] <= 0 or
+                            type(record["evidence"].get("promptEntryAt")) is not int or
+                            record["evidence"]["promptEntryAt"] <= record["entryBoundary"] or
+                            record["evidence"]["promptSequence"] <= record["telemetryBoundary"]):
                         return None
                 # Dan's mechanism-level relaxation applies ONLY after the actual
                 # direct round trip. The durable proof still records the one
@@ -821,6 +1013,174 @@ class ClaudeController:
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError,
                 AttributeError, UnicodeError, RecursionError):
             return None
+
+    @staticmethod
+    def _verified_build_receipt(path):
+        if private_directory(path.parent) != (PRIVATE_ROOT / "qualifications").resolve():
+            raise ControllerError("build receipt outside private qualification namespace")
+        receipt = read_private(path, LAUNCH_METADATA_LIMIT)
+        if type(receipt) is not dict or set(receipt) != {"schemaVersion", "key", "proofDirectory", "journalRoot", "proofHash"} or receipt["schemaVersion"] != 1:
+            raise ControllerError("build receipt schema invalid")
+        directory = private_directory(receipt["proofDirectory"])
+        proof = read_private(directory / "build-evidence.json", LAUNCH_METADATA_LIMIT)
+        if hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest() != receipt["proofHash"]:
+            raise ControllerError("attended build evidence changed")
+        original = ClaudeController(directory, journal_root=private_directory(receipt["journalRoot"]))
+        original.identity = proof["binding"]["transcript"]
+        original.seq = proof["gates"]["N1"]["promptSequence"]
+        verified = original._qualification(evidence_only=True, evidence_proof=proof)
+        if not verified or receipt["key"] != build_key(proof["source"], proof["build"], launch_configuration(original.meta)):
+            raise ControllerError("durable attended build evidence unavailable")
+        return receipt, verified
+
+    # @beacon[
+    #   id=opc-pane@_launch_self_check,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Zero-input launch/conversation check: corroborate native process and private server/writer, correlated SessionStart/statusLine and launch-local hooks/MCP; never approves a modal or sends a probe.,
+    # ]
+    def _launch_self_check(self, model_support=()):
+        observed = self.probe()
+        start, status = self.session_start, self.status_line
+        if (self.binding != "valid" or self.transition or not self._same_process(observed) or
+                not writer_lock_owned(self.directory, self.meta, self.session) or
+                not start or not status or start["sequence"] >= status["sequence"] or
+                start["entryAt"] >= status["entryAt"] or
+                any(e.get("session") != self.session or e.get("transcript") != self.identity or
+                    e.get("cwd") != self.meta["cwd"] or e.get("generation") != self.meta["generation"]
+                    for e in (start, status)) or observed.get("bracketed") is not True or
+                observed.get("writableClients") or observed.get("paneMode") or
+                self.activity in ("permission", "dialog", "error", "unknown", "dead") or
+                not self.effective.get("model")):
+            raise ControllerError("launch self-check waiting for correlated native telemetry/exclusive writer")
+        first_model = status.get("model")
+        family = re.match(r"claude-(opus|sonnet|haiku)(?:-|$)", first_model or "")
+        if not family or (family[1] != launch_configuration(self.meta)["modelFamily"] and first_model not in model_support):
+            raise ControllerError("observed model family does not corroborate the qualified launch")
+        settings = read_private(self.directory / "settings.json", LAUNCH_METADATA_LIMIT)
+        if settings != launch_settings(self.directory):
+            raise ControllerError("launch-local hooks/statusLine layout changed")
+        mcp = read_private(self.directory / "mcp.json", LAUNCH_METADATA_LIMIT)
+        expected = mcp.get("mcpServers", {}).get("workflowy", {})
+        argv = self.meta.get("argv", [])
+        if (set(mcp) != {"mcpServers"} or set(mcp["mcpServers"]) != {"workflowy"} or
+                set(expected) != {"type", "url", "headers"} or expected["type"] != "http" or
+                expected["url"] != WORKFLOWY_URL or set(expected["headers"]) != {"Authorization"} or
+                not isinstance(expected["headers"]["Authorization"], str) or
+                not expected["headers"]["Authorization"].startswith("Bearer ") or
+                not expected["headers"]["Authorization"][7:].strip() or
+                "--strict-mcp-config" not in argv or "--mcp-config" not in argv or "--settings" not in argv or
+                argv[argv.index("--mcp-config") + 1] != str(self.directory / "mcp.json") or
+                argv[argv.index("--settings") + 1] != str(self.directory / "settings.json")):
+            raise ControllerError("strict private Workflowy MCP configuration unavailable")
+        # Seal the prefix through this conversation's first statusLine. Append
+        # timers do not change it; rewriting/replacing earlier helper evidence does.
+        prefix, events = bytearray(), []
+        with open_contained(self.directory, self.directory / "telemetry.jsonl") as stream:
+            while len(prefix) <= TELEMETRY_BYTES:
+                raw = stream.readline(HOOK_EVENT + 1)
+                if not raw or len(raw) > HOOK_EVENT or not raw.endswith(b"\n"):
+                    raise ControllerError("launch telemetry prefix unavailable")
+                event = telemetry_json(raw)
+                if type(event) is not dict:
+                    raise ControllerError("launch telemetry prefix has an invalid envelope")
+                prefix.extend(raw); events.append(event)
+                if event.get("sequence") == status["sequence"]:
+                    break
+            else:
+                raise ControllerError("launch telemetry prefix exceeds bound")
+        if start not in events or status not in events:
+            raise ControllerError("launch/conversation helper witnesses changed")
+        return {"sessionStart": start, "statusLine": status,
+                "telemetry": {"offset": len(prefix), "prefixHash": hashlib.sha256(prefix).hexdigest()}}
+
+    def _adopt_build_binding(self):
+        try:
+            link = read_private(self.directory / "build-receipt.json")
+            receipt, proof = self._verified_build_receipt(Path(link["path"]))
+            if hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest() != link["hash"]:
+                raise ControllerError("build receipt link changed")
+            source = qualification_source()
+            build = read_private(self.directory / "build.json", LAUNCH_METADATA_LIMIT)
+            if (receipt["key"] != build_key(source, build, launch_configuration(self.meta)) or
+                    not build_version_matches(build["version"], self.meta["cliVersion"])):
+                raise QualificationMismatch("build/configuration changed; re-qualify once with:\n" + qualification_command(self.meta))
+            self_check = self._launch_self_check(proof["controls"]["model"])
+            if self.conversation_revision and getattr(self, "_reader_conversation_revision", None) != self.conversation_revision:
+                # Even /resume of an already cached SAME UUID/path gets a fresh
+                # reader epoch; old browser targets/cursors/arms are not inherited.
+                with self.reader.lock:
+                    for sid, config in self.reader.stores.items():
+                        if config.get("native") and config["root"] in Path(self.identity).parents:
+                            self.reader.files.pop((sid, Path(self.identity)), None)
+                self._reader_conversation_revision = self.conversation_revision
+                self.managed_boundary = None
+            if self.managed_boundary is None or self.managed_boundary["targetRef"] not in self.reader.handles:
+                boundary = self.reader.adopt_managed_source(self.identity, self.session, self.meta["cliVersion"],
+                                                            previous=self.managed_boundary)
+                if boundary["count"] and boundary["cwd"] != self.meta["cwd"]:
+                    raise ControllerError("managed conversation workspace changed")
+                launch = {"schemaVersion": 1, "scope": "qualified-build", "generation": self.meta["generation"],
+                          "session": self.session, "conversationRevision": self.conversation_revision,
+                          "source": source, "build": build, "key": receipt["key"], "receiptHash": link["hash"],
+                          "binding": self._qualification_binding(), "boundary": boundary,
+                          "selfCheck": self_check}
+                if len(json.dumps(launch, ensure_ascii=False).encode()) > OPERATION_LIMIT:
+                    raise ControllerError("managed launch witness exceeds private journal bound")
+                write_private(self.directory / "launch-qualification.json", launch)
+                self.managed_boundary = boundary  # publish authority only after durable receipt persistence
+                if self.activity == "starting":
+                    self.activity = "idle-candidate"  # still requires per-operation attended empty-prompt Arm
+                self.reason = "build proof adopted; current conversation self-check passed"
+                self.revision += 1
+            return proof
+        except (OSError, ReaderError, ControllerError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError) as e:
+            self.arm_state = self.browser_arm = self.browser_arm_owner = None
+            if isinstance(e, QualificationMismatch):
+                self.reason = str(e)
+            elif self.activity == "starting":
+                self.reason = "zero-inference launch/conversation self-check pending; input held"
+            return None
+
+    def _build_qualification(self):
+        if self.binding != "valid" or self.managed_boundary is None or not self._same_process(self.probe()):
+            return None
+        try:
+            link = read_private(self.directory / "build-receipt.json")
+            receipt, proof = self._verified_build_receipt(Path(link["path"]))
+            if hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest() != link["hash"]:
+                return None
+            launch = read_private(self.directory / "launch-qualification.json", OPERATION_LIMIT)
+            source = qualification_source()
+            build = launch["build"]
+            st = CLAUDE.resolve(strict=True).stat()
+            if (launch["scope"] != "qualified-build" or launch["binding"] != self._qualification_binding() or
+                    launch["session"] != self.session or launch["receiptHash"] != link["hash"] or
+                    launch["key"] != receipt["key"] or source_tree(source) != receipt["key"]["sourceTree"] or
+                    build_key(source, build, launch_configuration(self.meta)) != receipt["key"] or
+                    build["file"] != [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] or
+                    build["path"] != str(CLAUDE.resolve()) or
+                    not build_version_matches(build["version"], self.meta["cliVersion"])):
+                return None
+            if self._launch_self_check(proof["controls"]["model"]) != launch["selfCheck"]:
+                return None
+            self.reader.operation_checkpoint(self.managed_boundary["targetRef"], self.identity, self.session, self.managed_boundary)
+            return {**proof, "scope": "qualified-build", "build": build, "binding": launch["binding"]}
+        except (OSError, ReaderError, ControllerError, KeyError, IndexError, TypeError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _managed_target(self):
+        cp = self.managed_boundary
+        sid = cp["storeKey"]
+        with self.reader.lock:
+            index = self.reader.files[(sid, Path(self.identity))]
+            identity = (sid, Path(self.identity), "main", cp["targetLeafUuid"], index.epoch)
+            return {"schemaVersion": 1, "backend": "claude", "targetRef": cp["targetRef"],
+                    "storeRef": self.reader.stores[sid]["ref"], "sessionRef": cp["sessionRef"],
+                    "scopeRef": self.reader._scope_ref(index, "main"), "leafRef": self.reader._ref("leaf", identity),
+                    "fileEpoch": index.epoch, "scope": "main", "uuid": self.session,
+                    "leafUuid": cp["targetLeafUuid"], "title": index.title or self.session, "source": "native",
+                    "status": "qualified build; current managed conversation", "bindingRef": self.meta["generation"]}
 
     @staticmethod
     def _qualification_gates(gates, *, final):
@@ -969,8 +1329,8 @@ class ClaudeController:
 
     def _browser_checkpoint(self, data, previous=None, text=None):
         cp = self.reader.operation_checkpoint(data["targetRef"], self.identity,
-                                              self.meta["session"], previous, text)
-        if cp["cwd"] != self.meta["cwd"]:
+                                              self.session, previous, text)
+        if cp["count"] and cp["cwd"] != self.meta["cwd"]:
             raise ControllerError("native operation workspace not corroborated")
         return cp
 
@@ -992,7 +1352,7 @@ class ClaudeController:
     #   id=opc-pane@browser_request,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Single native operation engine: proof-bound consent/no-op guard and global unresolved/idempotent journal; controls durably capture helper-clock operation start before input, never credit delayed pre-operation evidence.,
+    #   comment=Single native operation engine: proof-bound consent/no-op guard and global unresolved/idempotent journal; operations durably capture helper-clock operation start before input, never crediting delayed pre-operation Send/control evidence.,
     # ]
     def browser_request(self, action, data):
         try:
@@ -1111,6 +1471,12 @@ class ClaudeController:
             if cp["count"] != armed["boundary"]["count"]:
                 raise OperationError(409, "activity", "native records changed after attended arm")
             text = data["text"] if kind == "send" else "/" + kind + " " + data["value"]
+            # Helper entry uses system-wide CLOCK_MONOTONIC, captured before
+            # stdin/parse/append. Append sequence and last observation alone cannot
+            # distinguish a delayed pre-operation helper (an older picker command,
+            # or the identical prose typed in the released terminal) from this
+            # operation's own acceptance evidence: for Send or direct controls.
+            entry_boundary = max(self.entry_at, time.monotonic_ns())
             record = {"schemaVersion": 1, "operationId": operation_id, "kind": kind,
                       "fingerprint": fingerprint, "hash": data["operationHash"], "text": text,
                       "generation": self.meta["generation"], "binding": dict(self.meta),
@@ -1119,14 +1485,10 @@ class ClaudeController:
                       "activityRevision": data["activityRevision"], "controlRevision": data["controlRevision"],
                       "targetRevision": data["targetRevision"], "armId": data["armId"],
                       "createdAt": time.time(), "state": "not-sent" if kind == "send" else "error", "stage": "prepared", "evidence": None,
-                      "priorEffective": dict(self.effective), "entryBoundary": self.entry_at,
+                      "priorEffective": dict(self.effective), "entryBoundary": entry_boundary,
                       "executionId": self.execution_id}
             if kind != "send":
-                # Helper entry uses system-wide CLOCK_MONOTONIC, captured before
-                # stdin/parse/append. Append sequence and last observation alone
-                # cannot distinguish a delayed picker helper from this operation.
-                record.update(value=data["value"], persistenceConsent=True,
-                              persistence=persistence, entryBoundary=max(self.entry_at, time.monotonic_ns()))
+                record.update(value=data["value"], persistenceConsent=True, persistence=persistence)
             try:
                 self._save_operation(record)  # full private text + original witnesses BEFORE any input
                 write_private(self.journal_root / "active.json", {"operationId": operation_id})
@@ -1177,7 +1539,7 @@ class ClaudeController:
     #   id=opc-pane@_reconcile_operation,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read-only original-operation reconciliation; control evidence must begin strictly after durable helper-clock operation start before applied/fallback can free the unresolved marker, with no second input.,
+    #   comment=Read-only original-operation reconciliation; Send/control evidence must begin strictly after durable helper-clock operation start before confirmation/applied/fallback can free the unresolved marker, with no second input.,
     # ]
     def _reconcile_operation(self, record):
         if record["state"] in ("confirmed", "applied", "fallback", "not-sent", "error"):
@@ -1202,12 +1564,18 @@ class ClaudeController:
         else:
             try:
                 cp = self.reader.operation_checkpoint(record["identity"]["targetRef"], self.identity,
-                        self.meta["session"], record["boundary"], record["text"])
+                        self.session, record["boundary"], record["text"])
                 record["boundary"]["recoveryWitness"] = cp["sourceWitness"]
                 if record["kind"] == "send":
                     new = [r for r in cp["eligible"] if r["position"] >= record["boundary"]["count"]]
+                    # Prompt provenance must genuinely begin after this operation's
+                    # durable helper-clock start: a delayed identical released-terminal
+                    # prompt (its record and hook predating the Send) is never acceptance.
                     correlated = bool(self.turn and self.turn["sequence"] > record["telemetryBoundary"] and
                                       self.turn["hash"] == record["hash"] and
+                                      type(record["entryBoundary"]) is int and record["entryBoundary"] > 0 and
+                                      type(self.turn.get("entryAt")) is int and
+                                      self.turn["entryAt"] > record["entryBoundary"] and
                                       self.turn.get("minimumPosition") == record["boundary"]["count"] and
                                       self.turn.get("browserOperation") == record["operationId"] and
                                       self.turn.get("browserSubmissions") == 1)
@@ -1426,6 +1794,35 @@ def manager_prompt(agent_path, runtime_path):
     return agent + "\n" + Path(runtime_path).read_text(encoding="utf-8")
 
 
+# @beacon[
+#   id=opc-pane@publish_build_qualification,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Seal completed attended N3 evidence into a private content-addressed build/Claude-major/configuration receipt; preserve original records/journals/telemetry, never manufacture a live launch capability.,
+# ]
+def publish_build_qualification(controller):
+    proof = controller._qualification()
+    if not proof or proof["scope"] != "qualified-generation":
+        raise ControllerError("only verified complete N3 can seal a build receipt")
+    # Keep the actually exercised values in the durable evidence, not the derived
+    # non-max mechanism list returned by the capability projection.
+    proof = read_private(controller.directory / "qualification.json", LAUNCH_METADATA_LIMIT)
+    key = build_key(proof["source"], proof["build"], launch_configuration(controller.meta))
+    write_private(controller.directory / "build-evidence.json", proof)
+    write_private(controller.directory / "build.json", proof["build"])
+    receipt = {"schemaVersion": 1, "key": key, "proofDirectory": str(controller.directory),
+               "journalRoot": str(controller.journal_root),
+               "proofHash": hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()}
+    directory = PRIVATE_ROOT / "qualifications"
+    if not directory.exists():
+        private_directory(directory, create=True)
+    path = directory / (hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest() + ".json")
+    write_private(path, receipt)
+    link = {"path": str(path), "hash": hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()}
+    write_private(controller.directory / "build-receipt.json", link)
+    return link
+
+
 def telemetry_json(raw):
     # Hooks/our stream are metadata authority, unlike opaque JSONL tool payloads.
     # Duplicate fields cannot select an identity/sequence/effective value by order.
@@ -1524,16 +1921,27 @@ def native_exec(directory):
 #   id=opc-pane@launch_managed,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Explicit first-party subscription managed WSL launch: validate native auth shape, private server/UUID writer lock, local Manager/MCP/settings and fixed execve helper; no fallback shell.,
+#   comment=First-party managed WSL launch with owned foreground writer/private tmux and fixed execve; production adopts a matching build receipt after zero-input telemetry/MCP/process self-check and publishes the run, never inference probes or fallback shells.,
 # ]
 def launch_managed(args, *, coordinator=None):
-    if args.attended is not True or args.allow_inference is not True:
+    production = getattr(args, "production", False)
+    if not production and (args.attended is not True or args.allow_inference is not True):
         raise ControllerError("launch requires explicit attended/inference consent")
+    if production and coordinator is not None:
+        raise ControllerError("production launch is not an attended qualification attempt")
     if args.effort not in EFFORTS or args.permission not in PERMISSIONS or not re.fullmatch(r"claude-[a-z0-9-]{1,80}", args.model):
         raise ControllerError("invalid explicit model/effort/permission")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_name):
         raise ControllerError("invalid run name")
     session = str(uuid.UUID(args.resume)) if args.resume else str(uuid.uuid4())
+    production_source = qualification_source() if production else None
+    production_build = qualification_build() if production else None
+    receipt_path = matching_build_receipt(production_source, production_build,
+        {"model": args.model, "permission": args.permission, "cwd": args.cwd, "root": args.root}) if production else None
+    if production:
+        _, receipt_proof = ClaudeController._verified_build_receipt(receipt_path)
+        if args.effort == "max" and ("max" not in receipt_proof["controls"]["effort"] or not receipt_proof["maxPersistence"]):
+            raise QualificationMismatch("max requires its separate attended behavior/persistence proof; production launch refused")
     auth = json.loads(fixed_run([str(CLAUDE), "auth", "status"]).stdout)
     # Native 2.1.296 reports Dan's retained Max login as claude.ai, not
     # OpenCode's OAuth spelling. Provider and login method are independent;
@@ -1553,6 +1961,7 @@ def launch_managed(args, *, coordinator=None):
     cwd = str(Path(args.cwd).resolve(strict=True))
     root = str(Path(args.root).resolve())
     writer = WriterLock(root, session)
+    writers = {session: writer}
     started = False
     try:
         prompt = manager_prompt(COMPANION / "agents/agent/manager.md", SECONDARY / "claude/claude-runtime-wsl.md")
@@ -1567,10 +1976,7 @@ def launch_managed(args, *, coordinator=None):
                   "headers": {"Authorization": "Bearer " + TOKEN_FILE.read_text().strip()}}}}
         write_private(directory / "mcp.json", config)
         del config
-        command = shlex.join([sys.executable, str(Path(__file__).resolve()), "telemetry", "--state-dir", str(directory)])
-        hooks = {kind: [{"hooks": [{"type": "command", "command": command + " --kind " + kind}]}]
-                 for kind in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostModelSwitch", "PermissionRequest", "Stop", "StopFailure", "Notification")}
-        write_private(directory / "settings.json", {"hooks": hooks, "statusLine": {"type": "command", "command": command + " --kind statusLine"}})
+        write_private(directory / "settings.json", launch_settings(directory))
         argv = [str(CLAUDE), "--resume" if args.resume else "--session-id", session,
                 "--name", args.run_name, "--model", args.model, "--effort", args.effort,
                 "--permission-mode", args.permission, "--append-system-prompt", prompt,
@@ -1578,11 +1984,13 @@ def launch_managed(args, *, coordinator=None):
         meta = {"schemaVersion": 1, "generation": secrets.token_urlsafe(24), "session": session,
                 "root": root, "cwd": cwd, "model": args.model, "effort": args.effort, "permission": args.permission,
                  "socket": str(directory / "tmux.sock"), "argv": argv, "remoteControl": False,
-                "cliVersion": version[1],
-                "resumePromptSnapshot": "unverified" if args.resume else "fresh-session"}
+                 "cliVersion": version[1],
+                 "production": production, "supervisor": process_identity(os.getpid()),
+                 "resumePromptSnapshot": "unverified" if args.resume else "fresh-session"}
         if len(json.dumps(meta, ensure_ascii=False).encode()) > LAUNCH_METADATA_LIMIT:
             raise ControllerError("launch-local Manager prompt/metadata exceeds bounded argv mechanism; not omitted")
         write_private(directory / "launch.json", meta)
+        write_private(directory / "writer.json", {"generation": meta["generation"], "supervisor": meta["supervisor"], "sessions": list(writers)})
         launch = ["tmux", "-S", meta["socket"], "-f", "/dev/null", "new-session", "-d", "-s", args.run_name,
                   "-c", cwd, "-P", "-F", "#{pane_id}\t#{pane_pid}\t#{pid}",
                   sys.executable, str(Path(__file__).resolve()), "native-exec", "--state-dir", str(directory)]
@@ -1597,8 +2005,30 @@ def launch_managed(args, *, coordinator=None):
                           "observe": ["tmux", "-S", meta["socket"], "attach-session", "-r"],
                           "status": "starting-unqualified"}), flush=True)
         result = None
+        controller = ClaudeController(directory) if production or coordinator is not None else None
+        if production:
+            receipt, _ = controller._verified_build_receipt(receipt_path)
+            if production_build["version"] != version_text:
+                raise QualificationMismatch("Claude Code changed during launch; launch again without re-qualifying the same major")
+            write_private(directory / "build.json", production_build)
+            write_private(directory / "build-receipt.json", {"path": str(receipt_path),
+                "hash": hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()})
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                state = controller.state()
+                if state["capabilities"]["productionQualified"]:
+                    publish_production_run(controller)
+                    print(json.dumps({"productionRun": str(directory), "session": controller.session,
+                                      "cliVersion": version[1], "status": "qualified-build; zero-inference self-check passed",
+                                      "pane": "next status read adopts this run; select current conversation once"}), flush=True)
+                    break
+                if state["binding"] == "invalid":
+                    raise ControllerError("production native identity/telemetry self-check failed")
+                time.sleep(0.2)
+            else:
+                raise QualificationMismatch("Production self-check did not receive correlated SessionStart/statusLine and owned input. "
+                                            "Check the official terminal for login/trust/permissions; no prompt was sent, no approval was answered.")
         if coordinator is not None:
-            controller = ClaudeController(directory)
             result = coordinator(controller)
             if not getattr(args, "continue_production", False):
                 return result
@@ -1607,10 +2037,16 @@ def launch_managed(args, *, coordinator=None):
             if (not result.get("productionContinuation") or not controller._browser_qualified() or
                     controller.qualification_attempt is not None):
                 raise ControllerError("qualified production continuation unavailable")
-            print(json.dumps({"retainedRun": str(directory), "status": "qualified-generation; released/disarmed; N4 separately authorized",
+            publish_production_run(controller)
+            print(json.dumps({"retainedRun": str(directory), "status": "qualified build sealed; released/disarmed; pane adopts on status read",
                               "controllerRunVariable": "CLAUDE_CONTROLLER_RUN"}), flush=True)
         # Foreground supervisor holds the writer lock for the native pane lifetime.
         while process_identity(pid) == meta["native"]:
+            if controller is not None and (directory / "build-receipt.json").exists():
+                controller.state()  # GET-equivalent only; no input/inference
+                if controller.session not in writers and controller.binding != "invalid":
+                    writers[controller.session] = WriterLock(root, controller.session)
+                    write_private(directory / "writer.json", {"generation": meta["generation"], "supervisor": meta["supervisor"], "sessions": list(writers)})
             time.sleep(0.5)
         return result
     finally:
@@ -1621,7 +2057,8 @@ def launch_managed(args, *, coordinator=None):
             except (OSError, subprocess.SubprocessError):
                 pass
         (directory / "mcp.json").unlink(missing_ok=True)
-        writer.close()
+        for held_writer in writers.values():
+            held_writer.close()
 
 
 # @beacon[
@@ -1838,7 +2275,7 @@ class PreflightCoordinator:
     #   id=opc-pane@run_n3,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Attended N3 on committed source: real records/modal and durable browser control/send receipts publish a generation-bound proof; default smoke exits, explicit production continuation retains the same live generation released/disarmed.,
+    #   comment=Attended N3 seals durable build-level qualification from real records/modal and consented browser receipts; default smoke exits, optional continuation retains/publishes the live conversation released and disarmed.,
     # ]
     def run_n3(self, source, build, native_boundary, model, effort, exit_witness, *, continue_production=False):
         c = self.controller
@@ -1950,19 +2387,20 @@ class PreflightCoordinator:
                                  qualificationScope=proof["scope"], qualification=proof,
                                  defaultEffects=[r["persistence"] for r in records[2:]])
             self.save()
+            publish_build_qualification(c)
             if continue_production:
-                if not self.ask("Retain ONLY this still-live qualified generation for separately authorized production N4. "
-                                "The supervisor must remain running; no restart/resume can inherit it. "
+                if not self.ask("The build proof is sealed for future launches. Retain this qualified conversation now. "
+                                "The foreground supervisor must remain running for this process. "
                                 "Input is RELEASED/disarmed; reselect and attend each production operation.",
                                 "CONTINUE " + c.meta["session"]):
                     raise ControllerError("production continuation not explicitly attended")
                 self.evidence["productionContinuation"] = True
-                self.evidence["qualificationAfterExit"] = "not exited; foreground writer supervisor retained; N4 NOT RUN"
+                self.evidence["qualificationAfterExit"] = "build receipt durable; foreground writer supervisor retained"
             else:
                 # Default bounded smoke cleanup remains unchanged.
                 self.exit_proof()
                 self.evidence["nativeInput"] = False
-                self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
+                self.evidence["qualificationAfterExit"] = "original pane dead; build receipt durable for zero-inference production adoption"
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError):
             self.evidence["N3"] = "BLOCKED; retain operations/default effects; no retry or narrowed completion"
             (c.directory / "qualification.json").unlink(missing_ok=True)
@@ -2049,6 +2487,21 @@ def preflight(args):
         continue_production=getattr(args, "continue_production", False)))
 
 
+def qualify_build(args):
+    """One explicit attended command: bounded N1–N2 exit, then bounded N3 seal."""
+    from argparse import Namespace
+    if args.resume or args.exit_proof or args.continue_production:
+        raise ControllerError("--qualify-build owns two fresh bounded runs; no resume/exit-proof/continuation override")
+    first = Namespace(**vars(args))
+    first.phase, first.continue_production = "N1-N2", False
+    first.run_name = args.run_name + "-exit"
+    first.state_dir = str(Path(args.state_dir).with_name(Path(args.state_dir).name + "-exit"))
+    preflight(first)
+    second = Namespace(**vars(args))
+    second.phase, second.exit_proof = "N3", first.state_dir
+    return preflight(second)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
@@ -2056,30 +2509,40 @@ def main(argv=None):
         launch = sub.add_parser(name)
         launch.add_argument("--attended", action="store_true")
         launch.add_argument("--allow-inference", action="store_true")
-        for key in ("model", "effort", "cwd", "run-name", "state-dir"):
-            launch.add_argument("--" + key, required=True)
+        launch.add_argument("--model", default="claude-opus-5-5")
+        launch.add_argument("--effort", default="xhigh")
+        launch.add_argument("--cwd", default=str(SECONDARY))
+        launch.add_argument("--run-name")
+        launch.add_argument("--state-dir")
         launch.add_argument("--permission", choices=sorted(PERMISSIONS), default="default")
         launch.add_argument("--root", default="/home/daniel347x/.claude/projects")
         launch.add_argument("--resume")
+        if name == "launch":
+            launch.add_argument("--production", action="store_true",
+                                help="adopt an attended build receipt after a zero-input/zero-inference launch self-check")
         if name == "preflight":
+            launch.add_argument("--qualify-build", action="store_true", help="one attended command runs bounded N1–N2 then N3 and seals the build receipt")
             launch.add_argument("--phase", choices=("N1-N2", "N3"), default="N1-N2")
             launch.add_argument("--persistence-consent", action="store_true")
             launch.add_argument("--control-model", choices=sorted(MODEL_IDS))
             launch.add_argument("--control-effort", choices=sorted(EFFORTS - {"max"}))
             launch.add_argument("--exit-proof", help="prior granted private N1/N2 run with exact-source/build no-shell exit receipt")
             launch.add_argument("--continue-production", action="store_true",
-                                help="after complete attended N3, retain this live generation under the foreground supervisor; N4 is separate")
+                                help="after complete attended N3, retain and publish this live conversation; the build receipt also covers future production launches")
     for name in ("native-exec", "telemetry", "state"):
         p = sub.add_parser(name)
         p.add_argument("--state-dir", required=True)
         if name == "telemetry":
             p.add_argument("--kind", required=True)
     args = parser.parse_args(argv)
+    if args.operation in ("launch", "preflight"):
+        args.run_name = args.run_name or ("Manager-" + time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3))
+        args.state_dir = args.state_dir or str(PRIVATE_ROOT / args.run_name)
     try:
         if args.operation == "launch":
             launch_managed(args)
         elif args.operation == "preflight":
-            preflight(args)
+            qualify_build(args) if args.qualify_build else preflight(args)
         elif args.operation == "native-exec":
             native_exec(args.state_dir)
         elif args.operation == "telemetry":
@@ -2088,6 +2551,9 @@ def main(argv=None):
         else:
             print(json.dumps(ClaudeController(args.state_dir).state()))
         return 0
+    except QualificationMismatch as e:
+        print("BLOCKED: " + str(e), file=sys.stderr)
+        return 2
     except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, ValueError):
         # No exception text from native stderr/config/token-bearing paths.
         print("BLOCKED: managed native operation unavailable; preserve original and inspect safe state", file=sys.stderr)
