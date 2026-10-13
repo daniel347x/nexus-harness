@@ -41,6 +41,11 @@ FEATURES (each independently switchable; defaults in FEATURES below, overridden 
                       of agents/agent/manager.md) gets this TTL instead. Dan steps away from a Manager Session for
                       minutes or an hour; five minutes would make every break a full cache miss. Programs call
                       constantly, so they keep cache_ttl. "off" = no exception (the Manager gets cache_ttl too).
+  conductor_cache_ttl "1h" (default) | "5m" | "off": the same exception for CONDUCTORS on Anthropic models. A request
+                      whose system prompt contains `conductor_marker` (default: the opening sentence of
+                      agents/agent/conductor.md) gets this TTL. A conductor waits 10-60 minutes for each worker, so
+                      at 5 minutes every worker return would rewrite its whole cache; workers and seats, which call
+                      constantly, keep cache_ttl. A Manager request takes manager_cache_ttl first.
   log_summary         one JSON line per request in $XDG_STATE/opencode-payload-proxy/requests.jsonl:
                       time, path, model, stream, system/tools/messages counts, every breakpoint (where, ttl),
                       per-block char sizes of the LAST user message, status, latency. Rotates at 20 MB.
@@ -75,6 +80,8 @@ LOG_ROTATE_BYTES = 20 * 1024 * 1024
 RETRY_DEFAULTS = {"enabled": True, "max_retries": 10, "initial_s": 5.0, "factor": 2.0, "max_wait_s": 300.0,
                   "max_retry_after_s": 900.0, "statuses": [408, 429, 502, 503, 504, 529]}
 FEATURES = {"cache_ttl": "5m", "manager_cache_ttl": "1h", "manager_marker": "# CONVERSATION CONTINUITY AGENT",
+            "conductor_cache_ttl": "1h",
+            "conductor_marker": "You are the CONDUCTOR of a program in Dan's Program Conductor harness",
             "log_summary": True, "dump_bodies": False, "fold_effort_updates": True, "retry": dict(RETRY_DEFAULTS)}
 try:
     _loaded = json.loads((HERE / "features.json").read_text(encoding="utf-8"))
@@ -94,6 +101,9 @@ if FEATURES.get("cache_ttl") not in ("5m", "1h", "off"):
 if FEATURES.get("manager_cache_ttl") not in ("5m", "1h", "off"):
     print(f"[proxy] manager_cache_ttl {FEATURES.get('manager_cache_ttl')!r} not one of 5m|1h|off; using 1h", file=sys.stderr)
     FEATURES["manager_cache_ttl"] = "1h"
+if FEATURES.get("conductor_cache_ttl") not in ("5m", "1h", "off"):
+    print(f"[proxy] conductor_cache_ttl {FEATURES.get('conductor_cache_ttl')!r} not one of 5m|1h|off; using 1h", file=sys.stderr)
+    FEATURES["conductor_cache_ttl"] = "1h"
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "host", "content-length"}
@@ -220,6 +230,10 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
     is_manager = bool(marker) and marker in system_text
     if is_manager and FEATURES.get("manager_cache_ttl") in ("5m", "1h"):
         rewrite = FEATURES["manager_cache_ttl"]
+    cmarker = FEATURES.get("conductor_marker") or ""
+    is_conductor = not is_manager and bool(cmarker) and cmarker in system_text
+    if is_conductor and FEATURES.get("conductor_cache_ttl") in ("5m", "1h"):
+        rewrite = FEATURES["conductor_cache_ttl"]
     breakpoints: list[dict] = []
     _walk_cache_control(j.get("system"), "system", breakpoints, rewrite)
     _walk_cache_control(j.get("tools"), "tools", breakpoints, rewrite)
@@ -241,7 +255,7 @@ def transform_messages_body(body: bytes) -> tuple[bytes, dict]:
         "system_blocks": (len(sysv) if isinstance(sysv, list) else (1 if sysv else 0)),
         "system_chars": (sum(len(b.get("text", "")) for b in sysv if isinstance(b, dict)) if isinstance(sysv, list) else len(sysv or "")),
         "tools": len(j.get("tools") or []), "messages": len(msgs),
-        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False, "manager": is_manager,
+        "breakpoints": breakpoints, "ttl_rewritten": rewrite or False, "manager": is_manager, "conductor": is_conductor,
         "last_user_blocks": block_sizes(last_user) if last_user else [],
         "top_level_keys": list(j.keys()),
     }

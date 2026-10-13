@@ -114,6 +114,15 @@ def test_manager_sessions_get_the_1h_ttl_everything_else_keeps_cache_ttl():
         proxy.FEATURES["manager_cache_ttl"] = "off"
         new, summary = proxy.transform_messages_body(body("# CONVERSATION CONTINUITY AGENT"))
         assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
+        # Conductors wait on workers for many minutes: their own 1h exception, keyed on conductor.md's opening.
+        conductor = (proxy.HERE.parent / "agents" / "agent" / "conductor.md").read_text(encoding="utf-8")
+        assert proxy.FEATURES["conductor_marker"] in conductor
+        new, summary = proxy.transform_messages_body(body(proxy.FEATURES["conductor_marker"] + " (rest of prompt)"))
+        assert summary["conductor"] is True and summary["manager"] is False
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"1h"}
+        proxy.FEATURES["conductor_cache_ttl"] = "off"
+        new, summary = proxy.transform_messages_body(body(proxy.FEATURES["conductor_marker"]))
+        assert {b["ttl"] for b in summary["breakpoints"]} == {"5m"}
     finally:
         proxy.FEATURES.clear(); proxy.FEATURES.update(saved)
 
