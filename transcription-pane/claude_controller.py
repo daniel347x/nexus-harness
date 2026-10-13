@@ -2369,10 +2369,14 @@ class PreflightCoordinator:
             # automatic keys, fallback slash text or restored-default guess.
             effort = "high" if c.meta["effort"] != "high" else "medium"
             watermark = c.state()["evidenceSequence"]
-            if not self.ask("Input is RELEASED/disarmed. Use the official SESSION-ONLY picker to change effort to " + effort +
-                             "; do NOT use persistent /effort or /model commands. If session-only selection is unavailable, "
-                             "decline: no substitute is authorized. Return to a normal empty prompt, detach writable clients. "
-                             "This tests picker/release, not spontaneous-modal atomicity.", "SESSION-ONLY " + effort + " " + c.meta["session"]):
+            if not self.ask("SESSION-ONLY EFFORT CHANGE (input is released to you): change Claude Code's effort to " + effort +
+                             " for THIS SESSION ONLY, using its model picker. From here: `type /model`, then `enter`; press "
+                             "`left` or `right` until the picker reads '" + effort.capitalize() + " effort'; then `type s` "
+                             "(s = use this session only; Enter would save it as your default). Claude Code then says '... for "
+                             "this session only with " + effort + " effort' and returns to an empty prompt. Do not type "
+                             "`/effort " + effort + "` or `/model <name>`: those save defaults. If no session-only choice is "
+                             "offered, decline. Type the line below only after Claude Code shows the change.",
+                             "SESSION-ONLY " + effort + " " + c.meta["session"]):
                 raise ControllerError("terminal approval/release boundary not observed")
             picker = self.observe_picker(effort, watermark)
             self.evidence["sessionOnlyPicker"] = {"status": "observed", "effective": picker["effective"],
