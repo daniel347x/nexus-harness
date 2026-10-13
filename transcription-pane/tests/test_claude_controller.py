@@ -1589,6 +1589,7 @@ class ControllerTests(unittest.TestCase):
     def test_native_exec_is_execve_no_shell_fallback(self):
         meta = {**self.meta, "argv": [str(cc.CLAUDE), "--session-id", SESSION]}
         cc.write_private(self.directory / "launch.json", meta)
+        cc.write_private(self.directory / "pipe.json", {"generation": meta["generation"]})
         original = Path.cwd()
         try:
             with patch.object(cc.os, "execve", side_effect=OSError("native exited")) as execute, \
@@ -1957,7 +1958,32 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse((Path(args.state_dir) / "mcp.json").exists())
         self.assertFalse((Path(args.state_dir) / "launch.json").exists())
 
+    def test_native_exec_waits_for_the_output_monitor_and_refuses_without_it(self):
+        with patch.object(cc.time, "monotonic", side_effect=[0, 0, 11]), patch.object(cc.time, "sleep"), \
+                patch.object(cc.os, "execve") as execute:
+            with self.assertRaises(cc.ControllerError):
+                cc.native_exec(self.directory)
+        execute.assert_not_called()
+
+    def test_paste_mode_monitor_follows_the_last_switch_even_split_across_reads(self):
+        import io
+        chunks = [b"start\x1b[?2004", b"l...\x1b[?20", b"04h prompt", b" redraw only", b"\x1b[?2004l editor"]
+        states = []
+        class Stream:
+            def read1(self, n):
+                return chunks.pop(0) if chunks else b""
+        real = cc.write_private
+        with patch.object(cc, "write_private", side_effect=lambda path, value: (states.append(value["bracketed"]), real(path, value))):
+            cc.paste_mode_monitor(self.directory, Stream())
+        self.assertEqual(states, [False, True, False])
+        self.assertFalse(cc.bracketed_paste_on(self.directory))
+        cc.write_private(self.directory / "paste-mode.json", {"bracketed": True})
+        self.assertTrue(cc.bracketed_paste_on(self.directory))
+        (self.directory / "paste-mode.json").unlink()
+        self.assertFalse(cc.bracketed_paste_on(self.directory), "no witness: never assume bracketed paste")
+
     def test_native_exec_cwd_failure_never_invokes_fallback_or_exec(self):
+        cc.write_private(self.directory / "pipe.json", {"generation": self.meta["generation"]})
         with patch.object(cc.os, "chdir", side_effect=OSError("test cwd unavailable")), \
                 patch.object(cc.os, "execve") as execute, patch.object(cc, "fixed_run") as fallback:
             with self.assertRaises(OSError):
@@ -1988,10 +2014,9 @@ class ControllerTests(unittest.TestCase):
 
     def test_probe_uses_actual_proc_socket_cwd_and_exec_receipt(self):
         cc.write_private(self.directory / "exec.json", {"generation": self.meta["generation"], "native": [123, "start"], "executable": str(cc.CLAUDE.resolve())})
+        cc.write_private(self.directory / "paste-mode.json", {"bracketed": True})
         def run(argv, **kwargs):
             if "list-clients" in argv:
-                out = b"1\n"
-            elif "#{pane_bracketed_paste}" in argv:
                 out = b"1\n"
             else:
                 out = ("%9\t123\t0\t124\t0\t" + self.meta["socket"] + "\n").encode()

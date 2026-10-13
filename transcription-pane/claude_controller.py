@@ -634,8 +634,8 @@ class ClaudeController:
             evidence = read_private(self.directory / "exec.json")
             return {"pane": line[0], "native": native["identity"] if native else None, "dead": line[2] != "0",
                     "server": process_identity(line[3]), "writableClients": any(c != "1" for c in clients),
-                    # tmux 3.4 exposes bracketed-paste application mode as pane format.
-                    "bracketed": self.tmux("display-message", "-p", "-t", self.meta["pane"], "#{pane_bracketed_paste}").stdout.strip() == b"1",
+                    # tmux 3.4 has no format for bracketed paste; the pipe-pane monitor records it.
+                    "bracketed": bracketed_paste_on(self.directory),
                     "socket": line[5], "generation": evidence.get("generation"), "paneMode": line[4] != "0",
                     "cwd": native["cwd"] if native else None, "executable": native["executable"] if native else None,
                     "execNative": evidence.get("native"), "execExecutable": evidence.get("executable")}
@@ -1970,9 +1970,51 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
         os.close(fd)
 
 
+PASTE_ON, PASTE_OFF = b"\x1b[?2004h", b"\x1b[?2004l"
+
+
+# @beacon[
+#   id=opc-pane@paste_mode_monitor,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Bracketed-paste witness: tmux pipe-pane target that follows Claude Code's raw output and records the last ESC[?2004h/l (tmux 3.4 has no format for it); Arm requires it on so a multi-line paste cannot submit line by line.,
+# ]
+def paste_mode_monitor(directory, stream=None):
+    """tmux pipe-pane target: follow Claude Code's raw output and record whether bracketed paste is on
+    (the last ESC[?2004h / ESC[?2004l seen). tmux 3.4 has no format that reports this mode, and without
+    it a multi-line paste would arrive as separate Enter-terminated lines."""
+    directory = private_directory(directory)
+    stream = stream or sys.stdin.buffer
+    read = stream.read1 if hasattr(stream, "read1") else stream.read  # read1: return what has arrived
+    state, tail = None, b""
+    while True:
+        chunk = read(65536)
+        if not chunk:
+            return
+        data = tail + chunk
+        on, off = data.rfind(PASTE_ON), data.rfind(PASTE_OFF)
+        if (on != -1 or off != -1) and (on > off) != state:
+            state = on > off
+            write_private(directory / "paste-mode.json", {"bracketed": state})
+        tail = data[-(len(PASTE_ON) - 1):]
+
+
+def bracketed_paste_on(directory):
+    try:
+        return read_private(Path(directory) / "paste-mode.json").get("bracketed") is True
+    except (OSError, ValueError, AttributeError, ReaderError):
+        return False
+
+
 def native_exec(directory):
     directory = private_directory(directory)
     meta = read_private(directory / "launch.json", LAUNCH_METADATA_LIMIT)
+    # Start Claude Code only once the output monitor is attached, so its paste-mode switch is seen.
+    deadline = time.monotonic() + 10
+    while not (directory / "pipe.json").exists():
+        if time.monotonic() > deadline:
+            raise ControllerError("pane output monitor not attached; native start refused")
+        time.sleep(0.05)
     os.chdir(meta["cwd"])
     write_private(directory / "exec.json", {"generation": meta["generation"], "cwd": meta["cwd"],
                   "native": process_identity(os.getpid()), "executable": str(CLAUDE.resolve())})
@@ -2074,6 +2116,9 @@ def launch_managed(args, *, coordinator=None):
         if not re.fullmatch(r"%[0-9]+", pane) or not meta["native"] or not meta["server"]:
             raise ControllerError("launch process identities unavailable")
         write_private(directory / "launch.json", meta)
+        fixed_run(["tmux", "-S", meta["socket"], "pipe-pane", "-O", "-t", pane, shlex.join(
+            [sys.executable, str(Path(__file__).resolve()), "paste-mode", "--state-dir", str(directory)])])
+        write_private(directory / "pipe.json", {"generation": meta["generation"]})  # native_exec waits for this
         fixed_run(["tmux", "-S", meta["socket"], "set-option", "-g", "remain-on-exit", "on"])
         # A watcher rarely in tmux forgets how to leave: say it in the window's own bottom bar.
         fixed_run(["tmux", "-S", meta["socket"], "set-option", "-g", "status-right", " " + terminal.LEAVE_TMUX + " "])
@@ -2191,8 +2236,10 @@ class PreflightCoordinator:
         if self.prompts >= self.PROMPT_COUNT or len(prose_bytes(text)) > self.PROMPT_LIMIT or "128 tokens" not in text:
             raise ControllerError("native smoke cost bound exceeded")
         assertion = "EMPTY " + c.meta["session"]
-        if not self.ask("Observe ONLY the bound read-only terminal: normal EMPTY prose prompt, no dialog/menu. "
-                        "This asserts the precondition for one small probe, not unattended safety.", assertion):
+        if not self.ask("BEFORE TEST PROMPT " + str(self.prompts + 1) + " (of at most " + str(self.PROMPT_COUNT) + "): the test "
+                        "is about to type one small prompt into Claude Code. Is its prompt still EMPTY, with no dialog or "
+                        "menu open? (Asked again before each test prompt; it covers that one prompt, not unattended "
+                        "safety.)", assertion):
             raise ControllerError("owner did not assert this operation's empty prompt")
         c.own(attended=True)
         c.arm(text, attended=True, normal_empty_prompt=True)
@@ -2276,8 +2323,8 @@ class PreflightCoordinator:
             state = self.wait(lambda: (s if s["binding"] == "valid" else None) if (s := c.state()) else None)
             if state["activity"] != "starting":
                 raise ControllerError("fresh native startup activity not quiescent")
-            if not self.ask("Observe the fresh bound terminal at a normal EMPTY prompt after startup approvals.",
-                            "EMPTY " + c.meta["session"]):
+            if not self.ask("STARTUP CHECK: Claude Code has started. Is it at a normal EMPTY prompt, with no question "
+                            "or dialog left from startup?", "EMPTY " + c.meta["session"]):
                 raise ControllerError("fresh normal prompt not observed")
             c.initial_candidate(attended=True, normal_empty_prompt=True)
             prompt = ("Bounded WSL Manager identity probe. Use native mcp__workflowy__system with "
@@ -2613,7 +2660,7 @@ def main(argv=None):
             launch.add_argument("--exit-proof", help="prior granted private N1/N2 run with exact-source/build no-shell exit receipt")
             launch.add_argument("--continue-production", action="store_true",
                                 help="after complete attended N3, retain and publish this live conversation; the build receipt also covers future production launches")
-    for name in ("native-exec", "telemetry", "state"):
+    for name in ("native-exec", "telemetry", "state", "paste-mode"):
         p = sub.add_parser(name)
         p.add_argument("--state-dir", required=True)
         if name == "telemetry":
@@ -2629,6 +2676,8 @@ def main(argv=None):
             qualify_build(args) if args.qualify_build else preflight(args)
         elif args.operation == "native-exec":
             native_exec(args.state_dir)
+        elif args.operation == "paste-mode":
+            paste_mode_monitor(args.state_dir)
         elif args.operation == "telemetry":
             entry = time.monotonic_ns()  # capture before stdin/parse/lock, not at append time
             emit_telemetry(args.state_dir, args.kind, sys.stdin.buffer.read(HOOK_INPUT + 1), entry_at=entry)
