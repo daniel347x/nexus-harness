@@ -1,5 +1,90 @@
 # transcription-pane: Transcription Control for OpenCode
 
+## Chain 1: qualified native generation → ordinary production cockpit
+
+This repairs the qualification/production seam; it is **offline delivery, NOT an
+actual N1–N3 PASS or N4 activation**. No native process, inference, credentials,
+defaults or working service/browser were touched by this repair. The older U3
+milestones below describe their own pins. Qualification must be performed on the
+FINAL repaired committed source/build, not on the old64f8872 receipt.
+
+There are now TWO deliberate N3 outcomes. Without `--continue-production`, the
+default bounded isolated smoke still exits the owned native process, stops its
+private server and deletes transient MCP config. Its receipt cannot revive that
+generation. With `--continue-production`, complete N3 and an additional exact
+`CONTINUE <UUID>` attended assertion retain ONLY that SAME live generation under
+the foreground supervisor/writer lock. The isolated HTTP listener closes; input is
+RELEASED and disarmed. The supervisor terminal must stay running. The flag itself
+does not qualify anything and is refused outside N3; failed/declined proof or
+consent still cleans up. A new launch/resume/process/start/generation never inherits
+the proof. Closing the supervisor (or native exit) ends the continuation; no shell
+fallback, automatic default rollback or journal deletion occurs.
+
+### Concrete FUTURE Dan/Manager sequence — NOT RUN, separate grants required
+
+1. After repair acceptance, grant bounded native runtime/inference/attendance on
+   the exact committed repaired HEAD and native build. Login is already resolved;
+   do not log in again. First run the existing N1-N2 command in the next section
+   using a NEW `U3-exit-UNIQUE` directory on these final bytes. It yields the owned
+   no-shell exit witness, not production capability. If changed code/build is later
+   installed, obtain new affected qualification, never reuse a stale receipt.
+2. In a dedicated ATTENDED foreground terminal at the companion repository root,
+   after separate direct-default consent and agreed small budget, run:
+
+```sh
+python3 transcription-pane/tools/claude-preflight.py --phase N3 --attended --allow-inference \
+  --model claude-opus-5-5 --effort xhigh --permission default \
+  --control-model claude-opus-5-5 --control-effort high --persistence-consent \
+  --exit-proof /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE \
+  --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
+  --run-name U3-production-UNIQUE \
+  --state-dir /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-production-UNIQUE \
+  --continue-production
+```
+
+The same small N3 limits, actual busy/modal/NEW-record/control/consent/cockpit
+observations apply. No additional prompt is bought to retain the process. Complete
+the printed isolated-page steps and exact CONTINUE assertion. Keep this terminal
+running; it prints the retained run directory. Until separately authorized N4,
+the normal cockpit is not activated and no operation is authorized by this README.
+
+3. At a separately granted N4 idle boundary in another terminal, preserve unsaved
+   dictation externally; no Send/Refine/control/pending or uncertain operation may
+   be in flight. Start the ORDINARY pane with the same native root/private run:
+
+```sh
+bash transcription-pane/start.sh stop
+CLAUDE_HISTORY_ROOT=/home/daniel347x/.claude/projects \
+CLAUDE_CONTROLLER_RUN=/home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-production-UNIQUE \
+bash transcription-pane/start.sh
+```
+
+This configuration selects a private run, never unlocks input. The ordinary
+configured reader has no candidate-version flag. The controller verifies the full
+source/build/process/server/pane/start/generation, telemetry/gates/receipts and
+original configured native store/UUID/path, file incarnation, complete observed
+byte prefix and logical/accepted-record witnesses BEFORE private layout adoption.
+It issues fresh browser handles/FileEpoch, never imports the old target or cursor.
+Unsupported layouts, replacements/truncation/rewrites, wrong roots/stores/versions,
+missing evidence and unresolved journals remain fail-closed. Large indexes may
+temporarily show indexing/unavailable; read status again, never bypass the check.
+
+4. Reload the SAME `http://127.0.0.1:9911` origin/profile, open `/sessions` on the
+   right, read current binding status, browse/reload the exact retained UUID and
+   deliberately **Use for Refine/Send** again. Old target/cursor/arm is stale, not
+   rearmed. Arm each operation after observing that same official terminal empty
+   with sole ownership; Release for official approvals. Verify actual ergonomics
+   and the separate unchanged OpenCode route. No OpenCode/proxy/Workflowy restart.
+
+The foreground supervisor keeps the existing writer lock and private settings/MCP
+configuration through the retained lifetime; native exit/interrupt cleans only its
+owned server/config. Preserve journals/default-effect receipts on exit/rollback;
+source rollback cannot undo accepted messages or authorize uncertain resend. If
+continuation is lost, native input becomes unavailable; new-generation qualification
+is a separately authorized task, not automatic resume. Offline tests exercise the
+real proof/reader/journal/engine, distinct normal initialization and guarded Handler
+operation using explicit source/build/native doubles, NOT actual native readiness.
+
 ## U3 final offline delivery — tested, not activated; native N1–N3 NOT RUN
 
 The complete offline voice/control implementation and final contract reconciliation
@@ -209,10 +294,11 @@ tool does not retry, guess fallback support, buy giant/branch/offload probes or
 silently narrow completion. Private `preflight-evidence.json` and
 `qualification.json` contain sanitized metadata/hashes plus receipt references;
 private operation journals retain intended text and must never be committed.
-Final no-shell exit closes the isolated run and revokes its generation capability.
-A new live generation cannot inherit it: future production launch/qualification
-and N4 activation need explicit Manager/Dan authorization. No working cockpit
-server/browser/OpenCode/proxy/Workflowy restart is part of this smoke.
+Without --continue-production, final no-shell exit closes the isolated run and
+revokes its generation capability. The explicit retained-SAME-generation option
+and separately authorized ordinary production/N4 commands are above. A new live
+generation cannot inherit its proof. No working cockpit server/browser/OpenCode/
+proxy/Workflowy restart is part of this smoke.
 
 ## U3 Continuation 4: browser receipt / attended Send and control UI; N3 still owed
 

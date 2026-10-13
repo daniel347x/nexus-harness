@@ -681,6 +681,239 @@ class QualificationTests(unittest.TestCase):
         cc.write_private(record_path,saved)
         self.assertFalse(self.c._browser_qualified())
 
+    def complete_final_proof(self):
+        """Real proof checker/reader/journals/engine; source/build/input are doubles."""
+        self.enable_attempt()
+        deliveries = [self.complete_send(3, "n3-first"), self.complete_send(5, "n3-second")]
+        controls = []
+        for kind, value, event in (("model", "claude-opus-5-5", "PostModelSwitch"), ("effort", "high", "statusLine")):
+            request = self.f.arm(kind=kind, value=value, operation_id="n3-" + kind)
+            self.assertEqual(self.c.browser_request("control", request)["status"], "pending")
+            self.c.observe(self.f.event(event, model="claude-opus-5-5", effort=value if kind == "effort" else "xhigh"))
+            self.c.state()
+            controls.append(self.c._read_operation(self.c._operation_path("n3-" + kind)))
+            self.assertEqual(controls[-1]["state"], "applied")
+        final = self.copy(self.c.qualification_attempt)
+        summary = lambda r: {k: r[k] for k in ("operationId", "hash", "state", "evidence")}
+        final.update(scope="qualified-generation", boundary=self.c.reader.operation_checkpoint(
+            self.f.target, str(self.f.path), SESSION))
+        final["gates"]["N3"] = {"deliveries": list(map(summary, deliveries)), "controls": list(map(summary, controls)),
+            "cockpit": "observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
+        self.c.qualification_attempt = None
+        cc.write_private(self.c.directory / "qualification.json", final)
+        self.assertTrue(self.c._browser_qualified())
+        return final
+
+    def production_controller(self, *, root=None):
+        import server
+        with patch.dict(os.environ, {"CLAUDE_HISTORY_ROOT": str(root or self.f.root),
+                                     "CLAUDE_CONTROLLER_RUN": str(self.c.directory)}, clear=False), \
+                patch.object(cc.ClaudeController, "_probe", return_value=self.f.observed):
+            reader = server.configured_claude_reader()
+            # Exercise ordinary server configured-reader/controller construction.
+            # The audited server spelled this exact construction inline; retain
+            # executable baseline comparison rather than failing on a new helper.
+            factory = getattr(server, "configured_claude_controller", lambda r:
+                server.ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"], reader=r))
+            controller = factory(reader)
+        controller.run = self.f.run_native
+        controller.journal_root = self.c.journal_root  # only PRIVATE test namespace injection
+        return reader, controller
+
+    def test_distinct_production_reader_consumes_real_final_proof_and_guarded_http_operation(self):
+        import server
+        import urllib.request
+        import threading
+        self.complete_final_proof()
+        old_target, old_epoch = self.f.target, self.proof["boundary"]["fileEpoch"]
+        old_page = self.c.reader.events(targetRef=old_target)
+        old_arm = self.f.arm("stale browser arm", operation_id="stale-browser")
+        self.c.release()
+        reader, c = self.production_controller()
+        self.assertIsNone(reader.probe_version)
+        self.assertIsNot(reader, self.c.reader)
+        self.assertEqual(reader.files, {})
+        state = c.state()
+        # On 64f8872 THIS assertion fails by False, not import/missing-method error.
+        self.assertTrue(state["capabilities"]["productionQualified"])
+        self.assertTrue(state["capabilities"]["nativeInput"])
+        self.assertIsNone(c.browser_arm)
+        self.assertEqual(state["ownership"], "released")
+        with self.assertRaises(cc.ReaderError): reader.validate_target(old_target)
+        with self.assertRaises(cc.ReaderError): reader.events(targetRef=old_target, cursor=old_page["deltaCursor"])
+        with self.assertRaises(cc.OperationError): c.browser_request("send", old_arm)
+        session = reader.sessions()["sessions"][0]
+        scope = next(x["scopeRef"] for x in session["scopes"] if x["label"] == "main")
+        page = reader.events(sessionRef=session["sessionRef"], scopeRef=scope)
+        self.assertNotEqual(page["fileEpoch"], old_epoch)
+        self.assertNotEqual(page["targetRef"], old_target)
+        # No inherited browser IDs/arms; newly issued target goes through REAL Handler.
+        old = server._claude_reader, server._claude_controller
+        server._claude_reader, server._claude_controller = reader, c
+        http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        thread = threading.Thread(target=http.serve_forever, daemon=True); thread.start()
+        origin = "http://127.0.0.1:" + str(http.server_address[1])
+        def post(route, body):
+            request = urllib.request.Request(origin + "/api/claude/" + route, data=json.dumps(body).encode(),
+                headers={"Origin": origin, "Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=5) as response: return json.load(response)
+        try:
+            text = "Production continuation 🌈\n\nLiteral `$; tail"
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            body = {"schemaVersion": 1, "bindingRef": c.meta["generation"], "targetRef": page["targetRef"],
+                    "targetRevision": 7, "activityRevision": c.revision, "controlRevision": c.control_revision,
+                    "operation": {"kind": "send", "operationId": "production-first", "operationHash": digest},
+                    "attendedEmptyPrompt": True}
+            ack = post("arm", body)
+            request = {k: body[k] for k in ("schemaVersion", "bindingRef", "targetRef", "targetRevision", "controlRevision")}
+            request.update(activityRevision=ack["activityRevision"], armId=ack["armId"], operationHash=digest,
+                           deliveryId="production-first", text=text)
+            self.assertEqual(post("send", request)["state"], "pending")
+            self.f.append_user(text, 7, 6)
+            c.observe({**self.f.event("UserPromptSubmit"), "sequence": c.seq + 1,
+                       "entryAt": c.entry_at + 100, "promptHash": digest})
+            with urllib.request.urlopen(origin + "/api/claude/delivery?deliveryId=production-first", timeout=5) as response:
+                receipt = json.load(response)
+            self.assertEqual(receipt["state"], "confirmed")
+            self.assertEqual(receipt["identity"]["targetRef"], page["targetRef"])
+            self.assertEqual(receipt["evidence"]["fileEpoch"], page["fileEpoch"])
+            self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.f.commands), 5)
+        finally:
+            http.shutdown(); http.server_close(); thread.join(5)
+            server._claude_reader, server._claude_controller = old
+
+    def test_distinct_reader_adoption_refuses_source_version_store_prefix_and_generation_changes(self):
+        final = self.complete_final_proof()
+        raw = self.f.path.read_bytes()
+        for key, value in (("storeKey", "wrong"), ("storeRoot", str(self.f.directory)),
+                           ("chainHash", "0"*64), ("fileEpoch", "corrupt-private-epoch"), ("session", uid(99)),
+                           ("transcript", str(self.f.root / (uid(99)+".jsonl")))):
+            with self.subTest(key=key):
+                bad = self.copy(final); bad["boundary"][key] = value
+                cc.write_private(self.c.directory / "qualification.json", bad)
+                _, consumer = self.production_controller()
+                self.assertFalse(consumer.state()["capabilities"]["nativeInput"])
+        cc.write_private(self.c.directory / "qualification.json", final)
+        for content in (raw[:-1], raw.replace(b"old prompt", b"new prompt"),
+                        raw.replace(b"synthetic-v1", b"synthetic-v2"), raw.replace(b"small answer 5", b"small answer X")):
+            with self.subTest(content=hashlib.sha256(content).hexdigest()):
+                self.f.path.write_bytes(content)
+                _, consumer = self.production_controller()
+                self.assertFalse(consumer.state()["capabilities"]["productionQualified"])
+                self.f.path.write_bytes(raw)
+        replacement = self.f.root / "replacement"
+        replacement.write_bytes(raw); replacement.replace(self.f.path)
+        _, consumer = self.production_controller()
+        self.assertFalse(consumer.state()["capabilities"]["nativeInput"])
+        self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.f.commands), 4)
+
+    def test_distinct_reader_final_proof_still_blocks_attempt_build_activity_and_unresolved_journal(self):
+        final = self.complete_final_proof()
+        for parent, key, value in (("binding", "generation", "other"), ("build", "sha256", "bad"),
+                                    ("gates", "N3", "IN PROGRESS; isolated attended test only")):
+            bad = self.copy(final); bad[parent][key] = value
+            cc.write_private(self.c.directory / "qualification.json", bad)
+            _, c = self.production_controller()
+            self.assertFalse(c.state()["capabilities"]["nativeInput"])
+        cc.write_private(self.c.directory / "qualification.json", self.proof)
+        _, c = self.production_controller()
+        self.assertFalse(c.state()["capabilities"]["nativeInput"])
+        cc.write_private(self.c.directory / "qualification.json", final)
+        reader, c = self.production_controller()
+        self.assertTrue(c.state()["capabilities"]["nativeInput"])
+        # Unresolved operation cannot be hidden by adopting into yet another reader.
+        session = reader.sessions()["sessions"][0]
+        target = reader.events(sessionRef=session["sessionRef"], scopeRef=session["scopes"][0]["scopeRef"])["targetRef"]
+        original = self.f.controller, self.f.target
+        self.f.controller, self.f.target = c, target
+        pending = self.f.arm(operation_id="unresolved-production")
+        c.browser_request("send", pending)
+        _, new = self.production_controller()
+        state = new.state()
+        self.assertEqual(state["unresolved"]["state"], "uncertain")
+        self.assertIsNone(new.browser_arm)
+        with self.assertRaises(cc.OperationError):
+            new.browser_request("arm", {"schemaVersion":1, "bindingRef":new.meta["generation"], "targetRef":target,
+                "targetRevision":1, "activityRevision":new.revision, "controlRevision":new.control_revision,
+                "operation":{"kind":"send","operationId":"new-id","operationHash":hashlib.sha256(b"new").hexdigest()},
+                "attendedEmptyPrompt":True})
+        self.f.controller, self.f.target = original
+
+    def test_distinct_reader_promotes_only_exact_observed_native_version_not_global_support(self):
+        import sys
+        original_record = record
+        def native_record(*args, **kwargs):
+            return original_record(*args, **{**kwargs, "version": "2.1.296"})
+        self.f.rows = [native_record(1, content="old prompt", cwd=self.c.meta["cwd"]),
+                       native_record(2, 1, "assistant", [{"type":"text","text":"old answer"}], cwd=self.c.meta["cwd"])]
+        self.f.rows[-1]["message"]["stop_reason"] = "end_turn"
+        self.f.write_rows()
+        self.f.reader = cc.ClaudeReader([{"id":"native", "root":str(self.f.root), "native":True}], probe_version="2.1.296")
+        self.c.reader = self.f.reader
+        cp = self.c.reader.native_checkpoint(str(self.f.path), SESSION)
+        self.c.reader.qualify_native_source(cp, "2.1.296")
+        self.f.target = self.f.current_target()
+        self.c.meta["cliVersion"] = "2.1.296"
+        cc.write_private(self.c.directory / "launch.json", self.c.meta)
+        self.proof["binding"] = self.c._qualification_binding()
+        self.proof["build"]["version"] = "2.1.296 (double)"
+        # The prior owned exit must be for this same double build/version too.
+        prior = self.c.directory / "prior-exit"
+        prior_evidence = cc.read_private(prior / "preflight-evidence.json", cc.LAUNCH_METADATA_LIMIT)
+        prior_evidence["build"] = self.proof["build"]
+        cc.write_private(prior / "preflight-evidence.json", prior_evidence)
+        self.proof["exitWitness"] = cc.qualification_exit(prior, self.source, self.proof["build"])
+        boundary = self.c.reader.operation_checkpoint(self.f.target, str(self.f.path), SESSION)
+        self.proof["boundary"] = boundary
+        self.proof["gates"]["N1"]["record"].update(boundary["eligible"][0], fileEpoch=boundary["fileEpoch"])
+        with patch.object(sys.modules[__name__], "record", side_effect=native_record):
+            self.complete_final_proof()
+        reader, c = self.production_controller()
+        self.assertIsNone(reader.probe_version)
+        self.assertTrue(c.state()["capabilities"]["productionQualified"])
+        target = next(k for k, v in reader.handles.items() if v[0] == "target")
+        self.assertIn("old prompt", reader.context(target, 1, 5120)["text"])
+        foreign = self.f.root / (uid(88)+".jsonl")
+        foreign.write_text(json.dumps(native_record(88, sessionId=uid(88), content="foreign unknown version"))+"\n")
+        self.assertNotIn(("native", foreign), {(k[0], k[1]) for k in reader.qualified_sources})
+
+    def test_replacement_inside_private_adoption_window_cannot_copy_epoch_or_accept_equal_bytes(self):
+        final = self.complete_final_proof()
+        reader, _ = self.production_controller()
+        original_index = reader._index
+        def replace_at_index(sid, path):
+            replacement = self.f.root / "equal-byte-replacement"
+            replacement.write_bytes(self.f.path.read_bytes()); replacement.replace(self.f.path)
+            return original_index(sid, path)
+        with patch.object(reader, "_index", side_effect=replace_at_index):
+            with self.assertRaises(cc.ReaderError): reader.adopt_qualified_source(final["boundary"], "synthetic-v1")
+        self.assertEqual(reader.qualified_sources, {})
+
+    def test_private_adoption_checks_metadata_byte_prefix_and_actual_record_version(self):
+        final = self.complete_final_proof()
+        with self.f.path.open("a") as stream:
+            stream.write(json.dumps({"type":"ai-title", "aiTitle":"qualification title", "sessionId":SESSION})+"\n")
+        final["boundary"] = self.c.reader.operation_checkpoint(self.f.target, str(self.f.path), SESSION)
+        cc.write_private(self.c.directory / "qualification.json", final)
+        self.assertTrue(self.c._browser_qualified())
+        reader, _ = self.production_controller()
+        with self.assertRaises(cc.ReaderError): reader.adopt_qualified_source(final["boundary"], "2.1.296")
+        # Same incarnation/logical chain/accepted records: ONLY metadata bytes changed.
+        self.f.path.write_bytes(self.f.path.read_bytes().replace(b"qualification title", b"qualification TITLE"))
+        _, consumer = self.production_controller()
+        self.assertFalse(consumer.state()["capabilities"]["nativeInput"])
+
+    def test_final_proof_durable_delivery_witness_must_still_be_in_actual_source(self):
+        final = self.complete_final_proof()
+        path = self.c._operation_path("n3-first")
+        durable = cc.read_private(path, cc.OPERATION_LIMIT)
+        durable["evidence"]["hash"] = "0"*64
+        cc.write_private(path, durable)
+        final["gates"]["N3"]["deliveries"][0]["evidence"] = self.copy(durable["evidence"])
+        cc.write_private(self.c.directory / "qualification.json", final)
+        _, consumer = self.production_controller()
+        self.assertFalse(consumer.state()["capabilities"]["nativeInput"])
+
     def test_cli_n3_no_attendee_or_persistence_grant_has_zero_native_effects(self):
         from types import SimpleNamespace
         args=SimpleNamespace(resume=None,phase="N3",control_model="claude-opus-5-5",control_effort="high",persistence_consent=False)
@@ -717,7 +950,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(old,(server._claude_reader,server._claude_controller,server._tools))
         self.assertIsNone(self.c.reader.owned_scope)
 
-    def test_full_n3_coordinator_real_reader_engine_proofs_with_explicit_native_and_cockpit_doubles(self):
+    def run_n3_double(self, continue_production=False, decline_continue=False):
         co=cc.PreflightCoordinator(self.c)
         co.evidence.update(prompts=[{"evidence":self.proof["gates"]["N1"]["record"]}],
                            workflowyPair=self.proof["gates"]["N1"]["workflowyPair"],effective=dict(self.c.effective),
@@ -732,6 +965,8 @@ class QualificationTests(unittest.TestCase):
         count=0
         def ask(instruction,assertion):
             nonlocal count
+            if assertion.startswith("CONTINUE ") and decline_continue:
+                return False
             if assertion.startswith("MODAL "):
                 hook("Notification")
             elif assertion.startswith("BOUNDARY "):
@@ -757,13 +992,47 @@ class QualificationTests(unittest.TestCase):
             self.c._invalidate("synthetic owned exit","dead")
             co.evidence["noShellExit"]="PASS; synthetic owned exit, NOT native"
         co.exit_proof=exit_double
-        result=co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"])
+        result=co.run_n3(self.source,self.proof["build"],self.c.checkpoint(),"claude-opus-5-5","high",self.proof["exitWitness"],
+                         continue_production=continue_production)
         self.assertTrue(result["N3"].startswith("PASS;"))
         self.assertEqual(len(result["qualification"]["gates"]["N3"]["deliveries"]),2)
         self.assertEqual(len(result["defaultEffects"]),2)
-        self.assertFalse(self.c._browser_qualified())
+        self.assertEqual(self.c._browser_qualified(), continue_production)
         self.assertIsNone(self.c.qualification_attempt)
         self.assertEqual(sum("paste-buffer" in argv for argv,_ in self.f.commands),4)
+        return result
+
+    def test_full_n3_coordinator_real_reader_engine_proofs_with_explicit_native_and_cockpit_doubles(self):
+        self.run_n3_double()
+
+    def test_n3_explicit_continuation_retains_only_same_live_generation_released_disarmed(self):
+        result = self.run_n3_double(continue_production=True)
+        self.assertTrue(result["productionContinuation"])
+        self.assertEqual(result["qualification"]["boundary"]["sourceWitness"]["offset"], self.f.path.stat().st_size)
+        self.assertEqual(result["qualification"]["boundary"]["count"], len(self.f.rows))
+        self.assertEqual(self.c.ownership, "released")
+        self.assertIsNone(self.c.browser_arm)
+        reader, consumer = self.production_controller()
+        self.assertTrue(consumer.state()["capabilities"]["productionQualified"])
+        self.assertNotEqual(next(iter(reader.files.values())).epoch, result["qualification"]["boundary"]["fileEpoch"])
+        self.f.observed["dead"] = True
+        self.assertFalse(consumer.state()["capabilities"]["nativeInput"])
+
+    def test_n3_declined_continuation_revokes_proof_without_repeating_any_operation(self):
+        with self.assertRaises(cc.ControllerError):
+            self.run_n3_double(continue_production=True, decline_continue=True)
+        self.assertFalse((self.c.directory / "qualification.json").exists())
+        self.assertIsNone(self.c.qualification_attempt)
+        self.assertIsNone(self.c.browser_arm)
+        self.assertEqual(self.c.ownership, "released")
+        self.assertEqual(sum("paste-buffer" in argv for argv, _ in self.f.commands), 4)
+
+    def test_continuation_flag_without_n3_consent_or_attendee_has_zero_native_effects(self):
+        args = Namespace(resume=None, attended=True, allow_inference=True, phase="N1-N2", continue_production=True)
+        with patch.object(cc.sys.stdin, "isatty", return_value=True), patch.object(cc.sys.stdout, "isatty", return_value=True), \
+                patch.object(cc, "launch_managed") as launch:
+            with self.assertRaises(cc.ControllerError): cc.preflight(args)
+            launch.assert_not_called()
 
     def test_n3_absent_modal_or_consent_never_exposes_cockpit_or_retries(self):
         self.c.own(attended=True)
@@ -1116,6 +1385,49 @@ class ControllerTests(unittest.TestCase):
                 token.read_text.assert_not_called()
                 network.assert_not_called()
                 self.assertFalse(Path(args.state_dir).exists())
+
+    def test_foreground_continuation_keeps_writer_and_private_run_until_same_native_exit(self):
+        for retention, qualified in ((False, True), (True, True), (True, False)):
+            with self.subTest(retention=retention, qualified=qualified):
+                calls = []
+                def run(argv, **kwargs):
+                    calls.append(argv)
+                    out = (b'{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}' if "auth" in argv else
+                           b'--append-system-prompt <prompt>' if "--help" in argv else
+                           b'2.1.296 (Claude Code)' if "--version" in argv else
+                           b'%9\t123\t124\n' if "new-session" in argv else b'')
+                    return subprocess.CompletedProcess(argv, 0, out, b'')
+                directory = self.directory / ("continuation-" + str(retention) + str(qualified))
+                args = Namespace(attended=True, allow_inference=True, effort="xhigh", permission="default",
+                    model="claude-opus-5-5", run_name="continuation-test", resume=None, continue_production=retention,
+                    state_dir=str(directory), cwd=str(self.directory), root=str(self.directory / "projects"))
+                token = unittest.mock.Mock(); token.read_text.return_value = "FAKE_TEST_TOKEN"
+                controller = unittest.mock.Mock(); controller.qualification_attempt = None
+                controller._browser_qualified.return_value = qualified
+                def coordinator(c):
+                    self.assertIs(c, controller)
+                    self.assertFalse(any("kill-server" in a for a in calls))
+                    return {"productionContinuation": True}
+                def waiting(_):
+                    self.assertTrue((directory / "mcp.json").exists())
+                    self.assertFalse(any("kill-server" in a for a in calls))
+                    meta = cc.read_private(directory / "launch.json", cc.LAUNCH_METADATA_LIMIT)
+                    with self.assertRaises(cc.ControllerError): cc.WriterLock(meta["root"], meta["session"])
+                identities = [(123, "native"), (124, "server")]
+                identities += [(123, "native"), None] if retention and qualified else []
+                identities += [(124, "server")]
+                with patch.object(cc, "fixed_run", run), patch.object(cc, "TOKEN_FILE", token), \
+                        patch.object(cc.urllib.request, "urlopen"), patch.object(cc, "ClaudeController", return_value=controller), \
+                        patch.object(cc, "process_identity", side_effect=identities), patch.object(cc.time, "sleep", side_effect=waiting) as sleep:
+                    if retention and not qualified:
+                        with self.assertRaises(cc.ControllerError): cc.launch_managed(args, coordinator=coordinator)
+                    else:
+                        self.assertEqual(cc.launch_managed(args, coordinator=coordinator), {"productionContinuation":True})
+                    self.assertEqual(sleep.call_count, 1 if retention and qualified else 0)
+                self.assertEqual(sum("kill-server" in a for a in calls), 1)
+                self.assertFalse((directory / "mcp.json").exists())
+                meta = cc.read_private(directory / "launch.json", cc.LAUNCH_METADATA_LIMIT)
+                writer = cc.WriterLock(meta["root"], meta["session"]); writer.close()
 
     def append_native_user(self, text, position=2):
         self.cp = {**self.cp, "count": position + 1, "lastActivityPosition": position, "chainHash": "new-prefix", "prose": [*self.cp["prose"],

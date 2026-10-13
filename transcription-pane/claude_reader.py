@@ -983,12 +983,6 @@ class ClaudeReader:
                 "calls": calls, "orphanResults": orphans, "replays": record.replay}
 
     # @beacon[
-    #   id=opc-pane@operation_checkpoint,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-only production acceptance witness: exact native main path/epoch and logical prefix plus full genuine human hashes; long history and large prose use reader limits, not the small smoke checkpoint.,
-    # ]
-    # @beacon[
     #   id=opc-pane@qualify_native_source,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -1048,6 +1042,69 @@ class ClaudeReader:
             self.owned_scope = (matches[0][0], path)
             return previous
 
+    # @beacon[
+    #   id=opc-pane@adopt_qualified_source,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Controller-private qualified-generation adoption: revalidate configured native store and file incarnation plus complete byte/logical/version witnesses; issue fresh target/epoch identities rather than copying browser handles.,
+    # ]
+    def adopt_qualified_source(self, previous, version):
+        """Consume a controller-validated FINAL proof, never a browser selector.
+
+        Cache identities and probe_version are not authority in a distinct reader.
+        Keep this reader's epoch/handles; only the exact witnessed layout is promoted.
+        """
+        with self.lock:
+            sid = previous["storeKey"]
+            config = self.stores.get(sid)
+            path = Path(previous["transcript"])
+            if (not config or not config.get("native") or str(config["root"]) != previous["storeRoot"] or
+                    not path.is_absolute() or path.stem != previous["session"] or
+                    path.resolve() != path or config["root"] not in path.parents):
+                raise ReaderError(409, "identity", "qualified configured native source unavailable")
+            witness = previous["sourceWitness"]
+            with open_contained(config["root"], path) as stream:
+                st = os.fstat(stream.fileno())
+                if (list((st.st_dev, st.st_ino)) != witness["incarnation"] or
+                        type(witness["offset"]) is not int or witness["offset"] <= 0 or st.st_size < witness["offset"]):
+                    raise ReaderError(409, "stale-epoch", "qualified file replaced/truncated")
+                prefix = hashlib.sha256()
+                remaining = witness["offset"]
+                while remaining:
+                    block = stream.read(min(SCAN_BYTES, remaining))
+                    if not block:
+                        raise ReaderError(409, "stale-epoch", "qualified byte prefix unavailable")
+                    prefix.update(block); remaining -= len(block)
+                if prefix.hexdigest() != witness["prefixHash"]:
+                    raise ReaderError(409, "stale-epoch", "qualified byte prefix rewritten")
+            self.inventory.setdefault((sid, path), {"session": previous["session"], "sequence": 0,
+                "cwd": "unknown", "title": previous["session"], "status": "indexing"})
+            index = self._index(sid, path)
+            selected, choices = self._path(index, "main")
+            count = previous["count"]
+            chain = [[r.uuid, r.hash] for r in selected or []]
+            if (list(index.signature[:2]) != witness["incarnation"] or
+                    index.status != "complete" or not selected or len(choices) != 1 or
+                    type(count) is not int or count <= 0 or len(chain) < count or
+                    chain[:count] != previous["chain"] or
+                    digest(json.dumps(chain[:count], separators=(",", ":")).encode()) != previous["chainHash"] or
+                    any(r.kind in ("user", "assistant") and r.version != version for r in selected) or
+                    any(r.reason and r.reason != "unsupported-version:" + version for r in selected)):
+                raise ReaderError(409, "unsupported", "qualified logical prefix/version/layout changed")
+            self._stable(index)
+            self.qualified_sources[(index.store, index.path, index.epoch)] = version
+            for row in index.records:
+                if row.reason == "unsupported-version:" + version:
+                    row.reason = None
+            target = self._ref("target", (index.store, index.path, "main", selected[-1].uuid, index.epoch))
+            return self.operation_checkpoint(target, str(path), previous["session"])
+
+    # @beacon[
+    #   id=opc-pane@operation_checkpoint,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Controller-only production acceptance witness: exact native main path/epoch and logical prefix plus full genuine human hashes; long history and large prose use reader limits, not the small smoke checkpoint.,
+    # ]
     def operation_checkpoint(self, target_ref, transcript, session, previous=None, expected_text=None):
         """Metadata only; never another parser/body store or a browser path route.
 

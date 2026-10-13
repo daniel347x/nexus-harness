@@ -331,7 +331,7 @@ class ClaudeController:
         self.lock = threading.RLock()
         self.authority_depth = 0
         self.authority_hash = None
-        self.reader = reader or ClaudeReader([{"id": "managed", "root": self.meta["root"], "native": True}],
+        self.reader = reader or ClaudeReader([{"id": "native", "root": self.meta["root"], "native": True}],
                                              probe_version=self.meta.get("cliVersion"))
         self.binding = "unbound"
         self.ownership = "released"
@@ -698,7 +698,7 @@ class ClaudeController:
     #   id=opc-pane@_qualification,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Revalidate source blobs, native build/process, exact transcript prefix, recorded prompt/modal metadata, prior no-shell exit and durable N3 delivery/control receipts; an in-memory isolated attempt never survives restart.,
+    #   comment=Revalidate source/build/live generation and durable N3 receipts; final proof privately adopts exact file/version witnesses into a distinct production reader with fresh browser identities, never a persisted attempt or boolean.,
     # ]
     def _qualification(self):
         """Revalidate proof on every input stage. No boolean/env/HTTP enablement.
@@ -721,6 +721,9 @@ class ClaudeController:
                     "boundary", "gates", "controls", "maxPersistence", "telemetry", "exitWitness"} or proof["schemaVersion"] != 1 or
                     proof["scope"] not in ("isolated-N3-attempt", "qualified-generation") or
                     proof["binding"] != self._qualification_binding() or self.binding != "valid" or
+                    proof["boundary"]["transcript"] != self.identity or
+                    proof["boundary"]["session"] != self.meta["session"] or
+                    proof["boundary"].get("storeRoot", self.meta["root"]) != self.meta["root"] or
                     not self._same_process(self.probe()) or proof["source"] != qualification_source(proof["source"])):
                 return None
             observed = self.probe()
@@ -765,9 +768,12 @@ class ClaudeController:
                 return None
             # The same reader admits the observed version ONLY for this exact
             # source/epoch. Unknown layouts and source replacement still refuse.
-            self.reader.qualify_native_source(proof["boundary"], self.meta["cliVersion"])
-            cp = self.reader.operation_checkpoint(proof["boundary"]["targetRef"], self.identity,
-                                                 self.meta["session"], proof["boundary"])
+            if proof["scope"] == "qualified-generation":
+                cp = self.reader.adopt_qualified_source(proof["boundary"], self.meta["cliVersion"])
+            else:
+                self.reader.qualify_native_source(proof["boundary"], self.meta["cliVersion"])
+                cp = self.reader.operation_checkpoint(proof["boundary"]["targetRef"], self.identity,
+                                                     self.meta["session"], proof["boundary"])
             witness = gates["N1"]["record"]
             if not any(all(row.get(k) == witness.get(k) for k in ("uuid", "hash", "offset", "position", "textHash"))
                        for row in cp["eligible"]):
@@ -788,6 +794,13 @@ class ClaudeController:
                         any(r["state"] != "applied" or r["persistenceConsent"] is not True for r in verified[2:]) or
                         proof["controls"] != {"model": [verified[2]["value"]], "effort": [verified[3]["value"]]}):
                     return None
+                if (witness.get("fileEpoch") != proof["boundary"]["fileEpoch"] or
+                        any(record["boundary"]["fileEpoch"] != proof["boundary"]["fileEpoch"] for record in verified)):
+                    return None  # consistent original private epoch, never assigned to the new reader
+                for record in verified[:2]:
+                    if not any(all(row.get(k) == record["evidence"].get(k)
+                                   for k in ("uuid", "hash", "offset", "position", "textHash")) for row in cp["eligible"]):
+                        return None
             return proof
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError,
                 AttributeError, UnicodeError, RecursionError):
@@ -1549,11 +1562,23 @@ def launch_managed(args, *, coordinator=None):
         print(json.dumps({"stateDir": str(directory), "session": session, "generation": meta["generation"],
                           "observe": ["tmux", "-S", meta["socket"], "attach-session", "-r"],
                           "status": "starting-unqualified"}), flush=True)
+        result = None
         if coordinator is not None:
-            return coordinator(ClaudeController(directory))
+            controller = ClaudeController(directory)
+            result = coordinator(controller)
+            if not getattr(args, "continue_production", False):
+                return result
+            # Retention is NOT a qualification flag. Only a complete still-live
+            # final proof and the coordinator's explicit attended handoff survive.
+            if (not result.get("productionContinuation") or not controller._browser_qualified() or
+                    controller.qualification_attempt is not None):
+                raise ControllerError("qualified production continuation unavailable")
+            print(json.dumps({"retainedRun": str(directory), "status": "qualified-generation; released/disarmed; N4 separately authorized",
+                              "controllerRunVariable": "CLAUDE_CONTROLLER_RUN"}), flush=True)
         # Foreground supervisor holds the writer lock for the native pane lifetime.
         while process_identity(pid) == meta["native"]:
             time.sleep(0.5)
+        return result
     finally:
         if started:
             try:
@@ -1683,7 +1708,8 @@ class PreflightCoordinator:
                              state["effective"] == {"model": self.controller.meta["model"], "effort": effort}) else None
         return self.wait(current)
 
-    def run(self, *, phase="N1-N2", control_model=None, control_effort=None, source=None, build=None, exit_witness=None):
+    def run(self, *, phase="N1-N2", control_model=None, control_effort=None, source=None, build=None, exit_witness=None,
+            continue_production=False):
         c = self.controller
         if source is not None:
             self.evidence.update(source=source, build=build)
@@ -1729,7 +1755,8 @@ class PreflightCoordinator:
                                         "origin": fixture["origin"], "limitations": fixture["limitations"]}
             self.evidence["N1"] = "PASS; candidate version/identity, NEW full record, Workflowy pair and effective startup flags"
             if phase == "N3":
-                return self.run_n3(source, build, cp, control_model, control_effort, exit_witness)
+                return self.run_n3(source, build, cp, control_model, control_effort, exit_witness,
+                                   continue_production=continue_production)
             # Deliberate after-arm release invalidates the immutable operation;
             # do NOT send /model or /effort without persistent-default consent.
             unsent = "Unsent ownership probe. Reply in at most 128 tokens."
@@ -1777,9 +1804,9 @@ class PreflightCoordinator:
     #   id=opc-pane@run_n3,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Attended isolated N3 on committed source: real N1 records and modal invalidation precede bounded browser attempts; direct consent/effective receipts and observed cockpit outcomes alone publish a generation-bound proof.,
+    #   comment=Attended N3 on committed source: real records/modal and durable browser control/send receipts publish a generation-bound proof; default smoke exits, explicit production continuation retains the same live generation released/disarmed.,
     # ]
-    def run_n3(self, source, build, native_boundary, model, effort, exit_witness):
+    def run_n3(self, source, build, native_boundary, model, effort, exit_witness, *, continue_production=False):
         c = self.controller
         self.evidence["N3"] = "NOT RUN"
         if not str(self.evidence.get("busyRefusal", "")).startswith("PASS;"):
@@ -1873,6 +1900,9 @@ class PreflightCoordinator:
                 gates["N3"] = {"deliveries": summaries[:2], "controls": summaries[2:],
                                "cockpit": "observed context/refine/history/held-inspector/unchanged-and-retained-draft"}
                 proof["scope"] = "qualified-generation"
+                # Seal ALL observed bytes/records, including the four N3 operations,
+                # not merely the early N1 prefix. Browser refs remain cache-local.
+                proof["boundary"] = c.reader.operation_checkpoint(boundary["targetRef"], c.identity, c.meta["session"])
                 c.qualification_attempt = None
                 write_private(c.directory / "qualification.json", proof)
                 if not c._browser_qualified():
@@ -1881,11 +1911,19 @@ class PreflightCoordinator:
                                      qualificationScope=proof["scope"], qualification=proof,
                                      defaultEffects=[r["persistence"] for r in records[2:]])
                 self.save()
-                # This is an isolated smoke, not service activation. Exit proof
-                # immediately revokes its exact live-generation capability.
-                self.exit_proof()
-                self.evidence["nativeInput"] = False
-                self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
+                if continue_production:
+                    if not self.ask("Retain ONLY this still-live qualified generation for separately authorized production N4. "
+                                    "The supervisor must remain running; no restart/resume can inherit it. "
+                                    "Input will be RELEASED/disarmed; reselect and attend each production operation.",
+                                    "CONTINUE " + c.meta["session"]):
+                        raise ControllerError("production continuation not explicitly attended")
+                    self.evidence["productionContinuation"] = True
+                    self.evidence["qualificationAfterExit"] = "not exited; foreground writer supervisor retained; N4 NOT RUN"
+                else:
+                    # Default bounded smoke cleanup remains unchanged.
+                    self.exit_proof()
+                    self.evidence["nativeInput"] = False
+                    self.evidence["qualificationAfterExit"] = "revoked; original native pane dead; no other generation inherits"
         except (ControllerError, ReaderError, OSError, subprocess.SubprocessError):
             self.evidence["N3"] = "BLOCKED; retain operations/default effects; no retry or narrowed completion"
             (c.directory / "qualification.json").unlink(missing_ok=True)
@@ -1959,6 +1997,8 @@ def preflight(args):
             getattr(args, "attended", False) is not True or getattr(args, "allow_inference", False) is not True):
         raise ControllerError("fresh actual attended terminal required for native preflight")
     phase = getattr(args, "phase", "N1-N2")
+    if getattr(args, "continue_production", False) and phase != "N3":
+        raise ControllerError("production continuation requires complete attended N3")
     model, effort = getattr(args, "control_model", None), getattr(args, "control_effort", None)
     if phase == "N3" and (not getattr(args, "persistence_consent", False) or model not in MODEL_IDS or
                           effort not in EFFORTS - {"max"}):
@@ -1966,7 +2006,8 @@ def preflight(args):
     source, build = qualification_source(), qualification_build()
     exit_witness = qualification_exit(getattr(args, "exit_proof", ""), source, build) if phase == "N3" else None
     return launch_managed(args, coordinator=lambda c: PreflightCoordinator(c).run(
-        phase=phase, control_model=model, control_effort=effort, source=source, build=build, exit_witness=exit_witness))
+        phase=phase, control_model=model, control_effort=effort, source=source, build=build, exit_witness=exit_witness,
+        continue_production=getattr(args, "continue_production", False)))
 
 
 def main(argv=None):
@@ -1987,6 +2028,8 @@ def main(argv=None):
             launch.add_argument("--control-model", choices=sorted(MODEL_IDS))
             launch.add_argument("--control-effort", choices=sorted(EFFORTS - {"max"}))
             launch.add_argument("--exit-proof", help="prior granted private N1/N2 run with exact-source/build no-shell exit receipt")
+            launch.add_argument("--continue-production", action="store_true",
+                                help="after complete attended N3, retain this live generation under the foreground supervisor; N4 is separate")
     for name in ("native-exec", "telemetry", "state"):
         p = sub.add_parser(name)
         p.add_argument("--state-dir", required=True)

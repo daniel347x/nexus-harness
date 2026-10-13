@@ -62,8 +62,20 @@ def configured_claude_reader():
     return ClaudeReader(stores)
 
 
+# @beacon[
+#   id=opc-pane@configured_claude_controller,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Ordinary startup binds the one controller to a distinct configured reader; selecting a private run never unlocks input, final live-generation witnesses privately revalidate qualification.,
+# ]
+def configured_claude_controller(reader):
+    # Configuration identifies a private run, never enables it. The controller
+    # revalidates a final live-generation proof into this DISTINCT configured reader.
+    return ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"], reader=reader) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
+
+
 _claude_reader = configured_claude_reader()
-_claude_controller = ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"], reader=_claude_reader) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
+_claude_controller = configured_claude_controller(_claude_reader)
 
 
 class ToolError(Exception):
