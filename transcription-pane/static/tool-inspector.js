@@ -196,13 +196,16 @@
 
   function nativeSnapshot(data, held) {
     const raw = data.snapshot;
+    const host = held.source === 'host', provenance = host ? 'host-durable-feed' : 'recorded-jsonl';
     if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.selection?.backend !== 'claude' ||
         !sameNativeIdentity(data.identity, held.identity) || !sameNativeIdentity(data.selection.identity, held.identity) ||
         !raw || raw.schemaVersion !== 1 || raw.backend !== 'claude' || raw.callRef !== held.callRef ||
-        raw.fileEpoch !== held.fileEpoch || data.provenance !== 'recorded-jsonl' || raw.provenance !== 'recorded-jsonl') {
+        raw.fileEpoch !== held.fileEpoch || data.provenance !== provenance || raw.provenance !== provenance ||
+        (host && (typeof raw.live !== 'boolean' || typeof raw.terminal !== 'boolean' || typeof raw.inputFinal !== 'boolean'))) {
       throw Object.assign(new Error('Selected native source/identity changed'), { status: 409 });
     }
-    const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef };
+    const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef,
+      live:host && raw.live, terminal:!host || raw.terminal };
     for (const kind of ['input', 'output']) {
       const available = raw[kind + 'Availability'] === 'stored', count = raw[kind + 'Bytes'];
       if (available ? typeof raw[kind] !== 'string' || !Number.isSafeInteger(count) || count < 0 || bytes(raw[kind]) !== count :
@@ -214,6 +217,7 @@
       result[kind + 'Bytes'] = count;
       result[kind + 'Label'] = available ? `${kind === 'input' ? 'Input' : 'Output'} stored (${size(count)})` :
         `${kind === 'input' ? 'Input' : 'Output'} · ${raw[kind + 'Availability'] || 'unavailable'} · —`;
+      if (host && kind === 'input' && available && !raw.inputFinal) result.inputLabel += ' · not-final fragment';
     }
     return result;
   }
@@ -280,7 +284,7 @@
     $('inspector-outer-divider').hidden = collapsed;
     $('inspector-title').textContent = selected.toolName || selected.association?.toolName || 'Tool inspector';
     $('inspector-origin').textContent = selected.backend === 'claude' ?
-      `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only/unqualified\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
+      `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
       `OpenCode · ${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
     input.textContent = ''; output.textContent = ''; input.scrollTop = output.scrollTop = 0;
     input.scrollLeft = output.scrollLeft = 0;
@@ -293,7 +297,7 @@
   //   id=opc-pane@readInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read immutable raw snapshots/shared UTF-8 sizes with bounded cached pretty/document views; one in-flight read, stale rejection, live backoff and terminal stop.,
+  //   comment=Read exact raw snapshots/shared UTF-8 sizes with bounded cached views; only explicit host-live selected calls poll through partial/final, history and settled calls stop.,
   // ]
   async function readInspection() {
     if (!selected || disconnected || terminal || Date.now() < nextRead || recordController) return;
@@ -317,9 +321,10 @@
       const inputView = prettyJSON(inputText, SNAPSHOT_LIMIT - rawOutputBytes);
       const outputView = prettyJSON(outputText, SNAPSHOT_LIMIT - Math.max(rawInputBytes, inputView.displayBytes || bytes(inputView.text)));
       snapshot = { ...rawSnapshot, views: { input: inputView, output: outputView } };
-      // Native absence of a result/end_turn is not evidence of live activity.
-      // Read-only snapshots stop routine reads; an explicit Refresh may reread.
-      terminal = native || ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
+      // Only explicit host projection permits polling a selected live call.
+      // Missing transcript output never implies native activity; history stops.
+      terminal = native ? (!rawSnapshot.live || rawSnapshot.terminal) :
+        ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
       failures = 0; nextRead = Date.now() + 2000;
       render();
       note(`${status}${data.messageCompleted && !['completed', 'error'].includes(status) ? ' · message ended' : ''} · stored snapshot ${new Date(data.fetchedAt || Date.now()).toLocaleTimeString()}${terminal ? ' · automatic refresh stopped' : ''}`);

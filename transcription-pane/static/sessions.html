@@ -1,21 +1,25 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Claude stored history · Transcription Pane</title><link rel="stylesheet" href="/sessions.css"></head>
+<title>Claude live and stored history · Transcription Pane</title><link rel="stylesheet" href="/sessions.css"></head>
 <body>
-<header><h1>Claude stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
+<header><h1>Claude live and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
 <p>Read-only · browsing and Inspect never change the target. Claude Send is unavailable; Refine uses the selected main history target or the explicit no-context choice.</p></header>
 <main>
 <aside aria-label="Session inventory"><div class="controls"><button id="sessions-refresh">Refresh list</button><button id="sessions-prev">Previous sessions</button><button id="sessions-more">More sessions</button></div>
-<p id="sessions-status" role="status"></p><div id="sessions-list"></div></aside>
+<label>Session role <select id="sessions-role"><option value="all">All roles / history</option><option value="manager">Manager</option><option value="conductor">Conductor</option><option value="worker">Worker</option><option value="helper">Helper</option><option value="base">Base</option><option value="history">History</option><option value="unknown">Unknown host role</option></select></label>
+<p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p><div id="sessions-list"></div></aside>
 <section id="history" aria-label="Stored conversation">
 <h2 id="history-title">Choose a session to browse</h2>
 <p id="history-source"></p>
+<p id="history-capabilities">View-only · Claude Send/control is unavailable.</p>
+<p id="history-observation" role="status">Choose a session; unknown is not idle.</p>
+<details id="history-evidence"><summary>Host state / incidents / settings evidence</summary><pre id="history-live">Choose a session; unknown is not idle.</pre></details>
 <div class="controls"><label>Scope / trace <select id="history-scope"></select></label><label>Main leaf <select id="history-leaf"></select></label>
 <button id="history-target" disabled>Use for Refine target</button></div>
 <p id="target-status" role="status">No target action. Open one editor tab on this same origin.</p>
 <div class="controls"><button id="history-reload" disabled>Reload / reselect history</button><button id="history-older" disabled>Load older page</button><button id="history-more" disabled>Load later page</button>
-<button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>
+<button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools" checked> Tools only</label>
 <label>Preview lines <select id="history-density"><option value="3">3</option><option value="5">5</option></select></label></div>
 <p id="history-status" role="status"></p><p id="inspect-status" role="status">Inspect selects one held call in the existing editor.</p>
 <div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>

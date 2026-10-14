@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>🎙️ Transcription Control · OpenCode</title>
+    <title>🎙️ Transcription Control · OpenCode / Claude</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,9 +11,11 @@
     <div id="status" class="status">starting…</div>
   </header>
 
+  <div id="pane-layout">
+  <div id="pane-editor">
   <section id="target-row" class="row">
     <label for="backend-select">backend</label>
-    <select id="backend-select" aria-label="Conversation backend"><option value="opencode">OpenCode / CodeNomad</option><option value="claude">Claude / local history</option></select>
+    <select id="backend-select" aria-label="Conversation backend"><option value="opencode">OpenCode / CodeNomad</option><option value="claude">Claude / live and history</option></select>
     <span class="label">→</span>
     <span id="target-pill" class="pill pill-none">no session</span>
     <select id="target-select" title="Which session Send and Refine use"></select>
@@ -143,6 +145,12 @@
     <textarea id="recovery-text" readonly rows="16" aria-label="Full saved original"></textarea>
     <button id="recovery-restore" class="btn">Restore to box</button>
   </dialog>
+
+  </div>
+  <aside id="claude-viewer" aria-label="Claude live sessions and history" hidden>
+    <iframe id="claude-sessions-frame" title="Claude sessions and live timeline"></iframe>
+  </aside>
+  </div>
 
   <script src="refine-defaults.js"></script>
   <script src="app.js"></script>

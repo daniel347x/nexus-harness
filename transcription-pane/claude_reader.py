@@ -302,6 +302,7 @@ class Record:
     results: list = field(default_factory=list)
     prose_bytes: int = 0
     replay: int = 0
+    content_hash: str | None = None  # exact lexical content witness for conservative host/history overlap
 
 
 @dataclass
@@ -635,6 +636,7 @@ class ClaudeReader:
                     if not source_uuid or not UUID.fullmatch(source_uuid):
                         raise ValueError("invalid source assistant UUID")
                 blocks = self._blocks(message)
+                record.content_hash = digest(projection(text, message.get("content")).encode("utf-8"))
                 prose = self._prose(fields, message, record, main_only=False)
                 record.prose_bytes = len(prose.encode("utf-8"))
                 for number, block in blocks:

@@ -1,0 +1,466 @@
+"""Inert durable host + actual ephemeral pane HTTP; no production socket/process."""
+import base64
+import copy
+import http.client
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.parse import urlencode
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+from claude_reader import ClaudeReader, ReaderError, BODY_LIMIT, SOURCE_LIMIT
+from claude_live import ClaudeFacade, PaneHostClient
+
+UUID = '11111111-1111-4111-8111-111111111111'
+EX = 'cc-' + UUID
+
+
+class InertHost:
+    def __init__(self):
+        self.record = {'execution_id': EX, 'native_uuid': UUID, 'generation': 1,
+                       'role': 'Manager', 'cwd': '/fixture', 'state': 'ready', 'owner': 'owned',
+                       'native_retry_active': True, 'background_unsettled': True,
+                       'background_tasks': {'t': {'status': 'running'}},
+                       'silence': {'active': True, 'duration': 601}, 'pending_escalations': ['incident']}
+        self.events, self.raw, self.receipts, self.calls = [], {}, {}, []
+        self.gap, self.offline = False, False
+
+    def add(self, value=None, *, raw=None, kind='native_frame', detail=None, generation=None):
+        cursor = 'store:' + str(len(self.events) + 1)
+        if raw is None and value is not None:
+            raw = (json.dumps(value, ensure_ascii=False) + '\n').encode()
+        if raw is not None:
+            self.raw[cursor] = raw
+        self.events.append({'cursor': cursor, 'generation': generation or self.record['generation'],
+            'kind': kind, 'detail': detail or ({k: value.get(k) for k in ('type', 'uuid')} if value else {}),
+            'stream': 'stdout' if raw is not None else None, 'length': len(raw) if raw else None})
+        return cursor
+
+    def frame(self, typ, content, uuid, *, message_id=None, **fields):
+        value = {'type': typ, 'uuid': uuid, 'session_id': UUID, 'parent_tool_use_id': None,
+                 'message': {'role': typ, 'content': content}, **fields}
+        if message_id:
+            value['message']['id'] = message_id
+        return self.add(value)
+
+    def user(self, text='human', uuid='input-1', recovery=False):
+        self.receipts[uuid] = {'submitted': text, 'acknowledged': True, 'generation': 1,
+                              **({'recovery_id': 'r'} if recovery else {})}
+        self.frame('user', text, uuid, isReplay=True)
+
+    def stream(self, event):
+        return self.add({'type': 'stream_event', 'session_id': UUID, 'parent_tool_use_id': None, 'event': event})
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        if method not in ('list', 'state', 'replay', 'raw', 'receipt'):
+            raise AssertionError('MUTATION/BODY STORM: ' + method)
+        if self.offline:
+            raise OSError('offline fixture')
+        if method == 'list':
+            return [copy.deepcopy(self.record)]
+        if method == 'state':
+            return copy.deepcopy(self.record)
+        if method == 'receipt':
+            return self.receipts.get(params['message_uuid'])
+        if method == 'replay':
+            start = int((params.get('cursor') or 'store:0').split(':')[1])
+            limit = params['limit']
+            events = self.events[start:start + limit]
+            return {'events': copy.deepcopy(events), 'cursor': events[-1]['cursor'] if events else 'store:'+str(start),
+                    'has_more': start+limit < len(self.events), 'gap': self.gap}
+        if method == 'raw':
+            raw = self.raw[params['cursor']]
+            start, length = params['start'], params['length']
+            data = raw[start:start+length]
+            return {'base64': base64.b64encode(data).decode(), 'start': start,
+                    'next_start': start+len(data), 'total': len(raw), 'has_more': start+len(data)<len(raw)}
+
+
+class LiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.host = InertHost()
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.claude_reader = self.reader
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.httpd.server_address[1]
+        self.mailbox = patch.object(server, '_tools', server.ToolMailbox())
+        self.mailbox.start()
+
+    def tearDown(self):
+        self.mailbox.stop()
+        self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
+        self.temp.cleanup()
+
+    def request(self, route, method='GET', data=None, headers=None):
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        headers = dict(headers or {})
+        if data is not None:
+            data = json.dumps(data).encode()
+            headers['Content-Type'] = 'application/json'
+        connection.request(method, route, body=data, headers=headers)
+        response = connection.getresponse()
+        body = json.loads(response.read())
+        result = response.status, dict(response.getheaders()), body
+        connection.close()
+        return result
+
+    def address(self):
+        code, headers, inventory = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200, inventory)
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        row = inventory['sessions'][0]
+        self.assertEqual(row['source'], 'host')
+        self.assertEqual(row['role'], 'Manager')
+        self.assertFalse(row['capabilities']['nativeInput'])
+        return {'sessionRef': row['sessionRef'], 'scopeRef': row['scopes'][0]['scopeRef']}
+
+    def page(self, address):
+        code, _, page = self.request('/api/claude/events?' + urlencode(address))
+        self.assertEqual(code, 200, page)
+        return page
+
+    def inspect(self, page, call):
+        code, _, ack = self.request('/api/claude/inspect', 'POST', {
+            'schemaVersion': 1, 'backend': 'claude', 'callRef': call['callRef'], 'fileEpoch': page['fileEpoch'],
+            'selectorId': 'fixture', 'sequence': 1, 'observedAt': int(time.time()*1000)})
+        self.assertEqual(code, 200, ack)
+        code, _, result = self.request('/api/tool-record?' + urlencode({'epoch': ack['epoch'], 'revision': ack['revision']}))
+        self.assertEqual(code, 200, result)
+        return ack, result
+
+    def test_dense_forty_calls_exact_unicode_lexical_raw_no_snapshot_storm(self):
+        self.host.user('genuine 🌈')
+        huge = '🌈\n\t' * 50000 + 'TAIL'
+        lexical = '{"n":900719925474099312345,"n":-0,"e":1.2300e+400,"text":' + json.dumps(huge, ensure_ascii=False) + '}'
+        blocks = ','.join('{"type":"tool_use","id":"c'+str(n)+'","name":"Read","input":'+(lexical if n==0 else '{"x":'+str(n)+'}')+'}' for n in range(40))
+        value = {'type': 'assistant', 'uuid': 'assistant-1'}
+        raw = ('{"type":"assistant","uuid":"assistant-1","session_id":"'+UUID+'","parent_tool_use_id":null,"message":{"role":"assistant","id":"provider-id","content":[{"type":"text","text":"answer"},'+blocks+']}}\n').encode()
+        self.host.add(value, raw=raw)
+        self.host.frame('user', [{'type':'tool_result','tool_use_id':'c'+str(n),'content':'stored\nresult 🌈'+str(n)} for n in range(40)], 'outputs')
+        page = self.page(self.address())
+        calls = [c for e in page['events'] for c in e['calls']]
+        self.assertEqual(len(calls), 40)
+        self.assertEqual(calls[0]['inputBytes'], len(lexical.encode()))
+        self.assertEqual(calls[0]['previewData']['status'], 'unavailable')  # duplicate/huge numbers remain raw
+        self.assertTrue(all(c['status']=='stored' for c in calls))
+        self.assertLessEqual(sum(m=='raw' for m,p in self.host.calls), 6)
+        self.assertFalse(any(m=='tool_snapshot' for m,p in self.host.calls))
+        ack, result = self.inspect(page, calls[0])
+        self.assertEqual(result['snapshot']['input'], lexical)
+        self.assertEqual(result['snapshot']['output'], 'stored\nresult 🌈0')
+        self.assertEqual(result['provenance'], 'host-durable-feed')
+        self.assertEqual(result['snapshot']['inputBytes'], len(lexical.encode()))
+        self.assertEqual(len(ack['selection']['identity']), 14)
+        info = page['targetInfo']
+        self.assertFalse(info['capabilities']['nativeInput'])
+        self.assertEqual(info['executionId'], EX)
+        self.assertTrue(page['liveState']['native_retry_active'])
+        self.assertTrue(page['liveState']['silence']['active'])
+        code, _, context = self.request('/api/claude/context?' + urlencode({'targetRef':page['targetRef'], 'targetRevision':7}))
+        self.assertEqual(code, 200, context)
+        self.assertEqual(context['text'], '[USER]\ngenuine 🌈\n\n---\n\n[ASSISTANT]\nanswer')
+        for key in ('fileEpoch', 'leafRef', 'contextIdentity', 'generation'):
+            self.assertEqual(context[key], info[key])
+
+    def test_summary_budget_counts_retained_partial_metadata_not_rewritten_copies(self):
+        self.reader.summary_limit = 100 * 1024
+        self.host.stream({'type': 'message_start', 'message': {'id': 'stream', 'role': 'assistant'}})
+        self.host.stream({'type': 'content_block_start', 'index': 0,
+                          'content_block': {'type': 'tool_use', 'id': 'c', 'name': 'Read', 'input': {}}})
+        for n in range(80):
+            self.host.stream({'type': 'content_block_delta', 'index': 0,
+                              'delta': {'type': 'input_json_delta', 'partial_json': 'x' * 500}})
+        page = self.page(self.address())
+        self.assertEqual(page['status'], 'complete')
+        self.assertIsNone(page['indexLimit'])
+        self.assertEqual(page['events'][0]['calls'][0]['inputBytes'], 40000)
+        self.assertLess(self.reader.indexes[EX].summary_bytes, self.reader.summary_limit)
+
+    def test_partial_final_updates_pairing_duplicate_reconnect_and_held_identity(self):
+        self.host.stream({'type':'message_start','message':{'id':'p','role':'assistant'}})
+        self.host.stream({'type':'content_block_start','index':0,'content_block':{'type':'text','text':''}})
+        self.host.stream({'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'partial'}})
+        self.host.stream({'type':'content_block_start','index':1,'content_block':{'type':'tool_use','id':'c','name':'Read','input':{}}})
+        self.host.stream({'type':'content_block_delta','index':1,'delta':{'type':'input_json_delta','partial_json':'{"x":'}})
+        address = self.address()
+        initial = self.page(address)
+        call = initial['events'][0]['calls'][0]
+        ack, snap = self.inspect(initial, call)
+        self.assertEqual(snap['snapshot']['input'], '{"x":')
+        self.assertEqual(snap['snapshot']['inputAvailability'], 'stored')
+        self.assertFalse(snap['snapshot']['inputFinal'])
+        self.assertTrue(snap['snapshot']['live'])
+        self.assertFalse(snap['snapshot']['terminal'])
+        self.host.stream({'type':'content_block_delta','index':1,'delta':{'type':'input_json_delta','partial_json':'1}'}})
+        self.host.stream({'type':'message_stop'})
+        content = [{'type':'text','text':'partial final'},{'type':'tool_use','id':'c','name':'Read','input':{'x':1}}]
+        self.host.frame('assistant', content, 'a', message_id='p')
+        self.host.frame('user', [{'type':'tool_result','tool_use_id':'c','content':'done'}], 'r')
+        self.host.frame('assistant', content, 'a', message_id='p')
+        delta = self.page({**address, 'cursor':initial['deltaCursor'], 'fileEpoch':initial['fileEpoch']})
+        self.assertEqual(len(delta['eventUpdates']), 1)
+        replacement = delta['eventUpdates'][0]
+        self.assertEqual(replacement['recordRef'], initial['events'][0]['recordRef'])
+        self.assertEqual(replacement['text'], 'partial final')
+        self.assertEqual(replacement['calls'][0]['callRef'], call['callRef'])
+        self.assertEqual(replacement['calls'][0]['status'], 'stored')
+        self.assertEqual(len(delta['summaryUpdates']), 1)
+        empty = self.page({**address, 'cursor':delta['deltaCursor']})
+        self.assertEqual(empty['events'], [])
+        self.assertEqual(empty['eventUpdates'], [])
+        code, _, now = self.request('/api/tool-record?' + urlencode({'epoch':ack['epoch'],'revision':ack['revision']}))
+        self.assertEqual(code, 200, now)
+        self.assertEqual(now['identity'], snap['identity'])
+        self.assertEqual(now['snapshot']['input'], '{"x": 1}')
+        self.assertEqual(now['snapshot']['output'], 'done')
+        code, _, error = self.request('/api/claude/context?' + urlencode({'targetRef':initial['targetRef'],'targetRevision':1}))
+        self.assertEqual(code, 409, error)
+
+    def test_same_provider_id_distinct_events_and_generations_never_collapsed(self):
+        for n in range(3):
+            self.host.frame('assistant', [{'type':'text','text':'same'}], 'a'+str(n), message_id='same-provider')
+        first = self.page(self.address())
+        self.assertEqual(len(first['events']), 3)
+        self.host.record['generation'] = 2
+        self.host.frame('assistant', [{'type':'text','text':'same'}], 'a0', message_id='same-provider')
+        code, _, error = self.request('/api/claude/events?' + urlencode({'targetRef':first['targetRef']}))
+        self.assertEqual(code, 409, error)
+        self.assertEqual(error['status'], 'stale-generation')
+        second = self.page(self.address())
+        self.assertEqual(len(second['events']), 4)
+        self.assertEqual([e['generation'] for e in second['events']], [1,1,1,2])
+
+    def test_old_paging_and_reconnect_index_prefix_remains_reachable(self):
+        for n in range(240):
+            self.host.frame('assistant', [{'type':'text','text':str(n)}], 'a'+str(n), message_id='p')
+        address = self.address()
+        first = self.page(address)
+        self.assertEqual(len(first['events']), 100)
+        cursor = first['nextCursor']
+        second = self.page({**address, 'cursor':cursor})
+        third = self.page({**address, 'cursor':second['nextCursor']})
+        self.assertEqual(len(third['events']), 40)
+        self.assertFalse(third['hasMore'])
+        replay = self.page({**address, 'cursor':cursor})
+        self.assertEqual([r['recordRef'] for r in replay['events']], [r['recordRef'] for r in second['events']])
+        all_rows = first['events'] + second['events'] + third['events']
+        self.assertEqual([r['text'] for r in all_rows], [str(n) for n in range(240)])
+
+    def test_context_budget_unicode_and_prose_exclusions(self):
+        self.host.user('🌈' * 4000)
+        self.host.user('continue RECOVERY SECRET', 'recovery', recovery=True)
+        self.host.frame('user', 'INTERNAL SECRET', 'unknown-user')
+        self.host.frame('assistant', [{'type':'thinking','thinking':'THINKING SECRET'},
+            {'type':'text','text':'answer'}, {'type':'tool_use','id':'c','name':'Read','input':{'secret':'INPUT SECRET'}}], 'a')
+        self.host.frame('user', [{'type':'tool_result','tool_use_id':'c','content':'OUTPUT SECRET'}], 'r')
+        self.host.frame('assistant', [{'type':'text','text':'BACKGROUND SECRET'}], 'side', parent_tool_use_id='agent')
+        self.host.frame('assistant', [{'type':'text','text':'<system-reminder> CONTROL SECRET'}], 'internal')
+        page = self.page(self.address())
+        code, _, context = self.request('/api/claude/context?' + urlencode({'targetRef':page['targetRef'], 'targetRevision':1, 'budgetBytes':5120}))
+        self.assertEqual(code, 200, context)
+        self.assertLessEqual(context['bytes'], 5120)
+        self.assertNotIn('SECRET', context['text'])
+        self.assertTrue(context['text'].startswith('[USER]\n…🌈'))
+        self.assertEqual(context['bytes'], len(context['text'].encode()))
+
+    def test_incidents_gap_missing_offload_oversize_and_no_control_routes(self):
+        self.host.add(kind='incident', detail={'incident_id':'incident','category':'unknown',
+            'handler':'escalate','detail':{'input':'PRIVATE BODY'},'task_acceptance':'unjudged'})
+        self.host.frame('assistant', [{'type':'tool_use','id':'missing','name':'Read'},
+            {'type':'tool_use','id':'stub','name':'Read','input':{}},
+            {'type':'tool_use','id':'large','name':'Read','input':{'text':'🌈'*(BODY_LIMIT//4+1)}}], 'a')
+        self.host.frame('user', [{'type':'tool_result','tool_use_id':'stub','content':'Saved to /private/path; retained stub'}], 'r', tool_use_result='DIAGNOSTIC FULL NOT MODEL FACING')
+        page = self.page(self.address())
+        while page['hasMore']:
+            page = self.page({'targetRef':page['targetRef'], 'cursor':page['nextCursor']} if page['targetRef'] else
+                             {**self.address(), 'cursor':page['nextCursor']})
+        # Reload first whole page after bounded indexing continuation.
+        page = self.page(self.address())
+        self.assertNotIn('PRIVATE BODY', json.dumps(page['incidents']))
+        calls = [c for e in page['events'] for c in e['calls']]
+        missing = self.reader.snapshot(calls[0]['callRef'], page['fileEpoch'])
+        self.assertIsNone(missing['inputBytes']); self.assertIsNone(missing['outputBytes'])
+        stub = self.reader.snapshot(calls[1]['callRef'], page['fileEpoch'])
+        self.assertEqual(stub['output'], 'Saved to /private/path; retained stub')
+        self.assertIsNone(stub['artifactRef'])
+        with self.assertRaises(ReaderError) as caught:
+            self.reader.snapshot(calls[2]['callRef'], page['fileEpoch'])
+        self.assertEqual(caught.exception.code, 413)
+        for route in ('/api/claude/interrupt','/api/claude/set_model','/api/claude/apply_effort'):
+            self.assertEqual(self.request(route, 'POST', {})[0], 405)
+        self.assertEqual(self.request('/api/claude/send', 'POST', {})[0], 409)
+        self.host.gap = True
+        self.assertEqual(self.request('/api/claude/events?' + urlencode(self.address()))[0], 409)
+
+    def test_history_same_uuid_is_explicit_independent_provenance_not_live_routing(self):
+        path = Path(self.temp.name) / (UUID + '.jsonl')
+        path.write_text(json.dumps({'type':'user','uuid':UUID,'parentUuid':None,'sessionId':UUID,
+            'version':'synthetic-v1','origin':{'kind':'human'},'message':{'role':'user','content':'native separate'}})+'\n')
+        self.host.user('live separate')
+        _, _, inventory = self.request('/api/claude/sessions')
+        hostrow = inventory['sessions'][0]
+        _, _, native = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
+        row = native['sessions'][0]
+        self.assertEqual(row['historySeam']['executionId'], EX)
+        self.assertEqual(row['historySeam']['overlap'], 'unmerged')
+        nativepage = self.page({'sessionRef':row['sessionRef'], 'scopeRef':row['scopes'][0]['scopeRef']})
+        self.assertEqual(nativepage['events'][0]['text'], 'native separate')
+        livepage = self.page({'sessionRef':hostrow['sessionRef'], 'scopeRef':hostrow['scopes'][0]['scopeRef']})
+        self.assertEqual(livepage['events'][0]['text'], 'live separate')
+        self.host.offline = True
+        self.assertEqual(self.request('/api/claude/events?' + urlencode({'targetRef':livepage['targetRef']}))[0], 502)
+        self.assertEqual(self.request('/api/claude/events?' + urlencode({'targetRef':nativepage['targetRef']}))[0], 200)
+
+    def test_bounded_index_and_raw_oversize_are_honest(self):
+        self.reader.index_records = 2
+        for n in range(4):
+            self.host.frame('assistant', [{'type':'text','text':str(n)}], 'a'+str(n))
+        page = self.page(self.address())
+        self.assertEqual(page['status'], 'index-limit')
+        self.assertEqual(len(page['events']), 2)
+        self.assertIsNone(page['targetRef'])
+        self.assertIn('Later history', page['indexLimit']['message'])
+        self.reader = ClaudeFacade(self.reader.history, self.host)
+        self.httpd.claude_reader = self.reader
+        self.host.add({'type':'assistant'}, raw=b'x'*(SOURCE_LIMIT+1))
+        page = self.page(self.address())
+        self.assertTrue(any(d['status']=='source-limit' for d in page['diagnostics']))
+        self.assertIsNone(page['targetRef'])
+
+    def test_read_client_is_whitelisted_and_context_generation_race_refuses(self):
+        for method in ('send','resume','launch','interrupt','set_model','close_input'):
+            with self.assertRaises(ValueError):
+                PaneHostClient().call(method)
+        self.host.user('human')
+        page = self.page(self.address())
+        original = self.reader._prose
+        def changed(row, cache):
+            value = original(row, cache)
+            self.host.record['generation'] = 2
+            return value
+        with patch.object(self.reader, '_prose', side_effect=changed):
+            code, _, body = self.request('/api/claude/context?' + urlencode({'targetRef':page['targetRef'],'targetRevision':1}))
+        self.assertEqual(code, 409, body)
+        self.assertNotIn('text', body)
+
+    def test_metadata_only_result_update_never_rereads_input_or_prose_and_frozen_context_survives(self):
+        self.host.user('human')
+        self.host.frame('assistant', [{'type':'text','text':'long prose '*10000},
+            {'type':'tool_use','id':'c','name':'Read','input':{'huge':'🌈'*100000}}], 'a')
+        address = self.address()
+        first = self.page(address)
+        self.host.calls.clear()
+        result_cursor = self.host.frame('user', [{'type':'tool_result','tool_use_id':'c','content':'done'}], 'r')
+        delta = self.page({**address, 'cursor':first['deltaCursor']})
+        self.assertEqual(delta['eventUpdates'], [])
+        self.assertEqual(len(delta['summaryUpdates']), 1)
+        self.assertEqual([p['cursor'] for m,p in self.host.calls if m=='raw'], [result_cursor])
+        context = self.reader.context(first['targetRef'], 1)
+        self.assertIn('long prose', context['text'])
+        verified = self.page({'targetRef':first['targetRef']})
+        self.assertEqual(verified['targetRef'], first['targetRef'])
+        self.assertEqual(verified['targetInfo']['leafRef'], first['targetInfo']['leafRef'])
+        self.assertEqual(verified['targetInfo']['contextIdentity'], first['targetInfo']['contextIdentity'])
+
+    def test_array_replay_exact_receipt_proof_partial_preview_and_visible_result_receipt(self):
+        self.host.receipts['external'] = {'submitted':'genuine array human','acknowledged':False}
+        self.host.frame('user', [{'type':'text','text':'genuine array human'}], 'external', isReplay=True)
+        self.host.receipts['mixed'] = {'submitted':'NOT HUMAN','acknowledged':True}
+        self.host.frame('user', [{'type':'text','text':'NOT HUMAN'},
+            {'type':'tool_result','tool_use_id':'x','content':'tool'}], 'mixed', isReplay=True)
+        self.host.stream({'type':'message_start','message':{'id':'p'}})
+        self.host.stream({'type':'content_block_start','index':0,'content_block':{'type':'tool_use','id':'c','name':'Read','input':{}}})
+        self.host.stream({'type':'content_block_delta','index':0,'delta':{'type':'input_json_delta','partial_json':'{"file":"/a"}'}})
+        self.host.add({'type':'result','uuid':'result','session_id':UUID,'result':'terminal message',
+            'subtype':'success','is_error':True,'errors':['real error'],'permission_denials':[{'tool_name':'Read'}],
+            'origin':{'kind':'user'},'result_index':1,'user_message_uuid':'external'})
+        page = self.page(self.address())
+        partial = [r for r in page['events'] if r['kind']=='assistant'][0]
+        self.assertEqual(partial['calls'][0]['previewData']['status'], 'available')
+        receipt = [r for r in page['events'] if r['kind']=='result'][0]
+        self.assertEqual(receipt['text'], 'terminal message')
+        self.assertTrue(receipt['receipt']['is_error'])
+        self.assertEqual(receipt['receipt']['errors'], ['real error'])
+        self.assertEqual(receipt['receipt']['task_acceptance'], 'unjudged')
+        context = self.reader.context(page['targetRef'], 2)
+        self.assertEqual(context['text'], '[USER]\ngenuine array human')
+
+    def test_incident_pages_exhaust_and_same_uuid_exact_transcript_mirror_hidden_only_with_full_witness(self):
+        content = [{'type':'text','text':'same'}]
+        event_uuid = '22222222-2222-4222-8222-222222222222'
+        self.host.frame('assistant', content, event_uuid)
+        for n in range(240):
+            self.host.add(kind='incident', detail={'incident_id':'i'+str(n),'category':'unknown','task_acceptance':'unjudged'})
+        address = self.address(); page = self.page(address)
+        incidents = list(page['incidents'])
+        for _ in range(10):
+            if not page['hasMore']:
+                break
+            page = self.page({**address,'cursor':page['nextCursor']})
+            incidents.extend(page['incidents'])
+        self.assertFalse(page['hasMore'])
+        self.assertEqual([i['incident_id'] for i in incidents], ['i'+str(n) for n in range(240)])
+        native = {'type':'assistant','uuid':event_uuid,'parentUuid':None,'sessionId':UUID,'version':'synthetic-v1',
+                  'message':{'role':'assistant','content':content}}
+        path = Path(self.temp.name)/(UUID+'.jsonl')
+        path.write_text(json.dumps(native)+'\n')
+        _, _, inventory = self.request('/api/claude/sessions')
+        _, _, mirror = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
+        self.assertEqual(mirror['sessions'], [])
+        native['uuid'] = '33333333-3333-4333-8333-333333333333'
+        path.write_text(json.dumps(native)+'\n')
+        _, _, inventory = self.request('/api/claude/sessions')
+        _, _, unrelated = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
+        self.assertEqual(len(unrelated['sessions']), 1)  # same text/provider is not identity
+        self.assertIn('Native history boundary', unrelated['sessions'][0]['title'])
+
+    def test_resume_user_echo_receipt_lineage_deduplicates_without_collapsing_distinct_humans(self):
+        self.host.user('same human', uuid='first')
+        self.host.user('same human', uuid='second')
+        first = self.page(self.address())
+        self.assertEqual(len(first['events']), 2)
+        self.host.record['generation'] = 2
+        self.host.frame('user', 'same human', 'first', isReplay=True)
+        second = self.page(self.address())
+        self.assertEqual(len(second['events']), 2)
+        self.assertEqual(second['events'][0]['replayGenerations'], [2])
+        self.assertEqual(second['events'][0]['recordRef'], first['events'][0]['recordRef'])
+        self.assertEqual(second['events'][1]['recordRef'], first['events'][1]['recordRef'])
+
+    def test_unknown_native_conversation_block_is_visible_but_not_usable_context(self):
+        self.host.frame('assistant', [{'type':'text','text':'not qualified'}, {'type':'future-prose','value':'unknown'}], 'a')
+        page = self.page(self.address())
+        self.assertIsNone(page['targetRef'])
+        self.assertTrue(any('unsupported-native-block' in d['status'] for d in page['diagnostics']))
+
+    def test_selected_final_and_model_result_raw_hashes_refuse_substituted_bodies(self):
+        input_cursor = self.host.frame('assistant', [{'type':'tool_use','id':'c','name':'Read','input':{'x':1}}], 'a')
+        output_cursor = self.host.frame('user', [{'type':'tool_result','tool_use_id':'c','content':'original'}], 'r')
+        page = self.page(self.address())
+        call = page['events'][0]['calls'][0]
+        original_output = self.host.raw[output_cursor]
+        self.host.raw[output_cursor] = original_output.replace(b'original', b'replaced')
+        with self.assertRaises(ReaderError) as caught:
+            self.reader.snapshot(call['callRef'], page['fileEpoch'])
+        self.assertEqual(caught.exception.status, 'stale-epoch')
+        self.host.raw[output_cursor] = original_output
+        self.host.raw[input_cursor] = self.host.raw[input_cursor].replace(b'"x": 1', b'"x": 2')
+        with self.assertRaises(ReaderError):
+            self.reader.snapshot(call['callRef'], page['fileEpoch'])
+        with self.assertRaises(ReaderError):
+            self.reader.witness(call['callRef'], page['fileEpoch'])
+
+
+if __name__ == '__main__':
+    unittest.main()

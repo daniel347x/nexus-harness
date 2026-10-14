@@ -121,6 +121,36 @@ test('native missing is unknown, not zero/copyable placeholders or evidence of r
   assert.equal(f.api.state().terminal,true);
 });
 
+function hostRecord(input, output, {terminal=false,inputFinal=false,live=true}={}) {
+  const data=nativeRecord(input,output);
+  data.selection.source='host'; data.provenance=data.snapshot.provenance='host-durable-feed';
+  Object.assign(data.snapshot,{live,terminal,inputFinal});
+  return data;
+}
+test('only explicit host-live selected call polls partial→final, preserves selection/scroll, then stops',async()=>{
+  const f=fixture(), data=hostRecord('{"doc":"par',null);
+  f.mailbox({...nativeMail(),selection:data.selection});f.response(data);await f.api.pollInspection();
+  assert.equal(f.api.state().terminal,false);assert.match(f.el('inspector-input-label').textContent,/not-final fragment/);
+  const input=f.el('inspector-input'),output=f.el('inspector-output');input.scrollTop=31;output.scrollTop=42;
+  f.range({isCollapsed:false,anchorNode:{owner:input.id}});
+  const exact='{"n":900719925474099312345,"doc":"real\\nnewline 😀"}';
+  f.response(hostRecord(exact,'<saved offload stub>',{terminal:true,inputFinal:true}));f.advance();await f.api.pollInspection();
+  assert.equal(input.textContent,'{"doc":"par');assert.equal(input.scrollTop,31);assert.equal(output.scrollTop,42);
+  await f.el('inspector-copy-input').onclick();assert.equal(f.copies.at(-1),exact);
+  assert.equal(f.api.state().terminal,true);f.range(null);f.api.render();assert.ok(input.textContent.includes('900719925474099312345'));
+  const reads=f.reads.length;f.advance(50000);await f.api.pollInspection();assert.equal(f.reads.length,reads);
+  assert.equal(f.api.state().selected.callRef,'call-ref');assert.equal(f.el('inspector-input').focusCount,0);
+});
+test('host inspector refuses missing honest liveness/provenance and never infers polling from absent output',async()=>{
+  for(const change of [d=>delete d.snapshot.terminal,d=>delete d.snapshot.inputFinal,d=>delete d.snapshot.live,
+    d=>d.snapshot.provenance='recorded-jsonl']) {
+    const f=fixture(), d=hostRecord('input',null);change(d);f.mailbox({...nativeMail(),selection:d.selection});f.response(d);
+    await f.api.pollInspection();assert.equal(f.api.state().snapshot,null);assert.equal(f.api.state().terminal,true);
+  }
+  const f=fixture(), d=hostRecord('input',null,{live:false,terminal:false,inputFinal:true});
+  f.mailbox({...nativeMail(),selection:d.selection});f.response(d);await f.api.pollInspection();assert.equal(f.api.state().terminal,true);
+});
+
 test('native complete backend/record/block/call/FileEpoch/source/count discriminators reject wrong-adapter responses', async () => {
   for (const mutate of [d=>d.backend='opencode', d=>d.identity={...d.identity,recordHash:'changed'},
     d=>d.identity={...d.identity,blockIndex:2}, d=>d.snapshot.fileEpoch='new-epoch',

@@ -1,15 +1,31 @@
-# transcription-pane: Transcription Control for OpenCode
+# transcription-pane: Transcription Control for OpenCode / Claude
 
-## Claude history (read-only) — the terminal cockpit is gone
+## Claude live / history visibility (read-only) — the terminal cockpit is gone
 
-The pane's Claude Code support is now **read-only history**: browse, Inspect and
-history Refine from local JSONL transcripts through `claude_reader.py` and the
-`/sessions` page. The terminal cockpit was removed — controller, tmux launch,
-Arm/Send/control, qualification and generation-specific hooks. **Claude
-Send/control is unavailable until the headless Claude Manager host is built**: a
-Claude target's Send is refused visibly, including direct hotkey/function calls,
+Choose **Claude / live and history** on the same pane origin. In a full-width tab
+(leave Chrome's CodeNomad split view for Claude), dictation and the existing
+inspector stay on the left; the **existing `/sessions` component** is embedded on
+the right, not a second viewer or editor. At narrow widths it stacks below the
+editor. OpenCode mode hides the embed and preserves the original split-view route.
+Switches retain drafts, provider settings, the held inspector and browser scroll;
+CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden polls
+pause. `/sessions` remains an optional standalone read-only convenience.
+
+Host-registered Manager/Conductor/worker/helper/base sessions use the independent
+headless host's **durable event feed** through `claude_live.py`; unmanaged sessions
+still use contained JSONL history through `claude_reader.py`. Source, role,
+generation and read-only capabilities are explicit, with honest incidents,
+native retries, silence, background tasks and unknown ownership—not inferred
+busy/idle or task acceptance. Browsing cannot launch/resume/control a process.
+**All Claude Send/control remains disabled in this unit**, including a registered
+Manager. A Claude target's Send is refused visibly, including direct hotkey/function calls,
 and **never falls through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
+
+The terminal cockpit remains removed—controller, tmux launch, Arm/Send/control,
+qualification and generation-specific hooks. The headless host is separate;
+Manager Send and controls belong to the next unit. Refine keeps its existing
+independent provider/API billing, not the native Max subscription.
 
 Supported transcript shapes: fixture-validated `2.1.185` and the synthetic policy
 shape `synthetic-v1`, plus the independently evidenced native layouts `2.1.296`
@@ -35,7 +51,9 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 ### History page and API
 
-`sessions.html`/`sessions.js` are same-origin, no-store, read-only. Browsing never
+`sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
+embedded and standalone views. Role filters distinguish Manager, Conductor,
+workers and unmanaged history. Browsing never
 targets or Inspects. **Use-for-target** performs hello → editor-presence →
 metadata target → validation with an explicit applied/rejected ACK; absent editor
 says not applied, timeout withholds an applied claim, and there is no retry or
@@ -77,6 +95,24 @@ handling; no cross-origin OPTIONS grant; no-store):
 `/api/tool-selection` and `/api/tool-record` dispatch by source; the OpenCode
 legacy schema/wire witnesses stay separate and intact. Native raw strings/counts
 come only from the reader; display options never reserialize them.
+
+Host pages use these same endpoints and opaque handles; labels are not routing
+authority. Inventory/target metadata adds `source:"host"`, `role`, `executionId`
+(`cc-<native-uuid>`), integer `generation`, read-only `capabilities`, and
+`liveState` observations. Pages add resident-only `eventUpdates` for stable
+partial→final replacements alongside legacy `summaryUpdates`, and bounded
+incident evidence. Reconnect cursors are opaque server witnesses to the durable
+host cursor; gap, generation or epoch boundaries refuse rather than splice.
+The selected host call alone may refresh until explicit settlement; unmanaged
+history still stops automatic inspection reads. Neither missing output nor a
+successful result/exit proves task acceptance or an idle process.
+
+History/live overlap is conservative: a complete supported native main path is
+hidden as a mirror only when **every** conversation record matches a durable
+UUID/scope/kind/exact lexical-content witness. Otherwise it remains explicitly
+labeled **Native history boundary**, not another live target. Native-only prior
+history is not guessed into the host's Refine context; select that history source
+deliberately if needed. No text-only or provider-message-ID-only deduplication.
 
 ### Reader and index limits
 
@@ -125,11 +161,12 @@ current behavior only.
 
 ### Removed transport and old private receipts
 
-`POST /api/claude/send` explicitly refuses with 409 `unavailable`; history browsing
+`POST /api/claude/send` explicitly refuses with 409 `unavailable`; browsing
 cannot start/resume a Manager. The old binding/delivery/Arm/Release/control routes
 and `CLAUDE_CONTROLLER_RUN` adoption no longer exist. The interim interactive WSL
 launcher (`scripts/claude_manager_interim.sh`) and independent Windows launcher
-remain; no replacement host is implemented here.
+remain; the replacement headless host is an independent component under `scripts/`
+(see `docs/claude-headless-host.md`), never started or stopped by this viewer.
 
 Local cleanup is held for two unresolved preflight receipts in old runs
 `Manager-20261013-174727-ee1f86-exit` and `Manager-20261013-180029-b87f2e-exit`.
@@ -449,6 +486,16 @@ HTTP also connect production history → Handler → one mailbox → reader → 
 inspector with exact raw Copy/counts, plus actual sender/receiver channel owners.
 Named wrong-adapter/guard mutations must fail real assertions, not just import errors.
 Use unique ignored `tmp/chrome-pane-*` profiles, never Dan's profile/live9911/9899.
+
+Live-mode checks additionally use `tests/test_claude_live.py`,
+`tests/claude-mode.test.cjs`, `tests/claude-live-sessions.test.cjs`, and the actual
+markup `tests/claude-mode.html` / `tests/claude-live-sessions.html` at16000ms.
+They cover dense40-call pages, host/history overlap, durable reconnect/gaps,
+partial→final/replayed/result pairing, old paging, scoped context exclusions,
+live selected inspector settlement, real DOM selection/focus/scroll, disabled
+Claude Send, hidden-embed polling and narrow/full-width layout. These are inert
+transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
+production activation remain unperformed.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     scratch=$(mktemp -d /tmp/opencode/pane-offline.XXXXXX)   # fresh short isolated HOME for the test run

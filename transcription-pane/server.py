@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
+from claude_live import ClaudeFacade  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -58,7 +59,7 @@ def configured_claude_reader():
     stores = [{"id": "native", "root": os.environ.get("CLAUDE_HISTORY_ROOT", "/home/daniel347x/.claude/projects"), "native": True}]
     if os.environ.get("CLAUDE_WINDOWS_HISTORY_ROOT"):
         stores.append({"id": "windows", "root": os.environ["CLAUDE_WINDOWS_HISTORY_ROOT"], "native": False})
-    return ClaudeReader(stores)
+    return ClaudeFacade(ClaudeReader(stores))
 
 
 _claude_reader = configured_claude_reader()
@@ -280,6 +281,11 @@ class ToolMailbox:
         Caller holds reader.lock. Do not reconstruct native records or retain bodies
         here: callRef is the reader's originating page/path/record/block witness.
         """
+        if isinstance(reader, ClaudeFacade):
+            witness = reader.witness(call_ref, file_epoch)
+            if witness is not None:
+                return witness
+            reader = reader.history
         identity, uid, number, callid = reader._get(call_ref, "call")
         sid, path, scope, leaf, epoch = identity
         index = reader._index(sid, path)
@@ -381,7 +387,7 @@ class ToolMailbox:
                         current()
                         return envelope(epoch=epoch, revision=revision, selection=selected,
                                         identity=selected["identity"], snapshot=native, status=native["status"],
-                                        provenance="recorded-jsonl", fetchedAt=int(time.time() * 1000))
+                                        provenance="host-durable-feed" if selected.get("source") == "host" else "recorded-jsonl", fetchedAt=int(time.time() * 1000))
                 if selected.get("sourceError"):
                     raise ToolError(409, "CodeNomad source association failed: " + selected["sourceError"])
                 witness = selected.get("association")
@@ -629,7 +635,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector and contained Claude history reads; Claude Send explicitly refuses until a separate host exists.,
+#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector and read-only composite Claude host/history projection; every Claude Send still refuses.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -752,6 +758,10 @@ class Handler(BaseHTTPRequestHandler):
         the old path, and the reader alone establishes its unique extension/join.
         The whole envelope still has the ordinary 8 MiB refusal ceiling.
         """
+        if isinstance(reader, ClaudeFacade):
+            if reader.summary_updates(args, result):
+                return
+            reader = reader.history
         if result.get("change") != "append" or not args.get("cursor"):
             return
         with reader.lock:
@@ -787,7 +797,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ReaderError(405, "method", "Claude Send requires POST")
                 if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
                     raise ReaderError(403, "origin", "pane same-origin JSON Send only")
-                raise ReaderError(409, "unavailable", "Claude Send unavailable until the headless host is installed; history is read-only")
+                raise ReaderError(409, "unavailable", "Claude Send unavailable in this read-only viewer; headless host Manager Send is disabled until its separate unit")
             if path == "/api/claude/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "native Inspect requires POST")
@@ -829,21 +839,29 @@ class Handler(BaseHTTPRequestHandler):
                     # Labels are reader-owned metadata, never supplied by the
                     # history channel. Recheck the target under the reader lock
                     # after paging; a replaced source must not yield an ACK.
-                    with reader.lock:
-                        index, scope, selected, _ = reader._target(result["targetRef"])
-                        if index.epoch != result["fileEpoch"]:
-                            raise ReaderError(409, "stale-epoch", "target changed during read")
-                        summary = reader.inventory.get((index.store, index.path), {})
-                        result["targetInfo"] = {
-                            "schemaVersion": 1, "backend": "claude", "targetRef": result["targetRef"],
-                            "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
-                            "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
-                            "scope": scope,
-                            "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid if selected else None,
-                            "title": summary.get("title") or reader._session_uuid(index.store, index.path),
-                            "source": "native" if reader.stores[index.store].get("native") else "windows-history",
-                            "status": "read-only · Send unavailable", "bindingRef": None,
-                        }
+                    host_info = reader.target_info(result) if isinstance(reader, ClaudeFacade) else None
+                    if host_info is not None:
+                        result["targetInfo"] = host_info
+                    else:
+                        native_reader = reader.history if isinstance(reader, ClaudeFacade) else reader
+                        with native_reader.lock:
+                            reader = native_reader
+                            index, scope, selected, _ = reader._target(result["targetRef"])
+                            if index.epoch != result["fileEpoch"]:
+                                raise ReaderError(409, "stale-epoch", "target changed during read")
+                            summary = reader.inventory.get((index.store, index.path), {})
+                            result["targetInfo"] = {
+                                "schemaVersion": 1, "backend": "claude", "targetRef": result["targetRef"],
+                                "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
+                                "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
+                                "scope": scope,
+                                "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid if selected else None,
+                                "title": summary.get("title") or reader._session_uuid(index.store, index.path),
+                                "source": "native" if reader.stores[index.store].get("native") else "windows-history",
+                                "role": "history", "executionId": None, "generation": None,
+                                "state": "unmanaged-history", "capabilities": {"history": True, "nativeInput": False, "controls": False},
+                                "status": "read-only · Send unavailable", "bindingRef": None,
+                            }
             except TypeError as e:
                 raise ReaderError(400, "schema", "required Claude query fields missing") from e
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

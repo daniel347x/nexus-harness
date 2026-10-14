@@ -1,0 +1,86 @@
+<!doctype html><meta charset="utf-8"><title>Isolated live Claude browser fixture — all transport inert</title>
+<style>body{margin:0}iframe{border:0;vertical-align:top;height:900px}#history{width:1000px}#editor{width:420px}pre{white-space:pre-wrap}</style>
+<iframe id="history" title="Actual live/history viewer"></iframe><iframe id="editor" title="Actual existing inspector"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,js,css,index,inspector]=await Promise.all(['sessions.html','sessions.js','sessions.css','index.html','tool-inspector.js'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    window.liveFixture={mail:{epoch:'mail',revision:1,selection:null},requests:[],copied:[],errors:[]};
+    liveFixture.raw=' \r\n'+String.raw`{"doc":"Heading\n\tline 😀\\n literal <img src=x>","big":900719925474099312345,"n":-0}`+'\r\n'+'🌈\n'.repeat(12000);
+    liveFixture.identity={storeRef:'store',sessionRef:'host',scopeRef:'main',leafRef:'leaf',recordRef:'r0',sessionUuid:'native-uuid',scope:'main',leafUuid:'leaf-uuid',recordUuid:'uuid0',recordHash:'witness',blockIndex:0,callId:'tool0',callRef:'call0',fileEpoch:'epoch'};
+    liveFixture.snapshot=()=>({schemaVersion:1,backend:'claude',epoch:'mail',revision:liveFixture.mail.revision,selection:liveFixture.mail.selection,identity:liveFixture.identity,provenance:'host-durable-feed',snapshot:{schemaVersion:1,backend:'claude',callRef:'call0',fileEpoch:'epoch',provenance:'host-durable-feed',status:'stored',live:true,terminal:true,inputFinal:true,input:liveFixture.raw,output:liveFixture.raw,inputAvailability:'stored',outputAvailability:'stored',inputBytes:new TextEncoder().encode(liveFixture.raw).length,outputBytes:new TextEncoder().encode(liveFixture.raw).length}});
+    const editorMock=`
+      const fixture=parent.liveFixture;addEventListener('error',e=>fixture.errors.push(e.message));
+      window.fetch=async(url,opts)=>{fixture.requests.push(['editor',url]);let data;if(url==='/api/tool-selection')data=fixture.mail;else if(url.startsWith('/api/tool-record'))data=fixture.snapshot();else throw new Error('No live editor request: '+url);return new Response(JSON.stringify(data));};
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>fixture.copied.push(t)},configurable:true});
+    `;
+    const editorFrame=document.getElementById('editor');editorFrame.srcdoc=index.replace('<head>',`<head><base href="${base.href}">`).replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(editorMock)}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+    await new Promise(r=>editorFrame.onload=r);await sleep(50);
+    const mock=`
+      window.fixture={requests:[],messages:[],errors:[],previewCalls:0};addEventListener('error',e=>fixture.errors.push(e.message));
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      fixture.host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,source:'host',role:'manager',title:'Manager',cwd:'fixture',state:{owner:'owned'},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
+      fixture.sessions=[fixture.host,{...fixture.host,sessionRef:'conductor',role:'conductor',title:'Conductor'},{...fixture.host,sessionRef:'worker',role:'worker',title:'Worker'},{...fixture.host,sessionRef:'history',source:'linux-history',title:'History'}];
+      fixture.descriptor=v=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(v).length,jsonCharacters:Array.from(JSON.stringify(v)).length,head:Array.from(v).slice(0,128).join(''),tail:Array.from(v).slice(-128).join('')}});
+      fixture.event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'streaming',text,calls:[]});
+      fixture.tool=(n,status='streaming',value='partial '+n+' 🌈')=>({...fixture.event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:fixture.descriptor(value),inputBytes:new TextEncoder().encode(value).length,outputBytes:null}]});
+      fixture.page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',branches:[],liveState:{owner:'unknown',nativeRetry:{attempt:3},silence:{duration:601},backgroundTasks:{task:'running'},settings:{status:'unverified'},escalation:{state:'pending'}},incidents:[{kind:'unknown_error',recipient:'Dan'}],...extra});
+      fixture.data=fixture.page(Array.from({length:40},(_,i)=>fixture.tool(i,'streaming',i===0?'🌈'.repeat(100001)+'TAIL-A':undefined)));
+      window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);}};
+      window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
+        if(url.startsWith('/api/claude/sessions'))data=env({sessions:fixture.sessions,hasMore:false,status:'complete'});
+        else if(url.startsWith('/api/claude/events'))data=fixture.data;
+        else if(url==='/api/tool-selection')data=parent.liveFixture.mail;
+        else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);parent.liveFixture.mail={epoch:'mail',revision:parent.liveFixture.mail.revision+1,selection:{...c,source:'host',identity:parent.liveFixture.identity,toolName:'mcp__workflowy__node',sessionTitle:'Manager',scope:'main'}};data=parent.liveFixture.mail;}
+        else throw new Error('No live history request: '+url);return new Response(JSON.stringify(data));};
+    `;
+    const frame=document.getElementById('history');frame.srcdoc=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actual=opcToolPreview;window.opcToolPreview={...actual,preview:(...a)=>{fixture.previewCalls++;return actual.preview(...a);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+    await new Promise(r=>frame.onload=r);await sleep(100);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api,ed=editorFrame.contentWindow.document,e=id=>ed.getElementById(id);
+    check('actual scripts initialize without errors',w.fixture.errors.length===0&&liveFixture.errors.length===0);
+    check('explicit Manager/Conductor/worker/history roles',/Manager.*Conductor.*Worker.*History/s.test(el('sessions-list').textContent));
+    el('sessions-role').value='worker';el('sessions-role').dispatchEvent(new w.Event('change'));
+    check('page-local role filter performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.length===1);
+    el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));el('sessions-list').querySelector('button').click();await sleep(50);
+    check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.length===2&&w.fixture.previewCalls===40);
+    check('shared long Unicode preview includes exact distinct tail',el('history-events').querySelector('.tool-preview').textContent.includes('TAIL-A'));
+    check('compact tools-only and three-line density default',el('history-tools').checked&&getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3'&&getComputedStyle(el('history-events').querySelector('pre')).display==='none');
+    check('native input and mutations unavailable',el('history-capabilities').textContent.includes('Native input capability: unavailable')&&!d.querySelector('textarea'));
+    check('retry/silence/unknown/background/settings/escalation honest evidence',/unknown.*nativeRetry.*silence.*backgroundTasks.*unverified.*pending.*unknown_error/s.test(el('history-live').textContent));
+    el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
+    check('full messages and five-line choice use same mounted events',getComputedStyle(el('history-events').querySelector('pre')).display!=='none'&&getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5');
+    const row=api.state.rows.get('r0'),article=row.node,prose=row.prose,button=row.calls[0].node,preview=button.children[1],scroll=el('history-viewport');
+    scroll.scrollTop=35;const before=scroll.scrollTop;button.focus();api.reconcile([{...w.fixture.tool(0,'streaming','changed input'),text:'changed prose'}],'delta','epoch');
+    check('changed live event preserves article/prose/tool focus and scroll',row.node===article&&row.prose===prose&&row.calls[0].node===button&&d.activeElement===button&&scroll.scrollTop===before);
+    const range=d.createRange();range.setStart(preview.firstChild,1);range.setEnd(preview.firstChild,8);w.getSelection().addRange(range);const selected=w.getSelection().toString(),old=preview.textContent;
+    const final={...w.fixture.tool(0,'stored','Final 😀 input'),text:'Final prose'};final.calls[0].outputBytes=262144;w.fixture.data=w.fixture.page([],{eventUpdates:[final]});await api.page('delta','delta');
+    check('selected preview survives partial-final update with mounted node',w.getSelection().toString()===selected&&preview.textContent===old&&row.calls[0].node===button&&row.deferred);
+    w.getSelection().removeAllRanges();await sleep(30);
+    check('release applies final preview/status/counts without remount',preview.textContent.includes('Final')&&button.textContent.includes('256.0 KiB')&&row.prose===prose&&prose.textContent==='Final prose'&&!row.deferred);
+    const proseRange=d.createRange();proseRange.selectNodeContents(prose);w.getSelection().addRange(proseRange);api.reconcile([{...final,text:'Later final prose'}],'delta','epoch');
+    check('full prose text selection is also deferred',w.getSelection().toString()==='Final prose'&&prose.textContent==='Final prose');w.getSelection().removeAllRanges();await sleep(30);
+    check('full prose latest repaint on release',prose.textContent==='Later final prose');
+    e('transcript').value='dictation untouched\n🌈';e('transcript').focus();button.click();await sleep(800);
+    check('deliberate bar opens existing host inspector once',api.state.accepted?.callRef==='call0'&&liveFixture.requests.filter(([owner,url])=>url.startsWith('/api/tool-record')).length===1&&!e('tool-inspector').hidden);
+    check('existing pretty renderer keeps lexical numbers and Unicode',e('inspector-input').textContent.includes('900719925474099312345')&&e('inspector-output').textContent.endsWith('🌈\n'));
+    e('inspector-readable-input').checked=true;e('inspector-readable-input').dispatchEvent(new editorFrame.contentWindow.Event('change'));
+    check('existing readable view decodes exactly one newline layer',e('inspector-input').textContent.includes('Heading\n\tline 😀\\n literal <img')&&!e('inspector-input').querySelector('img'));
+    e('inspector-copy-input').click();await sleep(10);check('existing raw Copy remains lexical and complete',liveFixture.copied.at(-1)===liveFixture.raw);
+    const input=e('inspector-input'),output=e('inspector-output');input.scrollTop=10;output.scrollTop=120;const held=output.firstChild,heldText=output.textContent;
+    api.reconcile(Array.from({length:220},(_,i)=>w.fixture.event(100+i)),'delta','epoch');
+    check('UI eviction retains held inspector/raw reading position and dictation',output.firstChild===held&&output.textContent===heldText&&output.scrollTop===120&&e('transcript').value==='dictation untouched\n🌈'&&api.state.accepted.callRef==='call0');
+    check('bounded event residency and no inspection on arrival',api.state.rows.size===200&&w.fixture.requests.filter(([url])=>url==='/api/claude/inspect').length===1);
+    for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px actual markup stays within page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&scroll.clientHeight>=260);}
+    w.fixture.data=w.fixture.page([w.fixture.event(400)],{change:'gap',diagnostics:[{offset:0,status:'durable gap; unknown records retained'}]});await api.page('delta','delta');
+    check('gap diagnostics visible rather than silently idle',el('history-status').textContent.includes('durable gap'));
+    check('no target/Send/control request or tool fetch storm',w.fixture.messages.length===0&&w.fixture.requests.every(([url])=>!url.includes('send')&&!url.includes('control')&&!url.includes('tool-record')));
+    check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
+  }catch(e){results.push({name:e.message,passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);document.body.dataset.testPassed=String(results.every(x=>x.passed));
+})();
+</script>

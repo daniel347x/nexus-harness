@@ -199,14 +199,14 @@ function sameRefineTarget(frozen, draft = false) {
   if ((ls.get(K.nativeNoContext, 'false') === 'true') !== frozen.noContext) return false;
   const current = state.claudeTarget, original = frozen.target;
   if (!original || !current) return original === current;
-  return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k=>current[k] === original[k]);
+  return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>current[k] === original[k]);
 }
 
 async function revalidateRefineTarget(frozen, signal) {
   if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
   if (frozen.backend === 'claude' && frozen.target) {
     const actual = await fetchClaudeTarget(frozen.target.targetRef, signal);
-    if (!['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope'].every(k=>actual[k] === frozen.target[k])) {
+    if (!['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
       throw new Error('Claude source/path/epoch changed; original retained');
     }
   }
@@ -224,17 +224,21 @@ function targetRefValid(ref) { return typeof ref === 'string' && /^[A-Za-z0-9_-]
 function validatedClaudeTarget(data, ref) {
   const t = data?.targetInfo;
   const refs = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch'];
+  const host = t?.source === 'host';
   if (data?.schemaVersion !== 1 || data.backend !== 'claude' || data.targetRef !== ref ||
       !['complete', 'incomplete-tail'].includes(data.status) || !t || t.schemaVersion !== 1 || t.backend !== 'claude' ||
       t.targetRef !== ref || refs.some(k => typeof t[k] !== 'string' || !t[k] || t[k].length > 256) ||
       ['sessionRef','scopeRef','leafRef','fileEpoch'].some(k => t[k] !== data[k]) ||
       !/^[0-9a-f-]{36}$/i.test(t.uuid) || (!/^[0-9a-f-]{36}$/i.test(t.leafUuid) &&
-        !(t.leafUuid === null && t.source === 'native' && data.events?.length === 0 && data.branches?.length <= 1 && data.diagnostics?.length === 0)) ||
-      t.scope !== 'main' || !['native', 'windows-history'].includes(t.source) || typeof t.title !== 'string' || t.title.length > 4096) {
+         !(t.leafUuid === null && (host || (t.source === 'native' && data.events?.length === 0 && data.branches?.length <= 1 && data.diagnostics?.length === 0)))) ||
+       t.scope !== 'main' || !['native', 'windows-history', 'host'].includes(t.source) || typeof t.title !== 'string' || t.title.length > 4096 ||
+       (host && (t.executionId !== 'cc-' + t.uuid || !Number.isSafeInteger(t.generation) || t.generation < 1 ||
+         !['Manager','conductor','worker','helper','base'].includes(t.role) || t.capabilities?.nativeInput !== false || t.capabilities?.controls !== false))) {
     throw new Error('native target identity is unavailable/mismatched; reselect');
   }
   return {schemaVersion:1, backend:'claude', targetRef:ref, ...Object.fromEntries(refs.map(k => [k,t[k]])),
-    uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null};
+     uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null,
+     ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,capabilities:{nativeInput:false,controls:false}} : {})};
 }
 async function fetchClaudeTarget(ref, signal) {
   const resp = await fetch('/api/claude/events?targetRef=' + encodeURIComponent(ref), {signal, cache:'no-store'});
@@ -273,7 +277,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       }
       invalidateTarget(); state.backend = 'claude'; state.target = null;
     }
-    state.claudeTarget = target; state.nativeTargetStatus = 'read-only · live-unqualified';
+    state.claudeTarget = target; state.nativeTargetStatus = 'read-only · Send disabled in this unit';
     renderTarget(); return target;
   } finally {
     clearTimeout(timeout);
@@ -301,7 +305,7 @@ async function handleTargetMessage(event) {
   state.targetActions.set(m.clientId, m.actionRevision);
   try {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
-    ack(true, 'history target ready for Refine; Claude Send unavailable');
+    ack(true, 'Claude prose target ready for Refine; all Claude Send disabled');
   } catch (e) { ack(false, e.message); }
 }
 async function initializeTargetState() {
@@ -400,23 +404,37 @@ async function resolveTarget() {
   renderTarget();
 }
 
+// @beacon[
+//   id=opc-pane@renderClaudeLayout,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Lazy same-origin sessions embed in Claude mode; retain dictation/inspector and iframe scroll on switches with no OpenCode layout or transport changes.,
+// ]
+function renderClaudeLayout(native) {
+  document.body?.classList?.toggle('claude-mode', native);
+  const viewer = $('claude-viewer'), frame = $('claude-sessions-frame');
+  if (viewer) viewer.hidden = !native;
+  if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
+}
+
 function renderTarget() {
   const native = state.backend === 'claude';
+  renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
   $('send-btn').disabled = native || !!state.sending || !!state.refineAbort;
   if (!state.refineAbort) $('refine-btn').disabled = native && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
-  $('backend-status').textContent = native ? 'Claude history Refine · Claude Send unavailable' : 'OpenCode / CodeNomad';
+  $('backend-status').textContent = native ? 'Claude live / history viewer · prose-only Refine · all Claude Send unavailable (disabled in this unit)' : 'OpenCode / CodeNomad';
   const pill = $('target-pill');
   if (native) {
     const t = state.claudeTarget;
     pill.className = 'pill pill-manual';
-    pill.textContent = 'Claude · ' + (t ? t.title + ' · ' + t.uuid + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
+    pill.textContent = 'Claude · ' + (t ? (t.role ? t.role + ' · ' : 'history · ') + t.title + ' · ' + t.uuid + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
     pill.title = t ? [t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
     if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
-    else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main history target / refresh context';
+    else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main Claude target / refresh context';
     $('cache-info').textContent = '— · native metric unavailable';
     return;
   }
@@ -470,6 +488,7 @@ async function buildContext(sid, signal) {
           ctx.targetRevision !== frozen.targetRevision || typeof ctx.text !== 'string' ||
           ctx.bytes !== utf8len(ctx.text) || ctx.bytes > Number(saved)*1024 ||
           !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','leafUuid'].every(k=>ctx[k] === t[k]) ||
+          (t.source === 'host' && (ctx.source !== 'host' || ctx.executionId !== t.executionId || ctx.generation !== t.generation)) ||
           !Number.isSafeInteger(ctx.turns) || ctx.turns < 0 || !Number.isSafeInteger(ctx.users) || ctx.users < 0 || ctx.users > ctx.turns ||
           !Number.isSafeInteger(ctx.readAt) || ctx.readAt < 0) {
         throw new Error('Claude context identity/epoch/schema mismatch; original retained');
