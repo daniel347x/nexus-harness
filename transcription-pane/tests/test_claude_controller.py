@@ -1521,6 +1521,18 @@ class ControllerTests(unittest.TestCase):
         self.controller.observe(self.event(4, "Stop", lastAssistantHash=answer))
         return self.controller.state()["activity"]
 
+    def test_arm_survives_a_hook_landing_during_its_own_refresh(self):
+        """Run 9: a statusLine right after Stop landed between arm's two reads and failed the guard."""
+        self.controller.own(attended=True)
+        original, landed = self.controller.refresh, []
+        def refresh():
+            if not landed and sys._getframe(1).f_code.co_name == "_guard":  # the read the guard compares against
+                landed.append(self.controller.observe(self.event(3, "statusLine", model="claude-opus-5-5", effort="xhigh")))
+            original()
+        self.controller.refresh = refresh
+        self.assertTrue(self.controller.arm("hello", attended=True, normal_empty_prompt=True))
+        self.assertEqual(landed, [True])
+
     def test_typed_terminal_turn_returns_to_idle(self):
         self.assertEqual(self.controller.settled_position, 2)  # setUp's correlated Stop ended at position 1
         self.assertEqual(self.typed_turn(), "idle-candidate")

@@ -1795,6 +1795,8 @@ class ClaudeController:
 
     def _guard(self, expected, *, operation_in_hand=False):
         self.refresh()
+        if expected is None:
+            expected = self.revision  # an in-process caller checks the state as refreshed right here
         observed = self.probe()
         if (self.binding != "valid" or self.ownership != "owned" or self.activity != "idle-candidate" or
                 (self.delivery in ("pending", "uncertain") and not operation_in_hand) or not self._same_process(observed) or
@@ -1806,8 +1808,9 @@ class ClaudeController:
     def arm(self, text, *, attended, normal_empty_prompt):
         raw = prose_bytes(text)
         with self._authority():
-            self.refresh()
-            self._guard(self.revision)
+            # One refresh, inside the guard. Refreshing first and then guarding against that revision
+            # failed whenever a hook landed between the two reads (a statusLine right after Stop).
+            self._guard(None)
             if attended is not True or normal_empty_prompt is not True:
                 raise ControllerError("actual attended normal-empty-prompt assertion required")
             checkpoint = self.checkpoint()
@@ -2329,7 +2332,15 @@ class PreflightCoordinator:
                 # require fresh native activity and the original correlated Stop.
                 return None
             return state if state["activity"] == "idle-candidate" else None
-        return self.wait(idle)
+        self.wait(idle)
+        # Claude Code writes a statusLine a few hundred ms after Stop, and every hook voids an Arm. Let
+        # that trailing burst land (a quiet second, still idle) before the next step arms.
+        def settled():
+            before = self.controller.seq
+            self.sleep(1.0)
+            state = self.controller.state()
+            return state if state["activity"] == "idle-candidate" and self.controller.seq == before else None
+        return self.wait(settled)
 
     def exit_proof(self):
         c = self.controller
