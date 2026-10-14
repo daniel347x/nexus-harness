@@ -31,6 +31,14 @@ disclosures above the reply, initially expanded while streaming and collapsed fo
 stored history; updates retain your disclosure state, selection and viewport.
 Omitted/redacted/body-limit summaries are labeled, not reconstructed. Summaries are
 display-only and never enter assistant prose, Refine or conversation context.
+User messages and final assistant reply text render as Markdown by default:
+headings, emphasis, lists, tables, code, links and blockquotes. Streaming replies
+stay complete plain text until final. Locally vendored Marked + DOMPurify escape
+source HTML and sanitize rendered markup; images stay text and links open in a
+new tab with noopener/noreferrer. Thinking, tool previews and the inspector are
+unchanged. Display formatting never changes stored text or Refine context.
+Unchanged prose is not reparsed on polling/metadata updates. Activate with a pane
+page reload only (save unsaved dictation first); no pane/Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
 call** — its input only (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`;
 output is never occupancy) with an honest time, e.g. `context 348K / 1M (35%) · as of 15:29`.
@@ -587,11 +595,17 @@ Run every retained actual-markup browser suite plus the two-editor target regres
 through an ephemeral HTTP origin (real same-origin WindowProxy/postMessage, inert
 API transport, isolated Chrome profiles, never production 9911):
 
-    python3 transcription-pane/tests/run_browser_checks.py --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
+    python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains seven Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains eight Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
+covers user/assistant tables/lists/code, malicious HTML/links, plain streaming to
+final Markdown, selection deferral, unchanged-body parse caching, narrow layout
+and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
+and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
+the other seven retained suites keep their existing virtual-time runner.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture

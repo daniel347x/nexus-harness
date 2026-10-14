@@ -35,7 +35,7 @@
     check('inventory labels unknown/workspace and read-only source',el('sessions-list').textContent.includes('windows-history')&&el('sessions-list').textContent.includes('unknown'));
     check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.length===1);
     el('sessions-list').querySelector('button').click();await sleep(50);
-    check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('pre').nextSibling!==null);
+    check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);
     check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
     check('shared production preview consumer invoked',w.fixture.previewCalls===1);
     check('known empty versus missing stored sizes',el('history-events').textContent.includes('In stored: 0 KiB')&&el('history-events').textContent.includes('Out stored: —'));

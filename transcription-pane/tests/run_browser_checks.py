@@ -16,7 +16,7 @@ import time
 import uuid
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
-          'claude-voice', 'tool-inspector', 'claude-target-stability')
+          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown')
 
 
 class FixtureFiles(http.server.SimpleHTTPRequestHandler):
@@ -38,6 +38,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt-dir', type=Path, required=True)
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
+    parser.add_argument('--real-time-markdown', action='store_true',
+                        help='Run Markdown via Windows Node/Chrome CDP without virtual time for real timing receipts')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     receipt = args.receipt_dir.resolve()
@@ -50,6 +52,22 @@ def main():
     try:
         for suite in SUITES:
             profile = repo / 'tmp' / ('chrome-pane-check-' + uuid.uuid4().hex)
+            if suite == 'message-markdown' and args.real_time_markdown:
+                windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+                process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
+                    windows(repo / 'transcription-pane/tests/run_markdown_browser.cjs'),
+                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
+                    windows(receipt), windows(profile), windows(args.chrome)], capture_output=True, timeout=45)
+                (receipt / (suite + '.stderr')).write_bytes(process.stderr)
+                checks_file = receipt / (suite + '.json')
+                checks = json.loads(checks_file.read_text()) if checks_file.is_file() else {}
+                ok = process.returncode == 0 and checks.get('failed') == 0
+                results.append(dict(suite=suite, exit=process.returncode, passed=ok,
+                                    checks=checks.get('passed'), failures=checks.get('failed'),
+                                    timings=checks.get('timings'), profile=str(profile)))
+                print(json.dumps(results[-1]), flush=True)
+                (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
+                continue
             process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
                 '--no-default-browser-check', '--virtual-time-budget=16000', '--window-size=1400,1000',
                 '--user-data-dir=' + str(profile).replace('/mnt/e/', 'E:/'), '--dump-dom',

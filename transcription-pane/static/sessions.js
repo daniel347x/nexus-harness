@@ -281,7 +281,12 @@
       } else {
         if(row.result){row.result.remove();row.result=null;}
         if(row.prose.parentNode!==node)node.append(row.prose);
-        text(row.prose,typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`);
+        const source=typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`;
+        // Display-only Markdown on final genuine prose. Thinking and tool bodies
+        // retain their separate safe-text/inspector paths; partial replies stay text.
+        const markdown=['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.partial!==true;
+        if(globalThis.opcMessageMarkdown)opcMessageMarkdown.render(row.prose,source,markdown);
+        else text(row.prose,source); // complete safe text if a local asset fails to load
       }
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
@@ -341,7 +346,7 @@
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
     function makeRow(event,epoch) {
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('pre',undefined,'event-prose'),thinking:[],calls:[],size:0};
+      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0};
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     function trim(saved,mode) {
