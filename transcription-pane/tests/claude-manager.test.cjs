@@ -60,7 +60,8 @@ test('long Unicode/multiline full original and exact submission are journaled be
   const f=setup(),full=' \n'+('🧭 café 漢字\n\nlong paragraph\t😀\r\n'.repeat(4500))+'THE-TAIL\n ';
   f.box.value=full;
   f.server.beforePost=body=>{
-    const stored=JSON.parse(f.storage.get(f.api.K.claudeSend));assert.equal(stored.original,full);assert.equal(stored.submitted,full.trim());
+    const index=JSON.parse(f.storage.get(f.api.K.claudeSend));assert.equal(index.schemaVersion,2);
+    const stored=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+f.t.executionId+'/'+f.t.generation));assert.equal(stored.original,full);assert.equal(stored.submitted,full.trim());
     assert.equal(stored.messageUuid,body.messageUuid);assert.equal(f.api.readOriginals()[0].text,full);
   };
   await f.api.send();assert.equal(posts(f).length,1);assert.equal(posts(f)[0].body.original,full);assert.equal(posts(f)[0].body.submitted,full.trim());
@@ -130,7 +131,7 @@ test('server busy rejection does not strand Send button; subsequent fresh explic
 test('native applied readback and caller control UUID survive lost response; no Refine settings/default mutation',async()=>{
   const f=setup();f.box.value='draft';f.storage.set('refine_think_level','medium');f.server.loseControl=true;
   await f.api.controlClaude('apply_effort','high');const op=f.api.state.claudeControl;
-  assert.equal(JSON.parse(f.storage.get(f.api.K.claudeControl)).requestId,op.requestId);assert.equal(controlPosts(f).length,1);
+  assert.equal(JSON.parse(f.storage.get(f.api.K.claudeControl+':'+f.t.executionId+'/'+f.t.generation)).requestId,op.requestId);assert.equal(controlPosts(f).length,1);
   await f.api.controlClaude('apply_effort','high');assert.equal(controlPosts(f).length,1);
   const r=f.server.controls.get(op.requestId);Object.assign(r,{state:'applied',applied:true,effective:{model:'claude-sonnet-5-5',effort:'high'}});
   await f.api.pollClaudeManager();assert.equal(op.settled,true);assert.match(f.el('claude-control-receipt').textContent,/applied verified/);

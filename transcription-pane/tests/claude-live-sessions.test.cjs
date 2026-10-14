@@ -42,7 +42,7 @@ test('explicit host Manager/Conductor/worker/history filters are page-local and 
   await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager.*Conductor.*Worker.*History.*Unknown host role/s);
   for(const [role,count] of [['manager',1],['conductor',1],['worker',1],['history',1],['unknown',1],['all',5]]){f.el('sessions-role').value=role;f.el('sessions-role').onchange();assert.equal(f.el('sessions-list').children[0].children.length,count+1);}
   const reads=f.requests.length;f.el('sessions-role').value='history';f.el('sessions-role').onchange();assert.equal(f.requests.length,reads);assert.equal(f.api.state.listNext,'more');assert.match(f.el('sessions-filter-status').textContent,/do not search unloaded/);
-  await f.api.browse(host);assert.match(f.el('history-capabilities').textContent,/view-only|View-only/);assert.match(f.el('history-capabilities').textContent,/Native input capability: unavailable/);assert.match(f.el('history-source').textContent,/cc-native-uuid.*generation 2/);
+  await f.api.browse(host);assert.match(f.el('history-capabilities').textContent,/Connecting/);assert.match(f.el('history-capabilities').textContent,/readiness is checked automatically/);assert.match(f.el('history-source').textContent,/cc-native-uuid.*generation 2/);
   assert.equal(f.messages.length,0);assert.equal(f.api.state.accepted,null);
 });
 test('native children appear live under their parent; child clicks/polls/Inspect never send, target or mix the main view',async()=>{

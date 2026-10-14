@@ -159,7 +159,7 @@ test('CodeNomad heartbeat/context read completing inside Claude mode cannot upda
   const before = JSON.stringify(f.api.state.claudeTarget), revision = f.api.state.targetRevision;
   f.ctx.fetch = async url => {assert.equal(url,'/api/active-session'); return {json:async()=>({sessionId:'ses_other',title:'other',model:{id:'changed'}})};};
   await f.api.pollWatcher();
-  assert.equal(f.api.state.watcher.sessionId,'ses_other');
+  assert.equal(f.api.state.watcher,null); // Claude polling is independent of OpenCode services.
   await f.api.resolveTarget(); // explicit native refresh is now a U3 context operation, not a watcher effect
   assert.equal(JSON.stringify(f.api.state.claudeTarget),before); assert.equal(f.api.state.targetRevision,revision);
   assert.equal(f.api.state.target,null); assert.equal(f.api.state.ctx,null); assert.match(f.el('cache-info').textContent,/—/);

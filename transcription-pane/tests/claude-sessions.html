@@ -67,7 +67,7 @@
     check('standalone gives explicit integrated-panel instructions',el('target-status').textContent.includes('inside the pane you want to target'));
     frame.style.width='420px';await sleep(50);
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
-    check('Claude Send unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('Claude Send is unavailable'));
+    check('live Manager targeting is explained and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('selecting a live Manager targets Send/Refine automatically'));
     check('all transport mocked no source errors',w.fixture.errors.length===0);
     w.fixture.data={...w.fixture.page([w.fixture.event(1)]),
       contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:null,measured_at:1792005183.797},

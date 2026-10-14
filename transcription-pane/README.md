@@ -68,7 +68,9 @@ unknown rather than rejecting a whole page. Identity/epoch/schema and resource
 boundaries still refuse. Resident events deduplicate by UUID plus scope even if
 a later page changes their opaque record handle; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
-from the editor, after **Use-for-target**; the server checks role, exact UUID and current generation.
+from the editor. Selecting its live row in the integrated viewer targets it automatically;
+**Use as Send / Refine target** remains a fallback. Validation runs alongside the history load;
+the server checks role, exact UUID and current generation.
 Workers, Conductors and unmanaged history remain view-only, including direct hotkeys/API calls,
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
@@ -131,14 +133,22 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. Role filters distinguish Manager, Conductor,
-workers and unmanaged history. Browsing never
-targets or Inspects. **Use-for-target** addresses only the integrated panel's
+workers and unmanaged history. Live writable Managers lead the inventory, newest first,
+with `live`/`ended` labels and a recorded name when available (otherwise the native UUID).
+The first inventory page refreshes every ten seconds while visible, and after an observed
+launch/readiness transition; deliberate later-page browsing stays put until Refresh list.
+An ended Manager identifies and links the newest ready Manager in the same workspace.
+Selecting a live or initializing Manager targets only the integrated panel's actual parent;
+history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
 actual same-origin parent editor: hello → parent presence → metadata target →
 validation with an explicit applied/rejected ACK. BroadcastChannel discovers
 other pane tabs but never carries target authority; multiple answers produce
-**another pane tab is open; target applied here only**. A standalone `/sessions`
+**another pane tab is open; target applied here only** only when another tab actually answers.
+Otherwise the plain confirmation is **Ready: sending to …**. A standalone `/sessions`
 view explicitly refuses targeting. Absent parent says not applied; timeout
-withholds an applied claim; there is no automatic retry. Paging: the inventory pages to exhaustion (More/Previous); history
+withholds an applied claim. Manual target actions do not retry automatically; automatic live-row
+selection retries only validation of that same deliberate choice, neutrally, never Send/control.
+While connecting, the old destination cannot receive a hotkey Send. Paging: the inventory pages to exhaustion (More/Previous); history
 starts chronologically (Load later page continues its cursor, Jump to latest
 exhausts later pages, Load older reloads a checkpoint/prepends while preserving an
 event/pixel anchor); a unique append while scrolled up retains the viewport. A
@@ -185,7 +195,7 @@ come only from the reader; display options never reserialize them.
 
 Host pages use these same endpoints and opaque handles; labels are not routing
 authority. Inventory/target metadata adds `source:"host"`, `role`, `executionId`
-(`cc-<native-uuid>`), integer `generation`, role-bound `capabilities`, and
+(`cc-<native-uuid>`), integer `generation`, role-bound `capabilities`, `lifecycle`, and
 `liveState` observations. Pages add resident-only `eventUpdates` for stable
 partial→final replacements alongside legacy `summaryUpdates`, and bounded
 incident evidence. Reconnect cursors are opaque server witnesses to the durable
@@ -227,6 +237,11 @@ nodes, depth 32, keys ≤4096 UTF-8 bytes, numeric lexemes ≤128 chars; missing
 over-bound descriptors are labeled unavailable, never arbitrary first-N
 substitutes.
 
+An ended host Manager has separate **archived Refine authority**, never Send/control authority.
+Its fully witnessed main prose can still be read and revalidated; incomplete/conflicting replay
+still refuses context. Replay diagnostics never remove an otherwise writable session's Send
+target. Inspector, subagent and context-readout notices are independent observations, not Send gates.
+
 ### History Refine
 
 Select a validated main history target (the backend/target pill is routing
@@ -239,7 +254,8 @@ provider call, after inference and after clipboard completion; a file replacemen
 or edit/restore/retarget-away-and-back cancels application even when the final
 bytes match. **Refine without conversation context** is an explicit, reload-stable
 choice (`pane_claude_no_context_v1`, default OFF); a failed required read never
-switches it ON. Native context budget defaults to 50 KiB and accepts 5–400 KiB
+switches it ON. Explicit no-context Refine does not read or revalidate any conversation target.
+Native context budget defaults to 50 KiB and accepts 5–400 KiB
 (outside values are refused, never clamped); native cache is `—`, not OpenCode
 tokens. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
 stay view-only; registered Manager Send is the separately guarded native path below.
@@ -259,18 +275,21 @@ target/draft/page revisions. Busy keeps the draft and offers **Wait (keep draft)
 Host Send binds to the registered **executionId + generation, role and current
 capabilities**, not a selection-time history leaf. New records and per-block
 partial→final replacements cannot invalidate it; incomplete/bounded history may
-block Refine, not session Send authority. Resume changes generation and exited/
-unknown-owned sessions require reselection. Validation failures name the specific
-reason in the status line. If that exact execution ID still has a ready registered
-Manager, **Reselect current Manager** is offered: one explicit click revalidates
-its current generation here, preserving draft and uncertain receipts. It never
-picks an unrelated newest Manager or launches/resumes a process.
+block Refine, not session Send authority. After pane reconstruction, handle expiry, transient
+validation errors or a generation change, the same registered execution is automatically
+rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
+A selection during initialization is polled until writable. An ended Manager remains Send-refused
+with a named live successor offered explicitly; it can separately supply archived Refine context.
+No automatic recovery picks another execution, launches/resumes a process or repeats an intent.
 
 Before one POST, the full untrimmed original is saved/read back in existing browser recovery, then
 an exact operation journal (original, submitted boundary-trimmed text, caller UUID, frozen identity)
 is saved/read back. The host journals both strings/UUID durably before stdin. Browser quota,
 corrupt recovery or oversize storage can legitimately refuse; save externally, never accept a crop.
-The journal is bounded to 4 MiB serialized UTF-16; the existing originals bound remains 2 MiB.
+Each execution+generation has its own journal bounded to 4 MiB serialized UTF-16, with space
+reserved for compact receipt metadata; origin-wide keys are reference indexes. Receipt text is
+referenced, not duplicated. Legacy single-operation journals are preserved/migrated, not cleared.
+The existing originals bound remains 2 MiB.
 
 **Accepted, exact replay-acknowledged, started, completed and uncertain are separate labels.**
 POST success or pipe write never clears the editor. Only the exact durable UUID/text/original
@@ -281,7 +300,9 @@ receipt, not task acceptance or proof that background tools stopped.
 
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain, not permission to Send again; use the host receipt/incident/raw log review in
+stays uncertain for that execution+generation, not permission to resend it. Old-target receipts
+remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
+Use the host receipt/incident/raw log review in
 `docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
 
 Native model/thinking controls are separate from Refine provider/model/settings. They affect

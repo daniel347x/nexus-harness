@@ -37,7 +37,7 @@
       if(path==='/api/claude/send'){
         if(t.role!=='Manager'||t.source!=='host')return response({error:'view-only'},409);
         if(inert.busy)return response({error:'busy: idle-only; Wait or Interrupt explicitly'},409);
-        const saved=JSON.parse(inert.store.get('pane_claude_send_v1')||'null');
+        const saved=JSON.parse(inert.store.get('pane_claude_send_v1:'+t.executionId+'/'+t.generation)||'null');
         inert.durability.push({saved,body,originals:JSON.parse(inert.store.get('pane_originals_v1')||'[]'),draft:inert.store.get('pane_draft')});
         const receipt={execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
           durable:true,written:false,accepted:true,acknowledged:false,started:false,completed:false,uncertain:false,status:'accepted',results:[]};
@@ -49,7 +49,7 @@
       if(path==='/api/claude/receipt')return response({...identity(t),receipt:inert.receiptMissing?null:inert.receiptOverride||inert.receipts.get(q.get('messageUuid'))||null});
       if(path==='/api/claude/control'){
         if(t.role!=='Manager'||t.source!=='host')return response({error:'view-only'},409);
-        inert.controlDurability.push({saved:JSON.parse(inert.store.get('pane_claude_control_v1')||'null'),body});
+        inert.controlDurability.push({saved:JSON.parse(inert.store.get('pane_claude_control_v1:'+t.executionId+'/'+t.generation)||'null'),body});
         if(inert.controlApplied){if(body.operation==='set_model')inert.effective.model=body.model;if(body.operation==='apply_effort')inert.effective.effort=body.effort;}
         const receipt={request_id:body.requestId,execution_id:t.executionId,generation:t.generation,operation:body.operation,method:body.operation,
           state:inert.controlApplied?'applied':'pending',status:inert.controlApplied?'applied':'pending',applied:inert.controlApplied,effective:{...inert.effective},

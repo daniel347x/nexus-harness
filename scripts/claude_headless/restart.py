@@ -3,12 +3,14 @@
 The one-command form of the guarded restart recipe in ``docs/claude-headless-manager.md``. It closes
 nothing on a guess and signals nothing on a guess:
 
-1. read the live session list; refuse if **any** session is unsettled (accepted input awaiting a
-   result, pending/mismatched settings, a native retry, unsettled background tasks, a scheduled
-   recovery or a pending escalation) — a restart never drops unsettled work;
-2. without ``--close-idle``, refuse while **any** native owner is not proved gone; with it, close
-   **only** settled ``ready`` sessions through the host's own ``close_input`` (which itself refuses
-   unsettled input) and wait for every native exit;
+1. read the live session list; refuse if **any** session with a live or unproved owner is unsettled
+   (accepted input awaiting a result, pending/mismatched settings, a native retry, unsettled
+   background tasks, a scheduled recovery or a pending escalation) — a restart never drops unsettled
+   work. A record whose native owner is **proved dead** (``exited`` or ``launch_failed``: nothing
+   left to close, kill or resume) keeps its markers as reported history only, never as a hold;
+2. without ``--close-idle``, refuse while **any** native owner with a live or unproved record
+   remains; with it, close **only** settled ``ready`` sessions through the host's own
+   ``close_input`` (which itself refuses unsettled input) and wait for every native exit;
 3. re-read ``list``/``health``, verify the host PID/start witness, and send **one** explicit
    operator SIGTERM to that exact process — never a watchdog, never because of silence;
 4. wait until the host's PID/start witness is observed gone;
@@ -59,7 +61,7 @@ def socket_path_of(client) -> str:
 #   id=opc@claude_restart_settlement,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Names every marker that makes a host session unsettled; an empty list is the only restart permission.,
+#   comment=Names every marker that makes a host session unsettled; only records with a live or unproved owner are held by it.,
 # ]
 def settlement_blockers(record: dict) -> list[str]:
     """Human-readable reasons this record is unsettled. Empty means settled.
@@ -67,7 +69,9 @@ def settlement_blockers(record: dict) -> list[str]:
     The five durable fields of the doc's guarded restart block (accepted input, settings control,
     background tasks, recovery, escalation) plus the two extra Send gates the host enforces
     (settings mismatch, native retry) and a host-reported durability failure. A session with any
-    blocker is never closed and never signalled past.
+    blocker and a live or unproved owner is never closed and never signalled past; markers on a
+    record whose native owner is proved dead are reported history (``partition_unsettled``), never
+    a hold.
     """
     reasons = []
     pending = record.get("pending_message_uuids") or []
@@ -90,13 +94,40 @@ def settlement_blockers(record: dict) -> list[str]:
     return reasons
 
 
-def owner_gone(record: dict) -> bool:
-    """The doc's exact proved-exit proof: native owner gone, state the settled exit state."""
-    return record.get("owner") == "gone" and record.get("state") == "exited"
+def owner_proved_dead(record: dict) -> bool:
+    """Proved-dead proof: the record's native owner cannot exist any more.
+
+    ``exited`` is the host's own proved-exit state; ``launch_failed`` is written only when a launch
+    failed without creating a subprocess (owner gone, generation 0). Neither can be closed, killed
+    or resumed by a host restart, so that record's retained markers are reported, never blocking.
+    """
+    return record.get("owner") == "gone" and record.get("state") in ("exited", "launch_failed")
 
 
 def owner_hold(record: dict) -> str:
     return f"native owner {record.get('owner')!r} in state {record.get('state')!r}"
+
+
+def partition_unsettled(rows):
+    """Split host ``list`` rows into (blocking, historical) unsettled (record, reasons) pairs.
+
+    A record with a live or unproved owner blocks on any marker. A record whose owner is proved
+    dead keeps its markers as reported history: restarting the host cannot kill, drop or resume
+    anything that a proved-dead owner still held.
+    """
+    blocking, historical = [], []
+    for record in rows:
+        reasons = settlement_blockers(record)
+        if not reasons:
+            continue
+        (historical if owner_proved_dead(record) else blocking).append((record, reasons))
+    return blocking, historical
+
+
+def historical_note(historical) -> str:
+    """One operator line naming reported, non-blocking markers on proved-dead records."""
+    return ("dead historical records (reported, not blocking): " + "; ".join(
+        f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in historical))
 
 
 def session_label(record: dict) -> str:
@@ -182,7 +213,7 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One guarded restart: refuse on unsettled work, close only explicitly flagged idle sessions, prove every owner gone, witness-checked SIGTERM, fresh host health-confirmed.,
+#   comment=One guarded restart: refuse on unsettled work with a live or unproved owner (proved-dead records are reported, never blocking), close only explicitly flagged idle sessions, prove every owner gone, witness-checked SIGTERM, fresh host health-confirmed.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
@@ -207,15 +238,13 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             f"claude_host.sh start ({type(error).__name__}: {error})") from error
 
     try:
-        unsettled = []
-        for record in rows:
-            reasons = settlement_blockers(record)
-            if reasons:
-                unsettled.append((record, reasons))
+        unsettled, historical = partition_unsettled(rows)
         if unsettled:
-            raise RestartRefused(
-                "refusing to restart: unsettled work must be reviewed first - " + "; ".join(
-                    f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in unsettled))
+            detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
+                f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in unsettled))
+            if historical:
+                detail += ". " + historical_note(historical)
+            raise RestartRefused(detail)
 
         initial = client.call("health")
         if initial.get("supervision_error"):
@@ -233,13 +262,15 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             "sessions": [session_summary(record) for record in rows],
         }
 
-        holds = [record for record in rows if not owner_gone(record)]
+        holds = [record for record in rows if not owner_proved_dead(record)]
         if holds and not close_idle:
-            raise RestartRefused(
-                "refusing to restart: native owner(s) still present - " + "; ".join(
-                    f"{session_label(record)}: {owner_hold(record)}" for record in holds) +
+            detail = ("refusing to restart: native owner(s) still present - " + "; ".join(
+                f"{session_label(record)}: {owner_hold(record)}" for record in holds) +
                 ". Pass --close-idle ONLY if each session is idle and should end: it is closed "
                 "through the host's own close_input and its exit is awaited, never killed.")
+            if historical:
+                detail += " " + historical_note(historical)
+            raise RestartRefused(detail)
         closed = []
         for record in holds:
             state = record.get("state")
@@ -261,7 +292,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
         if holds:
             def owners_proved_gone():
                 current = client.call("list") or []
-                return all(owner_gone(record) and not pid_witness_alive(record, witness_fn)
+                return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn)
                            for record in current)
 
             poll_until(
@@ -273,14 +304,19 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 
         # Final guard: fresh reads immediately before the signal.
         final_rows = list(client.call("list") or [])
-        late_unsettled = [(record, settlement_blockers(record)) for record in final_rows
-                          if settlement_blockers(record)]
+        late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:
-            raise RestartRefused(
-                'work became unsettled during restart; nothing was signalled - ' + '; '.join(
-                    f'{session_label(record)}: {", ".join(reasons)}'
-                    for record, reasons in late_unsettled))
-        remaining = [record for record in final_rows if not owner_gone(record)]
+            detail = ('work became unsettled during restart; nothing was signalled - ' + '; '.join(
+                f'{session_label(record)}: {", ".join(reasons)}'
+                for record, reasons in late_unsettled))
+            if late_historical:
+                detail += ". " + historical_note(late_historical)
+            raise RestartRefused(detail)
+        if late_historical:
+            report["phases"]["historical_records"] = [
+                {"session": session_label(record), "markers": reasons}
+                for record, reasons in late_historical]
+        remaining = [record for record in final_rows if not owner_proved_dead(record)]
         still_alive = [record for record in final_rows if pid_witness_alive(record, witness_fn)]
         if remaining or still_alive:
             raise RestartRefused(

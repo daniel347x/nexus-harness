@@ -4,7 +4,7 @@
 <title>Claude live and stored history · Transcription Pane</title><link rel="stylesheet" href="/sessions.css"></head>
 <body>
 <header><h1>Claude live and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
-<p>Read-only · browsing and Inspect never change the target. Claude Send is unavailable; Refine uses the selected main history target or the explicit no-context choice.</p></header>
+<p>In the integrated pane, selecting a live Manager targets Send/Refine automatically. History and native subagents stay read-only. Browsing never launches/resumes a process; Inspect never changes the target.</p></header>
 <main>
 <aside aria-label="Session inventory"><div class="controls"><button id="sessions-refresh">Refresh list</button><button id="sessions-prev">Previous sessions</button><button id="sessions-more">More sessions</button></div>
 <label>Session role <select id="sessions-role"><option value="all">All roles / history</option><option value="manager">Manager</option><option value="conductor">Conductor</option><option value="worker">Worker</option><option value="helper">Helper</option><option value="subagent">Native subagent</option><option value="base">Base</option><option value="history">History</option><option value="unknown">Unknown host role</option></select></label>
@@ -14,11 +14,12 @@
 <div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div>
 <h2 id="history-title">Choose a session to browse</h2>
 <p id="history-source"></p>
-<p id="history-capabilities">View-only · Claude Send/control is unavailable.</p>
+<p id="history-capabilities">Select a live Manager for Send, or a main history target for Refine.</p>
+<button id="history-successor" hidden>Select live Manager</button>
 <p id="history-observation" role="status">Choose a session; unknown is not idle.</p>
 <details id="history-evidence"><summary>Host state / incidents / settings evidence</summary><pre id="history-live">Choose a session; unknown is not idle.</pre></details>
 <div class="controls"><label>Scope / trace <select id="history-scope"></select></label><label>Main leaf <select id="history-leaf"></select></label>
-<button id="history-target" disabled>Use for Refine target</button></div>
+<button id="history-target" disabled>Use as Send / Refine target</button></div>
 <p id="target-status" role="status">No target action. Open one editor tab on this same origin.</p>
 <div class="controls"><button id="history-reload" disabled>Reload / reselect history</button><button id="history-older" disabled>Load older page</button><button id="history-more" disabled>Load later page</button>
 <button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>

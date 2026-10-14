@@ -249,9 +249,17 @@ class TargetStabilityTests(unittest.TestCase):
         # Read-only receipt reconciliation is the explicit exception.
         reconciled = self.reader.manager_operation('receipt', target, EX, 1, messageUuid=uid(20))
         self.assertEqual(reconciled['receipt']['message_uuid'], uid(20))
-        # A fresh selection of an ended session is not a target; browsing stays available.
+        # Fresh selection grants archived Refine authority only; no live mutation authority.
         fresh = self.reader.events(**self.address())
-        self.assertIsNone(fresh['targetRef'])
+        self.assertTrue(fresh['targetRef'])
+        self.assertTrue(fresh['targetInfo']['archived'])
+        self.assertFalse(fresh['targetInfo']['capabilities']['nativeInput'])
+        self.assertIn('reply', self.reader.context(fresh['targetRef'], 1)['text'])
+        with self.assertRaises(ReaderError) as caught:
+            self.reader.manager_operation('send', fresh['targetRef'], EX, 1,
+                                          messageUuid=uid(21), original='x', submitted='x')
+        self.assertEqual((caught.exception.code, caught.exception.status), (409, 'exit'))
+        self.assertEqual(len(self.host.writes), writes)
         self.assertEqual(len(fresh['events']), 2)
 
     def test_mutation_requires_live_manager_capability_not_a_stale_target(self):
@@ -393,7 +401,8 @@ class TargetWireContractTests(unittest.TestCase):
         status, ended = self.request('/api/claude/events?' + urlencode({'targetRef': resent['targetRef']}))
         self.assertEqual(status, 409, ended)
         self.assertEqual(ended['status'], 'exit')
-        self.assertIn('reselect', ended['error'])
+        self.assertIn('This Manager has ended.', ended['error'])
+        self.assertIn('Reconnecting old sessions is coming.', ended['error'])
         status, rows = self.request('/api/claude/sessions')
         self.assertEqual(rows['sessions'][0]['state'], 'exited')
         self.assertFalse(rows['sessions'][0]['capabilities']['nativeInput'])

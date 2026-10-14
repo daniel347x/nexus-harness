@@ -16,7 +16,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read-only host/history and parent-labelled native subagents with bounded live discovery and keyed updates; child browsing never targets Send or context and Inspect remains file/scope isolated.,
+   //   comment=Live-first Manager discovery and automatic parent-only targeting beside archived history and native subagents; child browsing never targets Send or context and Inspect remains file/scope isolated.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -29,7 +29,7 @@
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
-      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false };
+      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000 };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -62,6 +62,10 @@
     function envelope(data) { if(!data || data.schemaVersion!==1 || data.backend!=='claude')throw new Error('wrong history schema/backend'); }
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
+    function writable(row) { return row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
+    function ended(row) { return row?.lifecycle==='ended' || ['exited','exited_draining','launch_failed','stopped'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped'].includes(state.liveState?.state) && row===state.session; }
+    function successor(row) { return row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
+    function endedText(row) { const live=successor(row);return 'This Manager has ended. '+(live?'The live Manager is '+(live.title || live.executionId)+'.':'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' (Reconnecting old sessions is coming.)'; }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
     // The context figure rides the same page responses as the conversation; it is the
     // last completed model call's prompt (input + cache read + cache creation, no output)
@@ -101,7 +105,8 @@
       else if(row && row.source!=='host')label='Stored history · live activity unknown';
       else if(row) {
         const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
-        if(offline)label='Offline / observation unavailable · activity unknown';
+        if(ended(row))label=endedText(row);
+        else if(offline)label='Offline / observation unavailable · activity unknown';
         else switch(observed?.state) {
           case 'idle':label='Idle';break;
           case 'thinking':label='Thinking'+(Number.isSafeInteger(observed.thinkingTokens)&&observed.thinkingTokens>=0?' ('+observed.thinkingTokens.toLocaleString('en-US')+' tokens)':' (tokens unknown)');break;
@@ -123,11 +128,12 @@
     }
     function inventory() {
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
-      for(const row of state.inventory) {
+       for(const row of [...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a)))) {
         if(filter!=='all' && role(row)!==filter)continue;
         const workspace=row.cwd || 'unknown';let group=groups.get(workspace);
         if(!group){group=element('div');group.append(element('h3',workspace));groups.set(workspace,group);fragment.append(group);}
-        const button=element('button',`Claude · ${roleLabel(row)} · ${row.title || row.uuid} · ${row.uuid} · ${row.source} · ${evidence(row.state ?? row.status)} · view-only`);
+        const label=row.title && row.title!==row.uuid ? row.title+' · '+row.uuid : row.uuid;
+        const button=element('button',`Claude · ${roleLabel(row)} · ${label} · ${row.source} · ${row.source==='host' ? ended(row)?'ended':writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':' · history / context only'}`);
         button.type='button';button.dataset.role=role(row);button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
         button.onclick=()=>void browse(row);group.append(button);shown++;
       }
@@ -143,6 +149,9 @@
       return value;
     }
     function disclosure(data={}) {
+      const previousState=state.liveState?.state || state.session?.state;
+      if(data.hostLaunch || (['launching','initializing'].includes(previousState) && data.liveState?.state==='ready') ||
+          Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
       if(Object.hasOwn(data,'liveState'))state.liveState=data.liveState;
       if(Object.hasOwn(data,'contextReadout'))state.contextReadout=readoutField(data.contextReadout);
@@ -157,9 +166,14 @@
       }
       const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
       $('history-source').textContent=`Claude · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
-      $('history-capabilities').textContent='View-only · Claude Send/control is unavailable in this viewer. '+
-        (host?'Host-owned feed; browsing never launches/resumes or authorizes input. ':'Stored transcript; no host ownership or live input authority. ')+
-        `Native input capability: ${info.capabilities?.nativeInput===false?'unavailable':info.capabilities?.nativeInput===true?'registered Manager — use as target for the editor’s guarded Send/controls':'unknown'}. Refine uses only a validated main prose target.`;
+      $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine. ':writable(info)?
+        (parentEditor?'Live Manager · selecting this row targets Send/Refine in the editor. ':'Live Manager · open the integrated pane to select it for Send. '):host && role(row)==='manager'?
+        'Connecting · readiness is checked automatically; your draft stays in the editor. ':'History / context only · no live input authority. ')+
+        'Browsing never launches or resumes a process. Inspector, subagent and context-readout notices do not revoke a live Manager’s Send authority.';
+      const liveManager=ended(row)?successor(row):null,link=$('history-successor');
+      if(link){link.hidden=!liveManager;link.textContent=liveManager?'Select live Manager: '+(liveManager.title || liveManager.executionId):'';
+        link.onclick=()=>{const full=state.inventory.find(r=>r.executionId===liveManager?.executionId) || liveManager;
+          if(full.scopes)void browse(full);else void list().then(()=>{const row=state.inventory.find(r=>r.executionId===liveManager?.executionId);if(row)void browse(row);});};}
       const text=host?`Host evidence (not inferred busy/idle): ${evidence(state.liveState ?? row.state)}\nIncidents (last 100 observed; earlier evidence remains paged${state.incidentOverflow?'; older observed entries evicted':''}): ${evidence(state.incidents)}`:'Stored history · no host live-state evidence.';
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};
@@ -179,6 +193,7 @@
       $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded ${WINDOW_EVENTS} events / 16 MiB. ${state.pages[0]?.cursor ? 'Older checkpoints evicted: Reload then page forward to reach earlier history. ' : ''}Older/later pages remain available; eviction never changes the held call.`;
     }
     async function list(cursor=null, back=false) {
+      state.inventoryBusy=true;
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       try {
         const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
@@ -194,9 +209,10 @@
         state.inventory=data.sessions;inventory();
         message('sessions-status',`${data.status} · ${data.sessions.length} on this page${data.hasMore?' · More sessions available':''}\n`+(data.diagnostics||[]).map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration)message('sessions-status','List unavailable: '+e.message+' · Refresh starts a new scan.',true);}
-      controls();
+      state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();
     }
     function reset() {
+      clearTimeout(state.targetAction?.timer);state.targetAction=null;
       state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
       state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
       state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
@@ -219,7 +235,12 @@
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
+      const auto=parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && !ended(session);
+      // Inventory carries session-only authority, so validation starts alongside
+      // the history read, never after a cold replay drain. No text is sent.
+      if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
       state.leaf=leaf; await page(null,'initial');
+      if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
     }
     function address(cursor) {
       const q=new URLSearchParams({sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef});
@@ -529,7 +550,8 @@
         a.editors.add(m.editorId);
         if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;}
       } else if(direct && a.sent && m.type==='ack' && m.editorId===a.editorId && m.actionId===a.id && m.actionRevision===a.sequence && typeof m.applied==='boolean') {
-        finishTarget((m.applied?'Target applied here only: ':'Target not applied: ')+(m.reason||'explicit parent editor ACK')+
+        if(m.pending===true && a.automatic && !m.applied){clearTimeout(a.timer);message('target-status',m.reason || 'Connecting · checking the selected Manager again');return;}
+        finishTarget((m.applied?(String(m.reason).startsWith('Ready:')?'':'Ready: '):'Target not applied: ')+(m.reason||'explicit parent editor ACK')+
           (a.editors.size>1?' · another pane tab is open; '+(m.applied?'target applied here only':'no other tab was targeted'):''),!m.applied);
       }
     }
@@ -539,18 +561,18 @@
     //   kind=ast,
     //   comment=Integrated viewer addresses only its actual parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only.,
     // ]
-    function useTarget() {
-      if(!state.target || state.blocked)return;
+    function useTarget(target=state.target,automatic=false) {
+      if(!target || (state.blocked && !automatic))return;
       if(!parentEditor){message('target-status','Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.',true);return;}
-      clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:state.target,editorId:null,editors:new Set(),sent:false};state.targetAction=action;
+      clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:target,automatic,editorId:null,editors:new Set(),sent:false};state.targetAction=action;
       action.timer=setTimeout(()=>{
         if(state.targetAction!==action)return;
         if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
         action.sent=true;
         action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
-        parentEditor.postMessage({schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.ref},origin);
+        parentEditor.postMessage({schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.ref,...(automatic?{automatic:true}:{})},origin);
       },1500);
-      message('target-status','Waiting for this parent editor; target not yet applied');
+      message('target-status',automatic?'Connecting to '+(state.session?.title || state.session?.uuid)+' · checking Send target':'Waiting for this parent editor; target not yet applied');
       const hello={schemaVersion:1,type:'hello',clientId,requestId:action.id};
       parentEditor.postMessage(hello,origin);
       try{state.channel?.postMessage(hello);}catch(_){/* optional duplicate discovery only */}
@@ -596,12 +618,13 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Drain tail-only indexing continuations back to back with UI yields; pause hidden views and preserve explicit older-history paging, backoff, viewport and no-overlap guards.,
+    //   comment=Refresh first-page inventory on a modest cadence and drain tail indexing with UI yields; pause hidden views and retain explicit paging, viewport and no-overlap guards.,
     // ]
     async function poll() {
       flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
+        if(!state.inventoryBusy && !state.listCursor && Date.now()>=state.inventoryNextPoll)await list();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
@@ -628,7 +651,7 @@
       $('sessions-role').onchange=inventory;
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
-      $('history-reload').onclick=()=>void browse(state.session,state.scope);$('history-target').onclick=useTarget;
+      $('history-reload').onclick=()=>void browse(state.session,state.scope);$('history-target').onclick=()=>useTarget();
       $('history-more').onclick=()=>void page(state.next);
       $('history-older').onclick=()=>{const at=state.pageAt-1;if(at>=0)void page(state.pages[at].cursor,'older',at);};
       $('history-latest').onclick=()=>void latest();
@@ -639,6 +662,7 @@
       doc.addEventListener?.('focusout',()=>setTimeout(flushRepaints,0));
       try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
       view?.addEventListener?.('message',targetMessage);
+      view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 && event.data?.type==='host-launch')state.inventoryNextPoll=0;});
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);

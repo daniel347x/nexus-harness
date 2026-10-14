@@ -64,8 +64,9 @@ test('stale generation stays blocked and one click reselects only the same ready
   assert.equal(f.el('claude-reselect').hidden,false);assert.equal(f.el('send-btn').disabled,true);
   await f.api.reselectCurrentManager();
   assert.equal(f.api.state.claudeTarget.executionId,old.executionId);assert.equal(f.api.state.claudeTarget.generation,2);
-  assert.equal(f.box.value,'unsaved dictation 😀');assert.equal(f.api.state.claudeSend.messageUuid,'retained-operation');
-  assert.equal(f.api.state.claudeSend.uncertain,true);assert.equal(f.el('claude-reselect').hidden,true);
+  const oldReceipt=f.api.state.claudeSends.get(old.executionId+'/1');
+  assert.equal(f.box.value,'unsaved dictation 😀');assert.equal(oldReceipt.messageUuid,'retained-operation');
+  assert.equal(oldReceipt.uncertain,true);assert.equal(f.api.state.claudeSend,null);assert.equal(f.el('claude-reselect').hidden,true);
   assert.ok(calls.every(url=>!url.includes('/send')&&!url.includes('/control')));
 });
 test('recovery never offers an exited worker, history row, or unrelated newest Manager',async()=>{

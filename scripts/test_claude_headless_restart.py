@@ -233,7 +233,7 @@ class Harness:
     ("infrastructure_error", "sqlite3.OperationalError"),
 ])
 def test_any_unsettled_session_refuses_before_anything_else(field, value):
-    h = Harness([rec(9001, **{field: value})])
+    h = Harness([rec(9001, state='ready', owner='host', **{field: value})])
     with pytest.raises(restart.RestartRefused) as refused:
         h.restart()
     assert "unsettled work" in str(refused.value)
@@ -540,7 +540,8 @@ def test_shell_wrapper_runs_the_package_module():
 def test_final_guard_rechecks_late_unsettled_work():
     h = Harness([rec(9001)])
     h.list_effects = [lambda h: None,
-                      lambda h: h.rows[0].update(pending_recovery='late-recovery')]
+                      lambda h: h.rows.append(rec(9002, state='ready', owner='host', pending_recovery='late-recovery'))]
+    h.witnesses[9002] = wit(9002)
     with pytest.raises(restart.RestartRefused, match='became unsettled'):
         h.restart()
     assert h.kills == [] and h.starts == 0

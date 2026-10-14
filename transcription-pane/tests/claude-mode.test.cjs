@@ -51,7 +51,8 @@ test('all Claude roles refuse Send and watcher updates cannot retarget; return t
     f.api.state.claudeTarget={...hostTarget(),role};await f.api.send();assert.equal(f.box.value,'original');
   }
   const t=f.api.state.claudeTarget;await f.api.pollWatcher();assert.equal(f.api.state.claudeTarget,t);
-  assert.equal(f.api.state.target,null);assert.equal(f.requests.length,1);
+  assert.equal(f.api.state.target,null);assert.equal(f.requests.length,0);
+  f.api.state.watcher={sessionId:'ses_open',title:'OpenCode',revision:1,age_s:0}; // retained OpenCode observation from before mode switch
   f.api.setBackend('opencode');for(let i=0;i<30&&!f.api.state.target?.agent;i++)await Promise.resolve();
   await f.api.send();assert.equal(f.box.value,'');assert.equal(f.requests.filter(([url])=>url==='/api/send').length,1);
 });

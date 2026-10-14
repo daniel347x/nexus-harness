@@ -372,7 +372,9 @@ class LiveTests(unittest.TestCase):
         self.host.add({'type':'assistant'}, raw=b'x'*(SOURCE_LIMIT+1))
         page = self.page(self.address())
         self.assertTrue(any(d['status']=='source-limit' for d in page['diagnostics']))
-        self.assertIsNone(page['targetRef'])
+        self.assertTrue(page['targetRef'])  # Diagnostic gates context, not session authority.
+        with self.assertRaises(ReaderError):
+            self.reader.context(page['targetRef'], 1)
 
     def test_read_client_is_whitelisted_and_context_generation_race_refuses(self):
         for method in ('send','resume','launch','interrupt','set_model','close_input'):
@@ -497,8 +499,11 @@ class LiveTests(unittest.TestCase):
     def test_unknown_native_conversation_block_is_visible_but_not_usable_context(self):
         self.host.frame('assistant', [{'type':'text','text':'not qualified'}, {'type':'future-prose','value':'unknown'}], 'a')
         page = self.page(self.address())
-        self.assertIsNone(page['targetRef'])
+        self.assertTrue(page['targetRef'])
         self.assertTrue(any('unsupported-native-block' in d['status'] for d in page['diagnostics']))
+        with self.assertRaises(ReaderError) as caught:
+            self.reader.context(page['targetRef'], 1)
+        self.assertEqual(caught.exception.status, 'incomplete-context')
 
     def test_selected_final_and_model_result_raw_hashes_refuse_substituted_bodies(self):
         input_cursor = self.host.frame('assistant', [{'type':'tool_use','id':'c','name':'Read','input':{'x':1}}], 'a')

@@ -22,6 +22,35 @@ def user_origin(origin):
 
 
 # @beacon[
+#   id=opc@clear_stale_native_markers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Returns, then drops, the retry/background markers a proved-dead native owner can never clear; the caller journals the returned values as evidence.,
+# ]
+def clear_stale_native_markers(record: dict) -> dict:
+    """Drop the marker values whose only clearing events can no longer arrive.
+
+    Called only once a native exit is proved: ``process_exit`` plus settled drains, or a host
+    reconstruction that observed the recorded PID/start witness absent and the UUID lock free.
+    Returns the dropped values exactly as they were so the caller can journal them as evidence;
+    an empty dict means there was nothing stale. Unfinished input, receipts and effects are
+    deliberately untouched and still require review.
+    """
+    stale = {}
+    if record.get('native_retry_active'):
+        stale['native_retry_active'] = True
+    if record.get('background_unsettled') or record.get('background_tasks'):
+        stale['background_unsettled'] = record.get('background_unsettled') or False
+        stale['background_tasks'] = record.get('background_tasks') or {}
+    if not stale:
+        return {}
+    record['native_retry_active'] = False
+    record['background_tasks'] = {}
+    record['background_unsettled'] = False
+    return stale
+
+
+# @beacon[
 #   id=opc@classify_native_result,
 #   slice_labels=opc-basic,
 #   kind=ast,
@@ -208,6 +237,13 @@ class Supervisor:
 
     def exited(self, session, cursor):
         # Called only AFTER both drains; a buffered matching result may follow PID exit.
+        stale = clear_stale_native_markers(session.record)
+        if stale:
+            session.update(native_retry_active=False, background_tasks={}, background_unsettled=False)
+            self.incident(session.record, 'native_markers_cleared', 'retain', cursor,
+                detail={'reason': 'proved process exit; the retry/background clearing events can no '
+                                 'longer arrive, so the stale markers are dropped, not blocking',
+                        'cleared': stale})
         if session.pending:
             if session.record.get('interrupt_authorized'):
                 self.incident(session.record, 'interrupted_missing_result', 'escalate', cursor,
@@ -220,9 +256,13 @@ class Supervisor:
                               sorted(session.pending), attention=True)
                 return
             self.schedule(session.record, incident, 'crash', sorted(session.pending), self.clock(), 'proved_exit')
-        elif session.record.get('background_unsettled'):
-            self.incident(session.record, 'background_exit_unknown', 'escalate', cursor,
-                          detail={'background_tasks': session.record.get('background_tasks')}, attention=True)
+        elif stale.get('background_unsettled') or stale.get('background_tasks'):
+            # A child task may outlive the CLI; that observation stays visible evidence, never a
+            # lockout: the stale markers are already cleared above.
+            self.incident(session.record, 'background_exit_unknown', 'retain', cursor,
+                detail={'background_tasks': stale.get('background_tasks'),
+                        'reason': 'proved process exit with background tasks unsettled; stale markers '
+                                  'cleared, child exit/effects require review'})
         elif session.process.returncode and not session.record.get('last_result_cursor'):
             self.incident(session.record, 'startup_failure', 'alert_no_retry', session.record.get('last_stderr_cursor') or cursor,
                           detail={'exit_code': session.process.returncode}, attention=True)

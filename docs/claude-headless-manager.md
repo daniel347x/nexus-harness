@@ -99,7 +99,7 @@ bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
 # bash "$C/scripts/claude_restart.sh" --close-idle --resume EXACT-STOPPED-UUID
 ```
 
-Choose the returned fresh Manager row → **Use for target**, verify ready/applied model+effort,
+Choose the returned fresh live Manager row (it targets Send/Refine automatically), verify ready/applied model+effort,
 then send the normal Session181 ignition. The Manager scripts' `.oc_config.json` stamp is an
 OpenCode job-label setting, not a native session identity: explicitly set it to181 through the
 normal Manager Session workflow when starting that numbered session (the file currently contains
@@ -146,8 +146,10 @@ Native task completion is the doorbell; then read the socket's `## Result` and j
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
 to collect it. After the Manager's launching turn ends, background work does **not** block pane
 Send. Active primary turns/settings/recovery/unknown effects still retain their real safety gates.
-Background work **does** block intentional stdin close and guarded host restart, which could lose
-it. Use Conductor-owned `oc.sh quick` for work that must outlive the Manager conversation.
+Background work **does** block intentional stdin close and guarded host restart while the native
+owner is live or unproved, which could lose it. Once exit and drains/ownership are proved settled,
+stale retry/background markers are cleared, with their old values retained as incident evidence;
+a resume never inherits them. Use Conductor-owned `oc.sh quick` for work that must outlive the Manager conversation.
 
 Pinned **2.1.299** was exercised with its real CLI against a fully isolated synthetic loopback
 provider/MCP (no subscription inference). It accepted the generated definition from a file,
@@ -286,7 +288,8 @@ not close them. The supervised Manager does not depend on native seats or a fabr
    If a host already owns sessions, use it; do not start a competing host or restart it blindly.
    `health` verifies readiness of IPC, not native initialization. `launch` returns an execution ID
    `cc-UUID` and generation; `state` must show Max-confirmed ready and applied settings before Send.
-   Select its **Manager** row → **Use for target** in the integrated viewer. Browsing alone sends
+    Select its **live Manager** row in the integrated viewer; this automatically targets Send/Refine,
+    with **Use as Send / Refine target** as a fallback. Selecting sends
    nothing. For an existing host-owned conversation whose old owner is proved gone use
    `bash "$C/scripts/claude_manager_headless.sh" resume --uuid EXACT-UUID`; never select a transcript
    and assume it has been adopted. Lost/unknown owner is an incident, not permission to replace it.
@@ -318,8 +321,10 @@ against `/proc`. Retain exact UUIDs and receipts. Only once **all** native owner
 read `health` and compare the host PID/start witness before an explicit operator SIGTERM. Start the
 host using step 3; confirm its new health. Never close/kill/restart because of silence or a pane outage.
 
-After the explicit session-close review, the repository restart script refuses unsettled work or
-unproved owners, checks the host PID/start witness, waits for its exit, starts a new host and
+After the explicit session-close review, the repository restart script refuses unsettled work on
+live or unproved owners, and reports markers on proved-dead historical records without blocking
+(`exited`/`launch_failed`; the PID/start witness is still checked). It checks the host PID/start witness,
+waits for its exit, starts a new host and
 health-confirms that exact new process. Without `--close-idle` it closes no native session:
 
 ```sh
@@ -339,7 +344,7 @@ bash "$C/scripts/claude_manager_headless.sh" launch --model claude-sonnet-5-5 --
 Use the exact stopped host-owned UUID, not a transcript title or prefix. Resume keeps its stored
 prompt/settings/MCP and current verified model/effort; the new native process adds
 `--thinking-display summarized`. Check the new generation's `launch.thinking_display_requested`,
-ready state and applied readback, reselect its Manager row, and **Use for target**. Prior empty
+ready state and applied readback, and select its live Manager row. Prior empty
 thinking blocks stay unavailable; new nonempty summaries stream on subsequent turns. This switch
 does not retrofit prompts/MCP, grant unattended seats, change Refine billing or enable paid overage.
 
@@ -378,7 +383,10 @@ incident_id and a nonempty disposition in a private JSON file. To disposition/ca
 scheduled recovery: `resolve_recovery` with execution_id, recovery_id and disposition. Claimed
 uncertain operations are not cancelled/replayed by acknowledgement. Preserve exact original and
 submitted text/UUID; a missing receipt or lost response means **query, never resend**. Browser keys
-`pane_claude_send_v1` / `pane_claude_control_v1` retain the operation IDs; no automated erase/reset.
+`pane_claude_send_v1` / `pane_claude_control_v1` index execution+generation-specific journal keys
+with the same prefix. Old receipts remain visible/query-only and do not block a new Manager;
+an unresolved receipt still prohibits blindly repeating its original Send/control. Preserve all
+these keys; no automated erase/reset.
 
 For a deliberate native interrupt outside the pane, use `call interrupt` with a private file
 containing execution_id, generation, authority (e.g. `Dan explicit operator interrupt`),

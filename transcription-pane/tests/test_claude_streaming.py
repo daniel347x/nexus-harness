@@ -285,7 +285,9 @@ class StreamingTests(unittest.TestCase):
         self.host.frame('assistant', [{'type': 'text', 'text': 'wrong type'}], 'wrong', message_id='fixture-message')
         delta = self.page(page)
         self.assertIn('partial-final-identity-conflict', str(delta['diagnostics']))
-        self.assertIsNone(delta['targetRef'])
+        self.assertTrue(delta['targetRef'])  # Session-only authority survives replay diagnostics.
+        with self.assertRaises(cr.ReaderError):
+            self.reader.context(delta['targetRef'], 1)
         self.host.record['generation'] = 2
         self.host.frame('assistant', [{'type': 'thinking', 'thinking': 'new generation'}], 'new', message_id='fixture-message')
         row = self.reader.sessions()['sessions'][0]

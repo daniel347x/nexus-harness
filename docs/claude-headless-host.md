@@ -198,6 +198,7 @@ not a delivered Workflowy/browser notification; U05/U09 consume it. Operator
 `resolve_incident(execution_id,incident_id,disposition:TEXT)` acknowledges, never accepts the task,
 and appends a disposition event. Pending escalations block ordinary Send. Every permission request
 (full lexical request/reasons), denial, tool error, native retry, terminal error, crash, silence,
+proved-exit marker clearing (`native_markers_cleared`),
 recovery and infrastructure failure joins this feed. If the store itself fails, live
 `incident_unpersisted` says so honestly; new input is withheld.
 
@@ -222,14 +223,19 @@ lossless raw feed, but never update the primary's context/model witness, Send re
 state or parent tool snapshots. Child permission requests still receive the same logged broker
 decision. `task_started/task_progress/task_notification` retain background task observations.
 Background tasks do not block ordinary Manager Send after its primary turn completes, but do
-block intentional `close_input` and guarded restart: closing the native conversation could lose them.
+block intentional `close_input` and guarded restart while the owner is live or unproved:
+closing the native conversation could lose them. After proved exit and settled drains, or host
+reconstruction with the PID/start witness absent and UUID lock free, stale retry/background
+markers clear automatically. Their exact old values remain in `native_markers_cleared` incidents;
+`background_exit_unknown` stays a non-blocking observation. Resumes never inherit those markers.
 
 `recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
 reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
 Status scheduled → claimed **before launch/write** → accepted → completed/blocked. Explicit
 numeric/ISO reset/retry metadata governs waiting when available; otherwise conservative fallback
 **one hour** (human reset prose is not guessed). `system/api_retry` never causes a host Send and
-blocks a scheduled continuation. Recovery text starts `continue`, instructs inspection of native
+blocks a scheduled continuation while the native process is live; proved exit clears the stale
+retry flag. Recovery text starts `continue`, instructs inspection of native
 interrupted-tool/history receipts/postconditions, and contains no original input. Uncertain source
 receipts keep `effects:uncertain` and `superseded_by_recovery`, not completed. One automatic action per
 lineage; repeated failure or restart finding an uncertain claimed action escalates, never storms.

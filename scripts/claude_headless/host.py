@@ -15,7 +15,7 @@ import uuid
 
 from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
-from .supervision import Supervisor, user_origin
+from .supervision import Supervisor, clear_stale_native_markers, user_origin
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -684,6 +684,17 @@ class Host:
                 held = True
             record.update(owner='unknown' if alive or held else 'gone',
                           state='ownership_unknown' if alive or held else 'exited')
+            if not alive and not held:
+                # The old owner is proved absent and the UUID lock is free: the retry/background
+                # clearing events can no longer arrive, so those stale markers are dropped here
+                # too (values kept as evidence), never left to withhold Send/recovery/restart.
+                stale = clear_stale_native_markers(record)
+                if stale:
+                    self.supervisor.incident(record, 'native_markers_cleared', 'retain',
+                        detail={'reason': 'host reconstruction observed the recorded PID/start witness '
+                                         'absent and the UUID lock free; the retry/background clearing '
+                                         'events can no longer arrive',
+                                'cleared': stale})
             # A host crash between raw fsync and index commit leaves recoverable bytes,
             # not permission to silently drop them or replay an uncertain intent.
             for stream in ('stdout', 'stderr', 'stdin'):
@@ -815,8 +826,9 @@ class Host:
                     'pending_message_uuids': [r['message_uuid'] for r in self.store.receipts(sid)
                                                 if not r.get('completed') and not r.get('superseded_by_recovery')], 'launch': spec['safe'],
                     'last_activity_at': self.supervisor.clock(), 'setting_control_pending': True,
-                    'background_tasks': (old or {}).get('background_tasks', {}),
-                    'background_unsettled': (old or {}).get('background_unsettled', False),
+                    # A resume starts a fresh native generation; the old generation's retry and
+                    # background markers are dead evidence and are never copied into it.
+                    'background_tasks': {}, 'background_unsettled': False,
                     'pending_recovery': (old or {}).get('pending_recovery'),
                     'pending_escalations': (old or {}).get('pending_escalations', []),
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),

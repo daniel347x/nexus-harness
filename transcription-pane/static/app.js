@@ -159,9 +159,10 @@ const state = {
   claudeTarget: null,
   nativeTargetStatus: 'no target', targetValidation: 0, targetValidationAbort: null,
   targetChannel: null, editorId: null, targetActions: new Map(),
-  claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeRecoveryRevision: 0,
+  claudeTargetHint: null, claudeTargetError: null, claudeReselect: null, claudeSuccessor: null, claudeRecoveryRevision: 0,
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
+  claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
 };
 
 // @beacon[
@@ -209,10 +210,10 @@ function sameRefineTarget(frozen, draft = false) {
 
 async function revalidateRefineTarget(frozen, signal, context = null) {
   if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
-  if (frozen.backend === 'claude' && frozen.target) {
+  if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
     const host = frozen.target.source === 'host', pin = host && context ? context : null;
     const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, pin);
-    if (host ? !hostSessionMatches(actual,frozen.target) || (pin &&
+    if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) || (pin &&
         !['leafRef','fileEpoch','leafUuid','contextIdentity'].every(k=>actual[k] === pin[k])) :
         !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
       throw new Error('Claude source/path/epoch changed; original retained');
@@ -256,7 +257,7 @@ function validatedClaudeTarget(data, ref) {
   }
   return {schemaVersion:1, backend:'claude', targetRef:ref, ...Object.fromEntries(refs.map(k => [k,t[k]])),
      uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null,
-       ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,contextIdentity:t.contextIdentity,capabilities:{nativeInput:t.capabilities.nativeInput,controls:t.capabilities.controls}} : {})};
+        ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,cwd:t.cwd,lifecycle:t.lifecycle,successor:t.successor,contextIdentity:t.contextIdentity,capabilities:{...t.capabilities}} : {})};
 }
 async function fetchClaudeTarget(ref, signal, pin = null) {
   const query = new URLSearchParams({targetRef:ref,...(pin ? {leafRef:pin.leafRef,fileEpoch:pin.fileEpoch} : {})});
@@ -275,15 +276,18 @@ function hostSessionMatches(a, b) {
 }
 async function currentManagerRow(hint, current) {
   if (hint?.source !== 'host' || hint.role !== 'Manager' || hint.executionId !== 'cc-'+hint.uuid) return null;
-  const seen = new Set(); let cursor = null;
+  const seen = new Set(), candidates = []; let cursor = null;
   do {
     const data = await claudeRequest('/api/claude/sessions'+(cursor ? '?cursor='+encodeURIComponent(cursor) : ''));
     if (!current()) return null;
     if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('Manager inventory schema invalid');
+    candidates.push(...data.sessions.filter(r=>r.source==='host' && r.role==='Manager' && r.executionId==='cc-'+r.uuid && r.state==='ready' && r.capabilities?.nativeInput===true && r.capabilities?.controls===true && targetRefValid(r.sessionRef) && targetRefValid(r.scopes?.find(s=>s.label==='main')?.scopeRef)));
     const row = data.sessions.find(r=>r.source === 'host' && r.executionId === hint.executionId);
-    if (row) return row.role === 'Manager' && row.uuid === hint.uuid && Number.isSafeInteger(row.generation) && row.generation > 0 &&
-      row.state === 'ready' && row.capabilities?.nativeInput === true && row.capabilities?.controls === true &&
-      targetRefValid(row.sessionRef) && targetRefValid(row.scopes?.find(s=>s.label === 'main')?.scopeRef) ? row : null;
+    if (row) {
+      const ready = candidates.find(r=>r.executionId===hint.executionId && r.uuid===hint.uuid && Number.isSafeInteger(r.generation) && r.generation>0);
+      if (current()) state.claudeSuccessor = ready ? null : candidates.find(r=>r.executionId!==hint.executionId && typeof row.cwd==='string' && r.cwd===row.cwd) || null;
+      return ready || null;
+    }
     if (!data.hasMore) return null;
     cursor = data.nextCursor;
     if (!targetRefValid(cursor) || seen.has(cursor)) throw new Error('Manager inventory did not advance');
@@ -295,13 +299,14 @@ async function currentManagerRow(hint, current) {
 //   id=opc-pane@blockClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Surface the exact validation failure and discover only the same registered ready Manager as an explicit reselect candidate; discovery never applies authority.,
+   //   comment=Retain draft and receipts while automatically rediscovering the same registered Manager; a successor is offered but never silently targeted.,
 // ]
 async function blockClaudeTarget(error) {
   const reason = error.message || String(error), revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision;
   state.claudeTargetError = reason; state.claudeReselect = null;
-  state.nativeTargetStatus = 'blocked: '+reason;
-  status('Claude target blocked: '+reason,'err'); renderTarget();
+  const host = (state.claudeTargetHint || state.claudeTarget)?.source === 'host';
+  state.nativeTargetStatus = (host ? 'Reconnecting: ' : 'blocked: ')+reason;
+  status((host ? 'Checking this Manager again · draft retained: ' : 'Claude target blocked: ')+reason,host ? 'info' : 'err'); renderTarget();
   const current = () => state.targetRevision === revision && state.claudeRecoveryRevision === recovery && state.claudeTargetError === reason;
   try {
     const row = await currentManagerRow(state.claudeTargetHint || state.claudeTarget,current);
@@ -309,14 +314,40 @@ async function blockClaudeTarget(error) {
   } catch (_) { /* Keep original precise failure; outage is not Send authority. */ }
 }
 // @beacon[
+//   id=opc-pane@recoverClaudeTarget,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; new generation cancels frozen work and old receipts stay query-only.,
+// ]
+async function recoverClaudeTarget() {
+  const hint = state.claudeTargetHint || state.claudeTarget;
+  if (state.claudeRecovering || state.targetValidationAbort || state.sending || state.refineAbort || state.claudeControlSending ||
+      state.backend !== 'claude' || hint?.source !== 'host' || hint.role !== 'Manager') return;
+  state.claudeRecovering = true;
+  const revision = state.targetRevision, recovery = state.claudeRecoveryRevision;
+  const current = () => state.backend === 'claude' && revision === state.targetRevision && recovery === state.claudeRecoveryRevision;
+  try {
+    const row = await currentManagerRow(hint,current);
+    if (!current()) return;
+    if (!row) { state.claudeReselect = null; return; }
+    const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:row.scopes.find(s=>s.label==='main').scopeRef}));
+    if (!current()) return;
+    const target = validatedClaudeTarget(data,data.targetRef);
+    if (target.executionId !== hint.executionId || target.uuid !== hint.uuid || target.generation !== row.generation || target.role !== 'Manager') throw new Error('Manager changed during reconnect');
+    await acceptClaudeTarget(target.targetRef,revision,current);
+    status('Ready: sending to '+target.title+' · draft retained','ok');
+  } catch (_) { /* Next modest poll retries discovery. No execution or blind resend. */ }
+  finally { state.claudeRecovering = false; }
+}
+// @beacon[
 //   id=opc-pane@reselectCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=One explicit click revalidates the same execution ID's current ready Manager generation; preserves drafts and uncertain receipts and never selects the newest unrelated session.,
+//   comment=Explicitly validate the same Manager or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched.,
 // ]
 async function reselectCurrentManager() {
-  if (!state.claudeReselect || state.sending || state.refineAbort || state.claudeControlSending) return;
-  const hint = state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision;
+  if ((!state.claudeReselect && !state.claudeSuccessor) || state.sending || state.refineAbort || state.claudeControlSending) return;
+  const hint = state.claudeSuccessor || state.claudeTargetHint || state.claudeTarget, revision = state.targetRevision, recovery = ++state.claudeRecoveryRevision;
   const current = () => state.backend === 'claude' && state.targetRevision === revision && state.claudeRecoveryRevision === recovery;
   try {
     const row = await currentManagerRow(hint,current);
@@ -343,6 +374,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
   state.targetValidationAbort?.abort();
   const generation = ++state.targetValidation, ctrl = new AbortController();
   state.targetValidationAbort = ctrl;
+  renderTarget();
   const timeout = setTimeout(() => ctrl.abort(), 12000);
   try {
     const target = await fetchClaudeTarget(ref, ctrl.signal);
@@ -364,12 +396,15 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       invalidateTarget(); state.backend = 'claude'; state.target = null;
     }
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
-    state.claudeTargetError = null; state.claudeReselect = null; state.claudeRecoveryRevision++;
-    state.nativeTargetStatus = isClaudeManager(target) ? 'registered Manager · checking state' : 'read-only · view-only';
+    state.claudeTargetError = null; state.claudeReselect = null; state.claudeSuccessor = null; state.claudeRecoveryRevision++;
+    selectClaudeJournals(target);
+    state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title : target.lifecycle === 'ended' ? endedManagerText(target) :
+      target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
     renderTarget(); return target;
   } finally {
     clearTimeout(timeout);
     if (state.targetValidationAbort === ctrl) state.targetValidationAbort = null;
+    renderTarget();
   }
 }
 async function handleTargetMessage(event) {
@@ -385,21 +420,30 @@ async function handleTargetMessage(event) {
     return reply({schemaVersion:1,type:'presence',clientId:m.clientId,requestId:m.requestId,
       editorId:state.editorId,targetRevision:state.targetRevision});
   }
-  if (!direct || m.type !== 'target' || Object.keys(m).some(k => !['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].includes(k)) ||
+  if (!direct || m.type !== 'target' || Object.keys(m).some(k => !['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef','automatic'].includes(k)) ||
       m.editorId !== state.editorId || typeof m.actionId !== 'string' || !m.actionId || m.actionId.length > 128 ||
       !Number.isSafeInteger(m.actionRevision) || m.actionRevision < 1 || !Number.isSafeInteger(m.targetRevision) ||
+      (m.automatic !== undefined && typeof m.automatic !== 'boolean') ||
       !targetRefValid(m.targetRef)) return;
-  const ack = (applied, reason) => reply({schemaVersion:1,type:'ack',clientId:m.clientId,editorId:state.editorId,
-    actionId:m.actionId,actionRevision:m.actionRevision,applied,reason,targetRevision:state.targetRevision});
+  const ack = (applied, reason, pending=false) => reply({schemaVersion:1,type:'ack',clientId:m.clientId,editorId:state.editorId,
+    actionId:m.actionId,actionRevision:m.actionRevision,applied,reason,targetRevision:state.targetRevision,...(pending?{pending:true}:{})});
   const last = state.targetActions.get(m.clientId) || 0;
   if (m.actionRevision <= last) return ack(false, 'old action; not applied');
   if (!state.targetActions.has(m.clientId) && state.targetActions.size >= 32) return ack(false, 'editor client limit; reload history');
   state.targetActions.set(m.clientId, m.actionRevision);
+  state.claudePendingSelection = null;
+  const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
   try {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
-    status('Claude target applied in this pane only · '+state.claudeTarget.title,'ok');
-    ack(true, isClaudeManager() ? 'Registered Manager selected; server checks native authority for Send/controls' : 'Claude prose target ready for Refine; view-only');
-  } catch (e) { status('Target not applied: '+e.message,'err'); ack(false, e.message); }
+    status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
+    ack(true, state.nativeTargetStatus);
+  } catch (e) {
+    if (m.automatic && current()) {
+      state.claudePendingSelection = {ref:m.targetRef,revision:m.targetRevision,current,ack};
+      state.nativeTargetStatus = 'Connecting · checking the selected Manager again; draft retained';
+      status(state.nativeTargetStatus,'info'); ack(false,state.nativeTargetStatus,true);
+    } else { status('Target not applied: '+e.message,'err'); ack(false, e.message); }
+  } finally { renderTarget(); }
 }
 async function initializeTargetState() {
   state.editorId = globalThis.crypto?.randomUUID?.() || ('pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -419,11 +463,12 @@ async function initializeTargetState() {
       // Stored labels/binding never become live authority, even before the await.
       await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
     }
-  } catch (e) { await blockClaudeTarget(e); }
+  } catch (e) { await blockClaudeTarget(e); await recoverClaudeTarget(); }
   renderTarget();
 }
 
 async function loadSessions() {
+  if (state.backend === 'claude') return;
   try {
     const r = await oc('GET', '/api/session?limit=100');
     const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
@@ -433,8 +478,8 @@ async function loadSessions() {
     state.sessions = recent;
     renderSelect();
     // Dismiss our recovered failure, but leave Send/Refine messages alone.
-    if ($('status').textContent.startsWith('session list failed: ')) status('');
-  } catch (e) { status('session list failed: ' + e.message, 'err'); }
+    if (state.backend !== 'claude' && $('status').textContent.startsWith('session list failed: ')) status('');
+  } catch (e) { if (state.backend !== 'claude') status('session list failed: ' + e.message, 'err'); }
 }
 
 function renderSelect() {
@@ -451,6 +496,7 @@ function renderSelect() {
 }
 
 async function pollWatcher() {
+  if (state.backend === 'claude') return;
   if (state.polling) return;  // never overlap: a slow resolve must not stack up behind the 700 ms timer
   state.polling = true;
   try {
@@ -518,21 +564,22 @@ function renderTarget() {
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
   $('send-btn').disabled = !!state.sending || !!state.refineAbort ||
-    (native && (!isClaudeManager() || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
-      !!state.claudeSend && !state.claudeSend.refused && !state.claudeSend.acknowledged));
-  if (!state.refineAbort) $('refine-btn').disabled = native && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
+   (native && (!isClaudeManager() || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
+      pendingClaudeSend()));
+  if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
-  $('backend-status').textContent = native ? (isClaudeManager() ? 'Claude · registered Manager Send / native controls · prose-only Refine' :
-    'Claude Send unavailable · view-only target (native controls unavailable) · prose-only Refine') : 'OpenCode / CodeNomad';
+  $('backend-status').textContent = native ? (isClaudeManager() ? 'Claude · Manager selected for Send · history/inspector/context notices do not revoke Send' :
+    state.claudeTarget?.lifecycle === 'ended' ? endedManagerText(state.claudeTarget) : 'Claude · '+state.nativeTargetStatus+' · Send unavailable until a live Manager is selected · Refine may use history or explicitly omit context') : 'OpenCode / CodeNomad';
   renderClaudeManager();
   const reselect = $('claude-reselect');
-  if (reselect) { reselect.hidden = !native || !state.claudeReselect; reselect.disabled = !!state.sending || !!state.refineAbort || !!state.claudeControlSending; }
+  if (reselect) { reselect.hidden = !native || (!state.claudeReselect && !state.claudeSuccessor); reselect.disabled = !!state.sending || !!state.refineAbort || !!state.claudeControlSending;
+    reselect.textContent = state.claudeSuccessor ? 'Select live Manager: '+state.claudeSuccessor.title : 'Reconnect to selected Manager'; }
   const pill = $('target-pill');
   if (native) {
     const t = state.claudeTarget;
     pill.className = 'pill pill-manual';
-    pill.textContent = 'Claude · ' + (t ? (t.role ? t.role + ' · ' : 'history · ') + t.title + ' · ' + t.uuid + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
+    pill.textContent = 'Claude · ' + (t ? (t.role ? t.role + ' · ' : 'history · ') + (t.title === t.uuid ? t.uuid : t.title + ' · ' + t.uuid) + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
     pill.title = t ? [t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
     if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
     else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main Claude target / refresh context';
@@ -1017,6 +1064,7 @@ function restoreRefineButton(label) {
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
   if (state.sending) return status('a Send is running', 'err');
+  if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   const frozen = freezeRefineTarget(), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
@@ -1102,6 +1150,23 @@ function isClaudeManager(t = state.claudeTarget) {
   return !!t && t.source === 'host' && t.role === 'Manager' && t.executionId === 'cc-' + t.uuid &&
     Number.isSafeInteger(t.generation) && t.generation > 0 && t.capabilities?.nativeInput === true && t.capabilities?.controls === true;
 }
+function endedManagerText(t) {
+  return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' (Reconnecting old sessions is coming.)';
+}
+function claudeOperationKey(t) { return t?.executionId+'/'+t?.generation; }
+function journalMap(key) { return key === K.claudeSend ? state.claudeSends : state.claudeControls; }
+function rememberClaudeJournals() {
+  if (state.claudeSend?.target) state.claudeSends.set(claudeOperationKey(state.claudeSend.target),state.claudeSend);
+  if (state.claudeControl?.target) state.claudeControls.set(claudeOperationKey(state.claudeControl.target),state.claudeControl);
+}
+function selectClaudeJournals(t) {
+  rememberClaudeJournals();
+  const key = claudeOperationKey(t);
+  state.claudeSend = state.claudeSends.get(key) || null;
+  state.claudeControl = state.claudeControls.get(key) || null;
+}
+function pendingClaudeSend() { return !!state.claudeSend && currentClaudeOperation(state.claudeSend) && !state.claudeSend.refused && !state.claudeSend.acknowledged; }
+function pendingClaudeControl() { return !!state.claudeControl && currentClaudeOperation(state.claudeControl) && !state.claudeControl.refused && !state.claudeControl.settled; }
 function claudeIdentity(t) {
   return {schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation};
 }
@@ -1130,16 +1195,36 @@ async function claudeRequest(url, body) {
   } finally { clearTimeout(timer); }
 }
 function saveClaudeJournal(key, value) {
+  // Each execution/generation owns its own bounded journal. The origin-wide key
+  // is only a reference index; uncertain old-target text is never overwritten.
+  const slot = claudeOperationKey(value.target), storageKey = key+':'+slot;
   const encoded = JSON.stringify(value);
-  if (encoded.length*2 > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
-  ls.set(key, encoded);
-  if (ls.get(key) !== encoded) throw new Error('native operation journal readback failed');
+  if (encoded.length*2 + (!value.receipt ? 16384 : 0) > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
+  const map = journalMap(key), slots = [...new Set([...map.keys(),slot])];
+  const index = JSON.stringify({schemaVersion:2,slots});
+  if (index.length*2 > 4*1024*1024) throw new Error('native journal reference index exceeds recovery bound; preserve storage');
+  // Migrate legacy entries before replacing their reference index. A failed
+  // migration leaves the old v1 recovery record in place and prevents the POST.
+  for (const [oldSlot,old] of map) if (oldSlot !== slot && ls.get(key+':'+oldSlot) === null) {
+    const prior = JSON.stringify(old); ls.set(key+':'+oldSlot,prior);
+    if (ls.get(key+':'+oldSlot) !== prior) throw new Error('native legacy journal migration readback failed');
+  }
+  ls.set(storageKey, encoded);
+  if (ls.get(storageKey) !== encoded) throw new Error('native operation journal readback failed');
+  ls.set(key,index); if (ls.get(key) !== index) throw new Error('native journal index readback failed');
+  map.set(slot,value);
 }
 function initializeClaudeJournal() {
   try {
     for (const [key,field,id] of [[K.claudeSend,'claudeSend','messageUuid'],[K.claudeControl,'claudeControl','requestId']]) {
       const raw = ls.get(key); if (!raw) continue;
-      const op = JSON.parse(raw), t = op.target;
+      const saved = JSON.parse(raw);
+      const operations = saved.schemaVersion === 2 ? (() => {
+        if (!Array.isArray(saved.slots) || new Set(saved.slots).size !== saved.slots.length || saved.slots.some(s=>typeof s !== 'string' || !/^cc-[0-9a-f-]{36}\/[1-9][0-9]*$/.test(s))) throw new Error('invalid native journal references; preserve storage');
+        return saved.slots.map(slot=>{const op=JSON.parse(ls.get(key+':'+slot,'null'));if(!op || claudeOperationKey(op.target)!==slot)throw new Error('native journal reference missing or changed; preserve storage');return op;});
+      })() : [saved];
+      for (const op of operations) {
+      const t = op.target;
       if (op.schemaVersion !== 1 || !t || !isClaudeManager(t) || !targetRefValid(t.targetRef) ||
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(op[id] || '') ||
           (field === 'claudeSend' && (typeof op.original !== 'string' || typeof op.submitted !== 'string' || !op.submitted || !op.frozen)) ||
@@ -1147,12 +1232,16 @@ function initializeClaudeJournal() {
         throw new Error('invalid saved native operation; preserve storage and inspect receipts before Send');
       }
       // Saved flags are not fresh receipt evidence. Never clear a restored draft from an old page.
-      state[field] = {...op, ...(field === 'claudeSend' ? {acknowledged:false} : {})};
+      // Older v1 receipts duplicated the text. Keep its exact operation texts once.
+      if (field === 'claudeSend' && op.receipt) { delete op.receipt.original; delete op.receipt.submitted; }
+      const restored = {...op, ...(field === 'claudeSend' ? {acknowledged:false} : {})};
+      journalMap(key).set(claudeOperationKey(t),restored); state[field] = restored;
+      }
     }
   } catch (e) { state.claudeJournalError = e.message; status('native recovery blocked: '+e.message,'err'); }
 }
 function currentClaudeOperation(op) {
-  return state.backend === 'claude' && state.claudeTarget?.targetRef === op.target.targetRef &&
+  return state.backend === 'claude' && !!state.claudeTarget && !!op?.target &&
     state.claudeTarget.executionId === op.target.executionId && state.claudeTarget.generation === op.target.generation;
 }
 function claudeBusy(s) {
@@ -1167,7 +1256,7 @@ function claudeBusy(s) {
 function renderClaudeManager() {
   const panel = $('claude-manager-panel'); if (!panel) return;
   const manager = state.backend === 'claude' && isClaudeManager();
-  panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeJournalError);
+  panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeSends.size && !state.claudeControls.size && !state.claudeJournalError);
   const observed = manager && state.claudeManager?.targetRef === state.claudeTarget.targetRef ? state.claudeManager : null;
   const s = observed?.liveState, applied = s?.controls_effective;
   const verified = !!applied && typeof applied.model === 'string' && !!applied.model && typeof applied.effort === 'string' && !!applied.effort &&
@@ -1189,8 +1278,8 @@ function renderClaudeManager() {
     state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
     (claudeBusy(s) ? 'Busy · Wait keeps your draft; Interrupt is explicit. ' : '')+
     (!verified ? 'Settings pending / unverified. ' : '')+(s.pending_escalations?.length ? 'Incident disposition required.' : '');
-  const blocked = !manager || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
-  const pendingControl = state.claudeControl && !state.claudeControl.settled && !state.claudeControl.refused;
+  const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
+  const pendingControl = pendingClaudeControl();
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
   $('claude-interrupt').disabled = blocked || !!pendingControl;
   $('claude-model').disabled = !manager; $('claude-effort').disabled = !manager;
@@ -1208,6 +1297,10 @@ function renderClaudeManager() {
     (cr?.effective ? ' · readback '+(cr.effective.model || 'unknown')+' / '+(cr.effective.effort || 'unknown') : '')+
     (cr?.disclosure ? ' · '+cr.disclosure : '')+(c.error ? ' · '+c.error : '')+
     (c.operation === 'interrupt' ? ' · task settlement '+(cr?.settlement?.settled === true ? 'proved' : 'not proved')+'; interruption receipt alone is not settlement' : '');
+  const historicalSends = [...state.claudeSends.values()].filter(o=>o !== op);
+  const historicalControls = [...state.claudeControls.values()].filter(o=>o !== c);
+  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.acknowledged?'exact ACK':'pending/uncertain')+' · query only; never resend'+(old.note?' · '+old.note:'');
+  for (const old of historicalControls) $('claude-control-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · control '+old.requestId+' · '+(old.settled?'settled':'pending/uncertain')+' · query only; never repeat'+(old.error?' · '+old.error:'');
 }
 function applyClaudeSendReceipt(op, data) {
   claudeEnvelope(data, op.target);
@@ -1215,7 +1308,11 @@ function applyClaudeSendReceipt(op, data) {
   if (!r) { op.uncertain = true; op.note = 'receipt not found yet; query only, never resend'; return; }
   if (r.execution_id !== op.target.executionId || r.generation !== op.target.generation || r.message_uuid !== op.messageUuid ||
       r.original !== op.original || r.submitted !== op.submitted || r.durable !== true) throw new Error('native exact receipt mismatch; never clear/retry');
-  op.receipt = r; op.acknowledged = r.acknowledged === true; op.uncertain = r.uncertain === true || r.status === 'uncertain';
+  // Exact strings were just compared to the immutable journal, not stored again.
+  op.receipt = {receiptRef:op.messageUuid,durable:true,acknowledged:r.acknowledged === true,
+    started:r.started === true,completed:r.completed === true,uncertain:r.uncertain === true,
+    status:typeof r.status === 'string' ? r.status.slice(0,128) : null};
+  op.acknowledged = r.acknowledged === true; op.uncertain = r.uncertain === true || r.status === 'uncertain';
   op.note = op.acknowledged ? 'exact replay ACK' : 'durably accepted; awaiting exact replay ACK';
   saveClaudeJournal(K.claudeSend, op);
   if (op.acknowledged && !op.handledAck) {
@@ -1244,6 +1341,15 @@ async function pollClaudeManager() {
   if (state.claudeObserving) return;
   state.claudeObserving = true;
   try {
+    const selection = state.claudePendingSelection;
+    if (selection && !state.targetValidationAbort && !state.sending && !state.refineAbort && !state.claudeControlSending) {
+      if (!selection.current()) state.claudePendingSelection = null;
+      else try {
+        const target = await acceptClaudeTarget(selection.ref,selection.revision,selection.current);
+        state.claudePendingSelection = null; status(state.nativeTargetStatus,'ok'); selection.ack(true,state.nativeTargetStatus);
+      } catch (_) { /* Retry only target validation, never an intent. */ }
+    }
+    if (!state.claudePendingSelection && state.backend === 'claude' && (state.claudeTargetError || (!isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget();
     const t = state.backend === 'claude' && isClaudeManager() && !state.claudeTargetError ? {...state.claudeTarget} : null;
     if (t) {
       try {
@@ -1256,18 +1362,21 @@ async function pollClaudeManager() {
         }
       }
     }
-    const op = state.claudeSend;
+    rememberClaudeJournals();
+    for (const op of state.claudeSends.values()) {
     if (op && !op.refused && (!op.receipt?.completed || !op.acknowledged)) {
       try { applyClaudeSendReceipt(op,await claudeRequest('/api/claude/receipt?'+claudeQuery(op.target,{messageUuid:op.messageUuid}))); }
       catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend'; }
     }
-    const control = state.claudeControl;
+    }
+    for (const control of state.claudeControls.values()) {
     if (control && !control.refused && (!control.settled ||
         control.operation === 'interrupt' && control.receipt?.settlement?.settled !== true)) {
       try {
         const data = claudeEnvelope(await claudeRequest('/api/claude/control-receipt?'+claudeQuery(control.target,{requestId:control.requestId})),control.target);
         applyClaudeControlReceipt(control,data.controlReceipt);
       } catch (e) { control.error = 'receipt observation failed: '+e.message+'; no repeat control'; }
+    }
     }
   } finally { state.claudeObserving = false; renderTarget(); }
 }
@@ -1279,11 +1388,14 @@ async function pollClaudeManager() {
 //   comment=Idle-only Manager Send saves exact full original and caller UUID before one POST; only exact replay ACK and unchanged revisions permit clearing the draft.,
 // ]
 async function sendClaude() {
+  if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
+  if (state.claudeTarget?.lifecycle === 'ended') return status(endedManagerText(state.claudeTarget),'info');
+  if (state.claudeTarget?.source === 'host' && state.claudeTarget.role === 'Manager' && !isClaudeManager()) return status('Connecting · readiness is checked automatically; draft retained','info');
   if (state.claudeTargetError) return status('Claude Send blocked: '+state.claudeTargetError,'err');
   if (!isClaudeManager()) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
   if (state.claudeJournalError) return status('native Send blocked: '+state.claudeJournalError,'err');
   if (state.refineAbort || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
-  if (state.claudeSend && !state.claudeSend.refused && !state.claudeSend.acknowledged) {
+  if (pendingClaudeSend()) {
     status('previous Send pending/uncertain; checking its receipt, never resending; draft retained','err'); return pollClaudeManager();
   }
   const frozen = freezeRefineTarget(), t = frozen.target, full = $('transcript').value, text = full.trim();
@@ -1333,10 +1445,12 @@ function applyClaudeControlReceipt(op,r) {
 //   comment=Explicit Manager-only native controls with persisted caller IDs and applied readback; lost replies reconcile without repeat controls or Refine/default mutation.,
 // ]
 async function controlClaude(operation,value) {
+  if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · control not submitted','info');
+  if (state.claudeTarget?.source === 'host' && state.claudeTarget.role === 'Manager' && state.claudeTarget.lifecycle !== 'ended' && !isClaudeManager()) return status('Connecting · readiness is checked automatically; control not submitted','info');
   if (state.claudeTargetError) return status('native control blocked: '+state.claudeTargetError,'err');
   if (state.backend !== 'claude' || !isClaudeManager()) return status('native controls unavailable: view-only target','err');
   if (state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError) return status('native control blocked; draft retained','err');
-  if (state.claudeControl && !state.claudeControl.settled && !state.claudeControl.refused) return status('previous control pending/uncertain; refresh its receipt, never repeat','err');
+  if (pendingClaudeControl()) return status('previous control pending/uncertain; refresh its receipt, never repeat','err');
   if (!['set_model','apply_effort','interrupt'].includes(operation)) return;
   if (operation === 'interrupt' && !confirm('Explicitly interrupt this Manager turn? Partial tool effects are not rolled back. Your draft stays in the box; nothing is sent or queued.')) return;
   const frozen = freezeRefineTarget(), t = frozen.target;
@@ -1587,14 +1701,17 @@ async function main() {
   wire();
   initializeClaudeJournal();
   await initializeTargetState();
-  await loadSessions();
-  await pollWatcher();
-  if (!state.claudeTargetError) status('ready', 'ok');
+  // Native recovery/polling must never wait for unrelated OpenCode services.
+  if (state.claudeJournalError) status('native recovery blocked: '+state.claudeJournalError,'err');
+  else if (!state.claudeTargetError) status(state.backend === 'claude' ? state.nativeTargetStatus : 'ready', 'ok');
   setInterval(pollWatcher, 700);
   setInterval(loadSessions, 60000);
   pollClaudeManager();
   setInterval(pollClaudeManager,2000);
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
   $('transcript').focus();
+  // Also allow a cold OpenCode page to switch to Claude while that service is
+  // unavailable: all native timers are already running, and these are independent.
+  if (state.backend !== 'claude') { void loadSessions(); void pollWatcher(); }
 }
 main();

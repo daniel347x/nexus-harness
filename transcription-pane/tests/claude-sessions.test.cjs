@@ -127,7 +127,7 @@ test('integrated target delivery still works when BroadcastChannel duplicate dis
   f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'parent',targetRevision:3}));
   [...f.timers.values()].at(-1)();const action=f.messages.at(-1);
   f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'parent',actionId:action.actionId,actionRevision:action.actionRevision,applied:true}));
-  assert.match(f.el('target-status').textContent,/Target applied here only/);assert.equal(action.targetRevision,3);
+  assert.match(f.el('target-status').textContent,/Ready:/);assert.doesNotMatch(f.el('target-status').textContent,/other.*tab|here only/);assert.equal(action.targetRevision,3);
 });
 test('Inspect is serial/latest-coalesced, ACK-only highlight, no retry/arrival selection',async()=>{
   let release;let post=0;const f=fixture((url,opts)=>{if(url==='/api/claude/inspect'){post++;return new Promise(r=>release=()=>{const c=JSON.parse(opts.body);const m={epoch:'mail',revision:post,selection:{...c,selectorId:c.selectorId}};f.box(m);r(m);});}});
@@ -167,9 +167,35 @@ test('production history sender and pane receiver handshake only across their ow
   f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));
   assert.equal(editor.api.state.backend,'opencode');assert.equal(editor.api.state.targetRevision,0);
   f.api.useTarget();await Promise.all(work);[...f.timers.values()].at(-1)();await f.flush();await Promise.all(work);
-  assert.equal(editor.api.state.backend,'claude');assert.equal(editor.api.state.claudeTarget.targetRef,target);assert.match(f.el('target-status').textContent,/Target applied/);
+  assert.equal(editor.api.state.backend,'claude');assert.equal(editor.api.state.claudeTarget.targetRef,target);assert.match(f.el('target-status').textContent,/Ready:/);
   assert.equal(editor.box.value,'draft stays');assert.equal(editor.el('send-btn').disabled,true);assert.equal(editor.api.state.targetRevision,1);
   await f.api.browse(session);assert.equal(editor.api.state.targetRevision,1);assert.equal(editor.api.state.claudeTarget.targetRef,target);
+});
+test('Dan: fresh live Manager is first and one row selection targets real app.js before its cold history completes, with no click or red',async()=>{
+  const {pane}=require('./pane-fixture.cjs'),editor=pane();vm.runInContext('this.bridge={handleTargetMessage};',editor.ctx);editor.api.state.editorId='editor';
+  const uuid='11111111-1111-4111-8111-111111111111',t=env({storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),targetRef:'T'.repeat(32),scope:'main',uuid,leafUuid:null,title:'Manager-Session-new',source:'host',executionId:'cc-'+uuid,generation:1,role:'Manager',lifecycle:'live',cwd:'/private/workspace',capabilities:{nativeInput:true,controls:true}});
+  const live={...t,state:'ready',scopes:[{label:'main',scopeRef:t.scopeRef}]},old={...live,sessionRef:'old',targetRef:null,uuid:'ended-uuid',executionId:'cc-ended',title:'Old Manager',state:'exited',lifecycle:'ended',capabilities:{nativeInput:false,controls:false}};
+  const targetData=env({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});let release;
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[old,live],status:'complete',hasMore:false}):new Promise(r=>release=()=>r(targetData)));
+  const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
+  f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
+  await f.api.list();const buttons=f.el('sessions-list').children[0].children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
+  const browsing=f.api.browse(live);await f.flush();assert.equal(f.api.state.loading,true);assert.ok(f.messages.some(m=>m.type==='hello'));
+  await Promise.all(work);f.timers.get(f.api.state.targetAction.timer)();await f.flush();await Promise.all(work);
+  assert.equal(editor.api.state.claudeTarget.executionId,live.executionId);assert.equal(editor.el('send-btn').disabled,false);assert.match(editor.el('status').textContent,/Ready: sending to Manager-Session-new/);
+  assert.equal(f.el('target-status').dataset.error,'false');assert.doesNotMatch(f.el('target-status').textContent,/here only|another.*tab/);assert.equal(editor.box.value,'dictation stays');
+  assert.equal(f.api.state.loading,true);release();await browsing;
+});
+test('Dan: ended Manager explicitly identifies and links its live replacement; archived Refine remains a deliberate choice',async()=>{
+  const live={...session,source:'host',role:'Manager',state:'ready',lifecycle:'live',cwd:'/private',executionId:'cc-new',title:'New live Manager',capabilities:{nativeInput:true,controls:true}},old={...live,sessionRef:'session',title:'Ended old Manager',executionId:'cc-old',state:'exited',lifecycle:'ended',capabilities:{nativeInput:false,controls:false},successor:live};
+  const f=fixture(()=>page([],{targetRef:'archived',targetInfo:{...old},liveState:{state:'exited'}}));f.api.state.inventory=[old,live];await f.api.browse(old);
+  assert.match(f.el('history-activity').textContent,/This Manager has ended.*live Manager is New live Manager/);assert.match(f.el('history-capabilities').textContent,/Archived.*Refine/);
+  assert.equal(f.el('history-successor').hidden,false);assert.match(f.el('history-successor').textContent,/Select live Manager: New live Manager/);assert.equal(f.el('history-target').disabled,false);assert.equal(f.messages.length,0);
+});
+test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
+  let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
+  const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;
+  for(let i=0;i<4;i++)f.advance();await f.api.poll();assert.equal(lists,2);assert.match(f.el('sessions-list').children[0].children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
 });
 test('accepted exact identity survives actual viewport eviction and older-page remount without another POST',async()=>{
   const f=fixture((url,opts)=>{if(url.startsWith('/api/claude/events'))return page([callEvent(1)]);if(url==='/api/claude/inspect'){const m={epoch:'mail',revision:2,selection:JSON.parse(opts.body)};f.box(m);return m;}});
