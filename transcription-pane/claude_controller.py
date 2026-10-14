@@ -2573,7 +2573,8 @@ class PreflightCoordinator:
                          "may save your default model in Claude Code), and press `Arm one /model request` just once. Claude "
                          "Code will then most likely ask, on its own screen, 'This conversation is cached for the current "
                          "model. Switching to ...' with `1. Yes, switch`. The cockpit cannot see that question: answer it "
-                         "here by typing `1` as your next line, then press Enter on an empty line to refresh the screen. "
+                         "here by typing `1` as your next line (and `enter` if the question is still showing after the "
+                         "screen refreshes). "
                          "You should then see Effective observed show " + model + " and the control line say applied. For "
                          "any other question or dialog, press `Release input for terminal approval` and tell the Manager. "
                          "Never press Arm a second time."),
