@@ -85,9 +85,14 @@ On the committed installed source, run this in an attended WSL terminal:
 ```sh
 python3 transcription-pane/tools/claude-preflight.py --qualify-build --attended --allow-inference \
   --model claude-opus-5-5 --effort xhigh --permission default \
-  --control-model claude-opus-5-5 --control-effort high --persistence-consent \
+  --control-model claude-sonnet-5 --control-effort high --persistence-consent \
   --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions
 ```
+
+`--control-model` and `--control-effort` must differ from `--model` and `--effort`: Claude Code
+reports nothing for a switch to the value already in effect, so the control could never be
+observed. The model control saves Sonnet as Claude Code's default for new sessions; switch
+back afterwards with `/model claude-opus-5-5` in any Claude Code session.
 
 This one command runs the bounded N1–N2 owned-exit checkpoint, then fresh N3. Follow
 the printed terminal/browser instructions; the two invocations' small prompt bounds
@@ -342,7 +347,7 @@ in this invocation; do not confuse the two invocations' combined usage):
 ```sh
 python3 transcription-pane/tools/claude-preflight.py --phase N3 --attended --allow-inference \
   --model claude-opus-5-5 --effort xhigh --permission default \
-  --control-model claude-opus-5-5 --control-effort high --persistence-consent \
+  --control-model claude-sonnet-5 --control-effort high --persistence-consent \
   --exit-proof /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE \
   --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
   --run-name U3-native-UNIQUE \
