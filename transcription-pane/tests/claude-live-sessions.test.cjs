@@ -138,6 +138,13 @@ test('backend eventUpdates completes a mounted partial event without duplicate r
   let delta=false;const f=fixture(()=>delta?page([],{eventUpdates:[{...tool(1,'stored','complete input'),text:'complete text'},tool(99)]}):page([tool(1)]));await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');
   assert.equal(f.api.state.rows.get('r1'),row);assert.match(row.node.textContent,/complete text.*complete input/s);assert.equal(f.api.state.rows.has('r99'),false);assert.equal(f.api.state.rows.size,1);assert.equal(f.requests.length,2);
 });
+test('replacement-body envelope breaks refuse without advancing the cursor; they are not cosmetic status fields',async()=>{
+  for(const eventUpdates of ['malformed',[null],[{recordRef:'bad/ref'}]]) {
+    let delta=false;const f=fixture(()=>delta?page([],{eventUpdates,deltaCursor:'lost-update'}):page([event(1)]));
+    await f.api.browse(host);const row=f.api.state.rows.get('r1'),cursor=f.api.state.delta;delta=true;await f.api.page('delta','delta');
+    assert.equal(f.api.state.blocked,true);assert.equal(f.api.state.delta,cursor);assert.equal(f.api.state.rows.get('r1'),row);assert.match(f.el('history-status').textContent,/invalid live event update schema/);
+  }
+});
 test('cold host tail scans continue automatically and forward pages replace the same last prose row in full',async()=>{
   const reply='Sanitized full reply line.\n'.repeat(70)+'LAST-REPLY-TAIL',prefix=reply.slice(0,31);
   let stage=0;const f=fixture(url=>url.startsWith('/api/claude/events')?[

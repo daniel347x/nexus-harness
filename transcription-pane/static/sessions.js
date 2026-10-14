@@ -390,9 +390,11 @@
         $('history-leaf').disabled=state.scope.label!=='main';
         reconcile(data.events,mode,data.fileEpoch);
         if(data.eventUpdates!==undefined) {
-          const updates=listField(data.eventUpdates,'eventUpdates');
-          if(updates.length>100)throw new Error('invalid live event update schema; page limit');
-          reconcile(updates.filter(event=>event&&resident(event)),'summary',data.fileEpoch);
+          // This field carries replacement bodies, not cosmetic metadata. Never
+          // advance the cursor after ignoring a malformed replacement envelope.
+          if(!Array.isArray(data.eventUpdates) || data.eventUpdates.length>100 ||
+            data.eventUpdates.some(event=>!event || !ref(event.recordRef)))throw new Error('invalid live event update schema');
+          reconcile(data.eventUpdates.filter(event=>resident(event)),'summary',data.fileEpoch);
         }
         summaryUpdates(data.summaryUpdates);
         const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
