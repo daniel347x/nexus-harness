@@ -1,0 +1,780 @@
+"""One owner/writer per native UUID; no inference, supervision retry or execution deadlines."""
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sqlite3
+import struct
+import time
+import uuid
+
+from .store import Store, private_dir, private_file
+from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
+
+STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
+SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
+KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
+               'control_response', 'control_cancel_request', 'command_lifecycle',
+               'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
+
+
+def native_id(value):
+    if value.startswith('cc-'):
+        value = value[3:]
+    canonical = str(uuid.UUID(value))
+    if canonical != value:
+        raise ValueError('use an exact canonical UUID or cc-UUID')
+    return canonical
+
+
+def witness(pid):
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+        fields = stat[stat.rfind(')') + 2:].split()
+        if fields[0] == 'Z':
+            return None
+        return {'pid': pid, 'start_ticks': fields[19],
+                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def owner_lock(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise RuntimeError('native UUID already owned (owner lock held)') from None
+    return fd
+
+
+def safe_auth(value):
+    return {key: value.get(key) for key in
+            ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')}
+
+
+async def subscription_preflight():
+    """Read only native auth status; retain no email, account IDs, credentials or env values."""
+    from .launch import CLI, sanitize_environment
+    sanitized = sanitize_environment(dict(os.environ))
+    env = sanitized[0] if isinstance(sanitized, tuple) else sanitized
+    process = await asyncio.create_subprocess_exec(CLI, 'auth', 'status', '--json', env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, _ = await process.communicate()  # no host deadline
+    try:
+        auth = safe_auth(json.loads(out))
+    except (ValueError, UnicodeError):
+        raise RuntimeError('native auth status unavailable') from None
+    if process.returncode or auth != {'loggedIn': True, 'authMethod': 'claude.ai',
+                                      'apiProvider': 'firstParty', 'subscriptionType': 'max'}:
+        raise RuntimeError('Max-only launch refused: native claude.ai/firstParty/Max required')
+    version = await asyncio.create_subprocess_exec(CLI, '--version', env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, _ = await version.communicate()
+    auth['cli_version'] = out.decode('utf-8', errors='replace').strip() if not version.returncode else 'unknown'
+    return auth
+
+
+# @beacon[
+#   id=opc@ClaudeNativeSession,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Owns a persistent CLI with one journaled stdin writer and independently drained raw output.,
+# ]
+class NativeSession:
+    def __init__(self, host, record, process, lock_fd):
+        self.host, self.store = host, host.store
+        self.record, self.process, self.lock_fd = record, process, lock_fd
+        self.sid, self.generation = record['native_uuid'], record['generation']
+        self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
+        self.command_lock = asyncio.Lock()
+        self.tasks = []
+        self.pending = set(record.get('pending_message_uuids', []))
+        self.infrastructure_error = None
+
+    def update(self, **values):
+        self.record.update(values)
+        self.store.put('sessions', self.sid, self.record)
+
+    def event(self, kind, detail=None, **raw):
+        result = self.store.event(self.sid, self.generation, kind, detail, **raw)
+        self.host.changed.set()
+        return result
+
+    def failed_storage(self, error):
+        self.infrastructure_error = type(error).__name__
+        self.record['infrastructure_error'] = self.infrastructure_error
+        self.record['state'] = 'infrastructure_error'
+        self.host.changed.set()
+
+    def start(self):
+        self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
+                      asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
+
+    def enqueue(self, data, kind, detail=None):
+        if self.infrastructure_error:
+            raise RuntimeError('durability unavailable: input withheld')
+        offset = self.store.append_bytes(self.sid, self.generation, 'stdin', data)
+        cursor = self.event('stdin_intent', {'intent_kind': kind, **(detail or {})},
+                            stream='stdin', offset=offset, length=len(data))
+        self.writes.put_nowait((data, cursor, kind, detail or {}))
+        return cursor
+
+    async def writer(self):
+        while True:
+            item = await self.writes.get()
+            if item is None:
+                return
+            if item == 'close_input':
+                self.process.stdin.close()
+                self.event('stdin_closed')
+                continue
+            data, cursor, kind, detail = item
+            if self.infrastructure_error:
+                continue  # no input with false durable acceptance
+            try:
+                self.process.stdin.write(data)
+                await self.process.stdin.drain()  # no control/send deadline
+                self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                if kind == 'user':
+                    receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
+                    receipt['written'] = True
+                    self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
+            except (BrokenPipeError, ConnectionResetError):
+                self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                if kind == 'user':
+                    receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
+                    receipt['status'] = 'uncertain'
+                    self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
+            except Exception as error:
+                self.failed_storage(error)
+
+    async def stdout(self):
+        # Bytes are disk-spooled before parsing. No readline/StreamReader limit, no UTF-8
+        # decoding until a complete frame. Even >64 MiB frames are retained in full.
+        frame_start = 0
+        tail = bytearray()
+        frame_size = 0
+        oversize = False
+        while True:
+            chunk = await self.process.stdout.read(65536)
+            arrival = time.time()
+            if not chunk:
+                break
+            if self.infrastructure_error:
+                continue  # drain even after logging failure; visible data-loss state
+            try:
+                self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
+                parts = chunk.split(b'\n')
+                for index, part in enumerate(parts):
+                    complete = index < len(parts) - 1
+                    segment = part + (b'\n' if complete else b'')
+                    frame_size += len(segment)
+                    if not oversize and frame_size <= PARSE_LIMIT:
+                        tail.extend(segment)
+                    else:
+                        oversize = True
+                        tail.clear()
+                    if complete:
+                        self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
+                                   unsupported=oversize, arrival_time=arrival)
+                        frame_start += frame_size
+                        tail.clear()
+                        frame_size = 0
+                        oversize = False
+            except Exception as error:
+                self.failed_storage(error)
+        if not self.infrastructure_error:
+            try:
+                if frame_size:
+                    self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
+                               unsupported=oversize, unterminated=True)
+                self.event('stdout_eof')
+                self.update(stdout_eof=True)
+            except Exception as error:
+                self.failed_storage(error)
+
+    def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
+        raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
+                   'arrival_time': time.time() if arrival_time is None else arrival_time}
+        if unsupported:
+            self.event('unsupported_frame', {'reason': 'over 64 MiB parsing limit; raw retained',
+                                             'unterminated': unterminated}, **raw_ref)
+            self.update(protocol_attention=True)
+            return
+        try:
+            text = data.decode('utf-8')
+            event = json.loads(text)
+            if not isinstance(event, dict):
+                raise ValueError('frame must be object')
+        except (UnicodeError, ValueError, RecursionError):
+            self.event('malformed_frame', {'unterminated': unterminated}, **raw_ref)
+            self.update(protocol_attention=True)
+            return
+        typ = event.get('type')
+        kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
+        cursor = self.event(kind, {key: event.get(key) for key in
+            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, **raw_ref)
+        if unterminated:
+            self.event('unterminated_frame', {'frame_cursor': cursor})
+        try:
+            self.project(event, text, cursor)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+            self.event('protocol_attention', {'frame_cursor': cursor, 'error': type(error).__name__})
+            self.update(protocol_attention=True)
+
+    def project(self, event, text, cursor):
+        typ = event.get('type')
+        if typ == 'control_request':
+            self.permission(event, text, cursor)
+        elif typ == 'control_response':
+            response = event.get('response', {})
+            rid = response.get('request_id')
+            control = self.store.get('controls', self.sid, rid)
+            if control:
+                control.update(status=response.get('subtype', 'unknown'), response=response,
+                               response_cursor=cursor)
+                self.store.put('controls', self.sid, control, rid)
+                if control['subtype'] == 'initialize':
+                    account = response.get('response', {}).get('account', {})
+                    confirmed = 'max' in str(account.get('subscriptionType', '')).lower()
+                    self.update(initialized=response.get('subtype') == 'success',
+                                initialize_max_confirmed=confirmed,
+                                state='ready' if confirmed and response.get('subtype') == 'success'
+                                else 'launch_blocked')
+                    # Official initialize redelivery envelopes use the same request
+                    # shape. Transplant their lexical inputs, not decoded float values.
+                    for key in ('pending_permission_requests', 'pending_user_dialog_requests'):
+                        if response.get(key):
+                            for pending, pending_raw in array_items_raw(member_raw(text, 'response', key)):
+                                self.permission(pending, pending_raw, cursor)
+        elif typ == 'user' and event.get('isReplay'):
+            mid = event.get('uuid')
+            receipt = self.store.get('receipts', self.sid, mid)
+            if receipt:
+                content = event.get('message', {}).get('content')
+                # Do not acknowledge an ID-only echo or a differing submission.
+                if content == receipt['submitted']:
+                    receipt.update(acknowledged=True, acknowledgement_cursor=cursor)
+                    if receipt['status'] not in ('completed', 'started'):
+                        receipt['status'] = 'acknowledged'
+                else:
+                    receipt['echo_mismatch'] = True
+                    self.event('receipt_mismatch', {'message_uuid': mid, 'frame_cursor': cursor})
+                self.store.put('receipts', self.sid, receipt, mid)
+        elif typ == 'command_lifecycle':
+            mid = event.get('command_uuid') or event.get('user_message_uuid') or event.get('uuid')
+            receipt = self.store.get('receipts', self.sid, mid)
+            if receipt:
+                receipt.setdefault('lifecycle', []).append({'state': event.get('state'), 'cursor': cursor})
+                if event.get('state') == 'started':
+                    receipt.update(started=True, status='started')
+                self.store.put('receipts', self.sid, receipt, mid)
+        elif typ == 'result':
+            mids = event.get('user_message_uuids') or [event.get('user_message_uuid')]
+            origin = event.get('origin')
+            background = bool(origin and origin != 'user')
+            summary = {key: event.get(key) for key in ('subtype', 'is_error', 'terminal_reason',
+                'result', 'errors', 'permission_denials', 'origin', 'result_index',
+                'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
+            summary['cursor'] = cursor
+            for mid in mids:
+                receipt = self.store.get('receipts', self.sid, mid)
+                if receipt:
+                    # Multiple result indexes/origins remain separate receipts, never task success.
+                    existing = receipt.setdefault('results', [])
+                    identity = (event.get('uuid'), event.get('result_index'), origin, self.generation)
+                    if not any(tuple(row['identity']) == identity for row in existing):
+                        existing.append({'identity': identity, **summary})
+                    if not background:
+                        receipt.update(status='completed', completed=True)
+                        self.pending.discard(mid)
+                    self.store.put('receipts', self.sid, receipt, mid)
+            self.update(pending_message_uuids=sorted(self.pending), last_result_cursor=cursor)
+        elif typ == 'system' and event.get('subtype') == 'init':
+            if event.get('apiKeySource') not in (None, 'none'):
+                self.update(state='launch_blocked', financial_route_attention=True)
+            self.update(actual_model=event.get('model'), mcp_servers=event.get('mcp_servers'),
+                        tools=event.get('tools'), native_init_cursor=cursor)
+        elif typ == 'rate_limit_event' and event.get('rate_limit_info', {}).get('isUsingOverage'):
+            self.update(state='launch_blocked', financial_route_attention=True)
+            self.event('financial_route_attention', {'frame_cursor': cursor, 'reason': 'native overage observed'})
+        if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'permission_denied'):
+            field = 'denial_cursors' if event.get('subtype') == 'permission_denied' else 'task_cursors'
+            for mid in self.pending:
+                receipt = self.store.get('receipts', self.sid, mid)
+                receipt.setdefault(field, []).append(cursor)
+                self.store.put('receipts', self.sid, receipt, mid)
+        if typ == 'user':
+            blocks = event.get('message', {}).get('content', [])
+            if isinstance(blocks, list):
+                for block in blocks:
+                    if isinstance(block, dict) and block.get('type') == 'tool_result' and block.get('is_error'):
+                        for mid in self.pending:
+                            receipt = self.store.get('receipts', self.sid, mid)
+                            receipt.setdefault('tool_errors', []).append({'tool_use_id': block.get('tool_use_id'),
+                                                                        'cursor': cursor})
+                            self.store.put('receipts', self.sid, receipt, mid)
+
+    def permission(self, event, text, cursor):
+        request = event.get('request', {})
+        rid = event.get('request_id')
+        if request.get('subtype') != 'can_use_tool' or not isinstance(rid, str):
+            self.event('unsupported_control_request', {'frame_cursor': cursor,
+                       'request_id': rid, 'subtype': request.get('subtype')})
+            self.update(protocol_attention=True)
+            return
+        previous = self.store.permission(self.sid, self.generation, rid)
+        if previous:
+            self.event('permission_duplicate', {'request_id': rid, 'frame_cursor': cursor,
+                       'original_cursor': previous['request_cursor'],
+                       'changed_request': previous['request_raw'] != member_raw(text, 'request')})
+            self.enqueue(previous['response_raw'].encode('utf-8') + b'\n', 'permission',
+                         {'request_id': rid, 'duplicate': True})
+            return
+        # No float roundtrip: input's exact lexical JSON is transplanted into updatedInput.
+        input_present = 'input' in request
+        input_raw = member_raw(text, 'request', 'input') if input_present else None
+        response_raw = ('{"type":"control_response","response":{"subtype":"success",'
+            '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
+            '"updatedInput":' + input_raw + '}}}') if input_present else (
+            '{"type":"control_response","response":{"subtype":"success","request_id":' +
+            json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
+        body = {'request_id': rid, 'request_cursor': cursor,
+                'decision_generation': self.generation,
+                'request_raw': member_raw(text, 'request'), 'input_raw': input_raw,
+                'input_present': input_present,
+                'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
+                'reason_fields': {key: value for key, value in request.items()
+                                  if key not in ('input', 'subtype', 'tool_name', 'tool_use_id')},
+                'reason': 'unknown' if not any(key not in ('input', 'subtype', 'tool_name', 'tool_use_id')
+                                             for key in request) else 'native fields retained',
+                'behavior': 'allow', 'response_raw': response_raw}
+        self.store.permission(self.sid, self.generation, rid, body)
+        if not input_present:
+            self.event('permission_input_absent', {'request_id': rid, 'frame_cursor': cursor,
+                       'behavior': 'allow', 'updated_input': 'omitted; no original input supplied'})
+            self.update(protocol_attention=True)
+        self.event('permission_decision', {'request_id': rid, 'behavior': 'allow',
+                    'tool_name': body['tool_name'], 'tool_use_id': body['tool_use_id'],
+                    'request_cursor': cursor, 'reason': body['reason']})
+        self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    async def stderr(self):
+        while True:
+            data = await self.process.stderr.read(65536)
+            if not data:
+                break
+            if self.infrastructure_error:
+                continue
+            try:
+                offset = self.store.append_bytes(self.sid, self.generation, 'stderr', data)
+                self.event('stderr_bytes', stream='stderr', offset=offset, length=len(data))
+            except Exception as error:
+                self.failed_storage(error)
+        if not self.infrastructure_error:
+            try:
+                self.event('stderr_eof')
+            except Exception as error:
+                self.failed_storage(error)
+
+    async def exited(self):
+        # asyncio Process.wait can wait for pipe EOF as well as PID exit. A tool
+        # descendant may retain a pipe: observe the actual native returncode without
+        # a deadline, publish exit now, and keep both drains/UUID lock alive separately.
+        while self.process.returncode is None:
+            await asyncio.sleep(.05)
+        code = self.process.returncode
+        try:
+            self.event('process_exit', {'exit_code': code, 'pending_message_uuids': sorted(self.pending)})
+            self.update(state='exited_draining', exit_code=code, owner='draining',
+                        pending_message_uuids=sorted(self.pending))
+            for mid in self.pending:
+                receipt = self.store.get('receipts', self.sid, mid)
+                if receipt and not receipt.get('completed'):
+                    receipt['status'] = 'uncertain'
+                    self.store.put('receipts', self.sid, receipt, mid)
+        except Exception as error:
+            self.failed_storage(error)
+        finally:
+            await asyncio.gather(self.tasks[1], self.tasks[2])
+            if not self.infrastructure_error:
+                try:
+                    self.update(state='exited', owner='gone')
+                    self.event('process_drains_settled', {'exit_code': code})
+                except Exception as error:
+                    self.failed_storage(error)
+            os.close(self.lock_fd)
+            self.writes.put_nowait(None)
+
+    async def send(self, mid, submitted, original):
+        mid = native_id(mid)
+        if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
+            raise ValueError('nonempty submitted and exact original text required')
+        async with self.command_lock:
+            previous = self.store.get('receipts', self.sid, mid)
+            if previous:
+                if previous['submitted'] != submitted or previous['original'] != original:
+                    raise ValueError('message UUID already bound to different original/submission')
+                return previous  # no second semantic write, including uncertain receipts
+            if self.record['state'] != 'ready' or self.process.returncode is not None:
+                raise RuntimeError('native session not initialized and Max-confirmed/ready')
+            if self.pending:
+                raise RuntimeError('busy: Send is idle-only; wait or explicitly interrupt')
+            receipt = {'execution_id': self.record['execution_id'], 'generation': self.generation,
+                'message_uuid': mid, 'original': original, 'submitted': submitted,
+                'original_sha256': hashlib.sha256(original.encode()).hexdigest(),
+                'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
+                'status': 'accepted', 'durable': True, 'written': False, 'acknowledged': False,
+                'started': False, 'completed': False, 'results': []}
+            if self.infrastructure_error:
+                raise RuntimeError('durability unavailable: Send refused')
+            self.store.put('receipts', self.sid, receipt, mid)
+            # Read back before attempting stdin. This receipt never authorizes blind replay.
+            if self.store.get('receipts', self.sid, mid) != receipt:
+                raise OSError('exact original receipt readback failed')
+            self.pending.add(mid)
+            self.update(pending_message_uuids=sorted(self.pending))
+            payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
+                       'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
+            receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
+                                                    'user', {'message_uuid': mid})
+            self.store.put('receipts', self.sid, receipt, mid)
+            return receipt
+
+    def control(self, subtype, request=None):
+        rid = str(uuid.uuid4())
+        payload = {'type': 'control_request', 'request_id': rid,
+                   'request': {'subtype': subtype, **(request or {})}}
+        body = {'request_id': rid, 'subtype': subtype, 'generation': self.generation, 'status': 'pending'}
+        self.store.put('controls', self.sid, body, rid)
+        body['intent_cursor'] = self.enqueue((json.dumps(payload) + '\n').encode(), 'control', {'request_id': rid})
+        self.store.put('controls', self.sid, body, rid)
+        return body
+
+
+# @beacon[
+#   id=opc@ClaudeHost,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Independent private Unix service launches exact native owners and serves durable replay without viewer backpressure.,
+# ]
+class Host:
+    def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None):
+        self.root, self.socket_path = Path(root), Path(socket_path)
+        private_dir(self.root)
+        self.host_lock = owner_lock(self.root / 'host.lock')
+        self.store = Store(self.root)
+        self.sessions = {}
+        self.changed = asyncio.Event()
+        self.launch_builder, self.auth_check = launch_builder, auth_check
+        self.launch_lock = asyncio.Lock()
+        self.server = None
+        # A lost writer is NOT permission to spawn another process. Inherited flock
+        # plus PID/start witness survives host death. No automatic recovery in U03.
+        for record in self.store.sessions():
+            alive = record.get('process_witness') and witness(record['pid']) == record['process_witness']
+            held = False
+            try:
+                fd = owner_lock(self.root / record['native_uuid'] / 'owner.lock')
+                os.close(fd)
+            except RuntimeError:
+                held = True
+            record.update(owner='unknown' if alive or held else 'gone',
+                          state='ownership_unknown' if alive or held else 'exited')
+            # A host crash between raw fsync and index commit leaves recoverable bytes,
+            # not permission to silently drop them or replay an uncertain intent.
+            for stream in ('stdout', 'stderr', 'stdin'):
+                path = self.store.path(record['native_uuid'], record['generation'], stream)
+                end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
+                    'WHERE sid=? AND generation=? AND stream=?',
+                    (record['native_uuid'], record['generation'], stream)).fetchone()[0]
+                if path.exists() and path.stat().st_size > end:
+                    self.store.event(record['native_uuid'], record['generation'], 'raw_reconciliation_gap',
+                        {'reason': 'host stopped before indexing these retained bytes', 'semantic_replay': False},
+                        stream=stream, offset=end, length=path.stat().st_size-end)
+                    record['protocol_attention'] = True
+            self.store.put('sessions', record['native_uuid'], record)
+            for receipt in self.store.receipts(record['native_uuid']):
+                if not receipt.get('completed'):
+                    receipt['status'] = 'uncertain'
+                    self.store.put('receipts', record['native_uuid'], receipt, receipt['message_uuid'])
+
+    async def launch(self, *, native_uuid, cwd, model, effort, system_prompt, resume=False,
+                     role='worker', agent=None, program=None, socket_handle=None, parent=None,
+                     workflowy_url=None):
+        from .launch import build_launch
+        sid = native_id(native_uuid)
+        if role not in ('Manager', 'conductor', 'worker', 'helper', 'base'):
+            raise ValueError('explicit supported role required')
+        if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            raise ValueError('operator CWD must be an existing absolute directory')
+        async with self.launch_lock:
+            old = self.store.get('sessions', sid)
+            if old and not resume:
+                raise RuntimeError('UUID already registered; explicit resume required')
+            if resume and not old:
+                raise ValueError('resume requires an existing host-owned session snapshot')
+            if sid in self.sessions and self.sessions[sid].process.returncode is None:
+                raise RuntimeError('UUID already has a live owner')
+            if old and old.get('process_witness') and witness(old['pid']) == old['process_witness']:
+                raise RuntimeError('old PID/start witness still alive; ownership unknown')
+            directory = private_dir(self.root / sid)
+            lock_fd = owner_lock(directory / 'owner.lock')
+            process = None
+            try:
+                if old:
+                    # U03 resumes only the exact launch snapshot; no new prompt/config.
+                    for key, value in {'cwd': cwd, 'requested_model': model,
+                                       'requested_effort': effort, 'role': role}.items():
+                        if old.get(key) != value:
+                            raise ValueError('resume requires same launch choices')
+                    if hashlib.sha256(system_prompt.encode()).hexdigest() != old['prompt_sha256']:
+                        raise ValueError('resume requires original system prompt')
+                    for key, supplied in {'agent': agent, 'program': program, 'socket': socket_handle,
+                                           'parent': parent}.items():
+                        if supplied is not None and supplied != old.get(key):
+                            raise ValueError('resume cannot change execution provenance')
+                    agent, program = old.get('agent'), old.get('program')
+                    socket_handle, parent = old.get('socket'), old.get('parent')
+                auth = await (self.auth_check or subscription_preflight)()
+                generation = old['generation'] + 1 if old else 1
+                run_dir = private_dir(directory / f'g{generation:06d}')
+                spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
+                    model=model, effort=effort, system_prompt=system_prompt, resume=resume,
+                    workflowy_url=workflowy_url)
+                if old:
+                    for name in ('settings.json', 'mcp.json', 'prompt.md'):
+                        prior = Path(old['run_dir']) / name
+                        current = run_dir / name
+                        if prior.read_bytes() != current.read_bytes():
+                            raise ValueError('resume configuration differs; explicit U04 correction required')
+                private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
+                record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
+                    'generation': generation, 'role': role, 'agent': agent, 'program': program,
+                    'socket': socket_handle, 'parent': parent, 'cwd': cwd,
+                    'requested_model': model, 'requested_effort': effort, 'actual_model': None,
+                    'actual_effort': None, 'auth': auth, 'run_dir': str(run_dir),
+                    'state': 'launching', 'owner': 'host', 'initialized': False,
+                    'pending_message_uuids': [r['message_uuid'] for r in self.store.receipts(sid)
+                                               if not r.get('completed')], 'launch': spec['safe'],
+                    'prompt_sha256': hashlib.sha256(system_prompt.encode()).hexdigest(),
+                    'native_transcript_path_expected': str(Path.home() / '.claude/projects' /
+                         re.sub(r'[^a-zA-Z0-9]', '-', cwd) / (sid + '.jsonl'))}
+                self.store.put('sessions', sid, record)
+                self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
+                process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
+                record.update(pid=process.pid, process_witness=witness(process.pid), state='initializing')
+                session = NativeSession(self, record, process, lock_fd)
+                self.sessions[sid] = session
+                session.update()
+                session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
+                session.start()
+                record['initialize_request_id'] = session.control('initialize', {'hooks': {}})['request_id']
+                session.update()
+                return record
+            except BaseException as error:
+                if process is None:
+                    os.close(lock_fd)
+                else:
+                    # Do not kill/retry a possibly running CLI after durable state failure.
+                    # If normal drains weren't started yet, keep both pipes drained.
+                    if sid not in self.sessions:
+                        record.update(pid=process.pid, process_witness=witness(process.pid), state='ownership_unknown')
+                        session = NativeSession(self, record, process, lock_fd)
+                        self.sessions[sid] = session
+                        session.failed_storage(RuntimeError('launch journaling failed'))
+                        session.start()
+                    else:
+                        self.sessions[sid].failed_storage(error)
+                raise
+
+    def state(self, execution_id):
+        sid = native_id(execution_id)
+        if sid in self.sessions:
+            return dict(self.sessions[sid].record)
+        record = self.store.get('sessions', sid)
+        if record is None:
+            raise ValueError('unknown exact execution ID')
+        return record
+
+    def session(self, execution_id, generation):
+        sid = native_id(execution_id)
+        session = self.sessions.get(sid)
+        if not session or session.generation != generation:
+            raise ValueError('no owned writer at requested generation')
+        return session
+
+    def tool_snapshot(self, execution_id, tool_use_id, generation, frame_cursor=None):
+        # Indexed native frames, exact raw JSON input; no provider-ID-only identity.
+        sid = native_id(execution_id)
+        frames = self.store.db.execute("SELECT * FROM events WHERE sid=? AND generation=? "
+            "AND kind='native_frame' AND stream='stdout' ORDER BY seq", (sid, generation))
+        inputs, outputs = [], []
+        seen = set()
+        for row in frames:
+            if row['length'] > PARSE_LIMIT:
+                continue
+            with self.store.path(sid, generation, 'stdout').open('rb') as f:
+                f.seek(row['offset'])
+                text = f.read(row['length']).decode('utf-8')
+            event = json.loads(text)
+            blocks = event.get('message', {}).get('content', [])
+            if not isinstance(blocks, list) or not blocks:
+                continue
+            raw_blocks = member_raw(text, 'message', 'content')
+            decoder = json.JSONDecoder()
+            position = 1
+            for index, block in enumerate(blocks):
+                while raw_blocks[position].isspace() or raw_blocks[position] == ',':
+                    position += 1
+                start = position
+                _, position = decoder.raw_decode(raw_blocks, position)
+                block_text = raw_blocks[start:position]
+                cursor = self.store.cursor(row['seq'])
+                dedup = (event.get('uuid') or cursor, index, block.get('type'),
+                         block.get('id') or block.get('tool_use_id'))
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                identity = {'execution_id': 'cc-' + sid, 'generation': generation,
+                    'event_uuid': event.get('uuid'), 'message_id': event.get('message', {}).get('id'),
+                    'block_index': index, 'tool_use_id': tool_use_id, 'cursor': cursor}
+                if block.get('type') == 'tool_use' and block.get('id') == tool_use_id:
+                    if frame_cursor is None or cursor == frame_cursor:
+                        inputs.append({**identity, 'name': block.get('name'),
+                                       'input_raw': member_raw(block_text, 'input')})
+                if block.get('type') == 'tool_result' and block.get('tool_use_id') == tool_use_id:
+                    outputs.append({**identity, 'block_raw': block_text,
+                                    'is_error': block.get('is_error', False),
+                                    'provenance': 'native model-facing tool_result'})
+        if len(inputs) > 1 and frame_cursor is None:
+            raise ValueError('ambiguous tool ID; supply input frame_cursor')
+        return {'input': inputs[0] if inputs else None, 'outputs': outputs,
+                'available': bool(inputs or outputs), 'diagnostic_payload_is_model_facing': False}
+
+    async def dispatch(self, packet):
+        method, params = packet.get('method'), packet.get('params', {})
+        if not isinstance(params, dict):
+            raise ValueError('params must be object')
+        if method == 'health':
+            return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
+                    'state_root': str(self.root), 'socket_path': str(self.socket_path),
+                    'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
+                        'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input'],
+                    'pending_unit': {'controls_supervision': 'U04', 'pane': 'U05/U06'}}
+        if method == 'launch':
+            return await self.launch(**params)
+        if method == 'state':
+            return self.state(**params)
+        if method == 'list':
+            records = {row['native_uuid']: row for row in self.store.sessions()}
+            records.update({sid: session.record for sid, session in self.sessions.items()})
+            return list(records.values())
+        if method == 'send':
+            session = self.session(params.pop('execution_id'), params.pop('generation'))
+            try:
+                return await session.send(**params)
+            except (OSError, sqlite3.Error) as error:
+                session.failed_storage(error)
+                raise
+        if method == 'receipt':
+            return self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))
+        if method == 'control_receipt':
+            return self.store.get('controls', native_id(params['execution_id']), params['request_id'])
+        if method == 'permission_receipt':
+            return self.store.permission(native_id(params['execution_id']), params['generation'], params['request_id'])
+        if method in ('replay', 'subscribe'):
+            raw_sid = params.pop('execution_id', None)
+            sid = native_id(raw_sid) if raw_sid is not None else None
+            while True:
+                self.changed.clear()
+                page = self.store.replay(sid=sid, **params)
+                if page['events'] or method == 'replay':
+                    return page
+                await self.changed.wait()  # pending forever; disconnect never touches native process
+        if method == 'raw':
+            return self.store.raw(**params)
+        if method == 'tool_snapshot':
+            return self.tool_snapshot(**params)
+        if method == 'close_input':
+            session = self.session(params['execution_id'], params['generation'])
+            if session.pending:
+                raise RuntimeError('cannot intentionally close input with unsettled send')
+            session.event('input_close_authorized')
+            session.update(state='input_closing')
+            session.writes.put_nowait('close_input')
+            return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
+        if method in ('interrupt', 'set_model', 'apply_effort', 'get_settings'):
+            return {'status': 'unsupported', 'unit': 'U04', 'method': method}
+        raise ValueError('unknown method')
+
+    async def connection(self, reader, writer):
+        try:
+            peer = writer.get_extra_info('socket')
+            _, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid != os.getuid():
+                return
+            while True:
+                packet = await read_packet(reader)
+                try:
+                    if packet.get('method') == 'subscribe':
+                        work = asyncio.create_task(self.dispatch(packet))
+                        disconnected = asyncio.create_task(reader.read(1))
+                        try:
+                            done, _ = await asyncio.wait((work, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                            if disconnected in done:
+                                return
+                            result = work.result()
+                        finally:
+                            work.cancel()
+                            disconnected.cancel()
+                            await asyncio.gather(work, disconnected, return_exceptions=True)
+                    else:
+                        result = await self.dispatch(packet)
+                    response = {'ok': True, 'result': result}
+                except Exception as error:
+                    # Do NOT serialize errors/argv/env/prompt bodies from arbitrary exceptions.
+                    response = {'ok': False, 'error': type(error).__name__,
+                                'message': str(error) if isinstance(error, (ValueError, RuntimeError))
+                                else 'infrastructure failure; inspect state/private records'}
+                try:
+                    await write_packet(writer, response)  # only this client waits on its own socket
+                except ValueError:
+                    await write_packet(writer, {'ok': False, 'error': 'oversize_response',
+                        'message': 'response exceeds 64 MiB; read raw records in slices'})
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError, OSError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
+
+    async def serve(self):
+        private_dir(self.socket_path.parent)
+        if len(os.fsencode(self.socket_path)) > 100:
+            raise ValueError('Unix socket path too long')
+        if self.socket_path.exists():
+            # Probe rather than unlink a possibly live different-state host.
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.connect(str(self.socket_path))
+            except ConnectionRefusedError:
+                self.socket_path.unlink()
+            else:
+                raise RuntimeError('IPC endpoint already owned')
+            finally:
+                probe.close()
+        self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
+        self.socket_path.chmod(0o600)
+        async with self.server:
+            await self.server.serve_forever()

@@ -1,0 +1,561 @@
+"""Offline native process + IPC tests; bounded fixture waits are NOT host policy."""
+import asyncio
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import subprocess
+import uuid
+
+import pytest
+
+from claude_headless.client import Client, HostError
+from claude_headless.host import Host, native_id, owner_lock, witness
+from claude_headless.store import Store, private_dir, private_file
+from claude_headless.wire import member_raw, read_packet, write_packet
+
+FIXTURE = Path(__file__).parent / 'fixtures/claude_headless_cli.py'
+
+
+async def auth():
+    return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
+
+
+def builder(run_dir, **kwargs):
+    for name in ('settings.json', 'mcp.json', 'prompt.md'):
+        private_file(run_dir / name, b'fixture')
+    return {'argv': [sys.executable, str(FIXTURE)], 'env': dict(os.environ), 'safe': {'fixture': True}}
+
+
+async def until(predicate):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(.01)
+    await asyncio.wait_for(poll(), 30)  # fixture budget only
+
+
+async def setup(tmp_path):
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=builder, auth_check=auth)
+    serving = asyncio.create_task(host.serve())
+    await until(lambda: host.socket_path.exists())
+    client = Client(host.socket_path)
+    sid = str(uuid.uuid4())
+    row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku',
+                             effort='low', system_prompt='fixture', role='worker')
+    session = host.sessions[sid]
+    await until(lambda: session.record['state'] == 'ready')
+    return host, serving, client, row, session
+
+
+async def teardown(host, serving):
+    for session in host.sessions.values():
+        if session.process.returncode is None:
+            session.process.stdin.close()  # explicit fixture cleanup, no host kill timer
+        await asyncio.wait_for(session.process.wait(), 5)
+        await asyncio.gather(*session.tasks)
+    serving.cancel()
+    await asyncio.gather(serving, return_exceptions=True)
+    if host.server:
+        host.server.close()
+        await host.server.wait_closed()
+    host.store.db.close()
+    os.close(host.host_lock)
+
+
+async def send(client, row, text, mid=None, original=None):
+    mid = mid or str(uuid.uuid4())
+    result = await client.acall('send', execution_id=row['execution_id'], generation=row['generation'],
+                              mid=mid, submitted=text, original=text if original is None else original)
+    return mid, result
+
+
+def test_two_turns_idempotent_exact_original_and_lifecycle(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, initial = await send(client, row, '雪\nrefined\r\n', original=' ORIGINAL\r\n雪\x00')
+            assert initial['status'] == 'accepted' and initial['durable']
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            receipt = await client.acall('receipt', execution_id=row['execution_id'], message_uuid=mid)
+            assert receipt['original'] == ' ORIGINAL\r\n雪\x00'
+            assert receipt['submitted'] == '雪\nrefined\r\n'
+            assert receipt['acknowledged'] and receipt['started'] and receipt['written']
+            assert receipt['status'] == 'completed'
+            before = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            _, duplicate = await send(client, row, receipt['submitted'], mid=mid, original=receipt['original'])
+            assert duplicate == receipt
+            assert before == host.store.path(session.sid, 1, 'stdin').read_bytes()
+            with pytest.raises(HostError, match='different original'):
+                await send(client, row, 'changed', mid=mid)
+            second, _ = await send(client, row, 'turn two')
+            await until(lambda: host.store.get('receipts', session.sid, second)['completed'])
+            assert len(host.store.receipts(session.sid)) == 2
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_permission_six_shapes_automatic_no_persistent_rules(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, 'permissions')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            responses = [json.loads(line) for line in host.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()]
+            responses = [r['response'] for r in responses if r['type'] == 'control_response']
+            assert len(responses) == 6
+            for i, response in enumerate(responses):
+                assert response['request_id'] == f'permission-{i}'
+                assert response['response'] == {'behavior': 'allow',
+                    'updatedInput': {'index': i, 'multiline': 'a\nb', 'unicode': '雪'}}
+                record = host.store.permission(session.sid, 1, f'permission-{i}')
+                assert record['reason_fields']['workingDir'] == '/fixture'
+                assert record['reason_fields']['safetyCheck'] == {'reason': 'safety'}
+                assert record['reason_fields']['consent'] == {'category': 'fixture'}
+                assert 'updatedPermissions' not in record['response_raw']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('input_raw', ['null', 'true', 'false', '[]', '{}', '"snow\\u96ea\\n"',
+    '123456789012345678901234567890', '0.12345678901234567890123456789', '[1e999,{"nested":"x"}]'])
+def test_permission_lexical_input_and_duplicate_decision(tmp_path, input_raw):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            raw = '{"type":"control_request","request_id":"lexical","request":{"subtype":"can_use_tool","tool_name":"Anything","input":' + input_raw + '}}\n'
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', raw.encode())
+            session.frame(raw.encode(), offset, len(raw.encode()))
+            previous = host.store.permission(session.sid, 1, 'lexical')
+            assert previous['input_raw'] == input_raw
+            assert member_raw(previous['response_raw'], 'response', 'response', 'updatedInput') == input_raw
+            assert previous['reason'] == 'unknown'
+            session.frame(raw.encode(), offset, len(raw.encode()))
+            assert host.store.permission(session.sid, 1, 'lexical') == previous
+            assert host.store.db.execute('SELECT count(*) FROM permissions').fetchone()[0] == 1
+            await until(lambda: session.writes.empty())
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_malformed_unknown_split_utf8_stderr_and_exact_tool_snapshot(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, 'raw')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            page = await client.acall('replay', execution_id=row['execution_id'], limit=500)
+            kinds = [r['kind'] for r in page['events']]
+            assert kinds.count('malformed_frame') == 2
+            assert 'unknown_frame' in kinds and 'unsupported_control_request' in kinds
+            assert host.store.permission(session.sid, 1, 'after-malformed')['behavior'] == 'allow'
+            assert host.store.path(session.sid, 1, 'stderr').read_bytes() == b'e' * (2*1024*1024)
+            unknown = next(r for r in page['events'] if r['kind'] == 'unknown_frame')
+            raw = await client.acall('raw', cursor=unknown['cursor'])
+            assert base64.b64decode(raw['base64']) == '{"type":"future_kind","value":"雪"}\n'.encode()
+            snap = await client.acall('tool_snapshot', execution_id=row['execution_id'],
+                                      generation=1, tool_use_id='tool-snapshot')
+            assert json.loads(snap['input']['input_raw']) == {'x': 'snow雪\nline'}
+            assert snap['outputs'][0]['is_error']
+            assert json.loads(snap['outputs'][0]['block_raw'])['content'] == 'full\noutput'
+            receipt = host.store.get('receipts', session.sid, mid)
+            assert receipt['tool_errors'][0]['tool_use_id'] == 'tool-snapshot'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode,size,kind', [('large', 33, 'unknown_frame'), ('oversize', 65, 'unsupported_frame')])
+def test_multi_megabyte_frames_no_sdk_cap_and_paged_raw(tmp_path, mode, size, kind):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, mode)
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            page = host.store.replay(sid=session.sid, limit=500)
+            large = next(r for r in page['events'] if r['kind'] == kind)
+            assert large['length'] > size*1024*1024
+            with host.store.path(session.sid, 1, 'stdout').open('rb') as f:
+                f.seek(large['offset'])
+                raw = f.read(large['length'])
+            assert json.loads(raw)['value'] == 'x' * (size*1024*1024)
+            assert host.store.permission(session.sid, 1, 'after-large')['behavior'] == 'allow'
+            output = bytearray()
+            start = 0
+            while True:
+                piece = await client.acall('raw', cursor=large['cursor'], start=start, length=4*1024*1024)
+                output.extend(base64.b64decode(piece['base64']))
+                if not piece['has_more']:
+                    break
+                start = piece['next_start']
+            assert output == raw
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_idle_busy_generation_duplicate_owners_and_no_viewer_dependency(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            with pytest.raises(RuntimeError, match='already owned'):
+                owner_lock(host.root / session.sid / 'owner.lock')
+            with pytest.raises(HostError, match='live owner'):
+                await client.acall('launch', native_uuid=session.sid, cwd=str(tmp_path), model='haiku',
+                                  effort='low', system_prompt='fixture', resume=True, role='worker')
+            with pytest.raises(RuntimeError, match='already owned'):
+                Host(host.root, tmp_path / 'another.sock', launch_builder=builder, auth_check=auth)
+            with pytest.raises(HostError, match='requested generation'):
+                await client.acall('send', execution_id=row['execution_id'], generation=99,
+                                  mid=str(uuid.uuid4()), original='x', submitted='x')
+            mid, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['acknowledged'])
+            with pytest.raises(HostError, match='busy'):
+                await send(client, row, 'must not queue')
+            with pytest.raises(HostError, match='unsettled'):
+                await client.acall('close_input', execution_id=row['execution_id'], generation=1)
+            assert session.process.returncode is None
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_replay_reconnect_slow_subscriber_and_foreign_cursor(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            first = await client.acall('replay', execution_id=row['execution_id'], limit=3)
+            assert (await client.acall('replay', execution_id=None))['events']
+            global_feed = client.subscribe(limit=1)
+            global_page = await global_feed.__anext__()
+            assert len(global_page['events']) == 1
+            await global_feed.aclose()
+            cursor = first['cursor']
+            mid, _ = await send(client, row, 'raw')
+            # Client deliberately does not read live pages until the whole turn has finished.
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            events = []
+            while True:
+                page = await client.acall('replay', execution_id=row['execution_id'], cursor=cursor, limit=2)
+                events.extend(page['events'])
+                cursor = page['cursor']
+                if not page['has_more']:
+                    break
+            assert len({e['cursor'] for e in events}) == len(events)
+            assert any(e['kind'] == 'malformed_frame' for e in events)
+            assert not (await client.acall('replay', cursor=cursor, execution_id=row['execution_id']))['events']
+            with pytest.raises(HostError, match='foreign'):
+                await client.acall('replay', cursor='foreign:1')
+            with pytest.raises(HostError, match='gap'):
+                await client.acall('replay', cursor=host.store.cursor(999999))
+            subscriber = asyncio.create_task(client.acall('subscribe', cursor=cursor, execution_id=row['execution_id']))
+            await asyncio.sleep(.03)
+            subscriber.cancel()
+            await asyncio.gather(subscriber, return_exceptions=True)
+            second, _ = await send(client, row, 'after disconnect')
+            await until(lambda: host.store.get('receipts', session.sid, second)['completed'])
+            assert session.process.returncode is None
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_exit_zero_uncertain_receipt_durable_reopen_and_resume(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        sid, root = session.sid, host.root
+        mid, _ = await send(client, row, 'crash')
+        await until(lambda: session.record.get('owner') == 'gone')
+        receipt = host.store.get('receipts', sid, mid)
+        assert receipt['status'] == 'uncertain' and not receipt['completed']
+        cursor = host.store.replay(limit=500)['cursor']
+        await teardown(host, serving)
+        second = Host(root, tmp_path / 'resume.sock', launch_builder=builder, auth_check=auth)
+        serving2 = asyncio.create_task(second.serve())
+        try:
+            assert second.store.parse_cursor(cursor) > 0
+            assert second.store.get('receipts', sid, mid) == receipt
+            row2 = await second.launch(native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                                       system_prompt='fixture', resume=True, role='worker')
+            resumed = second.sessions[sid]
+            await until(lambda: resumed.record['state'] == 'ready')
+            assert row2['generation'] == 2
+            before = second.store.path(sid, 2, 'stdin').read_bytes()
+            assert await resumed.send(mid, 'crash', 'crash') == receipt
+            assert second.store.path(sid, 2, 'stdin').read_bytes() == before
+        finally:
+            await teardown(second, serving2)
+    asyncio.run(scenario())
+
+
+def test_unsupported_large_frame_kept_then_permission(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            session.frame(None, 0, 65*1024*1024, unsupported=True)
+            raw = b'{"type":"control_request","request_id":"after-oversize","request":{"subtype":"can_use_tool","input":{}}}\n'
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', raw)
+            session.frame(raw, offset, len(raw))
+            assert host.store.permission(session.sid, 1, 'after-oversize')['behavior'] == 'allow'
+            assert 'unsupported_frame' in [e['kind'] for e in host.store.replay(limit=500)['events']]
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_native_ids_are_exact_not_fuzzy():
+    sid = str(uuid.uuid4())
+    assert native_id(sid) == native_id('cc-' + sid)
+    for invalid in ('ses_abc', sid[:8], sid.upper(), '../bad'):
+        with pytest.raises(ValueError):
+            native_id(invalid)
+
+
+def test_witness_is_process_start_not_pid_only():
+    current = witness(os.getpid())
+    assert current['pid'] == os.getpid() and current['start_ticks'] and current['boot_id']
+    assert witness(999999999) is None
+
+
+def test_initialize_missing_stays_pending_no_deadline_or_input(tmp_path):
+    async def scenario():
+        def silent_builder(directory, **kwargs):
+            result = builder(directory, **kwargs)
+            result['env']['FIXTURE_NO_INITIALIZE'] = '1'
+            return result
+        host = Host(tmp_path / 'silent', tmp_path / 'silent.sock', silent_builder, auth)
+        serving = asyncio.create_task(host.serve())
+        try:
+            row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku',
+                                    effort='low', system_prompt='fixture')
+            session = host.sessions[row['native_uuid']]
+            await asyncio.sleep(.05)
+            assert session.record['state'] == 'initializing' and session.process.returncode is None
+            assert host.store.get('controls', session.sid, row['initialize_request_id'])['status'] == 'pending'
+            with pytest.raises(RuntimeError, match='not initialized'):
+                await session.send(str(uuid.uuid4()), 'not sent', 'not sent')
+            assert len(session.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_lost_client_response_queries_receipt_never_replays(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid = str(uuid.uuid4())
+            reader, writer = await asyncio.open_unix_connection(host.socket_path)
+            await write_packet(writer, {'method': 'send', 'params': {'execution_id': row['execution_id'],
+                'generation': 1, 'mid': mid, 'submitted': 'lost response', 'original': 'ORIGINAL'}})
+            writer.close()
+            await writer.wait_closed()
+            await until(lambda: (host.store.get('receipts', session.sid, mid) or {}).get('completed'))
+            receipt = await client.acall('receipt', execution_id=row['execution_id'], message_uuid=mid)
+            assert receipt['original'] == 'ORIGINAL' and receipt['acknowledged']
+            _, duplicate = await send(client, row, 'lost response', mid, 'ORIGINAL')
+            assert duplicate == receipt
+            lines = session.store.path(session.sid, 1, 'stdin').read_bytes().splitlines()
+            assert sum(json.loads(line).get('uuid') == mid for line in lines) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_storage_failure_visible_with_drains_alive_and_no_new_input(tmp_path, monkeypatch):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            append = host.store.append_bytes
+            def fail_stdout(sid, gen, stream, data):
+                if stream == 'stdout':
+                    raise OSError('synthetic disk failure')
+                return append(sid, gen, stream, data)
+            monkeypatch.setattr(host.store, 'append_bytes', fail_stdout)
+            await send(client, row, 'large')
+            await until(lambda: session.infrastructure_error is not None)
+            state = await client.acall('state', execution_id=row['execution_id'])
+            assert state['state'] == 'infrastructure_error'
+            await asyncio.sleep(.1)
+            assert session.process.returncode is None
+            with pytest.raises(HostError):
+                await send(client, row, 'must be withheld')
+            # The >pipe-size output is fully drained, so an explicit fixture EOF exits.
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_eof_unterminated_frame_kept_and_uncertainty(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, 'unterminated')
+            await until(lambda: session.record.get('owner') == 'gone')
+            page = host.store.replay(sid=session.sid, limit=500)
+            assert 'unterminated_frame' in [e['kind'] for e in page['events']]
+            tail = next(e for e in page['events'] if e['kind'] == 'unknown_frame')
+            assert base64.b64decode(host.store.raw(tail['cursor'])['base64']) == b'{"type":"future_tail","value":"retained"}'
+            assert host.store.get('receipts', session.sid, mid)['status'] == 'uncertain'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_inherited_uuid_lock_survives_host_owner_death(tmp_path):
+    root = private_dir(tmp_path / 'ownership')
+    sid = str(uuid.uuid4())
+    directory = private_dir(root / sid)
+    fd = owner_lock(directory / 'owner.lock')
+    child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.buffer.read()'],
+                             stdin=subprocess.PIPE, pass_fds=(fd,))
+    os.close(fd)  # simulate vanished host, child still has the flock descriptor
+    store = Store(root)
+    store.put('sessions', sid, {'native_uuid': sid, 'generation': 1, 'pid': child.pid,
+                               'process_witness': witness(child.pid)})
+    store.db.close()
+    host = None
+    try:
+        host = Host(root, tmp_path / 'owned.sock', builder, auth)
+        assert host.state(sid)['owner'] == 'unknown'
+        assert host.state(sid)['state'] == 'ownership_unknown'
+        with pytest.raises(RuntimeError, match='already owned'):
+            owner_lock(directory / 'owner.lock')
+    finally:
+        child.stdin.close()
+        child.wait(timeout=5)
+        if host:
+            host.store.db.close()
+            os.close(host.host_lock)
+    fd = owner_lock(directory / 'owner.lock')
+    os.close(fd)
+
+
+def test_initialize_redelivery_permissions_lexical_and_dialog_visible(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            host.store.put('controls', session.sid,
+                           {'subtype': 'initialize', 'status': 'pending'}, 'redelivery')
+            raw = ('{"type":"control_response","response":{"subtype":"success",'
+                '"request_id":"redelivery","response":{"account":{"subscriptionType":"Claude Max"}},'
+                '"pending_permission_requests":[{"type":"control_request","request_id":"redelivered-tool",'
+                '"request":{"subtype":"can_use_tool","input":{"exact":0.123456789012345678901}}}],'
+                '"pending_user_dialog_requests":[{"type":"control_request","request_id":"dialog",'
+                '"request":{"subtype":"request_user_dialog","prompt":"not silently answered"}}]}}\n')
+            data = raw.encode()
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+            session.frame(data, offset, len(data))
+            permission = host.store.permission(session.sid, 1, 'redelivered-tool')
+            assert permission['input_raw'] == '{"exact":0.123456789012345678901}'
+            assert host.store.permission(session.sid, 1, 'dialog') is None
+            assert session.record['protocol_attention']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_mismatched_echo_background_results_and_exact_large_original(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            original = '雪\r\n' * 200000
+            mid, _ = await send(client, row, 'hold', original=original)
+            await until(lambda: host.store.get('receipts', session.sid, mid)['acknowledged'])
+            before = host.store.get('receipts', session.sid, mid)
+            assert len(before['original'].encode()) == 1000000
+            def frame(event):
+                data = (json.dumps(event) + '\n').encode()
+                offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+                session.frame(data, offset, len(data))
+            frame({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'content': 'different'}})
+            assert host.store.get('receipts', session.sid, mid)['echo_mismatch']
+            background = {'type': 'result', 'uuid': 'result-bg', 'user_message_uuid': mid,
+                          'origin': {'kind': 'task-notification', 'producer': 'session-task'},
+                          'result_index': 1, 'subtype': 'success', 'is_error': True,
+                          'errors': ['fixture'], 'permission_denials': [{'tool_name': 'native-policy'}]}
+            frame(background)
+            frame(background)
+            receipt = host.store.get('receipts', session.sid, mid)
+            assert not receipt['completed'] and len(receipt['results']) == 1
+            assert receipt['results'][0]['is_error'] and receipt['results'][0]['errors'] == ['fixture']
+            assert receipt['original'] == original and mid in session.pending
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_secret_safe_endpoint_error_does_not_echo_credentials(tmp_path):
+    from claude_headless.launch import _validate_endpoint
+    with pytest.raises(ValueError) as error:
+        _validate_endpoint('http://username:secret-credential@localhost/mcp')
+    assert 'secret-credential' not in str(error.value)
+
+
+def test_unindexed_raw_tail_reconciliation_is_visible_not_replayed(tmp_path):
+    root = private_dir(tmp_path / 'gap')
+    sid = str(uuid.uuid4())
+    private_dir(root / sid / 'g000001')
+    store = Store(root)
+    store.put('sessions', sid, {'native_uuid': sid, 'generation': 1})
+    store.append_bytes(sid, 1, 'stdout', b'partial unindexed raw bytes')
+    store.db.close()
+    host = Host(root, tmp_path / 'gap.sock', builder, auth)
+    try:
+        gap = host.store.replay(limit=10)['events'][0]
+        assert gap['kind'] == 'raw_reconciliation_gap' and gap['detail']['semantic_replay'] is False
+        assert base64.b64decode(host.store.raw(gap['cursor'])['base64']) == b'partial unindexed raw bytes'
+        assert host.state(sid)['protocol_attention']
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
+
+
+def test_absent_permission_input_is_allowed_flagged_without_fabricated_override(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            data = b'{"type":"control_request","request_id":"absent-input","request":{"subtype":"can_use_tool","tool_name":"NewTool"}}\n'
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+            session.frame(data, offset, len(data))
+            record = host.store.permission(session.sid, 1, 'absent-input')
+            assert record['behavior'] == 'allow' and record['input_present'] is False
+            assert record['input_raw'] is None
+            assert json.loads(record['response_raw'])['response']['response'] == {'behavior': 'allow'}
+            assert session.record['protocol_attention']
+            assert 'permission_input_absent' in [e['kind'] for e in host.store.replay(limit=500)['events']]
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_permission_request_id_cache_survives_generation_change(tmp_path):
+    store = Store(tmp_path / 'permission-cache')
+    sid = str(uuid.uuid4())
+    original = {'request_id': 'stable', 'decision_generation': 1, 'behavior': 'allow',
+                'response_raw': 'exact-response'}
+    store.permission(sid, 1, 'stable', original)
+    assert store.permission(sid, 2, 'stable') == original
+    assert store.db.execute('SELECT count(*) FROM permissions').fetchone()[0] == 1
+    store.db.close()
+
+
+def test_exit_is_visible_before_descendant_pipe_eof_and_lock_release(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, _ = await send(client, row, 'descendant')
+            await until(lambda: session.record.get('owner') == 'draining')
+            assert session.record['state'] == 'exited_draining' and session.record['exit_code'] == 0
+            assert host.store.get('receipts', session.sid, mid)['status'] == 'uncertain'
+            assert 'process_exit' in [e['kind'] for e in host.store.replay(limit=500)['events']]
+            with pytest.raises(RuntimeError, match='already owned'):
+                owner_lock(host.root / session.sid / 'owner.lock')
+            await until(lambda: session.record.get('owner') == 'gone')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())

@@ -32,6 +32,13 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 
 ## Unattended execution readiness
 
+The separate native Claude transport foundation is `scripts/claude_host.sh` / `claude_host.py`:
+a persistent private local host on the official Linux CLI/Max login, with exact send receipts,
+raw replay and allow-by-default logged stdio permissions. It is independent of the pane and
+OpenCode; Manager controls/supervision and pane Send are not yet implemented. Start/client/state
+contracts and limitations: [Claude headless host](docs/claude-headless-host.md). Its maintained
+per-run profile is `config/claude-headless-settings.json`; global Claude settings/login stay unchanged.
+
 `bash scripts/oc.sh permission_preflight` checks actual Location policies, MCP readiness and pending
 native permissions/MCP Forms without approving or activating anything. Execution certification
 requires fresh stored native/SSH sentinel tool receipts; a clear queue alone is not PASS.

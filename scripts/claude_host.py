@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Standalone Claude host and file-first operator client; independent of the pane."""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from claude_headless.client import Client
+from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT
+from claude_headless.store import private_dir
+
+
+# @beacon[
+#   id=opc@claude_host_main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Starts an independent native host or submits one exact file-first local request; never drives a terminal.,
+# ]
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--socket-path', type=Path, default=SOCKET_PATH)
+    parser.add_argument('--state-root', type=Path, default=STATE_ROOT)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('serve', help='foreground service; stdin/pane are not its lifetime')
+    commands.add_parser('start', help='explicit detached start; does not reuse/restart any existing host')
+    call = commands.add_parser('call', help='exact method; JSON params read from private file or stdin')
+    call.add_argument('method')
+    call.add_argument('--file', type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command == 'serve':
+            asyncio.run(Host(args.state_root, args.socket_path).serve())
+        elif args.command == 'start':
+            root = private_dir(args.state_root)
+            with (root / 'service.log').open('ab') as log:
+                (root / 'service.log').chmod(0o600)
+                process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                    '--socket-path', str(args.socket_path), '--state-root', str(root), 'serve'],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            print(json.dumps({'host_pid': process.pid, 'status': 'start_requested',
+                              'socket_path': str(args.socket_path), 'service_log': str(root / 'service.log')}))
+        else:
+            params = json.loads(args.file.read_text(encoding='utf-8') if args.file else sys.stdin.read())
+            print(json.dumps(Client(args.socket_path).call(args.method, **params), ensure_ascii=False))
+    except KeyboardInterrupt:
+        # Explicit host operator stop is not a turn timeout. CLI EOF/ownership may
+        # remain unknown; restart reconciles witnesses and never blindly respawns.
+        return 130
+    except Exception as error:
+        print(f'{type(error).__name__}: host operation failed; inspect private state/receipt', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
