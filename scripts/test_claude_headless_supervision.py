@@ -201,8 +201,6 @@ def test_background_tasks_synthetic_result_never_settles_input(tmp_path):
             assert mid in session.pending and not host.store.get('receipts',session.sid,mid)['completed']
             assert session.record['native_retry_active']  # synthetic result is not the main retry's end
             frame(session,{'type':'result','uuid':'main-result','subtype':'success','is_error':False,'user_message_uuid':mid})
-            with pytest.raises(RuntimeError,match='background'):
-                await session.send(str(uuid.uuid4()),'x','x')
             frame(session,{'type':'system','subtype':'task_notification','task_id':'background','status':'completed'})
             assert not session.record['background_unsettled']
             assert len(session.record['synthetic_results'])==1
@@ -422,6 +420,23 @@ def test_resume_refuses_tampered_stored_configuration_before_spawn(tmp_path):
             with pytest.raises(ValueError,match='configuration hash differs'):
                 await host.resume_snapshot(session.sid)
             assert host.sessions[session.sid].generation==1
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_background_task_alone_never_blocks_the_next_send(tmp_path):
+    """A Manager's background waiter (its doorbell) must not lock Dan out of the conversation."""
+    async def scenario():
+        host, session, clock = await setup(tmp_path)
+        try:
+            mid=await held(session)
+            frame(session,{'type':'system','subtype':'task_started','task_id':'waiter','is_backgrounded':True})
+            frame(session,{'type':'result','uuid':'main-result','subtype':'success','is_error':False,'user_message_uuid':mid})
+            assert session.record['background_unsettled'] and not session.pending
+            receipt=await session.send(str(uuid.uuid4()),'next message','next message')
+            assert receipt['submitted']=='next message'
+            assert session.record['background_unsettled']  # still tracked and shown, just not blocking
         finally:
             await cleanup(host)
     asyncio.run(scenario())

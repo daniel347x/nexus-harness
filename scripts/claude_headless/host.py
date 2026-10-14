@@ -547,8 +547,11 @@ class NativeSession:
                 raise RuntimeError('busy: Send is idle-only; wait or explicitly interrupt')
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
                 raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld')
-            if self.record.get('background_unsettled') or self.record.get('native_retry_active'):
-                raise RuntimeError('busy: native retry/background work unsettled')
+            # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the
+            # conversation and are its doorbell: they never block Dan's next message. Only an active
+            # native retry does.
+            if self.record.get('native_retry_active'):
+                raise RuntimeError('busy: native retry unsettled')
             if self.record.get('pending_escalations'):
                 raise RuntimeError('pending escalation; explicit operator disposition required')
             if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
