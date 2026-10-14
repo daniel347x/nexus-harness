@@ -635,7 +635,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector and read-only composite Claude host/history projection; every Claude Send still refuses.,
+#   comment=Pane HTTP funnel preserves OpenCode and contained history while strictly guarding registered Manager native Send/receipts/controls.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -792,12 +792,9 @@ class Handler(BaseHTTPRequestHandler):
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
-            if path == "/api/claude/send":
-                if self.command != "POST":
-                    raise ReaderError(405, "method", "Claude Send requires POST")
-                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-                    raise ReaderError(403, "origin", "pane same-origin JSON Send only")
-                raise ReaderError(409, "unavailable", "Claude Send unavailable in this read-only viewer; headless host Manager Send is disabled until its separate unit")
+            if path in ('/api/claude/send', '/api/claude/control', '/api/claude/state',
+                        '/api/claude/receipt', '/api/claude/control-receipt'):
+                return self._claude_manager_route(path, query)
             if path == "/api/claude/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "native Inspect requires POST")
@@ -874,6 +871,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
         except (OSError, UnicodeError, ValueError) as e:
             return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
+
+    def _claude_manager_route(self, path, query):
+        action = path.rsplit('/', 1)[1]
+        mutation = action in ('send', 'control')
+        if self.command != ('POST' if mutation else 'GET'):
+            raise ReaderError(405, 'method', 'wrong Manager route method')
+        common = {'targetRef', 'executionId', 'generation'}
+        if mutation:
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON Manager request only')
+            args = self._bounded_json(TOOL_PART_LIMIT)
+            if not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int or args.get('backend') != 'claude':
+                raise ReaderError(400, 'schema', 'Manager schemaVersion 1/backend claude required')
+            allowed = common | {'schemaVersion', 'backend'}
+            if action == 'send':
+                allowed |= {'messageUuid', 'original', 'submitted'}
+            else:
+                operation = args.get('operation')
+                additions = {'set_model': {'model'}, 'apply_effort': {'effort'}, 'interrupt': set()}
+                if not isinstance(operation, str) or operation not in additions:
+                    raise ReaderError(400, 'schema', 'unsupported Manager control')
+                allowed |= {'requestId', 'operation'} | additions[operation]
+                if operation == 'interrupt' and 'reason' in args:
+                    allowed.add('reason')
+                if any(not isinstance(args.get(k), str) or not args[k] or len(args[k]) > 4096
+                       for k in additions[operation] | ({'reason'} if 'reason' in args else set())):
+                    raise ReaderError(400, 'schema', 'control values must be bounded nonempty strings')
+            if set(args) != allowed:
+                raise ReaderError(400, 'schema', 'unknown/missing Manager request fields')
+            args = {k: v for k, v in args.items() if k not in ('schemaVersion', 'backend')}
+        else:
+            allowed = common | ({'messageUuid'} if action == 'receipt' else
+                                {'requestId'} if action == 'control-receipt' else set())
+            try:
+                q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
+                if set(q) != allowed or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                    raise ValueError('invalid fields')
+                args = {k: v[0] for k, v in q.items()}
+                if not re.fullmatch(r'[0-9]{1,16}', args['generation']):
+                    raise ValueError('invalid generation')
+                args['generation'] = int(args['generation'])
+            except ValueError as error:
+                raise ReaderError(400, 'schema', 'invalid Manager query') from error
+        if (any(not isinstance(args.get(k), str) or not args[k] or len(args[k]) > 4096 for k in ('targetRef', 'executionId'))
+                or type(args.get('generation')) is not int or not 1 <= args['generation'] <= 2**53 - 1):
+            raise ReaderError(400, 'schema', 'exact target/execution/current integer generation required')
+        reader = getattr(self.server, 'claude_reader', _claude_reader)
+        if not isinstance(reader, ClaudeFacade):
+            raise ReaderError(409, 'view-only', 'history is view-only; registered host Manager required')
+        result = reader.manager_operation(action, **args)
+        body = json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(body) > TOOL_PART_LIMIT:
+            # A mutation may already be durable. Never label an observation failure a pre-write
+            # rejection: callers must query the same ID rather than allocate another Send.
+            raise ReaderError(502 if mutation else 413, 'response-limit',
+                'receipt exceeds 8 MiB; retained host data is not cropped; query same receipt, never resend')
+        return self._send(200, body)
 
     # ---- OpenCode proxy
     def _proxy(self):

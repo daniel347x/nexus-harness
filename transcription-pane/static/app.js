@@ -32,6 +32,8 @@ const K = {
   backend: 'pane_backend_v1',
   claudeTarget: 'pane_claude_target_v1',
   nativeNoContext: 'pane_claude_no_context_v1',
+  claudeSend: 'pane_claude_send_v1',
+  claudeControl: 'pane_claude_control_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -157,6 +159,8 @@ const state = {
   claudeTarget: null,
   nativeTargetStatus: 'no target', targetValidation: 0, targetValidationAbort: null,
   targetChannel: null, editorId: null, targetActions: new Map(),
+  claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
+  claudeObserving: false, claudeControlSending: false,
 };
 
 // @beacon[
@@ -233,12 +237,15 @@ function validatedClaudeTarget(data, ref) {
          !(t.leafUuid === null && (host || (t.source === 'native' && data.events?.length === 0 && data.branches?.length <= 1 && data.diagnostics?.length === 0)))) ||
        t.scope !== 'main' || !['native', 'windows-history', 'host'].includes(t.source) || typeof t.title !== 'string' || t.title.length > 4096 ||
        (host && (t.executionId !== 'cc-' + t.uuid || !Number.isSafeInteger(t.generation) || t.generation < 1 ||
-         !['Manager','conductor','worker','helper','base'].includes(t.role) || t.capabilities?.nativeInput !== false || t.capabilities?.controls !== false))) {
+          !['Manager','conductor','worker','helper','base'].includes(t.role) ||
+          typeof t.capabilities?.nativeInput !== 'boolean' || typeof t.capabilities?.controls !== 'boolean' ||
+          t.capabilities.nativeInput !== t.capabilities.controls ||
+          (t.role !== 'Manager' && (t.capabilities.nativeInput || t.capabilities.controls))))) {
     throw new Error('native target identity is unavailable/mismatched; reselect');
   }
   return {schemaVersion:1, backend:'claude', targetRef:ref, ...Object.fromEntries(refs.map(k => [k,t[k]])),
      uuid:t.uuid, leafUuid:t.leafUuid, scope:'main', title:t.title, source:t.source, bindingRef:null,
-     ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,capabilities:{nativeInput:false,controls:false}} : {})};
+      ...(host ? {executionId:t.executionId,generation:t.generation,role:t.role,capabilities:{nativeInput:t.capabilities.nativeInput,controls:t.capabilities.controls}} : {})};
 }
 async function fetchClaudeTarget(ref, signal) {
   const resp = await fetch('/api/claude/events?targetRef=' + encodeURIComponent(ref), {signal, cache:'no-store'});
@@ -277,7 +284,8 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       }
       invalidateTarget(); state.backend = 'claude'; state.target = null;
     }
-    state.claudeTarget = target; state.nativeTargetStatus = 'read-only · Send disabled in this unit';
+    state.claudeTarget = target; state.claudeManager = null;
+    state.nativeTargetStatus = isClaudeManager(target) ? 'registered Manager · checking state' : 'read-only · view-only';
     renderTarget(); return target;
   } finally {
     clearTimeout(timeout);
@@ -305,7 +313,7 @@ async function handleTargetMessage(event) {
   state.targetActions.set(m.clientId, m.actionRevision);
   try {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
-    ack(true, 'Claude prose target ready for Refine; all Claude Send disabled');
+    ack(true, isClaudeManager() ? 'Registered Manager selected; server checks native authority for Send/controls' : 'Claude prose target ready for Refine; view-only');
   } catch (e) { ack(false, e.message); }
 }
 async function initializeTargetState() {
@@ -422,11 +430,15 @@ function renderTarget() {
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
-  $('send-btn').disabled = native || !!state.sending || !!state.refineAbort;
+  $('send-btn').disabled = !!state.sending || !!state.refineAbort ||
+    (native && (!isClaudeManager() || !!state.claudeJournalError || !!state.claudeControlSending ||
+      !!state.claudeSend && !state.claudeSend.refused && !state.claudeSend.acknowledged));
   if (!state.refineAbort) $('refine-btn').disabled = native && !state.claudeTarget && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
-  $('backend-status').textContent = native ? 'Claude live / history viewer · prose-only Refine · all Claude Send unavailable (disabled in this unit)' : 'OpenCode / CodeNomad';
+  $('backend-status').textContent = native ? (isClaudeManager() ? 'Claude · registered Manager Send / native controls · prose-only Refine' :
+    'Claude Send unavailable · view-only target (native controls unavailable) · prose-only Refine') : 'OpenCode / CodeNomad';
+  renderClaudeManager();
   const pill = $('target-pill');
   if (native) {
     const t = state.claudeTarget;
@@ -993,16 +1005,259 @@ function showCost(cost, estimated, ms) {
   $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's   total: $' + total.toFixed(2);
 }
 
-// ---------------------------------------------------------------- Send (straight to OpenCode)
+// ---------------------------------------------------------------- Native Manager (separate from OpenCode)
+function isClaudeManager(t = state.claudeTarget) {
+  return !!t && t.source === 'host' && t.role === 'Manager' && t.executionId === 'cc-' + t.uuid &&
+    Number.isSafeInteger(t.generation) && t.generation > 0 && t.capabilities?.nativeInput === true && t.capabilities?.controls === true;
+}
+function claudeIdentity(t) {
+  return {schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation};
+}
+function claudeQuery(t, extra = {}) {
+  const {schemaVersion,backend,...identity} = claudeIdentity(t);
+  return new URLSearchParams({...identity,...extra}).toString();
+}
+function claudeEnvelope(data, t) {
+  if (!data || data.schemaVersion !== 1 || data.backend !== 'claude' || data.targetRef !== t.targetRef ||
+      data.executionId !== t.executionId || data.generation !== t.generation || data.uuid !== t.uuid) {
+    throw new Error('native response identity/generation mismatch; draft retained');
+  }
+  return data;
+}
+async function claudeRequest(url, body) {
+  // This is only an HTTP observation budget. Aborting it cannot cancel an accepted host operation.
+  const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(),12000);
+  try {
+    const resp = await fetch(url, {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:ctrl.signal,
+      ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
+    const wire = await resp.text();
+    if (utf8len(wire) > 8*1024*1024) throw new Error('native response exceeds observation limit');
+    const data = JSON.parse(wire);
+    if (!resp.ok) { const error = new Error(data.message || data.error || ('HTTP '+resp.status)); error.status = resp.status; throw error; }
+    return data;
+  } finally { clearTimeout(timer); }
+}
+function saveClaudeJournal(key, value) {
+  const encoded = JSON.stringify(value);
+  if (encoded.length*2 > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
+  ls.set(key, encoded);
+  if (ls.get(key) !== encoded) throw new Error('native operation journal readback failed');
+}
+function initializeClaudeJournal() {
+  try {
+    for (const [key,field,id] of [[K.claudeSend,'claudeSend','messageUuid'],[K.claudeControl,'claudeControl','requestId']]) {
+      const raw = ls.get(key); if (!raw) continue;
+      const op = JSON.parse(raw), t = op.target;
+      if (op.schemaVersion !== 1 || !t || !isClaudeManager(t) || !targetRefValid(t.targetRef) ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(op[id] || '') ||
+          (field === 'claudeSend' && (typeof op.original !== 'string' || typeof op.submitted !== 'string' || !op.submitted || !op.frozen)) ||
+          (field === 'claudeControl' && !['set_model','apply_effort','interrupt'].includes(op.operation))) {
+        throw new Error('invalid saved native operation; preserve storage and inspect receipts before Send');
+      }
+      // Saved flags are not fresh receipt evidence. Never clear a restored draft from an old page.
+      state[field] = {...op, ...(field === 'claudeSend' ? {acknowledged:false} : {})};
+    }
+  } catch (e) { state.claudeJournalError = e.message; status('native recovery blocked: '+e.message,'err'); }
+}
+function currentClaudeOperation(op) {
+  return state.backend === 'claude' && state.claudeTarget?.targetRef === op.target.targetRef &&
+    state.claudeTarget.executionId === op.target.executionId && state.claudeTarget.generation === op.target.generation;
+}
+function claudeBusy(s) {
+  return !!s && (!!s.pending_message_uuids?.length || !!s.background_unsettled || !!s.native_retry_active || !!s.pending_recovery);
+}
+function renderClaudeManager() {
+  const panel = $('claude-manager-panel'); if (!panel) return;
+  const manager = state.backend === 'claude' && isClaudeManager();
+  panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeJournalError);
+  const observed = manager && state.claudeManager?.targetRef === state.claudeTarget.targetRef ? state.claudeManager : null;
+  const s = observed?.liveState, applied = s?.controls_effective;
+  const choicesFor = manager ? state.claudeTarget.executionId+'/'+state.claudeTarget.generation : null;
+  if (applied && state.claudeChoicesFor !== choicesFor) {
+    const model = $('claude-model');
+    if (model.options && ![...model.options].some(o=>o.value === applied.model)) model.add(new Option(applied.model,applied.model));
+    model.value = applied.model; $('claude-effort').value = applied.effort;
+    state.claudeChoicesFor = choicesFor;
+  }
+  $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target; any receipt below belongs to its labeled original Manager' :
+    'Effective native settings: '+(applied ? (applied.model || 'unknown')+' / '+(applied.effort || 'unknown') : 'not verified')+
+    ' · '+(s ? 'state '+s.state+' / owner '+s.owner+(claudeBusy(s) ? ' · busy — Wait or explicitly Interrupt; no queue' : '')+
+      (s.setting_control_pending || s.settings_mismatch ? ' · settings pending/unverified; Send blocked' : '')+
+      (s.pending_escalations?.length ? ' · incident disposition required' : '') : 'refresh to observe')+(observed?.error ? ' · '+observed.error : '');
+  const blocked = !manager || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
+  const pendingControl = state.claudeControl && !state.claudeControl.settled && !state.claudeControl.refused;
+  for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
+  $('claude-interrupt').disabled = blocked || !!pendingControl;
+  $('claude-model').disabled = !manager; $('claude-effort').disabled = !manager;
+  $('claude-wait').disabled = !manager;
+  const op = state.claudeSend, r = op?.receipt;
+  $('claude-send-receipt').textContent = !op ? 'No pane Send receipt' : 'Send '+op.messageUuid+' · '+op.target.uuid+' / g'+op.target.generation+
+    ' · accepted '+(r?.durable === true ? 'yes' : 'not proved')+' · replay-acknowledged '+(op.acknowledged ? 'yes' : 'no')+
+    ' · started '+(r?.started === true ? 'yes' : 'no')+' · completed '+(r?.completed === true ? 'yes (receipt, not task acceptance)' : 'no')+
+    ' · uncertain '+(op.uncertain || r?.uncertain || r?.status === 'uncertain' ? 'yes' : 'no')+
+    (op.refused ? ' · refused: '+op.error : '')+(op.note ? ' · '+op.note : '');
+  const c = state.claudeControl, cr = c?.receipt;
+  $('claude-control-receipt').textContent = !c ? 'No pane control receipt' : 'Control '+c.requestId+' · '+c.target.uuid+' / g'+c.target.generation+' · '+c.operation+
+    (c.value ? ' requested '+c.value : '')+
+    ' · '+(cr?.state || cr?.status || (c.refused ? 'refused' : 'uncertain/pending'))+' · applied '+(cr?.applied === true ? 'verified' : 'not proved')+
+    (cr?.effective ? ' · readback '+(cr.effective.model || 'unknown')+' / '+(cr.effective.effort || 'unknown') : '')+
+    (cr?.disclosure ? ' · '+cr.disclosure : '')+(c.error ? ' · '+c.error : '')+
+    (c.operation === 'interrupt' ? ' · task settlement '+(cr?.settlement?.settled === true ? 'proved' : 'not proved')+'; interruption receipt alone is not settlement' : '');
+}
+function applyClaudeSendReceipt(op, data) {
+  claudeEnvelope(data, op.target);
+  const r = data.receipt;
+  if (!r) { op.uncertain = true; op.note = 'receipt not found yet; query only, never resend'; return; }
+  if (r.execution_id !== op.target.executionId || r.generation !== op.target.generation || r.message_uuid !== op.messageUuid ||
+      r.original !== op.original || r.submitted !== op.submitted || r.durable !== true) throw new Error('native exact receipt mismatch; never clear/retry');
+  op.receipt = r; op.acknowledged = r.acknowledged === true; op.uncertain = r.uncertain === true || r.status === 'uncertain';
+  op.note = op.acknowledged ? 'exact replay ACK' : 'durably accepted; awaiting exact replay ACK';
+  saveClaudeJournal(K.claudeSend, op);
+  if (op.acknowledged && !op.handledAck) {
+    let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
+    const unchanged = sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
+    if (saved && unchanged) {
+      // Persist the cleared draft BEFORE clearing the visible editor. Quota failure preserves it.
+      try { ls.set(K.draft,''); if (ls.get(K.draft) !== '') throw new Error('draft clear readback failed'); }
+      catch (e) { op.note += ' · draft NOT cleared: '+e.message; saveClaudeJournal(K.claudeSend,op); return; }
+      $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
+      op.note += ' · unchanged draft cleared; original retained';
+    } else op.note += saved ? ' · draft/page/target changed; draft retained' : ' · last-sent NOT saved; draft retained';
+    op.handledAck = true; saveClaudeJournal(K.claudeSend,op);
+    // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
+    copyText(op.submitted);
+  }
+}
+
+// @beacon[
+//   id=opc-pane@pollClaudeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Reconciles durable caller IDs after lost HTTP replies without semantic retries; observations never drive native settings or change another target's draft.,
+// ]
+async function pollClaudeManager() {
+  if (state.claudeObserving) return;
+  state.claudeObserving = true;
+  try {
+    const t = state.backend === 'claude' && isClaudeManager() ? {...state.claudeTarget} : null;
+    if (t) {
+      try {
+        const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
+        if (state.backend === 'claude' && state.claudeTarget?.targetRef === t.targetRef && state.claudeTarget.generation === t.generation) state.claudeManager = data;
+      } catch (e) {
+        if (state.backend === 'claude' && state.claudeTarget?.targetRef === t.targetRef) state.claudeManager = {targetRef:t.targetRef,error:e.message};
+      }
+    }
+    const op = state.claudeSend;
+    if (op && !op.refused && (!op.receipt?.completed || !op.acknowledged)) {
+      try { applyClaudeSendReceipt(op,await claudeRequest('/api/claude/receipt?'+claudeQuery(op.target,{messageUuid:op.messageUuid}))); }
+      catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend'; }
+    }
+    const control = state.claudeControl;
+    if (control && !control.refused && (!control.settled ||
+        control.operation === 'interrupt' && control.receipt?.settlement?.settled !== true)) {
+      try {
+        const data = claudeEnvelope(await claudeRequest('/api/claude/control-receipt?'+claudeQuery(control.target,{requestId:control.requestId})),control.target);
+        applyClaudeControlReceipt(control,data.controlReceipt);
+      } catch (e) { control.error = 'receipt observation failed: '+e.message+'; no repeat control'; }
+    }
+  } finally { state.claudeObserving = false; renderTarget(); }
+}
+
+// @beacon[
+//   id=opc-pane@sendClaude,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Idle-only Manager Send saves exact full original and caller UUID before one POST; only exact replay ACK and unchanged revisions permit clearing the draft.,
+// ]
+async function sendClaude() {
+  if (!isClaudeManager()) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
+  if (state.claudeJournalError) return status('native Send blocked: '+state.claudeJournalError,'err');
+  if (state.refineAbort || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
+  if (state.claudeSend && !state.claudeSend.refused && !state.claudeSend.acknowledged) {
+    status('previous Send pending/uncertain; checking its receipt, never resending; draft retained','err'); return pollClaudeManager();
+  }
+  const frozen = freezeRefineTarget(), t = frozen.target, full = $('transcript').value, text = full.trim();
+  if (!text) return status('nothing to send','err');
+  state.sending = true; renderTarget();
+  let op;
+  try {
+    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
+    if (!sameRefineTarget(frozen,true) || $('transcript').value !== full) throw new Error('target/draft changed; check it and Send again');
+    state.claudeManager = data;
+    if (claudeBusy(data.liveState)) { status('Manager busy — draft retained. Choose Wait or explicitly Interrupt; nothing queued.','err'); return; }
+    if (!retainOriginal(full,'Claude Send')) return;
+    if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
+    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,frozen,acknowledged:false,uncertain:true};
+    saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
+    // No awaits between the final revision check, journal readback and single semantic POST.
+    if (!sameRefineTarget(frozen,true) || $('transcript').value !== full) throw new Error('target/draft changed before POST');
+    const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text});
+    applyClaudeSendReceipt(op,result);
+    status('Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
+      'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err');
+  } catch (e) {
+    if (op) {
+      op.refused = [400,403,404,405,409,413].includes(e.status); op.uncertain = !op.refused; op.error = e.message;
+      op.note = op.refused ? 'server refused; draft retained' : 'response uncertain; querying same UUID only, never resend';
+      try { saveClaudeJournal(K.claudeSend,op); } catch (_) {}
+    }
+    status('Manager Send '+(op && !op.refused ? 'uncertain' : 'not submitted')+': '+e.message+' · draft retained','err');
+  } finally { state.sending = false; renderTarget(); }
+}
+function applyClaudeControlReceipt(op,r) {
+  if (!r) { op.error = 'receipt not found yet; query only'; return; }
+  if (r.request_id !== op.requestId || r.generation !== op.target.generation) throw new Error('native control receipt mismatch');
+  op.receipt = r;
+  // A setter's reply still awaits readback. Uncertain keeps the operation pinned/queryable.
+  // For interrupt, replied ends the control request, not the turn/background work.
+  op.settled = r.applied === true || ['refused','failed','unverified','mismatch','mismatched','unsupported','superseded'].includes(r.state) ||
+    (op.operation === 'interrupt' && r.state === 'replied');
+  op.error = null; saveClaudeJournal(K.claudeControl,op);
+}
+
+// @beacon[
+//   id=opc-pane@controlClaude,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Explicit Manager-only native controls with persisted caller IDs and applied readback; lost replies reconcile without repeat controls or Refine/default mutation.,
+// ]
+async function controlClaude(operation,value) {
+  if (state.backend !== 'claude' || !isClaudeManager()) return status('native controls unavailable: view-only target','err');
+  if (state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError) return status('native control blocked; draft retained','err');
+  if (state.claudeControl && !state.claudeControl.settled && !state.claudeControl.refused) return status('previous control pending/uncertain; refresh its receipt, never repeat','err');
+  if (!['set_model','apply_effort','interrupt'].includes(operation)) return;
+  if (operation === 'interrupt' && !confirm('Explicitly interrupt this Manager turn? Partial tool effects are not rolled back. Your draft stays in the box; nothing is sent or queued.')) return;
+  const frozen = freezeRefineTarget(), t = frozen.target;
+  let op;
+  state.claudeControlSending = true; renderTarget();
+  try {
+    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
+    if (!sameRefineTarget(frozen)) throw new Error('target changed; control not submitted');
+    if (operation !== 'interrupt' && claudeBusy(data.liveState)) throw new Error('Manager busy; Wait or explicitly Interrupt');
+    if (!globalThis.crypto?.randomUUID) throw new Error('secure control UUID unavailable');
+    op = {schemaVersion:1,target:t,requestId:crypto.randomUUID(),operation,...(value ? {value} : {}),settled:false};
+    saveClaudeJournal(K.claudeControl,op); state.claudeControl = op;
+    const result = claudeEnvelope(await claudeRequest('/api/claude/control',{...claudeIdentity(t),requestId:op.requestId,operation,
+      ...(operation === 'set_model' ? {model:value} : operation === 'apply_effort' ? {effort:value} : {reason:'Explicit pane operator Interrupt'})}),t);
+    applyClaudeControlReceipt(op,result.controlReceipt);
+    status('native control '+(op.receipt?.applied === true ? 'applied and verified' : 'pending; inspect native receipt/effective readback'),'info');
+  } catch (e) {
+    if (op) { op.refused = [400,403,404,405,409,413].includes(e.status); op.error = e.message; try { saveClaudeJournal(K.claudeControl,op); } catch (_) {} }
+    status('native control '+(op && !op.refused ? 'uncertain — query only' : 'not submitted')+': '+e.message,'err');
+  } finally { state.claudeControlSending = false; renderTarget(); }
+}
+
+// ---------------------------------------------------------------- Send (OpenCode path preserved)
 // @beacon[
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=OpenCode Send entry: preserve the thinking/queue bridge and target/watcher revision guards; Claude Send refuses explicitly with zero transport.,
+//   comment=Backend-discriminated Send: native registered Manager uses exact receipts; OpenCode retains its thinking/queue bridge and target/watcher guards.,
 // ]
 async function send() {
   if (state.sending) return;
-  if (state.backend === 'claude') return status('Claude Send unavailable: the pane no longer drives native input; the history target and Refine are unaffected', 'err');
+  if (state.backend === 'claude') return sendClaude();
   const targetRevision = state.targetRevision;
   const box = $('transcript');
   const full = box.value, text = full.trim();
@@ -1176,6 +1431,11 @@ function wire() {
   $('recovery-btn').onclick = showRecovery;
   $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('backend-select').onchange = (e) => setBackend(e.target.value);
+  $('claude-state-refresh').onclick = pollClaudeManager;
+  $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
+  $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
+  $('claude-interrupt').onclick = () => controlClaude('interrupt');
+  $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
   $('target-select').onchange = (e) => {
     if (state.backend === 'claude') return;
     ls.set(K.targetMode, e.target.value); invalidateTarget(); state.target = null; resolveTarget();
@@ -1212,12 +1472,15 @@ function wire() {
 
 async function main() {
   wire();
+  initializeClaudeJournal();
   await initializeTargetState();
   await loadSessions();
   await pollWatcher();
   status('ready', 'ok');
   setInterval(pollWatcher, 700);
   setInterval(loadSessions, 60000);
+  pollClaudeManager();
+  setInterval(pollClaudeManager,2000);
   setInterval(() => { if (state.target && !state.refineAbort) refreshContext(false); }, 30000);
   $('transcript').focus();
 }

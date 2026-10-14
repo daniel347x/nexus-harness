@@ -328,11 +328,11 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         self.assertEqual(self.request("/api/claude/sessions", "POST")[0], 405)
         self.assertEqual(self.request("/api/claude/not-real")[0], 404)
 
-    def test_removed_cockpit_routes_absent_and_send_refuses_until_host(self):
-        # The terminal cockpit is gone: arm/release/control/binding/delivery have
-        # no implementation left, and Claude Send is an explicit refusal that
-        # must never reach OpenCode Send or opencode_json.
-        for route in ("arm", "release", "control", "binding", "delivery"):
+    def test_removed_cockpit_routes_absent_and_history_send_cannot_reach_opencode(self):
+        # The terminal cockpit's arm/release/binding/delivery stay absent. U06's
+        # independent Manager Send/control refuses malformed/unregistered input
+        # and must never reach OpenCode Send or opencode_json.
+        for route in ("arm", "release", "binding", "delivery"):
             with self.subTest(route=route):
                 self.assertEqual(self.request("/api/claude/" + route)[0], 404)
                 self.assertEqual(self.request("/api/claude/" + route, "POST")[0], 405)
@@ -343,10 +343,10 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         with patch.object(server, "opencode_json", side_effect=AssertionError("Claude Send reached OpenCode")) as oc, \
              patch.object(server, "send_prompt", side_effect=AssertionError("Claude Send reached OpenCode Send")) as bridge:
             code, headers, refusal = self.request("/api/claude/send", "POST", {"Content-Type": "application/json"}, shaped)
-        self.assertEqual(code, 409, refusal)
-        self.assertEqual(refusal["status"], "unavailable")
+        self.assertEqual(code, 400, refusal)
+        self.assertEqual(refusal["status"], "schema")
         self.assertEqual(refusal["backend"], "claude")
-        self.assertIn("headless host", refusal["error"])
+        self.assertIn("schemaVersion", refusal["error"])
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertNotIn("Access-Control-Allow-Origin", headers)
         self.assertEqual((oc.call_count, bridge.call_count), (0, 0))

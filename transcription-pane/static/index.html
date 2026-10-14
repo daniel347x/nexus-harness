@@ -25,6 +25,23 @@
     <label><input id="native-no-context" type="checkbox"> Refine without conversation context</label>
     <span class="dim">Explicit choice only. A failed required context read blocks Refine and keeps the full original. Refine uses your independent provider, not native subscription inference.</span>
   </div>
+  <section id="claude-manager-panel" class="small" aria-label="Native Manager controls" hidden>
+    <div id="claude-effective" role="status">Effective native settings: not read</div>
+    <div class="row">
+      <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option></select></label>
+      <button id="claude-model-apply" class="mini">Apply model</button>
+      <label>thinking <select id="claude-effort"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+      <button id="claude-effort-apply" class="mini">Apply thinking</button>
+    </div>
+    <div class="row">
+      <button id="claude-state-refresh" class="mini">Refresh state / receipts</button>
+      <button id="claude-wait" class="mini">Wait (keep draft)</button>
+      <button id="claude-interrupt" class="mini">Interrupt explicitly</button>
+    </div>
+    <div class="dim">Next turns only · model changes may invalidate cache · no global defaults changed. Max native inference; Refine keeps its independent API billing. Context measurement awaits U07.</div>
+    <div id="claude-send-receipt" role="status">No pane Send receipt</div>
+    <div id="claude-control-receipt" role="status">No pane control receipt</div>
+  </section>
 
   <section class="row small">
     <span class="label">context</span>

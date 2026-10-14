@@ -472,13 +472,13 @@ def _require_ready_idle(session):
 def _check_generation(session, generation):
     if generation is None:
         return
-    if not isinstance(generation, int) or generation != session.generation:
+    if type(generation) is not int or generation != session.generation:
         raise ValueError(f'wrong generation: session is {session.generation}')
 
 
 def _issue_control(session, *, operation, operation_class, native_subtype, native_request,
                    requested=None, authority=None, no_op=None, supersedes=None, pending_gate=False,
-                   receipt_extra=None):
+                   receipt_extra=None, caller_request=None):
     """Persist intent+authority, queue the native control, enrich its durable receipt.
 
     Durable order is authority event -> control journal -> operation fields, all before the
@@ -493,8 +493,16 @@ def _issue_control(session, *, operation, operation_class, native_subtype, nativ
         'operation': operation, 'authority': authority, 'generation': session.generation,
         'requested': requested, 'supersedes': supersedes, 'pending_gate': bool(pending_gate)})
     try:
-        body = session.control(native_subtype, native_request)
+        body = (session.control(native_subtype, native_request,
+                                request_id=caller_request['request_id']) if caller_request
+                else session.control(native_subtype, native_request))
     except Exception:
+        if caller_request and _record(session, caller_request['request_id']) is not None:
+            _record_update(session, caller_request['request_id'], caller_request=caller_request,
+                           operation=operation, operation_class=operation_class,
+                           requested=requested, state='uncertain', applied=False,
+                           blocks_send=bool(pending_gate),
+                           disclosure='durable control journal exists but stdin intent failed; never repeat blindly')
         if pending_gate:
             # Nothing reached the native process; keep the gate closed but say so precisely.
             session.update(setting_control_state='uncertain',
@@ -507,7 +515,8 @@ def _issue_control(session, *, operation, operation_class, native_subtype, nativ
                    native_subtype=native_subtype, requested=requested, no_op=no_op,
                    authority=authority, authority_cursor=cursor,
                    dispatched_generation=session.generation, dispatched_at=time.time(),
-                   state='pending', blocks_send=bool(pending_gate), supersedes=supersedes,
+                   state='pending', applied=False, blocks_send=bool(pending_gate), supersedes=supersedes,
+                   caller_request=caller_request,
                    **(receipt_extra or {}))
     if pending_gate:
         session.update(setting_control_request_id=request_id)
@@ -773,7 +782,7 @@ def _verify_setting(session, request_id, readback, failure):
     return _settle_applied(session, request_id, readback, source='setter-readback')
 
 
-async def _setting_operation(session, method, requested, *, generation, authority):
+async def _setting_operation(session, method, requested, *, generation, authority, caller_request=None):
     role = session.record.get('role')
     if role != 'Manager':
         raise RuntimeError(f'{method} is Manager-only; {role!r} model/effort stay fixed at launch')
@@ -798,7 +807,7 @@ async def _setting_operation(session, method, requested, *, generation, authorit
         request_id = _issue_control(session, operation=method, operation_class='setting',
                                     native_subtype=native_subtype, native_request=native_request,
                                     requested=dict(requested), authority=authority, no_op=no_op,
-                                    supersedes=supersedes, pending_gate=True)
+                                    supersedes=supersedes, pending_gate=True, caller_request=caller_request)
     try:
         record = await await_control(session, request_id)
         if record is None:
@@ -825,7 +834,7 @@ async def _setting_operation(session, method, requested, *, generation, authorit
         raise
 
 
-async def _interrupt(session, params, *, generation, authority):
+async def _interrupt(session, params, *, generation, authority, caller_request=None):
     if not isinstance(authority, str) or not authority.strip():
         raise ValueError('interrupt requires an explicit authority string, recorded before the control is sent')
     reason = params.pop('reason', None)
@@ -843,6 +852,7 @@ async def _interrupt(session, params, *, generation, authority):
         request_id = _issue_control(session, operation='interrupt', operation_class='interrupt',
                                     native_subtype='interrupt', native_request={'cancel_queued': cancel_queued},
                                     requested={'cancel_queued': cancel_queued}, authority=authority.strip(),
+                                    caller_request=caller_request,
                                     receipt_extra={'reason': reason, 'pending_message_uuids': sorted(session.pending)})
     except Exception:
         session.update(interrupt_authorized=None)  # nothing reached the CLI: no authorization stands
@@ -905,18 +915,20 @@ async def dispatch_control(session, method, params):
     params = dict(params)
     generation = params.pop('generation', None)
     authority = params.pop('authority', None)
+    caller_request = params.pop('_caller_request', None)
     if method == 'interrupt':
-        return await _interrupt(session, params, generation=generation, authority=authority)
+        return await _interrupt(session, params, generation=generation, authority=authority,
+                                caller_request=caller_request)
     if method == 'set_model':
         model = _model_param(params.pop('model', None))
         _reject_leftovers(params)
         return await _setting_operation(session, method, {'model': model}, generation=generation,
-                                        authority=authority)
+                                        authority=authority, caller_request=caller_request)
     if method == 'apply_effort':
         effort = _effort_from_params(params)
         _reject_leftovers(params)
         return await _setting_operation(session, method, {'effort': effort}, generation=generation,
-                                        authority=authority)
+                                        authority=authority, caller_request=caller_request)
     if method == 'apply_flag_settings':
         settings = params.pop('settings', None)
         if not isinstance(settings, dict) or set(settings) != {'effortLevel'}:
@@ -924,7 +936,7 @@ async def dispatch_control(session, method, params):
         effort = _validated_effort(settings['effortLevel'])
         _reject_leftovers(params)
         return await _setting_operation(session, method, {'effort': effort}, generation=generation,
-                                        authority=authority)
+                                        authority=authority, caller_request=caller_request)
     _reject_leftovers(params)
     return await read_settings(session, generation=generation, authority=authority)
 

@@ -35,8 +35,10 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 The separate native Claude transport foundation is `scripts/claude_host.sh` / `claude_host.py`:
 a persistent private local host on the official Linux CLI/Max login, with exact send receipts,
 raw replay and allow-by-default logged stdio permissions. It is independent of the pane and
-OpenCode; Manager controls/supervision and pane Send are not yet implemented. Start/client/state
-contracts and limitations: [Claude headless host](docs/claude-headless-host.md). Its maintained
+OpenCode; supervision, verified native controls and guarded Manager pane Send are implemented,
+but production activation and the whole-Workflowy-result check remain operator gates. Start/client/state
+contracts: [Claude headless host](docs/claude-headless-host.md); launch, activation, receipt/incident
+review and daily-driver checklist: [Claude Manager](docs/claude-headless-manager.md). Its maintained
 per-run profile is `config/claude-headless-settings.json`; global Claude settings/login stay unchanged.
 
 `bash scripts/oc.sh permission_preflight` checks actual Location policies, MCP readiness and pending

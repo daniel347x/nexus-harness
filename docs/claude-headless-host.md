@@ -5,7 +5,8 @@ terminal driver, pane server or replacement OpenCode client. Claude handles subs
 inference, native tools/retries and transcripts. The host adds **no execution/control/initialize
 deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
 `continue` only after an explicit terminal capacity/quota error or proved missing-result process
-exit, never during native retries or because of silence. Viewer/Send belong to U05/U06, seats to later units.
+exit, never during native retries or because of silence. The U05/U06 viewer/guarded Manager Send
+are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are later work.
 
 ## Start explicitly, independently of the pane
 
@@ -69,6 +70,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `state`, `list` | `state`: `execution_id`; `list`: `{}`. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
+| `begin_control` | U06 Manager-only nonblocking caller-ID form: `execution_id`, current integer `generation`, canonical caller `request_id`, `operation` (`set_model`, `apply_effort`, `interrupt`) plus the operation's existing params/authority. Durably binds the exact operation/params to that native request UUID; returns pending without awaiting native reply. Same ID/same request returns its receipt, changed request refuses. Detached native reply/readback reconciliation survives observer disconnect; query `control_receipt`, never repeat a lost operation. |
 | `permission_receipt` | `execution_id`, `generation`, `request_id` → full original lexical request/input, all reason fields, allow decision and exact response. |
 | `replay`, `subscribe` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. `subscribe` waits for a nonempty page; client `async for page in client.subscribe(...)` pulls pages. Foreign/ahead cursors refuse visibly. Disconnect cancels only that reader. |
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
@@ -89,11 +91,13 @@ caller without inventing missing applied evidence.
 
 `interrupt(authority:TEXT,cancel_queued:true,reason?:TEXT)` requires explicit operator/script authority,
 is allowed busy, and uses native control, not signals. Native `still_queued`/`cancelled` receipt is
-not settlement. Query `control_receipt` again for result/task evidence. Partial effects are not
+not settlement. Query `control_receipt` again for result/task evidence. U06 `begin_control` returns
+at durable issuance, not at applied readback; the existing synchronous script controls remain.
+Partial effects are not
 rolled back; explicit interrupt never schedules a continue. Control receipts preserve native `status`
 separately from operation `state`, `authority_cursor`, requested/readback/effective values,
 applied/blocks_send/disclosure, verified generation and interrupt settlement. A lost response means
-query receipt/state, not another semantic setter. No context/seat/pane integration is claimed in U04.
+query receipt/state, not another semantic setter. Context/seats remain separate later capabilities.
 
 ### One incident feed and journaled recovery
 
@@ -228,9 +232,12 @@ U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store proje
 Results retain input UUID(s), origin, result_index, text/errors/denials, generation and raw cursor.
 Background-origin results do not complete the human input. Exit0 without a matching result becomes
 `uncertain`; unknown ownership never authorizes a second writer. **A receipt is not task acceptance.**
-U05 consumes `replay/subscribe/raw/tool_snapshot` and deliberately reconciles partial/final/history
-identities; host diagnostics are not evidence of model-facing output. U06 must enforce exact
-registered Manager role/UUID/current-generation server-side before any browser mutation.
+The pane consumes `replay/subscribe/raw/tool_snapshot` and deliberately reconciles partial/final/history
+identities; host diagnostics are not evidence of model-facing output. Its independent server enforces
+exact registered Manager role/UUID/current-generation before any browser mutation. Receipt reads can
+recover old scoped generation/UUID after pane restart without adopting a writer or requiring an old
+opaque view handle to survive. Post-acceptance response/size failures are uncertain, never pre-write
+refusals; reconcile that same operation ID.
 
 To stop an owned fixture, explicitly `close_input`, verify native `owner:"gone"` and exit evidence,
 then end that host using its verified PID/start witness. There is no automatic service restart/stop
@@ -253,4 +260,5 @@ U04. Both native generations exited0 with owners gone; no production service was
 
 Workflowy ping does **not** activate/prove U02's 500K-character catalog metadata. Dan's separate idle
 daemon/catalog deployment and model-facing large-read gate remain pending per [ap:51LMDW] U02.
-This transport/control backend alone does not make the pane Manager usable; U05/U06 still have assigned work.
+U06's Manager UI is prepared; production pane/host activation and Dan's final live acceptance remain
+explicit gates in `docs/claude-headless-manager.md`, not a claim made by host health.

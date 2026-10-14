@@ -299,7 +299,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 413)
         for route in ('/api/claude/interrupt','/api/claude/set_model','/api/claude/apply_effort'):
             self.assertEqual(self.request(route, 'POST', {})[0], 405)
-        self.assertEqual(self.request('/api/claude/send', 'POST', {})[0], 409)
+        self.assertEqual(self.request('/api/claude/send', 'POST', {})[0], 400)
         self.host.gap = True
         self.assertEqual(self.request('/api/claude/events?' + urlencode(self.address()))[0], 409)
 

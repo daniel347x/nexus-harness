@@ -50,11 +50,18 @@ async def setup(tmp_path):
 
 
 async def teardown(host, serving):
-    for session in host.sessions.values():
+    # Fixture-only shutdown: stop scheduling before closing children/database.
+    # Otherwise an observed crash can launch a recovery while teardown closes Store.
+    if host.supervisor_task:
+        host.supervisor_task.cancel()
+        await asyncio.gather(host.supervisor_task, return_exceptions=True)
+    await asyncio.wait_for(asyncio.gather(*host.supervisor.actions.values(), return_exceptions=True), 5)
+    for session in list(host.sessions.values()):
         if session.process.returncode is None:
             session.process.stdin.close()  # explicit fixture cleanup, no host kill timer
         await asyncio.wait_for(session.process.wait(), 5)
         await asyncio.gather(*session.tasks)
+        await asyncio.wait_for(asyncio.gather(*session.control_tasks, return_exceptions=True), 5)
     serving.cancel()
     await asyncio.gather(serving, return_exceptions=True)
     if host.server:

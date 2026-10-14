@@ -73,7 +73,7 @@
       $('history-source').textContent=`Claude · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
       $('history-capabilities').textContent='View-only · Claude Send/control is unavailable in this viewer. '+
         (host?'Host-owned feed; browsing never launches/resumes or authorizes input. ':'Stored transcript; no host ownership or live input authority. ')+
-        `Native input capability: ${info.capabilities?.nativeInput===false?'unavailable':info.capabilities?.nativeInput===true?'reported by host (not enabled here)':'unknown'}. Refine uses only a validated main prose target.`;
+        `Native input capability: ${info.capabilities?.nativeInput===false?'unavailable':info.capabilities?.nativeInput===true?'registered Manager — use as target for the editor’s guarded Send/controls':'unknown'}. Refine uses only a validated main prose target.`;
       const text=host?`Host evidence (not inferred busy/idle): ${evidence(state.liveState ?? row.state)}\nIncidents (last 100 observed; earlier evidence remains paged${state.incidentOverflow?'; older observed entries evicted':''}): ${evidence(state.incidents)}`:'Stored history · no host live-state evidence.';
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};

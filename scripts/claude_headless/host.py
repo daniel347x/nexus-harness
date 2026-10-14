@@ -94,6 +94,7 @@ class NativeSession:
         self.sid, self.generation = record['native_uuid'], record['generation']
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
         self.command_lock = asyncio.Lock()
+        self.control_start_lock = asyncio.Lock()
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
         self.infrastructure_error = None
@@ -558,8 +559,10 @@ class NativeSession:
             self.store.put('receipts', self.sid, receipt, mid)
             return receipt
 
-    def control(self, subtype, request=None):
-        rid = str(uuid.uuid4())
+    def control(self, subtype, request=None, request_id=None):
+        rid = native_id(request_id) if request_id is not None else str(uuid.uuid4())
+        if self.store.get('controls', self.sid, rid) is not None:
+            raise ValueError('control request UUID already bound')
         payload = {'type': 'control_request', 'request_id': rid,
                    'request': {'subtype': subtype, **(request or {})}}
         body = {'request_id': rid, 'subtype': subtype, 'generation': self.generation, 'status': 'pending'}
@@ -793,9 +796,54 @@ class Host:
     def session(self, execution_id, generation):
         sid = native_id(execution_id)
         session = self.sessions.get(sid)
-        if not session or session.generation != generation:
+        if not session or type(generation) is not int or session.generation != generation:
             raise ValueError('no owned writer at requested generation')
         return session
+
+    # @beacon[
+    #   id=opc@ClaudeHost.begin_control,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Starts one caller-ID Manager control durably then returns pending; observer disconnect cannot cancel native reply/readback reconciliation.,
+    # ]
+    async def begin_control(self, *, execution_id, generation, request_id, operation, **params):
+        from .controls import dispatch_control
+        if not isinstance(operation, str) or operation not in ('set_model', 'apply_effort', 'interrupt'):
+            raise ValueError('unsupported pane control operation')
+        request_id = native_id(request_id)
+        session = self.session(execution_id, generation)
+        if session.record.get('role') != 'Manager':
+            raise RuntimeError('pane controls are registered Manager-only')
+        caller = {'request_id': request_id, 'operation': operation, 'generation': generation,
+                  'params': params}
+        async with session.control_start_lock:
+            previous = self.store.get('controls', session.sid, request_id)
+            if previous is not None:
+                if previous.get('caller_request') != caller:
+                    raise ValueError('control request UUID already bound to different operation')
+                return previous
+            task = asyncio.create_task(dispatch_control(session, operation,
+                {**params, 'generation': generation, '_caller_request': caller}))
+            session.control_tasks.add(task)
+            def finished(work):
+                session.control_tasks.discard(work)
+                try:
+                    work.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception as error:
+                    if isinstance(error, (OSError, sqlite3.Error)):
+                        session.failed_storage(error)
+            task.add_done_callback(finished)
+            # Issuance has no await between durable native intent and enriched receipt.
+            # Only observe that boundary; never wait for native reply or cancel its task.
+            while True:
+                previous = self.store.get('controls', session.sid, request_id)
+                if previous is not None:
+                    return previous
+                if task.done():
+                    return task.result()  # parameter/busy refusal before any write
+                await asyncio.sleep(0)
 
     def tool_snapshot(self, execution_id, tool_use_id, generation, frame_cursor=None):
         # Indexed native frames, exact raw JSON input; no provider-ID-only identity.
@@ -854,11 +902,12 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
-                        'resume', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
+                         'resume', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'supervision_error': getattr(self, 'supervision_error', None),
-                    'pending_unit': {'pane': 'U05/U06', 'context': 'U07', 'seats': 'U08+'}}
+                    'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
+                    'pending_unit': {'context': 'U07', 'seats': 'U08+'}}
         if method == 'launch':
             return await self.launch(**params)
         if method == 'resume':
@@ -876,6 +925,8 @@ class Host:
             except (OSError, sqlite3.Error) as error:
                 session.failed_storage(error)
                 raise
+        if method == 'begin_control':
+            return await self.begin_control(**params)
         if method == 'receipt':
             return self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))
         if method == 'control_receipt':

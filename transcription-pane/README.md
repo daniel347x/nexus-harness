@@ -1,6 +1,6 @@
 # transcription-pane: Transcription Control for OpenCode / Claude
 
-## Claude live / history visibility (read-only) — the terminal cockpit is gone
+## Claude Manager / live history — the terminal cockpit is gone
 
 Choose **Claude / live and history** on the same pane origin. In a full-width tab
 (leave Chrome's CodeNomad split view for Claude), dictation and the existing
@@ -14,17 +14,18 @@ pause. `/sessions` remains an optional standalone read-only convenience.
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable event feed** through `claude_live.py`; unmanaged sessions
 still use contained JSONL history through `claude_reader.py`. Source, role,
-generation and read-only capabilities are explicit, with honest incidents,
+generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process.
-**All Claude Send/control remains disabled in this unit**, including a registered
-Manager. A Claude target's Send is refused visibly, including direct hotkey/function calls,
-and **never falls through to OpenCode Send** or provider context. All OpenCode
+Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
+from the editor, after **Use-for-target**; the server checks role, exact UUID and current generation.
+Workers, Conductors and unmanaged history remain view-only, including direct hotkeys/API calls,
+and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
 The terminal cockpit remains removed—controller, tmux launch, Arm/Send/control,
 qualification and generation-specific hooks. The headless host is separate;
-Manager Send and controls belong to the next unit. Refine keeps its existing
+Manager launch/resume remains an explicit operator action. Refine keeps its existing
 independent provider/API billing, not the native Max subscription.
 
 Supported transcript shapes: fixture-validated `2.1.185` and the synthetic policy
@@ -98,7 +99,7 @@ come only from the reader; display options never reserialize them.
 
 Host pages use these same endpoints and opaque handles; labels are not routing
 authority. Inventory/target metadata adds `source:"host"`, `role`, `executionId`
-(`cc-<native-uuid>`), integer `generation`, read-only `capabilities`, and
+(`cc-<native-uuid>`), integer `generation`, role-bound `capabilities`, and
 `liveState` observations. Pages add resident-only `eventUpdates` for stable
 partial→final replacements alongside legacy `summaryUpdates`, and bounded
 incident evidence. Reconnect cursors are opaque server witnesses to the durable
@@ -154,16 +155,57 @@ bytes match. **Refine without conversation context** is an explicit, reload-stab
 choice (`pane_claude_no_context_v1`, default OFF); a failed required read never
 switches it ON. Native context budget defaults to 50 KiB and accepts 5–400 KiB
 (outside values are refused, never clamped); native cache is `—`, not OpenCode
-tokens. Refine/provider settings and OpenCode routing are independent. Claude Send
-stays visibly unavailable for these targets.
+tokens. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
+stay view-only; registered Manager Send is the separately guarded native path below.
+
+### Guarded Manager Send and controls (U06 prepared; production activation pending)
+
+The editor's ordinary Send button/hotkeys dispatch by backend; no native identifier enters
+OpenCode. For a registered Manager, Send first observes state and freezes UUID/generation plus
+target/draft/page revisions. Busy keeps the draft and offers **Wait (keep draft)** or an explicit
+**Interrupt**. Wait never queues/sends, and interrupt never rolls back tool effects. No hidden queue.
+
+Before one POST, the full untrimmed original is saved/read back in existing browser recovery, then
+an exact operation journal (original, submitted boundary-trimmed text, caller UUID, frozen identity)
+is saved/read back. The host journals both strings/UUID durably before stdin. Browser quota,
+corrupt recovery or oversize storage can legitimately refuse; save externally, never accept a crop.
+The journal is bounded to 4 MiB serialized UTF-16; the existing originals bound remains 2 MiB.
+
+**Accepted, exact replay-acknowledged, started, completed and uncertain are separate labels.**
+POST success or pipe write never clears the editor. Only the exact durable UUID/text/original
+replay ACK can clear the unchanged draft on the same target/revisions/page. An edit (even away
+and back), retarget, backend change or reload keeps it. Last-sent/full originals remain available.
+Draft clear is itself persisted/read back before clearing the visible box. Completion is a turn
+receipt, not task acceptance or proof that background tools stopped.
+
+A lost response, invalid reply or observation timeout queries the **same receipt** only, never
+repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
+stays uncertain, not permission to Send again; use the host receipt/incident/raw log review in
+`docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
+
+Native model/thinking controls are separate from Refine provider/model/settings. They affect
+subsequent turns of this Manager only, with caller-allocated durable control IDs and native
+`get_settings.applied` readback. Requested/replied is not applied. Pending/unverified/mismatched
+settings block host Send; effective values and the correlated control receipt are shown. Model
+switches can invalidate cache; no simulated TUI dialog/global default writes. Polls only observe
+host state/receipts; their 12 s observer budget never cancels host work or native control waits.
+Native measured context and unattended seats remain later work, not Manager prerequisites.
+
+Fixed same-origin JSON mutations: `POST /api/claude/send` requires schemaVersion:1, backend:'claude',
+targetRef, executionId, generation, messageUuid, original, submitted; `POST /api/claude/control`
+uses the same identity plus requestId, operation (`set_model`+model, `apply_effort`+effort, or
+`interrupt`+optional reason). Read-only GET `state`, `receipt` (+messageUuid), `control-receipt`
+(+requestId) take exact targetRef/executionId/generation. Receipts can reconcile their safely
+scoped original generation; mutations always require current registration. No browser launch,
+path/argv/CWD/endpoint control. Strict schemas/origin checks; 8 MiB request bound, never cropping.
 
 The pre-removal U1–U3 milestone records live in Git history; this README states
 current behavior only.
 
 ### Removed transport and old private receipts
 
-`POST /api/claude/send` explicitly refuses with 409 `unavailable`; browsing
-cannot start/resume a Manager. The old binding/delivery/Arm/Release/control routes
+`POST /api/claude/send` now targets the independent host's registered Manager only; browsing
+cannot start/resume a Manager. The old binding/delivery/Arm/Release terminal routes
 and `CLAUDE_CONTROLLER_RUN` adoption no longer exist. The interim interactive WSL
 launcher (`scripts/claude_manager_interim.sh`) and independent Windows launcher
 remain; the replacement headless host is an independent component under `scripts/`
@@ -493,8 +535,9 @@ Live-mode checks additionally use `tests/test_claude_live.py`,
 markup `tests/claude-mode.html` / `tests/claude-live-sessions.html` at16000ms.
 They cover dense40-call pages, host/history overlap, durable reconnect/gaps,
 partial→final/replayed/result pairing, old paging, scoped context exclusions,
-live selected inspector settlement, real DOM selection/focus/scroll, disabled
-Claude Send, hidden-embed polling and narrow/full-width layout. These are inert
+live selected inspector settlement, real DOM selection/focus/scroll, view-only
+Claude refusal, hidden-embed polling and narrow/full-width layout. `claude-manager.test.cjs`
+and `claude-manager.html` add registered Manager receipt/control/recovery/race checks. These are inert
 transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
 production activation remain unperformed.
 

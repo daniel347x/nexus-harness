@@ -1,5 +1,6 @@
 // Browser-side removal regression: the abandoned Claude terminal-input machinery must not
-// come back, and Claude Send must refuse explicitly instead of falling through to OpenCode.
+// come back. U06 reuses Send/control URL names for the independent registered Manager host,
+// not terminal input; unregistered Claude targets still never fall through to OpenCode.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,19 +19,21 @@ const REMOVED_APP_SYMBOLS = ['sendNative', 'nativeHash', 'nativeProse', 'nativeS
   'nativeControlValue', 'noteNativeConversation', 'useCurrentClaudeConversation'];
 const REMOVED_STATE_FIELDS = ['nativeBinding', 'nativeReceipt', 'nativeBusy', 'nativePolling', 'nativeArm', 'nativeReadError',
   'nativeStorageError', 'nativePollAfter', 'nativeBackoff', 'nativeControlReceipt', 'activeNativeSubmission'];
-const REMOVED_ROUTES = ['/api/claude/arm', '/api/claude/send', '/api/claude/release', '/api/claude/control',
+const REMOVED_ROUTES = ['/api/claude/arm', '/api/claude/release',
   '/api/claude/binding', '/api/claude/delivery'];
 const REMOVED_ELEMENT_IDS = ['native-input', 'native-arm-send', 'native-release', 'native-current-conversation',
   'native-read-status', 'native-recover-text', 'native-model', 'native-effort', 'native-model-apply', 'native-effort-apply',
   'native-control-consent', 'native-state', 'native-blocked', 'native-delivery', 'native-controls', 'native-requested',
   'native-effective', 'native-control-state'];
 
-test('no terminal-input code, controller routes, poll wiring or arm/control state remains in app.js', () => {
+test('no terminal-input code, controller-only routes, terminal polling or arm/control state remains in app.js', () => {
   for (const name of REMOVED_APP_SYMBOLS) assert.doesNotMatch(app, new RegExp(`\\b${name}\\b`), name);
   for (const field of REMOVED_STATE_FIELDS) assert.doesNotMatch(app, new RegExp(`state\\.${field}\\b`), field);
   for (const route of REMOVED_ROUTES) assert.equal(app.includes(route), false, route);
   assert.doesNotMatch(app, /setInterval\([^\n]*pollNativeDelivery/);
   assert.doesNotMatch(app, /pane_claude_receipt_v1|pane_claude_control_receipt_v1/);
+  // New semantic entry points are separately tested against role/UUID/generation/receipt guards.
+  assert.match(app, /async function sendClaude\(/); assert.match(app, /async function controlClaude\(/);
   // Retained Claude history surfaces stay.
   for (const kept of ['acceptClaudeTarget', 'validatedClaudeTarget', 'fetchClaudeTarget', 'handleTargetMessage',
     'initializeTargetState', 'pane_claude_target_v1', 'pane_claude_no_context_v1'])

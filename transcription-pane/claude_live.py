@@ -1,7 +1,7 @@
-"""Read-only durable host projection beside (not inside) the native history reader.
+"""Durable host projection and guarded Manager bridge beside native history.
 
 Only summaries and immutable raw cursors survive a request. Browser handles never
-contain host cursors, paths or execution IDs. No call here can drive a native turn.
+contain host cursors, paths or execution IDs. Only registered Manager authority can drive a turn.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import secrets
 import socket
 import struct
 import time
+import uuid
 from functools import wraps
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -23,6 +24,13 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            preview_data, scalar, utf8_tail, unwrap_paste, open_contained)
 
 
+def canonical_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except (ValueError, AttributeError):
+        return False
+
+
 # @beacon[
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
@@ -31,7 +39,7 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
 # ]
 class PaneHostClient:
     """Bounded *reader* IPC; deadlines disconnect only this reader, never the CLI."""
-    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt'))
+    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt'))
 
     def call(self, method, **params):
         if method not in self.METHODS:
@@ -62,9 +70,21 @@ class PaneHostClient:
             reply = json.loads(exact(size))
             if not reply.get('ok'):
                 message = str(reply.get('message', 'host read refused'))
+                if reply.get('error') in ('ValueError', 'RuntimeError'):
+                    raise ReaderError(409, 'refused', message)
                 status = 'gap' if 'cursor' in message or 'gap' in message else 'read-failure'
                 raise ReaderError(409 if status == 'gap' else 502, status, message)
             return reply['result']
+
+
+# @beacon[
+#   id=opc-pane@PaneManagerClient,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
+# ]
+class PaneManagerClient(PaneHostClient):
+    METHODS = frozenset(('send', 'begin_control'))
 
 
 @dataclass
@@ -110,13 +130,14 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only source facade: durable host replay with scoped partial/final identities and lazy exact bodies beside unchanged contained native history.,
+#   comment=Scoped durable host viewer and registered exact-generation Manager Send/control authority beside unchanged contained native history.,
 # ]
 class ClaudeFacade:
-    def __init__(self, history, host_client=None, *, index_records=INDEX_RECORDS,
+    def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
                  summary_limit=INDEX_SUMMARY_BYTES):
         self.history = history
         self.client = host_client or PaneHostClient()
+        self.command_client = command_client or host_client or PaneManagerClient()
         self.lock = history.lock  # one lock covers original native seams and facade dispatch
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
@@ -164,9 +185,12 @@ class ClaudeFacade:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
 
     @staticmethod
-    def _capabilities():
+    def _capabilities(record=None):
+        manager = bool(record and record.get('role') == 'Manager' and record.get('initialized') is True
+                       and record.get('owner') in ('host', 'owned')
+                       and record.get('state') == 'ready')
         return {'history': True, 'live': True, 'context': True, 'inspect': True,
-                'nativeInput': False, 'controls': False}
+                'nativeInput': manager, 'controls': manager}
 
     @staticmethod
     def _live_state(record):
@@ -176,7 +200,9 @@ class ClaudeFacade:
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
                 'protocol_attention', 'infrastructure_error', 'incident_unpersisted',
                 'setting_control_pending', 'settings_mismatch', 'controls_effective',
-                'actual_model', 'model', 'effort', 'exit_code', 'stdout_eof')
+                'actual_model', 'actual_effort', 'model', 'effort', 'exit_code', 'stdout_eof',
+                'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
+                'setting_control_request_id')
         result, used = {}, 0
         for key in keys:
             if key not in record:
@@ -248,7 +274,7 @@ class ClaudeFacade:
                         'source': 'host', 'role': record.get('role', 'unknown'),
                         'executionId': execution, 'generation': generation,
                         'state': record.get('state', 'unknown'), 'liveState': self._live_state(record),
-                        'capabilities': self._capabilities(),
+                        'capabilities': self._capabilities(record),
                         'historySeam': {'policy': 'independent-provenance',
                             'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}})
                 more = end < len(records) or storeRef != self.store_ref
@@ -840,8 +866,107 @@ class ClaudeFacade:
             title=state.get('title') or str(state.get('role', 'unknown')) + ' · ' + execution,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
-            capabilities=self._capabilities(), status='complete', bindingRef=None,
+            capabilities=self._capabilities(state), status='complete', bindingRef=None,
             contextIdentity=self._ref('context', (execution, generation, epoch, boundary, revision)))
+
+    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False):
+        if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
+                any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
+            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
+        if recovery and targetRef not in self.handles:
+            # A pane restart invalidates opaque view refs, not the independent host's receipts.
+            # Read-only reconciliation may use exact registry identity; it never adopts a writer.
+            if (not isinstance(executionId, str) or not executionId.startswith('cc-') or
+                    not canonical_uuid(executionId[3:])):
+                raise ReaderError(409, 'target-mismatch', 'exact registered execution required')
+            execution, gen = executionId, generation
+        elif targetRef in self.handles:
+            execution, gen, *_ = self._get_live(targetRef, 'target')
+        else:
+            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
+        if execution != executionId or type(generation) is not int or generation < 1:
+            raise ReaderError(409, 'target-mismatch', 'exact registered execution and generation required')
+        state = self._call('state', execution_id=execution)
+        if (state.get('execution_id') != execution or state.get('native_uuid') != execution[3:]
+                or not canonical_uuid(execution[3:]) or state.get('role') != 'Manager'):
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
+        current = state.get('generation')
+        if (type(current) is not int or (not recovery and (gen != generation or current != generation))
+                or (recovery and not 1 <= generation <= current)):
+            raise ReaderError(409, 'generation', 'generation changed; reselect before mutation')
+        return state, envelope(targetRef=targetRef, source='host', role='Manager',
+            executionId=execution, generation=generation, currentGeneration=current,
+            uuid=state['native_uuid'], capabilities=self._capabilities(state))
+
+    def _command(self, method, **params):
+        try:
+            return self.command_client.call(method, **params)
+        except ReaderError:
+            raise
+        except (RuntimeError, ValueError) as error:
+            raise ReaderError(409, 'refused', str(error)) from error
+        except (OSError, AttributeError) as error:
+            raise ReaderError(502, 'uncertain', 'host reply unavailable; query the same receipt, never resend') from error
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.manager_operation,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Opaque target authority checks Manager role/exact identity/generation, preserves old scoped receipts and delegates one idempotent native intent.,
+    # ]
+    @reader_operation
+    def manager_operation(self, action, targetRef, executionId, generation, **fields):
+        recovery = action in ('receipt', 'control-receipt')
+        state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery)
+        if action == 'state':
+            return {**result, 'liveState': self._live_state(state)}
+        if action == 'send':
+            mid = fields['messageUuid']
+            if not canonical_uuid(mid) or not isinstance(fields['original'], str) or not isinstance(fields['submitted'], str) or not fields['submitted']:
+                raise ReaderError(400, 'schema', 'canonical message UUID and exact original/nonempty submitted text required')
+            value = self._call('receipt', execution_id=executionId, message_uuid=mid)
+            if value is not None:
+                if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
+                    raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
+            else:
+                self.validate_target(targetRef)
+                value = self._command('send', execution_id=executionId, generation=generation,
+                    mid=mid, original=fields['original'], submitted=fields['submitted'])
+        elif action == 'receipt':
+            mid = fields['messageUuid']
+            if not canonical_uuid(mid):
+                raise ReaderError(400, 'schema', 'canonical message UUID required')
+            value = self._call('receipt', execution_id=executionId, message_uuid=mid)
+        elif action == 'control':
+            rid = fields['requestId']
+            if not canonical_uuid(rid):
+                raise ReaderError(400, 'schema', 'canonical request UUID required')
+            self.validate_target(targetRef)
+            operation = fields['operation']
+            params = ({'model': fields['model']} if operation == 'set_model' else
+                      {'effort': fields['effort']} if operation == 'apply_effort' else
+                      {'reason': fields.get('reason'), 'cancel_queued': True})
+            value = self._command('begin_control', execution_id=executionId, generation=generation,
+                request_id=rid, operation=operation, authority='explicit pane Manager control', **params)
+        elif action == 'control-receipt':
+            rid = fields['requestId']
+            if not canonical_uuid(rid):
+                raise ReaderError(400, 'schema', 'canonical request UUID required')
+            value = self._call('control_receipt', execution_id=executionId, request_id=rid)
+        else:
+            raise ReaderError(400, 'schema', 'unknown Manager operation')
+        if value is not None and (value.get('generation') != generation or
+                (action in ('send', 'receipt') and value.get('execution_id') != executionId)):
+            raise ReaderError(502 if action in ('send', 'control') else 409, 'receipt-mismatch',
+                'receipt does not match exact execution/generation; query only, never resend')
+        if action in ('send', 'receipt'):
+            if value is not None:
+                value = {**value, 'accepted': value.get('durable') is True,
+                         'uncertain': value.get('status') == 'uncertain' or
+                         (not value.get('completed') and bool(state.get('infrastructure_error') or
+                          state.get('state') == 'ownership_unknown'))}
+            return {**result, 'status': 'accepted' if action == 'send' else 'receipt', 'receipt': value}
+        return {**result, 'controlReceipt': value}
 
     @reader_operation
     def validate_target(self, targetRef):
