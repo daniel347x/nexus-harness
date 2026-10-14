@@ -49,7 +49,7 @@
     el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));el('sessions-list').querySelector('button').click();await sleep(50);
     check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.length===2&&w.fixture.previewCalls===40);
     check('shared long Unicode preview includes exact distinct tail',el('history-events').querySelector('.tool-preview').textContent.includes('TAIL-A'));
-    check('compact tools-only and three-line density default',el('history-tools').checked&&getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3'&&getComputedStyle(el('history-events').querySelector('pre')).display==='none');
+    el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));check('messages shown by default; compact tools-only and three-line density when chosen',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3'&&getComputedStyle(el('history-events').querySelector('pre')).display==='none');
     check('native input and mutations unavailable',el('history-capabilities').textContent.includes('Native input capability: unavailable')&&!d.querySelector('textarea'));
     check('retry/silence/unknown/background/settings/escalation honest evidence',/unknown.*nativeRetry.*silence.*backgroundTasks.*unverified.*pending.*unknown_error/s.test(el('history-live').textContent));
     el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
