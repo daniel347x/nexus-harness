@@ -261,7 +261,7 @@ def test_close_idle_refuses_a_session_that_is_not_an_idle_ready_session(state, o
     h = Harness([rec(9001, state=state, owner=owner, initialized=initialized)])
     with pytest.raises(restart.RestartRefused) as refused:
         h.restart(close_idle=True)
-    assert "not an idle" in str(refused.value) or "witness" in str(refused.value)
+    assert any(reason in str(refused.value) for reason in ("not an idle", "witness", "ownership uncertainty"))
     assert "close_input" not in h.client.methods
     assert h.kills == [] and h.starts == 0
 

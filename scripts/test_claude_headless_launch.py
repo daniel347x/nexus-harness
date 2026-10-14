@@ -207,11 +207,14 @@ def test_safe_record_is_json_serializable_and_free_of_prompt_secret_and_env_valu
     assert "env-value-4f19" not in blob
     assert set(safe) == {
         "cli", "argv", "session_id", "resume", "cwd", "model", "effort", "workflowy_url",
+        "workflowy_url_source",
         "run_dir", "paths", "prompt_sha256", "settings_sha256", "mcp_sha256", "profile_sha256",
         "removed_env_names",
         "thinking_display_requested",
         "role_policy",
+        "collector_envelope",
     }
+    assert safe["workflowy_url_source"] == "explicit"
     assert safe["cli"] == launch.CLI
     assert safe["paths"] == {
         "prompt": str(tmp_path / "prompt.md"),
@@ -343,7 +346,11 @@ def test_sanitize_environment_refuses_non_string_entries():
 
 def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tmp_path):
     profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
-    assert set(profile["env"]) == EXPECTED_PROFILE_ENV
+    # The maintained file may carry the collector's forced gates or leave them to launch.py;
+    # nothing else may appear. The envelope's reviewed-name list must cover whatever the file has.
+    assert set(profile["env"]) == EXPECTED_PROFILE_ENV | (
+        set(launch.FORCED_LAUNCH_ENV) & set(profile["env"]))
+    assert set(profile["env"]) <= launch.ENVELOPE_REVIEWED_PROFILE_ENV
     assert "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS" not in profile["env"]
     assert profile["env"]["CLAUDE_CODE_RETRY_WATCHDOG"] == "1"
     assert profile["env"]["API_TIMEOUT_MS"] == "3600000"
@@ -355,12 +362,17 @@ def test_maintained_profile_is_the_hour_profile_without_the_capacity_wait_cap(tm
     assert "permissions" not in profile and "apiKeyHelper" not in profile
 
     result = build(tmp_path)
-    assert result["profile"] == profile
-    assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == profile
+    applied = json.loads(json.dumps(profile))
+    applied["env"] = {**profile["env"], **launch.FORCED_LAUNCH_ENV}
+    assert result["profile"] == applied
+    assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8")) == applied
     assert result["safe"]["settings_sha256"] == hashlib.sha256(
         (tmp_path / "settings.json").read_bytes()).hexdigest()
     assert result["safe"]["profile_sha256"] == hashlib.sha256(
         MAINTAINED_PROFILE.read_bytes()).hexdigest()
+    for name, value in launch.FORCED_LAUNCH_ENV.items():
+        assert result["profile"]["env"][name] == value
+        assert result["env"][name] == value
 
 
 DRIFT_CASES = {
@@ -561,8 +573,469 @@ def test_snapshots_are_overwritten_not_appended(tmp_path):
 def test_the_launch_module_keeps_its_opc_basic_beacon():
     source = LAUNCH_SOURCE.read_text(encoding="utf-8")
     assert "@beacon[" in source
-    assert "id=claude-headless@build_launch" in source
-    assert "slice_labels=opc-basic" in source
+    for beacon_id in ("claude-headless@build_launch", "claude-headless@migrate_mcp_endpoint",
+                      "claude-headless@collector_envelope", "claude-headless@role_policy"):
+        assert f"id={beacon_id}" in source
+    assert source.count("slice_labels=opc-basic") == 4
+
+
+# ---------------------------------------------------------------------------------------------
+# The collector feature envelope
+# ---------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def manager_doctrine(tmp_path, monkeypatch):
+    """A scratch quick-worker doctrine, so a Manager launch needs no repository checkout."""
+    from claude_headless import quick_agent
+    source = tmp_path / "quick-worker-AGENTS.md"
+    source.write_text("fixture doctrine\n", encoding="utf-8")
+    monkeypatch.setattr(quick_agent, "SOURCE", source)
+
+
+def envelope_inputs(*, tools=("Bash", "Read"), sources="", profile_env=None, inherited_env=None,
+                    profile_env_removed=(), profile_extra=None):
+    """One crafted collector-envelope input set.
+
+    ``profile_env`` models the settings ``env`` block (it outranks the child environment),
+    ``inherited_env`` names only the child environment carries, and ``profile_env_removed`` drops
+    names from both so a gate can be absent everywhere.
+    """
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    merged = {**profile["env"], **launch.FORCED_LAUNCH_ENV, **(profile_env or {})}
+    for name in profile_env_removed:
+        merged.pop(name, None)
+    profile["env"] = merged
+    if profile_extra:
+        profile.update(profile_extra)
+    env = {**merged, **(inherited_env or {})}
+    tools = tools if isinstance(tools, str) else list(tools)
+    policy = {"system_prompt_mode": "replace", "tools": tools, "disable_skills": True}
+    argv = [launch.CLI, "--setting-sources", sources, "--thinking-display", "summarized"]
+    return launch.collector_envelope(profile, policy, argv, env)
+
+
+def test_collector_envelope_baseline_is_eligible_with_explicit_tools():
+    envelope = envelope_inputs()
+    assert envelope["eligible"] is True
+    assert envelope["reasons"] == []
+    assert envelope["qualified_cli_version"] == "2.1.299"
+    assert envelope["version_verified_here"] is False
+    assert envelope["facts"]["monitor_not_offered"] is True
+    assert envelope["facts"]["tools_policy"] == ["Bash", "Read"]
+    assert envelope["facts"]["state_events_variable"] == "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"
+    assert json.dumps(envelope)  # the whole envelope is a safe JSON record
+
+
+def test_collector_envelope_accepts_the_sdk_state_reads_variable():
+    envelope = envelope_inputs(profile_env={"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "0"},
+                               inherited_env={"CLAUDE_CODE_SDK_READS_SESSION_STATE": "1"})
+    assert envelope["eligible"] is True
+    assert envelope["facts"]["state_events_variable"] == "CLAUDE_CODE_SDK_READS_SESSION_STATE"
+
+
+def test_settings_env_outranks_the_child_environment_in_the_envelope():
+    """The profile snapshot wins (settings.env overrides child env), so a deliberate 0 stays 0."""
+    deliberate_off = envelope_inputs(profile_env={"DISABLE_CRON": "0"},
+                                     inherited_env={"DISABLE_CRON": "1"})
+    assert deliberate_off["eligible"] is False
+    assert any("cron_gate_open" in reason for reason in deliberate_off["reasons"])
+    deliberate_on = envelope_inputs(profile_env={"DISABLE_CRON": "1"},
+                                    inherited_env={"DISABLE_CRON": "0"})
+    assert deliberate_on["eligible"] is True
+
+
+ENVELOPE_REFUSAL_CASES = {
+    "state events missing": (
+        {"profile_env_removed": ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS",)},
+        "state_events_missing"),
+    "cron gate missing": ({"profile_env_removed": ("DISABLE_CRON",)}, "cron_gate_open"),
+    "cron gate wrong": ({"profile_env": {"DISABLE_CRON": "0"}}, "cron_gate_open"),
+    "cron gate inherited off": ({"profile_env_removed": ("DISABLE_CRON",),
+                                 "inherited_env": {"DISABLE_CRON": "0"}}, "cron_gate_open"),
+    "default tools": ({"tools": "default"}, "default_tools"),
+    "monitor offered": ({"tools": ["Bash", "Monitor"]}, "monitor_offered"),
+    "hooks present": ({"profile_extra": {"hooks": {}}}, "hooks_present"),
+    "setting sources not empty": ({"sources": "user"}, "setting_sources_not_empty"),
+    "auto compaction on": ({"profile_extra": {"autoCompactEnabled": True}},
+                           "auto_compaction_not_off"),
+    "auto compaction env gate open": ({"profile_env": {"DISABLE_AUTO_COMPACT": "0"}},
+                                      "auto_compaction_not_off"),
+    "idle compaction on": ({"profile_extra": {"idleCompaction": True}}, "idle_compaction_not_off"),
+    "auto memory on": ({"profile_extra": {"autoMemoryEnabled": True}}, "auto_memory_not_off"),
+    "fast mode on": ({"profile_extra": {"fastMode": True}}, "fast_mode_not_off"),
+    "prompt suggestions requested": ({"profile_extra": {"promptSuggestions": True}},
+                                     "prompt_suggestions_requested"),
+    "progress summaries requested": ({"profile_extra": {"showThinkingSummaries": True}},
+                                     "progress_summaries_requested"),
+    "unknown profile key": ({"profile_extra": {"telemetry": {"enabled": False}}},
+                            "unknown_profile_keys"),
+    "unknown profile env": ({"profile_env": {"CLAUDE_CODE_ENABLE_OBSERVER": "1"}},
+                            "unknown_env_names"),
+    "unknown inherited enable gate": ({"inherited_env": {"ENABLE_MONITOR": "1"}},
+                                      "unknown_env_names"),
+    "unknown inherited disable gate": ({"inherited_env": {"DISABLE_OBSERVER_LOOP": "1"}},
+                                       "unknown_env_names"),
+    "inherited auxiliary summaries gate": ({"inherited_env": {"ENABLE_PROGRESS_SUMMARIES": "1"}},
+                                           "progress_summaries_requested"),
+    "inherited auxiliary suggestions gate": ({"inherited_env": {"ENABLE_PROMPT_SUGGESTIONS": "1"}},
+                                             "prompt_suggestions_requested"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ENVELOPE_REFUSAL_CASES))
+def test_collector_envelope_reports_each_missing_or_unknown_fact(case):
+    changes, reason = ENVELOPE_REFUSAL_CASES[case]
+    envelope = envelope_inputs(**changes)
+    assert envelope["eligible"] is False, case
+    assert any(reason in item for item in envelope["reasons"]), (case, envelope["reasons"])
+
+
+def test_forced_collector_gates_are_materialized_and_override_hostile_inheritance(
+        tmp_path, manager_doctrine):
+    hostile = {
+        "PATH": "/usr/bin",
+        "WORKFLOWY_MCP_BEARER": TOKEN,
+        "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "0",
+        "CLAUDE_CODE_SDK_READS_SESSION_STATE": "0",
+        "DISABLE_CRON": "0",
+    }
+    result = build(tmp_path, environ=hostile, role="Manager")
+    assert set(launch.FORCED_LAUNCH_ENV) == {
+        "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "DISABLE_CRON"}
+    written = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    for name, value in launch.FORCED_LAUNCH_ENV.items():
+        assert result["env"][name] == value       # the inherited "0" never reaches the child
+        assert result["profile"]["env"][name] == value
+        assert written["env"][name] == value
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is True and envelope["reasons"] == []
+    assert envelope["facts"]["state_events_enabled"] is True
+    assert envelope["facts"]["cron_disabled"] is True
+    assert envelope["facts"]["monitor_not_offered"] is True
+
+
+def test_collector_envelope_refuses_default_tools_and_monitor(tmp_path, monkeypatch,
+                                                              manager_doctrine):
+    worker = build(tmp_path, role="worker")["safe"]["collector_envelope"]
+    assert worker["eligible"] is False
+    assert worker["facts"]["monitor_not_offered"] is False
+    assert any("default_tools" in reason for reason in worker["reasons"])
+
+    roles = tmp_path / "roles-monitor.json"
+    roles.write_text(json.dumps({
+        "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": False},
+        "Manager": {"system_prompt_mode": "replace", "tools": ["Bash", "Monitor"],
+                    "disable_skills": True},
+    }), encoding="utf-8")
+    monkeypatch.setattr(launch, "ROLE_POLICY_PATH", roles)
+    manager = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    assert manager["eligible"] is False
+    assert any("monitor_offered" in reason for reason in manager["reasons"])
+    assert manager["facts"]["tools_policy"] == ["Bash", "Monitor"]
+
+
+def test_collector_envelope_flags_unknown_enablement_without_refusing_the_launch(
+        tmp_path, monkeypatch, manager_doctrine):
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile["promptSuggestions"] = True
+    drifted = tmp_path / "profile-enablement.json"
+    drifted.write_text(json.dumps(profile), encoding="utf-8")
+    monkeypatch.setattr(launch, "PROFILE_PATH", drifted)
+    envelope = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    assert any("promptSuggestions" in reason for reason in envelope["reasons"])
+    assert any("prompt_suggestions_requested" in reason for reason in envelope["reasons"])
+
+    profile["env"]["CLAUDE_CODE_ENABLE_OBSERVER"] = "1"
+    drifted.write_text(json.dumps(profile), encoding="utf-8")
+    envelope = build(tmp_path, role="Manager")["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    assert any("CLAUDE_CODE_ENABLE_OBSERVER" in reason for reason in envelope["reasons"])
+
+
+def test_a_deliberate_profile_gate_value_is_never_forced_over(tmp_path, monkeypatch):
+    """A profile that enables cron / disables the state push is reported ineligible, never rewritten."""
+    profile = json.loads(MAINTAINED_PROFILE.read_text(encoding="utf-8"))
+    profile["env"]["DISABLE_CRON"] = "0"
+    profile["env"]["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "0"
+    drifted = tmp_path / "profile-gates-off.json"
+    drifted.write_text(json.dumps(profile), encoding="utf-8")
+    monkeypatch.setattr(launch, "PROFILE_PATH", drifted)
+    result = build(tmp_path)
+    written = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    for name in ("DISABLE_CRON", "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"):
+        assert result["env"][name] == "0"          # the deliberate profile value stands
+        assert result["profile"]["env"][name] == "0"
+        assert written["env"][name] == "0"
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    reasons = " ".join(envelope["reasons"])
+    assert "cron_gate_open" in reasons and "state_events_missing" in reasons
+
+
+def test_unknown_inherited_feature_gates_make_the_envelope_ineligible(tmp_path, manager_doctrine):
+    """ENABLE_/DISABLE_ gates outside the reviewed list fail closed, like CLAUDE_/ANTHROPIC_."""
+    result = build(tmp_path, role="Manager", environ={
+        "PATH": "/usr/bin",
+        "WORKFLOWY_MCP_BEARER": TOKEN,
+        "ENABLE_MONITOR": "1",
+        "DISABLE_OBSERVER_LOOP": "1",
+    })
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    reasons = " ".join(envelope["reasons"])
+    assert "ENABLE_MONITOR" in reasons and "DISABLE_OBSERVER_LOOP" in reasons
+    assert envelope["facts"]["unknown_env_names"] == ["DISABLE_OBSERVER_LOOP", "ENABLE_MONITOR"]
+
+
+def test_auxiliary_inference_in_the_effective_environment_is_seen(tmp_path, manager_doctrine):
+    on = build(tmp_path, role="Manager", environ={
+        "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+        "ENABLE_PROGRESS_SUMMARIES": "1",
+    })["safe"]["collector_envelope"]
+    assert on["eligible"] is False
+    reasons = " ".join(on["reasons"])
+    assert "progress_summaries_requested" in reasons and "ENABLE_PROGRESS_SUMMARIES" in reasons
+
+    off = build(tmp_path, role="Manager", environ={
+        "PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+        "ENABLE_PROGRESS_SUMMARIES": "0",
+    })["safe"]["collector_envelope"]
+    assert off["eligible"] is False  # an unreviewed gate name still fails closed
+    assert any("unknown_env_names" in reason for reason in off["reasons"])
+    assert not any("progress_summaries_requested" in reason for reason in off["reasons"])
+
+
+def test_reviewed_inert_telemetry_optouts_are_permitted(tmp_path, manager_doctrine):
+    """The private acceptance fixture's telemetry/updater opt-outs must not block eligibility."""
+    fixture_env = {
+        "PATH": "/usr/bin",
+        "WORKFLOWY_MCP_BEARER": TOKEN,
+        "HOME": str(tmp_path / "home"),
+        "TMPDIR": str(tmp_path / "tmp"),
+        "NODE_EXTRA_CA_CERTS": str(tmp_path / "ca.pem"),
+        "HTTPS_PROXY": "http://127.0.0.1:1",
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "DISABLE_AUTOUPDATER": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+    spec = build(tmp_path, role="Manager", environ=fixture_env)
+    envelope = spec["safe"]["collector_envelope"]
+    assert envelope["eligible"] is True and envelope["reasons"] == []
+    assert launch.ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV <= launch.ENVELOPE_REVIEWED_PROFILE_ENV
+    # The private fixture recomputes the envelope on its final environment; that must agree.
+    final_env = {**spec["env"], **fixture_env}
+    recomputed = launch.collector_envelope(spec["profile"], spec["safe"]["role_policy"],
+                                           spec["argv"], final_env)
+    assert recomputed["eligible"] is True and recomputed["reasons"] == []
+
+
+# ---------------------------------------------------------------------------------------------
+# Endpoint resolution, resume migration and byte fidelity
+# ---------------------------------------------------------------------------------------------
+
+def test_resolve_workflowy_endpoint_reports_its_source(monkeypatch):
+    assert launch.resolve_workflowy_endpoint(ENDPOINT, {}) == {
+        "url": ENDPOINT, "source": "explicit"}
+    assert launch.resolve_workflowy_endpoint(None, {
+        "WORKFLOWY_MCP_URL": "http://10.0.0.9:8766/mcp"}) == {
+        "url": "http://10.0.0.9:8766/mcp", "source": "environment"}
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    assert launch.resolve_workflowy_endpoint(None, {}) == {
+        "url": "http://172.18.176.1:8766/mcp", "source": "gateway"}
+    with pytest.raises(ValueError):
+        launch.resolve_workflowy_endpoint("http://user:pass@172.18.176.1:8766/mcp", {})
+
+
+ODD_MCP = (
+    b'{\n "mcpServers": {\n  "context": {"env": {"X": "${CC_CONTEXT_BINDING}"}},\n'
+    b'  "workflowy": {"type":"http", "url" : "http://old.example:8766/mcp" ,'
+    b' "headers": {"Authorization": "Bearer ${WORKFLOWY_MCP_BEARER}"}, "timeout": 3600000}\n },\n'
+    b' "extra": "keep\\u00e9\\nbytes"\n}\n')
+
+
+def test_migrate_mcp_endpoint_replaces_only_the_url_span(tmp_path):
+    build(tmp_path)
+    original = (tmp_path / "mcp.json").read_bytes()
+    result = launch.migrate_mcp_endpoint(original, "http://10.9.9.9:8766/mcp")
+    assert result["changed"] is True
+    assert result["previous_url"] == ENDPOINT
+    assert result["url"] == "http://10.9.9.9:8766/mcp"
+    start, end = result["url_span"]
+    assert result["bytes"] == (
+        original[:start] + json.dumps("http://10.9.9.9:8766/mcp").encode() + original[end:])
+    before = json.loads(original)
+    after = json.loads(result["bytes"])
+    expected = json.loads(json.dumps(before))
+    expected["mcpServers"]["workflowy"]["url"] = "http://10.9.9.9:8766/mcp"
+    assert after == expected
+    same = launch.migrate_mcp_endpoint(original, ENDPOINT)
+    assert same["changed"] is False and same["bytes"] == original
+
+
+def test_migrate_mcp_endpoint_keeps_every_other_byte_of_an_odd_snapshot():
+    result = launch.migrate_mcp_endpoint(ODD_MCP, "https://new.example/mcp")
+    start, end = result["url_span"]
+    assert result["bytes"] == ODD_MCP[:start] + b'"https://new.example/mcp"' + ODD_MCP[end:]
+    assert result["previous_url"] == "http://old.example:8766/mcp"
+    assert b'  "workflowy": {"type":"http", "url" : ' in result["bytes"]
+    assert b'"keep\\u00e9\\nbytes"' in result["bytes"]
+
+
+@pytest.mark.parametrize("bad", [
+    b"not json",
+    b"{}",
+    b'{"mcpServers": {"workflowy": {}}}',
+    b'{"mcpServers": {"workflowy": {"url": 5}}}',
+    b'{"mcpServers": {"workflowy": {"url": "http://x/mcp"}} trailing',
+])
+def test_migrate_mcp_endpoint_fails_closed_on_a_snapshot_without_the_url(bad):
+    with pytest.raises(ValueError):
+        launch.migrate_mcp_endpoint(bad, ENDPOINT)
+
+
+def test_mcp_url_only_change_admits_only_the_url_delta(tmp_path):
+    build(tmp_path)
+    prior = (tmp_path / "mcp.json").read_bytes()
+    migrated = launch.migrate_mcp_endpoint(prior, "http://10.0.0.2:8766/mcp")["bytes"]
+    assert launch.mcp_url_only_change(prior, migrated) == {
+        "identical": False, "url_only": True,
+        "previous_url": ENDPOINT, "current_url": "http://10.0.0.2:8766/mcp"}
+    assert launch.mcp_url_only_change(prior, prior) == {
+        "identical": True, "url_only": True,
+        "previous_url": ENDPOINT, "current_url": ENDPOINT}
+    other = launch.mcp_url_only_change(prior, prior.replace(b"3600000", b"3600001"))
+    assert other["identical"] is False and other["url_only"] is False
+    damaged = launch.mcp_url_only_change(prior, b"{}")
+    assert damaged["identical"] is False and damaged["url_only"] is False
+    assert "error" in damaged
+
+
+def test_resume_keeps_stored_bytes_and_migrates_only_the_gateway_url(tmp_path, monkeypatch):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    first = build(old, workflowy_url=None,
+                  environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+    assert first["safe"]["workflowy_url_source"] == "gateway"
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    stored = {name: (old / name).read_bytes() for name in ("prompt.md", "settings.json", "mcp.json")}
+
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")  # a reboot moved it
+    resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+    assert resumed["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
+    assert resumed["safe"]["workflowy_url_previous"] == "http://172.18.176.1:8766/mcp"
+    assert resumed["safe"]["workflowy_url_changed"] is True
+    assert resumed["safe"]["workflowy_url_source"] == "gateway"
+    assert (new / "prompt.md").read_bytes() == stored["prompt.md"]
+    assert (new / "settings.json").read_bytes() == stored["settings.json"]
+    delta = launch.mcp_url_only_change(stored["mcp.json"], (new / "mcp.json").read_bytes())
+    assert delta["url_only"] is True
+    assert delta["previous_url"] == "http://172.18.176.1:8766/mcp"
+    assert delta["current_url"] == "http://172.31.0.1:8766/mcp"
+
+
+def test_resume_preserves_an_explicit_operator_endpoint(tmp_path, monkeypatch):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    assert first["safe"]["workflowy_url_source"] == "explicit"
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")
+    resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+                             "WORKFLOWY_MCP_URL": "http://10.1.1.1:8766/mcp"})
+    assert resumed["safe"]["workflowy_url"] == ENDPOINT
+    assert resumed["safe"]["workflowy_url_source"] == "explicit"
+    assert resumed["safe"]["workflowy_url_changed"] is False
+    assert (new / "mcp.json").read_bytes() == (old / "mcp.json").read_bytes()
+
+
+def test_resume_re_resolves_environment_records_and_honors_a_new_override(tmp_path, monkeypatch):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    first = build(old, workflowy_url=None,
+                  environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+    assert first["safe"]["workflowy_url_source"] == "gateway"
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+                             "WORKFLOWY_MCP_URL": "http://10.2.2.2:8766/mcp"})
+    assert resumed["safe"]["workflowy_url_source"] == "environment"
+    assert resumed["safe"]["workflowy_url"] == "http://10.2.2.2:8766/mcp"
+    overridden = build(new, resume=True, snapshot_source=str(old),
+                       workflowy_url="https://operator.example:8443/mcp",
+                       environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
+                                "WORKFLOWY_MCP_URL": "http://10.2.2.2:8766/mcp"})
+    assert overridden["safe"]["workflowy_url_source"] == "explicit"
+    assert overridden["safe"]["workflowy_url"] == "https://operator.example:8443/mcp"
+
+
+def test_a_pre_source_record_falls_back_to_dynamic_resolution(tmp_path, monkeypatch):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    record = {key: value for key, value in first["safe"].items()
+              if key != "workflowy_url_source"}   # a launch record from before the field existed
+    (old / "launch.json").write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")
+    resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+    assert resumed["safe"]["workflowy_url_source"] == "gateway"
+    assert resumed["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
+
+
+def test_resume_injects_the_collector_gates_without_rewriting_stored_settings(
+        tmp_path, manager_doctrine):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old, role="Manager")
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    # Emulate a pre-change generation whose stored settings never carried the collector gates.
+    stored = json.loads((old / "settings.json").read_text(encoding="utf-8"))
+    for name in launch.FORCED_LAUNCH_ENV:
+        stored["env"].pop(name, None)
+    (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
+                                       encoding="utf-8")
+    resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
+    for name, value in launch.FORCED_LAUNCH_ENV.items():
+        assert resumed["env"][name] == value
+        assert name not in json.loads(
+            (new / "settings.json").read_text(encoding="utf-8"))["env"]
+    assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
+    assert resumed["safe"]["collector_envelope"]["eligible"] is True
+    assert resumed["safe"]["settings_sha256"] == hashlib.sha256(
+        (new / "settings.json").read_bytes()).hexdigest()
+
+
+def test_resume_never_shadows_a_stored_deliberate_gate(tmp_path, manager_doctrine):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old, role="Manager")
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    stored = json.loads((old / "settings.json").read_text(encoding="utf-8"))
+    stored["env"]["DISABLE_CRON"] = "0"
+    (old / "settings.json").write_text(json.dumps(stored, indent=2, sort_keys=True) + "\n",
+                                       encoding="utf-8")
+    resumed = build(new, role="Manager", resume=True, snapshot_source=str(old))
+    assert resumed["env"]["DISABLE_CRON"] == "0"   # never shadowed by an injected "1"
+    assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
+    envelope = resumed["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    assert any("cron_gate_open" in reason for reason in envelope["reasons"])
+
+
+def test_resume_refuses_a_snapshot_without_the_workflowy_url(tmp_path):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    (old / "mcp.json").write_bytes(b"{}")
+    with pytest.raises(ValueError):
+        build(new, resume=True, snapshot_source=str(old))
 
 
 def test_the_launch_module_has_no_logging_surface_at_all():

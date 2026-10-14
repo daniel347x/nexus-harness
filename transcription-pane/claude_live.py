@@ -39,6 +39,10 @@ HOST_CONTEXT_TAIL_BYTES = 16 * 1024 * 1024
 HOST_CONTEXT_CHUNK_BYTES = 256 * 1024
 HOST_WINDOW_CACHE_FILES = 8
 
+# One reconnect may run the host's native launch preflight (auth status/version) before
+# it answers; this only lengthens this read's own observation, never a host deadline.
+RECONNECT_OBSERVER_BUDGET = 60.0
+
 
 def canonical_uuid(value):
     try:
@@ -63,7 +67,9 @@ class PaneHostClient:
         import os
         path = '/tmp/opencode/cc-' + str(os.getuid()) + '/host.sock'
         data = json.dumps({'method': method, 'params': params}).encode()
-        deadline = min(time.monotonic() + 12, getattr(self, 'reader_deadline', float('inf')))
+        # The facade arms this reader's own budget before every call; without one, a
+        # bounded default still disconnects only this reader, never the CLI.
+        deadline = getattr(self, 'reader_deadline', None) or (time.monotonic() + 12)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.settimeout(12)
             connection.connect(path)
@@ -100,7 +106,7 @@ class PaneHostClient:
 #   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'begin_control'))
+    METHODS = frozenset(('send', 'begin_control', 'reconnect'))
 
 
 @dataclass
@@ -203,13 +209,18 @@ class ClaudeFacade:
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
 
-    @staticmethod
-    def _capabilities(record=None):
+    @classmethod
+    def _capabilities(cls, record=None):
         manager = bool(record and record.get('role') == 'Manager' and record.get('initialized') is True
                        and record.get('owner') in ('host', 'owned')
                        and record.get('state') == 'ready')
+        # `reconnect` is Send's reconnect-on-demand authority: a registered Manager whose
+        # conversation has no live process (collected sleeping, or proved ended) can be
+        # woken by one Send; a writable Manager is already live. History, other roles and
+        # unproved ownership never carry it.
         return {'history': True, 'live': True, 'context': True, 'inspect': True,
-                'nativeInput': manager, 'controls': manager, 'subagents': True}
+                'nativeInput': manager, 'controls': manager, 'subagents': True,
+                'reconnect': bool(record and (manager or cls._reconnectable(record)))}
 
     def _live_state(self, record):
         # Observations, not a guessed busy/idle flag. Never requested settings as applied.
@@ -220,7 +231,9 @@ class ClaudeFacade:
                 'setting_control_pending', 'settings_mismatch', 'controls_effective',
                 'actual_model', 'actual_effort', 'model', 'effort', 'exit_code', 'stdout_eof',
                 'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
-                'setting_control_request_id')
+                'setting_control_request_id', 'close_reason', 'settled_age_seconds',
+                'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
+                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds')
         result, used = {}, 0
         for key in keys:
             if key not in record:
@@ -579,13 +592,40 @@ class ClaudeFacade:
             raise ReaderError(409, 'stale-generation', 'host generation changed; reselect')
         return state
 
-    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed'))
+    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected'))
 
     @classmethod
     def _ended(cls, state):
         """Terminal host states: stored target authority then requires reselection."""
         return (state.get('state') in cls.ENDED_STATES or state.get('owner') in ('gone', 'draining')
                 or state.get('exit_code') is not None)
+
+    @classmethod
+    def _sleeping(cls, record):
+        """A collected conversation: the host closed a settled process on purpose.
+
+        Nothing is lost (resume restores the conversation exactly), so the pane shows
+        `sleeping (reconnects on Send)` instead of `ended`. Only the host's durable
+        `collected` close reason distinguishes it from a crash or a manual close."""
+        return (cls._ended(record) and record.get('role') == 'Manager'
+                and record.get('state') != 'ownership_unknown'
+                and (record.get('close_reason') or record.get('state')) == 'collected')
+
+    @classmethod
+    def _reconnectable(cls, record):
+        """A registered Manager conversation a Send may wake: its old owner is proved
+        gone (or it was collected) and ownership/protocol uncertainty is absent.
+
+        The host remains the launcher with the final say; this predicate only decides
+        whether the pane may offer reconnect authority at all."""
+        if record.get('role') != 'Manager' or not cls._ended(record):
+            return False
+        if (record.get('state') == 'ownership_unknown' or record.get('owner') in ('unknown', 'draining')
+                or record.get('infrastructure_error') or record.get('incident_unpersisted')):
+            return False
+        execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
+        return (isinstance(execution, str) and isinstance(uuid_value, str)
+                and execution == 'cc-' + uuid_value and canonical_uuid(uuid_value))
 
     @staticmethod
     def _label(record, execution=None):
@@ -604,11 +644,11 @@ class ClaudeFacade:
 
     @classmethod
     def _lifecycle(cls, record):
-        """Live (ready, writable Manager) / ended (terminal) / pending (anything else).
+        """Live (ready, writable Manager) / sleeping (collected) / ended (terminal) / pending.
 
         Derived from the same observations as the capabilities, never a guessed busy flag."""
         if cls._ended(record) and record.get('state') != 'ownership_unknown':
-            return 'ended'
+            return 'sleeping' if cls._sleeping(record) else 'ended'
         return 'live' if cls._capabilities(record)['nativeInput'] else 'pending'
 
     @classmethod
@@ -689,12 +729,14 @@ class ClaudeFacade:
         return self._successors(records).get(state.get('execution_id'))
 
     def _ended_message(self, state):
-        if self._lifecycle(state) != 'ended' or state.get('role') != 'Manager':
+        if self._lifecycle(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
             return 'host session exited or ownership is unknown; reselect'
         successor = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
                        'No live Manager in this workspace is ready yet; the list refreshes automatically.')
-        return 'This Manager has ended. ' + replacement + ' (Reconnecting old sessions is coming.)'
+        if self._sleeping(state):
+            return 'This Manager is sleeping (reconnects on Send). ' + replacement
+        return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'
 
     def _get_target(self, ref):
         """Resolve a session-authority ref: a live Send/observation target or an ended
@@ -1865,6 +1907,80 @@ class ClaudeFacade:
                           state.get('state') == 'ownership_unknown'))}
             return {**result, 'status': 'accepted' if action == 'send' else 'receipt', 'receipt': value}
         return {**result, 'controlReceipt': value}
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.reconnect,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=One idempotent reconnect for an ended registered Manager conversation: exact execution and expected old generation, ownership proved settled, no browser launch arguments; a live generation is reused and at most one replacement is launched before the pane's own new Send.,
+    # ]
+    @reader_operation
+    def reconnect(self, targetRef, executionId, generation):
+        """Reconnect an ended or collected registered Manager conversation on demand.
+
+        The pane's Send path calls this first, then rebinds to the returned generation
+        and delivers one new journaled Send. Identity is exact (execution + expected old
+        generation, passed through to the host unchanged); the host reuses a live
+        generation for that expectation and launches at most one replacement, only when
+        the old owner is proved gone and its lock is free — a stale expectation whose
+        transport is already ended refuses instead of resuming behind the pane's back.
+        Ownership uncertainty, other roles and unregistered history all refuse;
+        reconnect is never a Send and never repeats an uncertain one."""
+        if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
+                any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
+            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
+        if targetRef not in self.handles:
+            raise ReaderError(409, 'stale', 'host handle expired; reselect before reconnect')
+        kind, (execution, expected) = self._get_target(targetRef)
+        if execution != executionId or type(generation) is not int or generation < 1 or expected != generation:
+            raise ReaderError(409, 'target-mismatch', 'exact registered execution and expected generation required')
+        # One reconnect may run the host's launch preflight before it answers: lengthen
+        # only this reader's observation window, never a host deadline.
+        deadline = getattr(self, '_deadline', None)
+        if deadline is not None:
+            self._deadline = deadline = max(deadline, time.monotonic() + RECONNECT_OBSERVER_BUDGET)
+            for client in (self.client, self.command_client):
+                if isinstance(client, PaneHostClient):
+                    client.reader_deadline = deadline
+        state = self._call('state', execution_id=execution)
+        if (state.get('execution_id') != execution or state.get('native_uuid') != execution[3:]
+                or not canonical_uuid(execution[3:]) or state.get('role') != 'Manager'):
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions reconnect')
+        current = state.get('generation')
+        if type(current) is not int or current < generation:
+            raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
+        if not self._ownership_settled(state):
+            raise ReaderError(409, 'ownership', 'ownership is not proved settled; reconnect withheld')
+        try:
+            # The pane's ORIGINAL expected generation is what the host decides on: a live
+            # newer owner may be reused for it, while a stale generation whose transport is
+            # ended refuses rather than resuming a conversation the pane no longer knows.
+            record = self.command_client.call('reconnect', execution_id=execution, generation=generation)
+        except ReaderError:
+            raise
+        except (RuntimeError, ValueError) as error:
+            raise ReaderError(409, 'refused', str(error)) from error
+        except (OSError, AttributeError) as error:
+            # A lost reconnect reply is not an uncertain Send: reconnect is idempotent.
+            raise ReaderError(502, 'reply-lost',
+                'host reconnect reply unavailable; reconnect is idempotent — re-read state or Send again') from error
+        if (not isinstance(record, dict) or record.get('execution_id') != execution
+                or record.get('native_uuid') != execution[3:] or record.get('role') != 'Manager'):
+            raise ReaderError(502, 'reply-mismatch', 'host reconnect answered a different session; re-read state')
+        current = record.get('generation')
+        if type(current) is not int or current < generation:
+            raise ReaderError(502, 'reply-mismatch', 'host reconnect answered an impossible generation; re-read state')
+        return envelope(targetRef=self._ref('archive' if self._ended(record) else 'target', (execution, current)),
+            executionId=execution, previousGeneration=generation, generation=current,
+            uuid=record['native_uuid'], role='Manager', state=record.get('state', 'unknown'),
+            liveState=self._live_state(record), lifecycle=self._lifecycle(record),
+            capabilities=self._capabilities(record))
+
+    @classmethod
+    def _ownership_settled(cls, record):
+        """The old owner question is answered and no storage/protocol incident withholds it."""
+        return (record.get('state') != 'ownership_unknown' and record.get('owner') not in ('unknown', 'draining')
+                and not record.get('infrastructure_error') and not record.get('incident_unpersisted'))
 
     @reader_operation
     def validate_target(self, targetRef):

@@ -1,0 +1,407 @@
+"""Private inert wire / real host proof of conversation restoration and fail-closed EOF."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+import pytest
+
+from claude_headless.collection import collect_session
+from claude_headless.host import Host, owner_lock, witness
+from claude_headless.restart import settlement_blockers as restart_blockers
+from claude_headless.settlement import settlement_blockers
+from claude_headless.store import private_file
+from test_claude_headless_host import teardown, until
+
+
+class Clock:
+    def __init__(self):
+        self.value = 100.
+    def __call__(self):
+        return self.value
+
+
+async def setup(tmp_path):
+    clock = Clock()
+    async def auth():
+        return {'subscriptionType': 'max', 'cli_version': '2.1.299'}
+    def builder(run_dir, **params):
+        for name in ('prompt.md', 'mcp.json', 'settings.json'):
+            private_file(run_dir / name, b'fixture')
+        return {'argv': [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')],
+            'env': dict(os.environ), 'safe': {'collector_envelope': {'eligible': True}}}
+    host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth,
+        launch_builder=builder, monotonic=clock, collection_threshold=10, collection_cadence=180)
+    serving = asyncio.create_task(host.serve())
+    await until(lambda: host.socket_path.exists())
+    row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku',
+        effort='low', system_prompt='fixture', role='Manager')
+    session = host.sessions[row['native_uuid']]
+    await until(lambda: session.record.get('native_session_state') == 'idle' and
+        session.record.get('background_level_known') and not session.record.get('setting_control_pending'))
+    session.update(native_state_required=True)
+    return host, serving, session, clock
+
+
+def frame(session, value):
+    text = (json.dumps(value) + '\n').encode()
+    offset = session.store.append_bytes(session.sid, session.generation, 'stdout', text)
+    session.frame(text, offset, len(text))
+
+
+def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            clock.value += 11
+            assert await collect_session(host, session)
+            await until(lambda: session.record.get('owner') == 'gone')
+            assert session.record['close_reason'] == 'collected'
+            assert session.record['collected_settled_age_seconds'] >= 10
+            rows = await asyncio.gather(*(host.reconnect(execution_id=session.sid, generation=1) for _ in range(10)))
+            assert {row['generation'] for row in rows} == {2}
+            assert len({row['pid'] for row in rows}) == 1
+            replacement = host.sessions[session.sid]
+            await until(lambda: replacement.record['state'] == 'ready' and
+                not replacement.record.get('setting_control_pending') and replacement.record['native_session_state'] == 'idle')
+            mid = str(uuid.uuid4())
+            receipt = await replacement.send(mid, 'new deliberate Send', 'original')
+            await until(lambda: host.store.get('receipts', replacement.sid, mid)['completed'])
+            assert host.store.get('receipts', replacement.sid, mid)['acknowledged']
+            assert receipt['generation'] == 2
+            writes = host.store.path(session.sid, 2, 'stdin').read_text().splitlines()
+            assert sum(json.loads(line).get('type') == 'user' for line in writes) == 1
+            assert host.store.db.execute("SELECT count(*) FROM events WHERE kind='process_started'").fetchone()[0] == 2
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('values', [
+    {'native_session_state': 'running'},  # human or synthetic/native-only held reply
+    {'native_session_state': 'requires_action'},
+    {'background_tasks': {'bash': {'task_id': 'bash', 'run_id': 'b'}}, 'background_unsettled': True},
+    {'background_tasks': {'agent': {'task_id': 'agent', 'run_id': 'a'}}, 'background_unsettled': True},
+    {'pending_native_requests': {'permission': {'subtype': 'can_use_tool'}}},
+    {'pending_native_requests': {'dialog': {'subtype': 'request_user_dialog'}}},
+    {'setting_control_pending': True}, {'settings_mismatch': True},
+    {'native_retry_active': True}, {'pending_recovery': 'scheduled'},
+    {'pending_escalations': ['incident']}, {'protocol_attention': True},
+    {'background_level_known': False}, {'native_session_state': 'unknown'},
+    {'pending_control_requests': ['unknown-control']}, {'native_queued_turns': 1},
+    {'infrastructure_error': 'IOError'},
+])
+def test_all_work_and_unknown_holds_protect_collector_and_direct_close(tmp_path, values):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            session.update(**values)
+            clock.value += 10000
+            before = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            assert not await collect_session(host, session)
+            session.update(**values)  # a baseline resnapshot may have learned the formerly unknown level
+            assert settlement_blockers(session.record) == restart_blockers(session.record)
+            with pytest.raises(RuntimeError, match='unsettled work'):
+                await host.dispatch({'method': 'close_input', 'params': {
+                    'execution_id': session.sid, 'generation': 1}})
+            assert session.process.returncode is None
+            after = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            if values == {'background_level_known': False}:
+                assert b'"subtype": "initialize"' in after[len(before):]  # read-only baseline, no close
+            else:
+                assert after == before
+        finally:
+            # Error is test projection only, never a real failed Store.
+            session.infrastructure_error = None
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_native_only_turn_resets_age_and_old_task_run_cannot_remove_new(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            frame(session, {'type': 'system', 'subtype': 'background_tasks_changed',
+                'tasks': [{'task_id': 'child', 'run_id': 'new-run'}]})
+            frame(session, {'type': 'system', 'subtype': 'task_notification', 'task_id': 'child',
+                'run_id': 'old-run', 'status': 'completed'})
+            assert session.record['background_tasks']['child']['run_id'] == 'new-run'
+            frame(session, {'type': 'system', 'subtype': 'task_updated', 'task_id': 'child',
+                'run_id': 'old-run', 'patch': {'status': 'completed'}})
+            assert session.record['background_unsettled']
+            frame(session, {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': []})
+            clock.value += 20
+            frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+            assert not session.pending and session.settled_since is None
+            assert not await collect_session(host, session)
+            frame(session, {'type': 'system', 'subtype': 'api_retry', 'error_status': 429})
+            frame(session, {'type': 'result', 'subtype': 'success', 'is_error': False,
+                'origin': {'kind': 'task-notification'}})
+            assert not session.record['native_retry_active']
+            frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+            assert session.settled_since == clock.value
+            assert not await collect_session(host, session)  # threshold restarted, not old age
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_orphan_recheck_requires_both_pid_witness_absent_and_lock_free(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
+            await until(lambda: session.record.get('owner') == 'gone')
+            host.sessions.pop(session.sid)
+            record = host.store.get('sessions', session.sid)
+            record.update(state='ownership_unknown', owner='unknown')
+            host.store.put('sessions', session.sid, record)
+            fd = owner_lock(host.root / session.sid / 'owner.lock')
+            host.recheck_orphans()
+            assert host.state(session.sid)['state'] == 'ownership_unknown'
+            os.close(fd)
+            record.update(pid=os.getpid(), process_witness=witness(os.getpid()))
+            host.store.put('sessions', session.sid, record)
+            host.recheck_orphans()
+            assert host.state(session.sid)['state'] == 'ownership_unknown'
+            record['process_witness'] = 'gone-witness'
+            host.store.put('sessions', session.sid, record)
+            clock.value += 61
+            await host.supervisor.tick()
+            assert host.state(session.sid)['state'] == 'exited'
+            assert host.state(session.sid)['orphan_exit_rechecked']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['missing', 'late', 'wrong-pid', 'wrong-version',
+    'running', 'nonempty', 'malformed-level', 'no-fresh-level', 'work-after-query', 'child-level', 'foreign-level'])
+def test_boundary_readback_unknown_or_changed_never_authorizes_eof(tmp_path, monkeypatch, mode):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        work = None
+        try:
+            # Inject the native readback at the projector seam instead of asking the inert
+            # fixture, so wrong-PID/lost/snapshot-order cases cannot accidentally be repaired.
+            original_control = session.control
+            def control(subtype, request=None, request_id=None, **kwargs):
+                if not kwargs.get('settlement_readback'):
+                    return original_control(subtype, request, request_id, **kwargs)
+                session.store.put('controls', session.sid, {'request_id': request_id,
+                    'subtype': 'initialize', 'settlement_readback': True,
+                    'generation': session.generation, 'status': 'pending'}, request_id)
+                async def answer():
+                    await asyncio.sleep(0)
+                    if mode == 'missing':
+                        clock.value += 31
+                        return
+                    body = {'pid': session.process.pid, 'claude_code_version': '2.1.299', 'session_state': 'idle'}
+                    if mode == 'wrong-pid': body['pid'] += 1
+                    if mode == 'wrong-version': body['claude_code_version'] = '2.1.300'
+                    if mode == 'running': body['session_state'] = 'running'
+                    frame(session, {'type': 'control_response', 'response': {'subtype': 'success',
+                        'request_id': request_id, 'response': body}})
+                    if mode == 'late': clock.value += 31
+                    if mode == 'no-fresh-level':
+                        clock.value += 31
+                        return
+                    tasks = [] if mode != 'nonempty' else [{'task_id': 'agent', 'run_id': 'run'}]
+                    if mode == 'malformed-level': tasks = [{'task_id': 'no-run'}]
+                    level = {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': tasks}
+                    if mode == 'child-level': level['parent_tool_use_id'] = 'child-call'
+                    if mode == 'foreign-level': level['session_id'] = str(uuid.uuid4())
+                    frame(session, level)
+                    if mode == 'work-after-query':
+                        frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+                nonlocal work
+                work = asyncio.create_task(answer())
+                return {'request_id': request_id}
+            monkeypatch.setattr(session, 'control', control)
+            clock.value += 11
+            assert not await collect_session(host, session)
+            assert session.process.returncode is None
+            assert session.record['state'] == 'ready'
+            assert not session.collection_in_progress
+        finally:
+            if work: await work
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_native_readback_is_not_a_reinitialize_auth_or_settings_reset(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            prior = (session.record['initialize_request_id'], dict(session.record['controls_effective']))
+            clock.value += 11
+            assert await collect_session(host, session)
+            await until(lambda: session.record['owner'] == 'gone')
+            assert (session.record['initialize_request_id'], session.record['controls_effective']) == prior
+            assert not session.record['setting_control_pending']
+            controls = host.store.records('controls', session.sid)
+            assert sum(row['subtype'] == 'get_settings' for row in controls) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_unqualified_launch_or_version_never_collects_even_after_days(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            clock.value += 86400 * 7
+            for value in ({'collector_envelope': {}}, {'collector_envelope': {'eligible': False}}, {}):
+                session.update(launch=value)
+                assert not await collect_session(host, session)
+            session.update(launch={'collector_envelope': {'eligible': True}}, auth={'cli_version': '2.1.300'})
+            assert not await collect_session(host, session)
+            assert session.process.returncode is None
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_host_resume_gateway_migration_preserves_other_bytes_and_records_change(tmp_path, monkeypatch):
+    from claude_headless import launch
+    from claude_headless.launch import mcp_url_only_change
+    original_builder = launch.build_launch
+    gateway = ['172.20.0.1']
+    monkeypatch.setattr(launch, 'default_gateway_ip', lambda: gateway[0])
+    monkeypatch.setenv('WORKFLOWY_MCP_BEARER', 'dummy-not-a-secret')
+    monkeypatch.delenv('WORKFLOWY_MCP_URL', raising=False)
+    def private_builder(run_dir, **kwargs):
+        spec = original_builder(run_dir, **kwargs)
+        spec['argv'] = [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')]
+        return spec  # no remote MCP/API: this is an inert CLI, not a native provider override
+    monkeypatch.setattr(launch, 'build_launch', private_builder)
+    async def run():
+        async def auth(): return {'subscriptionType': 'max', 'cli_version': '2.1.299 (Claude Code)'}
+        host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth)
+        serving = asyncio.create_task(host.serve())
+        await until(lambda: host.socket_path.exists())
+        try:
+            row = await host.launch(native_uuid=str(uuid.uuid4()), cwd=str(tmp_path), model='haiku',
+                effort='low', system_prompt='exact saved persona', role='Manager')
+            session = host.sessions[row['native_uuid']]
+            await until(lambda: session.record.get('native_session_state') == 'idle' and
+                not session.record.get('setting_control_pending'))
+            prior = Path(row['run_dir'])
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
+            await until(lambda: session.record['owner'] == 'gone')
+            gateway[0] = '172.22.0.1'
+            resumed = await host.reconnect(execution_id=session.sid, generation=1)
+            current = Path(resumed['run_dir'])
+            assert (prior / 'prompt.md').read_bytes() == (current / 'prompt.md').read_bytes()
+            assert (prior / 'settings.json').read_bytes() == (current / 'settings.json').read_bytes()
+            proof = mcp_url_only_change((prior / 'mcp.json').read_bytes(), (current / 'mcp.json').read_bytes())
+            assert proof['url_only'] and not proof['identical']
+            assert proof['current_url'] == 'http://172.22.0.1:8766/mcp'
+            assert resumed['launch']['workflowy_url_source'] == 'gateway'
+            page = host.store.replay(sid=session.sid, limit=500)
+            evidence = next(event for event in page['events'] if event['kind'] == 'workflowy_endpoint_reresolved')
+            assert evidence['detail']['all_other_snapshot_bytes'] == 'identical'
+            # Readiness belongs to the new generation, not the launch response itself.
+            replacement = host.sessions[session.sid]
+            await until(lambda: replacement.record['native_session_state'] == 'idle' and
+                not replacement.record.get('setting_control_pending'))
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('patch', [{'hooks': {'Stop': [{'command': 'unexpected'}]}},
+    {'autoCompactEnabled': True}, {'idleCompaction': True}, {'autoMemoryEnabled': True},
+    {'fastMode': True}, {'promptSuggestions': True}, {'progressSummaries': True},
+    {'env': {'DISABLE_CRON': '0'}}, {'env': {'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '0'}}])
+def test_native_effective_envelope_override_never_collects(tmp_path, patch):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            session.update(native_effective_settings={**session.record['native_effective_settings'], **patch})
+            clock.value += 10000
+            assert not await collect_session(host, session)
+            assert session.process.returncode is None
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_ten_concurrent_send_intents_restore_one_process_without_a_hidden_message_queue(tmp_path):
+    async def run():
+        host, serving, old, clock = await setup(tmp_path)
+        try:
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': old.sid, 'generation': 1}})
+            await until(lambda: old.record['owner'] == 'gone')
+            async def send_intent():
+                row = await host.reconnect(execution_id=old.sid, generation=1)
+                session = host.sessions[old.sid]
+                await until(lambda: session.record['state'] == 'ready' and
+                    not session.record.get('setting_control_pending'))
+                return await session.send(str(uuid.uuid4()), 'hold', 'new deliberate Send')
+            outcomes = await asyncio.gather(*(send_intent() for _ in range(10)), return_exceptions=True)
+            assert sum(isinstance(value, dict) for value in outcomes) == 1
+            assert sum(isinstance(value, RuntimeError) and 'busy' in str(value) for value in outcomes) == 9
+            row = host.state(old.sid)
+            assert row['generation'] == 2 and len(row['pending_message_uuids']) == 1
+            assert host.store.db.execute("SELECT count(*) FROM events WHERE kind='process_started'").fetchone()[0] == 2
+            stdin = host.store.path(old.sid, 2, 'stdin').read_text().splitlines()
+            await until(lambda: host.store.get('receipts', old.sid, row['pending_message_uuids'][0])['written'])
+            stdin = host.store.path(old.sid, 2, 'stdin').read_text().splitlines()
+            assert sum(json.loads(line).get('type') == 'user' for line in stdin) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_work_arriving_after_close_authorization_revokes_eof_and_reconnect_reuses_owner(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
+            frame(session, {'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+            work = asyncio.create_task(host.reconnect(execution_id=session.sid, generation=1))
+            row = await asyncio.wait_for(work, 10)  # private acceptance observation budget
+            assert row['generation'] == 1 and row['pid'] == session.process.pid
+            assert session.process.returncode is None and row['state'] == 'ready'
+            assert row['close_reason'] is None
+            kinds = [event['kind'] for event in host.store.replay(sid=session.sid, limit=500)['events']]
+            assert 'input_close_revoked' in kinds and 'stdin_closed' not in kinds
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_never_tasked_process_gets_a_baseline_before_aging_and_cannot_close_on_unknown(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            session.update(background_level_known=False)
+            clock.value += 20000  # silence while unknown is NOT settled age
+            assert not await collect_session(host, session)
+            assert session.record['background_level_known'] is True
+            assert session.settled_since == clock.value
+            assert session.process.returncode is None
+            assert not await collect_session(host, session)
+            clock.value += 11
+            assert await collect_session(host, session)
+            await until(lambda: session.record['owner'] == 'gone')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_empty_conversation_genesis_is_never_a_missing_history_fallback(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            assert host.empty_conversation_proved(session.sid, session.record)
+            frame(session, {'type': 'assistant', 'message': {'model': 'haiku', 'content': []}})
+            assert not host.empty_conversation_proved(session.sid, session.record)
+            session.record.pop('last_assistant_cursor', None)
+            assert not host.empty_conversation_proved(session.sid, session.record)  # immutable log still witnesses work
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())

@@ -137,20 +137,20 @@ def test_agent_background_allows_send_but_blocks_destructive_close(tmp_path):
         host, session, _ = await setup(tmp_path)
         try:
             mid = await held(session)
-            frame(session, {'type':'system','subtype':'task_started', 'task_id':'agent-id',
+            frame(session, {'type':'system','subtype':'task_started', 'task_id':'agent-id', 'run_id':'agent-run',
                 'task_type':'local_agent','is_backgrounded':True, 'tool_use_id':'agent-call',
                 'description':'Quick socket test'})
             frame(session, {'type':'result','uuid':'main-result','subtype':'success',
                 'is_error':False,'user_message_uuid':mid})
-            frame(session, {'type':'system','subtype':'task_progress','task_id':'agent-id',
+            frame(session, {'type':'system','subtype':'task_progress','task_id':'agent-id', 'run_id':'agent-run',
                 'last_tool_name':'Read', 'description':'Reading socket'})
             assert session.record['background_tasks']['agent-id']['last_tool_name']=='Read'
-            with pytest.raises(RuntimeError, match='background work'):
+            with pytest.raises(RuntimeError, match='background tasks'):
                 await host.dispatch({'method':'close_input','params':{
                     'execution_id':session.record['execution_id'],'generation':1}})
             sent = await session.send(str(uuid.uuid4()),'next message','next message')
             assert sent['durable'] and session.record['background_unsettled']
-            frame(session, {'type':'system','subtype':'task_notification','task_id':'agent-id','status':'completed'})
+            frame(session, {'type':'system','subtype':'task_notification','task_id':'agent-id','run_id':'agent-run','status':'completed'})
             assert not session.record['background_unsettled']
         finally:
             await cleanup(host)

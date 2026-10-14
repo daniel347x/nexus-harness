@@ -56,7 +56,8 @@ there, and administrative/account policy remains Claude's. Never use `--bare` or
 Fresh launches read the settings and role policy below and compose today's prompt/MCP snapshots.
 The host imports Python when it starts: changing host/composer/launcher code requires an **idle,
 guarded host restart**. Repository JSON changes need only a fresh launch. Resume deliberately keeps
-the stored prompt/settings/MCP **and original role policy**; old generations without a role policy
+the stored prompt/settings/MCP **and original role policy**, with only the Workflowy URL token re-resolved
+at resume time and its change journaled; old generations without a role policy
 keep append/default tools. Native system-prompt snapshots also persist on resume: **Session 181
 must be fresh**, not a resume of the old Manager. No manual setup or home-directory copy is needed.
 
@@ -77,6 +78,7 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | Pinned Linux CLI; stream-json/verbose/replay/partial; host/manual stdio permissions; explicit model/effort/UUID | `launch.py`, host/controls. Logged allow-by-default original input, no persisted permissions; verified applied settings gate Send; exact same-UUID ownership on resume. | Review code + restart; never replace with bypass/dontAsk/bare or silent model/provider fallback. |
 | Max-only environment sanitization; removes API/provider/helper/simple/bare/alternate-config/turn/budget overrides and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `launch.sanitize_environment`; subscription auth remains native, background waiting stays enabled. No new host execution deadline. | Review sanitization code + restart; API fallback and background-disable are not supported rollbacks. |
 | `autoCompactEnabled:false`, `idleCompaction:false`, `DISABLE_AUTO_COMPACT:"1"`; `autoMemoryEnabled:false`, `fastMode:false` | Settings profile + `_load_profile` invariants. No automatic/idle summary, hidden memory or fast-mode billing. | Enabling any invariant requires **both** code validation and profile/runtime review + restart; not a JSON-only supported toggle. |
+| `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS:"1"`, `DISABLE_CRON:"1"`; collector execution envelope | Maintained profile and `launch.py`: native state pushes include native-only completion/peer turns; native scheduler is disabled independently of offered tools. Monitor/hooks/auxiliary inference are not enabled. `launch.collector_envelope` and native effective settings/readback gate collection. | Enabling any excluded feature makes that process ineligible for automatic collection; review the native settlement contract first. |
 | `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
 | `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default1h/max2h on2.1.299); bounded `seat wait --max 540` exits2 and can be waited again. Host silence never kills/interrupts/resends. | Remove/change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
 | `API_FORCE_IDLE_TIMEOUT:"0"`, `CLAUDE_ENABLE_BYTE_WATCHDOG:"0"`, `CLAUDE_ENABLE_STREAM_WATCHDOG:"1"`, `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS:"0"` | Profile: separate body-idle/byte clocks off, parsed-event clock on, MCP auto-background off. **Bash** background stays on. | Remove/change individual profile values, retaining truthful deadline/output documentation. |
@@ -220,9 +222,11 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ma
 * **`resume --uuid U`** — read host state for the host-owned UUID, then exactly one host `launch`
   with `resume: true`. The exact stored prompt snapshot (`prompt.md`, verified against the record's
   `prompt_sha256`) and the stored `cwd`/model/effort/role/provenance are used; nothing is
-  recomposed, `--model`/`--effort` are not accepted and the endpoint is not overridden — the stored
-  configuration governs, and the host itself refuses a resume whose regenerated snapshots no longer
-  match the stored ones. The stable preview is updated with that exact stored prompt, not today's
+  recomposed, `--model`/`--effort` are not accepted. The Workflowy endpoint alone is re-resolved now
+  (`WORKFLOWY_MCP_URL` then the WSL gateway); a recorded explicit operator URL stays explicit.
+  Pre-source-marker snapshots are treated as dynamic; set `WORKFLOWY_MCP_URL` before resume if needed.
+  Only that URL's JSON token may change, with old/new endpoint and hashes recorded; every other
+  prompt/settings/MCP byte must match the stored snapshots. The stable preview is updated with that exact stored prompt, not today's
   newly composed prompt. All host Manager launches publish the exact launched text at the host's
   state root, including direct host API launches.
 
@@ -257,6 +261,113 @@ success payload says `"sent": false`.
 * **A live host is required** for `launch`/`resume`; an unreachable socket fails with a transport
   message and exit 1. `prepare` needs no host at all.
 
+## Conversation and process lifecycle contract
+
+**The pane targets conversations; a native process is their transport.** Selecting a registered
+ended Manager still permits archived Refine. **Send** first reconnects that exact conversation,
+shows **Reconnecting to ‹name› …**, waits for Max initialization/applied settings, rebinds the
+editor to its new generation, then journals **one new Send**. Merely browsing/selecting never
+launches. A collected row says **sleeping (reconnects on Send)**; a crash/manual close says ended.
+Unmanaged history and other roles never gain pane reconnect authority.
+
+The generation is the host-side delivery identity for one process incarnation: receipts and
+controls retain the generation in which they were admitted. Claude Code's own conversation file
+has no such run ID; resuming the same native UUID restores its conversation, not a new persona.
+
+Server-side `POST /api/claude/reconnect` carries only existing target authority, exact execution ID
+and expected generation; the browser supplies no launch paths, prompt or endpoint. Host
+`reconnect(execution_id,generation)` serializes per conversation, reuses a live owner, or resumes
+through the stored snapshot only after the old PID/start witness is absent, drains are settled and
+the UUID lock is free. Ten concurrent reconnect requests produce one replacement process, not ten.
+Sends remain idle-only: concurrent reconnect does not queue ten messages or promise they all run
+at once. Unresolved prior receipts/effects, recovery, escalation, protocol or ownership uncertainty
+refuse with the actual reason. A missing/lost Send reply is still **query the original receipt,
+never replay**; reconnect is not permission to repeat an uncertain semantic input.
+Native `--resume` has no file for a never-messaged UUID. Only when the complete host journal proves
+**no accepted message and no native turn ever occurred**, snapshot restoration uses `--session-id`
+with that same UUID and original snapshots instead. This restores an empty registered conversation,
+not a fresh persona or a fallback for deleted/lost worked history; any uncertainty forbids it.
+
+### Automatic collection: three hours of verified settlement, not silence
+
+The host Supervisor considers one process on a slow rotating cadence (default **180 s**). Default
+settled threshold is **10,800 s / 3 h**, configurable before host start/serve with
+`--collection-threshold SECONDS` and `--collection-cadence SECONDS`; health/state expose the
+threshold, observed settled age and whether a check is in progress. The age uses a **monotonic**
+clock and is never restored from a wall-clock timestamp after host/process restart. Native idle
+with an explicitly known empty task level and all companion holds clear starts the span; native
+non-idle/task work, any Send/control or native-only turn resets it. Suspend/silence is not work proof.
+The first native initialize on 2.1.299 can omit the task level: a repeat readback seeds an otherwise
+idle generation's unknown level, starts its age only then, and never closes on that first observation.
+
+At the boundary the host holds the same per-process Send gate, issues a journaled native
+`initialize` on its owned stdin, and requires its correlated current-generation/PID/version
+response to say **idle**, followed by its **fresh `background_tasks_changed tasks:[]`** snapshot.
+Cached emptiness, an old run's task notification or an earlier user result is insufficient.
+It rechecks native activity and every shared close/restart hold immediately before EOF, and the
+writer revokes an authorized close if observed work changes before actual EOF. The ordinary
+stdout/stderr drains, PID witness and inherited lock prove exit; collection never signals/kills.
+The durable close reason is **collected**, with settled age and both native proof cursors.
+
+Holds include accepted inputs; native running/requires_action/queued turns; Bash/Agent/background
+tasks; permission/dialog requests awaiting delivery; any native control reply; settings pending or
+mismatched; native retry; recovery; escalation; infrastructure/protocol attention; and ownership
+uncertainty. One predicate serves direct `close_input`, collection and guarded restart. Legacy
+pre-state-push generations retain explicit operator-close compatibility only and are **never**
+automatically collected. Missing, malformed, unsupported, wrong-version/PID, lost, changed or late
+readback means **leave running**. A readback certificate is usable only within a 30 s observation
+window; expiry abandons collection, never cancels the native request or adds a tool/reply deadline.
+Unsupported native versions are ineligible; the qualified readback is installed **2.1.299**.
+
+**Execution envelope:** native cron is off (`DISABLE_CRON=1`), Monitor is not offered, setting
+sources are empty and no hooks are configured, prompt suggestions/progress summaries/side questions
+are not requested, automatic/idle compaction and automatic memory are off. Actual launch facts and
+native effective settings are checked; any enabled/unverified excluded feature means do not collect.
+Default/unknown tool policies are ineligible. Native state catches a **synthetic task-completion
+reply after the task set has become empty**, not only replies to companion-accepted human UUIDs.
+Native task terminals match **task_id + run_id** so an old notification cannot remove a newer run.
+
+**Tooling rule:** use registered `run_in_background` Bash (including long `oc.sh seat wait`) and
+registered background Agent work. **Never detach with `cmd &` or daemonize work in a foreground
+Bash call.** Such children/external services are invisible to Claude's task registry and may outlive
+native idle plus empty tasks. The native two-frame query has no atomic settlement/close lease;
+companion admission and observed native events are gated/rechecked, but this is deliberately the
+qualified execution-envelope contract, not a universal certificate for every native feature or
+arbitrary detached/external work. Do not widen it without qualification.
+
+### Event matrix and recovery playbook
+
+| Event | Process/state/evidence | Continuation / what Dan sees |
+|---|---|---|
+| Pane reload, close or second tab | No native lifetime effect; private host logs/receipts continue. Same-origin browser journals retain original generation. | Reselect/revalidate the same conversation automatically; old uncertain operations remain query-only. Abrupt close can lose typing before the draft debounce. |
+| Pane server restart | Reader refs/indexes/mailbox are rebuilt, host untouched. | Same conversation/process; exact scoped receipts survive opaque-handle reconstruction. Inspector needs another deliberate selection. |
+| Fresh Manager launch | New native UUID/g1, today's prompt/profile/role/MCP snapshots, no user turn. | Select ready row; fresh instructions, separate conversation. |
+| Same-UUID resume / Send reconnect | Old owner gone/free lock; new generation, same prompt/settings/role/history, URL-only endpoint migration, rotated context binding and regenerated child doctrine. | Reconnecting then normal; previous completed-call context starts unknown until a new call. No original Send replay. |
+| Settled automatic collection | Fresh native idle/empty tasks + envelope + all holds clear, three-hour monotonic span; EOF and normal drain, durable collected reason. | Sleeping, reconnects on next Send; transcripts/raw receipts are not deleted. |
+| Explicit `close_input` | Shared settlement predicate under the Send gate; journaled manual EOF/drains. | Ended, reconnects on Send; input_close_queued alone is not exit proof. |
+| Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
+| Host loss while native owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown; no duplicate process. Periodic 60 s orphan recheck marks exited only when witness is absent AND lock free; semantic-effect incidents still require review. |
+| Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
+| Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery; ordinary reconnect refuses unresolved prior work. Idle crash reconnects after proof of gone. |
+| WSL shutdown / Windows reboot | Old boot witnesses vanish; durable host/native files remain, interrupted effects are not rolled back. | Start the independent host if absent; it never resumes every conversation at boot. First Send reconnects the selected settled conversation and re-resolves a dynamic gateway URL. |
+| Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe native/network retry/error evidence. Monotonic settled age never replaces fresh boundary proof. |
+| Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |
+| Native version/feature change | Running binary unchanged; next launch reads installed version and explicit envelope. | Unknown version/feature never collects; unsupported initialization remains visible, no guessed protocol promotion. |
+| Two programs / alternate state roots | Canonical host root + inherited UUID flock protect supported entry points. | Manual native resume/another state root is outside that namespace: never use it to bypass ownership guards. |
+
+**After reboot/host loss:** save the draft; try normal pane observation. If the host is absent,
+explicitly `claude_host.sh start` then health (never restart a surviving host). Inspect ownership,
+raw gaps, prior receipts/recoveries/escalations; wait for real orphan witness/lock absence, not
+silence. Select the exact registered conversation and Send a deliberate new message; if it cannot
+reconnect/readiness is unproved, keep the draft and inspect the stated refusal. A new persona is a
+fresh Manager launch, not old-UUID resume. Never delete a lock file to manufacture ownership.
+
+**Retention:** collection reclaims only the settled OS process, not host DB/raw generations or native
+JSONL/subagent files. Under empty setting sources and the current profile, the native 30-day
+transcript sweep is skipped; another normal/native-policy launch supplying `cleanupPeriodDays`
+can activate mtime-based deletion across the native tree. Host evidence is not an installed native
+transcript backup/importer. No evidence pruning or backup/restore policy is introduced here.
+
 ## Production activation and daily use (U06 prepared, not activated tonight)
 
 Do this at Dan's **idle boundary**, saving unsaved dictation externally first. No worker restarted
@@ -290,8 +401,9 @@ not close them. The supervised Manager does not depend on native seats or a fabr
    `cc-UUID` and generation; `state` must show Max-confirmed ready and applied settings before Send.
     Select its **live Manager** row in the integrated viewer; this automatically targets Send/Refine,
     with **Use as Send / Refine target** as a fallback. Selecting sends
-   nothing. For an existing host-owned conversation whose old owner is proved gone use
-   `bash "$C/scripts/claude_manager_headless.sh" resume --uuid EXACT-UUID`; never select a transcript
+   nothing. For an existing registered Manager whose old owner is proved gone, **Send reconnects**
+   that conversation; the operator alternative remains
+   `bash "$C/scripts/claude_manager_headless.sh" resume --uuid EXACT-UUID`. Never select an unmanaged transcript
    and assume it has been adopted. Lost/unknown owner is an incident, not permission to replace it.
 4. Dictate → Refine (existing independent API billing/settings) → Send (native Max inference).
    Read the exact replay ACK separately from accepted/started/completed/uncertain. Use native
@@ -342,7 +454,7 @@ bash "$C/scripts/claude_manager_headless.sh" launch --model claude-sonnet-5-5 --
 ```
 
 Use the exact stopped host-owned UUID, not a transcript title or prefix. Resume keeps its stored
-prompt/settings/MCP and current verified model/effort; the new native process adds
+prompt/settings/non-URL MCP bytes and current verified model/effort; the new native process adds
 `--thinking-display summarized`. Check the new generation's `launch.thinking_display_requested`,
 ready state and applied readback, and select its live Manager row. Prior empty
 thinking blocks stay unavailable; new nonempty summaries stream on subsequent turns. This switch

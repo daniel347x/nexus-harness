@@ -18,9 +18,12 @@
       fixture.call={...fixture.event(0),calls:[{callRef:'call0',block:0,id:'id0',name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'}}]};
       fixture.page=events=>envelope({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta'});
       fixture.data=fixture.page([fixture.call,fixture.event(1,'<img src=x onerror=alert(1)>\\n\\t'+ '🌈'.repeat(100001))]);
+      fixture.sleeping={sessionRef:'collected-session',uuid:'collected-uuid',title:'Collected Manager',cwd:'unknown',source:'host',role:'Manager',
+        state:'exited',lifecycle:'sleeping',close_reason:'collected',generation:1,executionId:'cc-collected-uuid',
+        capabilities:{history:true,nativeInput:false,controls:false,reconnect:true},scopes:[{scopeRef:'collected-scope',label:'main'}]};
       window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);fixture.channel=this;}};
       window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
-        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session],hasMore:false,status:'complete'});
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping],hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/events'))data=fixture.data;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
         else if(url==='/api/tool-selection')data=fixture.mail;else throw new Error('No live request: '+url);
@@ -33,6 +36,9 @@
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
     check('production initializes without errors',w.fixture.errors.length===0);
     check('inventory labels unknown/workspace and read-only source',el('sessions-list').textContent.includes('windows-history')&&el('sessions-list').textContent.includes('unknown'));
+    check('collected Manager row reads sleeping (reconnects on Send) and stays a Send target',
+      el('sessions-list').textContent.includes('Collected Manager')&&
+      el('sessions-list').textContent.includes('sleeping (reconnects on Send) · Send reconnects it'));
     check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.length===1);
     el('sessions-list').querySelector('button').click();await sleep(50);
     check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);

@@ -285,8 +285,14 @@ async function currentManagerRow(hint, current) {
     const row = data.sessions.find(r=>r.source === 'host' && r.executionId === hint.executionId);
     if (row) {
       const ready = candidates.find(r=>r.executionId===hint.executionId && r.uuid===hint.uuid && Number.isSafeInteger(r.generation) && r.generation>0);
-      if (current()) state.claudeSuccessor = ready ? null : candidates.find(r=>r.executionId!==hint.executionId && typeof row.cwd==='string' && r.cwd===row.cwd) || null;
-      return ready || null;
+      // The same conversation, collected or proved ended, stays selectable: its row is
+      // a reconnectable Send target (Send reconnects it), never a silent other Manager.
+      const reconnectable = !ready && row.role === 'Manager' && row.uuid === hint.uuid &&
+        (row.lifecycle === 'sleeping' || row.lifecycle === 'ended') && row.capabilities?.reconnect === true &&
+        Number.isSafeInteger(row.generation) && row.generation > 0 &&
+        targetRefValid(row.sessionRef) && targetRefValid(row.scopes?.find(s=>s.label==='main')?.scopeRef) ? row : null;
+      if (current()) state.claudeSuccessor = ready || reconnectable ? null : candidates.find(r=>r.executionId!==hint.executionId && typeof row.cwd==='string' && r.cwd===row.cwd) || null;
+      return ready || reconnectable || null;
     }
     if (!data.hasMore) return null;
     cursor = data.nextCursor;
@@ -317,7 +323,7 @@ async function blockClaudeTarget(error) {
 //   id=opc-pane@recoverClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; new generation cancels frozen work and old receipts stay query-only.,
+//   comment=Revalidate saved or temporarily unavailable same-execution authority without resending; a collected/ended registered Manager rebinds as a reconnectable Send target, a new generation cancels frozen work and old receipts stay query-only.,
 // ]
 async function recoverClaudeTarget() {
   const hint = state.claudeTargetHint || state.claudeTarget;
@@ -330,12 +336,16 @@ async function recoverClaudeTarget() {
     const row = await currentManagerRow(hint,current);
     if (!current()) return;
     if (!row) { state.claudeReselect = null; return; }
+    // Already the same conversation's reconnectable target (collected/ended): nothing to
+    // rediscover — no repeated replay read and no target churn on the poll cadence.
+    if (!state.claudeTargetError && reconnectableManager(state.claudeTarget) &&
+        state.claudeTarget.executionId === row.executionId && state.claudeTarget.generation === row.generation) return;
     const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:row.scopes.find(s=>s.label==='main').scopeRef}));
     if (!current()) return;
     const target = validatedClaudeTarget(data,data.targetRef);
     if (target.executionId !== hint.executionId || target.uuid !== hint.uuid || target.generation !== row.generation || target.role !== 'Manager') throw new Error('Manager changed during reconnect');
     await acceptClaudeTarget(target.targetRef,revision,current);
-    status('Ready: sending to '+target.title+' · draft retained','ok');
+    status(state.nativeTargetStatus,isClaudeManager(state.claudeTarget) ? 'ok' : 'info');
   } catch (_) { /* Next modest poll retries discovery. No execution or blind resend. */ }
   finally { state.claudeRecovering = false; }
 }
@@ -343,7 +353,7 @@ async function recoverClaudeTarget() {
 //   id=opc-pane@reselectCurrentManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Explicitly validate the same Manager or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched.,
+//   comment=Explicitly validate the same Manager (live, or its collected/ended conversation for reconnect-on-Send) or its advertised same-workspace successor; drafts and old-generation receipts stay separate and no process is launched.,
 // ]
 async function reselectCurrentManager() {
   if ((!state.claudeReselect && !state.claudeSuccessor) || state.sending || state.refineAbort || state.claudeControlSending) return;
@@ -357,9 +367,10 @@ async function reselectCurrentManager() {
     const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef}));
     if (!current()) return;
     const target = validatedClaudeTarget(data,data.targetRef);
-    if (!isClaudeManager(target) || target.executionId !== hint.executionId || target.generation !== row.generation) throw new Error('Manager identity changed during reselect; not applied');
+    const selectable = isClaudeManager(target) || reconnectableManager(target);
+    if (!selectable || target.executionId !== hint.executionId || target.generation !== row.generation) throw new Error('Manager identity changed during reselect; not applied');
     await acceptClaudeTarget(target.targetRef,revision,current);
-    status('Current Manager reselected here · generation '+target.generation+' · draft retained','ok');
+    status(isClaudeManager(target) ? 'Current Manager reselected here · generation '+target.generation+' · draft retained' : state.nativeTargetStatus,isClaudeManager(target) ? 'ok' : 'info');
   } catch (e) { if (current()) await blockClaudeTarget(e); }
 }
 
@@ -398,7 +409,8 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
     state.claudeTargetError = null; state.claudeReselect = null; state.claudeSuccessor = null; state.claudeRecoveryRevision++;
     selectClaudeJournals(target);
-    state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title : target.lifecycle === 'ended' ? endedManagerText(target) :
+    state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title :
+      (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
       target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
     renderTarget(); return target;
   } finally {
@@ -563,14 +575,16 @@ function renderTarget() {
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
-  $('send-btn').disabled = !!state.sending || !!state.refineAbort ||
-   (native && (!isClaudeManager() || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
-      pendingClaudeSend()));
+  $('send-btn').disabled = !!(!!state.sending || !!state.refineAbort ||
+   (native && ((!isClaudeManager() && !reconnectableManager()) || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.claudeControlSending ||
+      (pendingConversationSend() && !reconnectableManager()))));
   if (!state.refineAbort) $('refine-btn').disabled = native && (!state.claudeTarget || !!state.targetValidationAbort || !!state.claudePendingSelection) && ls.get(K.nativeNoContext, 'false') !== 'true';
   $('native-context-choice').hidden = !native;
   $('native-no-context').checked = ls.get(K.nativeNoContext, 'false') === 'true';
   $('backend-status').textContent = native ? (isClaudeManager() ? 'Claude · Manager selected for Send · history/inspector/context notices do not revoke Send' :
-    state.claudeTarget?.lifecycle === 'ended' ? endedManagerText(state.claudeTarget) : 'Claude · '+state.nativeTargetStatus+' · Send unavailable until a live Manager is selected · Refine may use history or explicitly omit context') : 'OpenCode / CodeNomad';
+    (state.sending && reconnectableManager(state.claudeTarget)) ? 'Claude · Reconnecting to '+state.claudeTarget.title+' … · the message follows when the Manager is ready; draft retained' :
+    (state.claudeTarget?.lifecycle === 'ended' || state.claudeTarget?.lifecycle === 'sleeping') ? endedManagerText(state.claudeTarget) :
+    'Claude · '+state.nativeTargetStatus+' · Send unavailable until a live Manager is selected · Refine may use history or explicitly omit context') : 'OpenCode / CodeNomad';
   renderClaudeManager();
   const reselect = $('claude-reselect');
   if (reselect) { reselect.hidden = !native || (!state.claudeReselect && !state.claudeSuccessor); reselect.disabled = !!state.sending || !!state.refineAbort || !!state.claudeControlSending;
@@ -1150,8 +1164,24 @@ function isClaudeManager(t = state.claudeTarget) {
   return !!t && t.source === 'host' && t.role === 'Manager' && t.executionId === 'cc-' + t.uuid &&
     Number.isSafeInteger(t.generation) && t.generation > 0 && t.capabilities?.nativeInput === true && t.capabilities?.controls === true;
 }
+// @beacon[
+//   id=opc-pane@reconnectableManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=A registered Manager conversation with no live process (collected = sleeping, or proved ended) whose Send reconnects it; history, other roles and ownership-unknown never qualify.,
+// ]
+function reconnectableManager(t = state.claudeTarget) {
+  return !!t && t.source === 'host' && t.role === 'Manager' && t.executionId === 'cc-' + t.uuid &&
+    Number.isSafeInteger(t.generation) && t.generation > 0 &&
+    (t.lifecycle === 'sleeping' || t.lifecycle === 'ended') && t.capabilities?.reconnect === true;
+}
+function sleepingManagerText(t) {
+  return 'This Manager is sleeping (reconnects on Send).' +
+    (t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
+}
 function endedManagerText(t) {
-  return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' (Reconnecting old sessions is coming.)';
+  if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
+  return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
 function claudeOperationKey(t) { return t?.executionId+'/'+t?.generation; }
 function journalMap(key) { return key === K.claudeSend ? state.claudeSends : state.claudeControls; }
@@ -1165,8 +1195,22 @@ function selectClaudeJournals(t) {
   state.claudeSend = state.claudeSends.get(key) || null;
   state.claudeControl = state.claudeControls.get(key) || null;
 }
-function pendingClaudeSend() { return !!state.claudeSend && currentClaudeOperation(state.claudeSend) && !state.claudeSend.refused && !state.claudeSend.acknowledged; }
 function pendingClaudeControl() { return !!state.claudeControl && currentClaudeOperation(state.claudeControl) && !state.claudeControl.refused && !state.claudeControl.settled; }
+// @beacon[
+//   id=opc-pane@pendingConversationSend,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The same conversation's unresolved Send, any generation: the current generation is unresolved until its exact replay ACK, an earlier one until its exact durable receipt has been queried — never a blind new-UUID repeat; a different conversation's journal stays independent.,
+// ]
+function pendingConversationSend(t = state.claudeTarget) {
+  if (!t?.executionId) return null;
+  rememberClaudeJournals();
+  for (const candidate of state.claudeSends.values()) {
+    if (!candidate || candidate.refused || candidate.target?.executionId !== t.executionId) continue;
+    if (candidate.target.generation === t.generation ? !candidate.acknowledged : candidate.receipt?.durable !== true) return candidate;
+  }
+  return null;
+}
 function claudeIdentity(t) {
   return {schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation};
 }
@@ -1181,9 +1225,9 @@ function claudeEnvelope(data, t) {
   if (reason) { const error = new Error('native response validation failed: '+reason+'; draft retained'); error.targetValidation = true; throw error; }
   return data;
 }
-async function claudeRequest(url, body) {
+async function claudeRequest(url, body, budgetMs = 12000) {
   // This is only an HTTP observation budget. Aborting it cannot cancel an accepted host operation.
-  const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(),12000);
+  const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(),budgetMs);
   try {
     const resp = await fetch(url, {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:ctrl.signal,
       ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
@@ -1245,7 +1289,15 @@ function currentClaudeOperation(op) {
     state.claudeTarget.executionId === op.target.executionId && state.claudeTarget.generation === op.target.generation;
 }
 function claudeBusy(s) {
-  return !!s && (!!s.pending_message_uuids?.length || !!s.native_retry_active || !!s.pending_recovery); // background tasks never block Send
+  if (!s) return false;
+  // Background tasks never block Send; a native-origin turn/dialog or unverified
+  // current-turn state does, exactly as the host's idle-only Send gate refuses it.
+  const native = s.native_session_state;
+  return !!(s.pending_message_uuids?.length || s.native_retry_active || s.pending_recovery ||
+    native === 'running' || native === 'requires_action' ||
+    (s.native_state_required === true && native !== 'idle') ||
+    Number(s.native_queued_turns) > 0 ||
+    (s.pending_native_requests && Object.keys(s.pending_native_requests).length > 0));
 }
 // @beacon[
 //   id=opc-pane@renderClaudeManager,
@@ -1382,37 +1434,126 @@ async function pollClaudeManager() {
 }
 
 // @beacon[
+//   id=opc-pane@validateReconnect,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Binds one reconnect reply to the exact execution/UUID and the expected old generation, allowing the host to answer a newer current generation; anything else refuses before a Send.,
+// ]
+function validateReconnect(data, t) {
+  const fail = reason => { throw new Error('reconnect response invalid: '+reason+'; message not sent'); };
+  if (!data || data.schemaVersion !== 1 || data.backend !== 'claude') fail('response schema/backend mismatch');
+  if (data.executionId !== t.executionId) fail('execution ID changed');
+  if (data.uuid !== t.uuid) fail('session UUID changed');
+  if (data.role !== 'Manager') fail('role is not a Manager');
+  if (data.previousGeneration !== t.generation) fail('expected generation mismatch');
+  if (!Number.isSafeInteger(data.generation) || data.generation < t.generation) fail('host generation regressed');
+  if (!targetRefValid(data.targetRef)) fail('fresh target reference missing');
+  return data;
+}
+// @beacon[
+//   id=opc-pane@awaitReconnectedManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Observes the resumed generation through the ordinary state read until it is writable; every await is bracketed by the frozen original selection guard, so a retarget or edit cancels, and nothing is queued or killed.,
+// ]
+async function awaitReconnectedManager(t, record, exact) {
+  const live = {...t, targetRef:record.targetRef, generation:record.generation, lifecycle:record.lifecycle,
+    state:record.state, capabilities:{...t.capabilities, ...record.capabilities}};
+  const ceiling = Date.now() + 10 * 60 * 1000; // observation ceiling only; the new native process keeps starting
+  for (;;) {
+    exact();
+    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(live)), live);
+    const observed = {...live, lifecycle:data.lifecycle, state:data.state,
+      capabilities:{...live.capabilities, ...(data.capabilities || {})}};
+    if (isClaudeManager(observed)) return observed;
+    if (observed.lifecycle === 'ended' || observed.lifecycle === 'sleeping')
+      throw new Error('reconnect left the conversation without a live process ('+String(data.state)+'); message not sent');
+    if (Date.now() >= ceiling)
+      throw new Error('reconnect is still initializing; the conversation keeps starting — Send again when the Manager is ready');
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+}
+
+// @beacon[
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Idle-only Manager Send saves exact full original and caller UUID before one POST; only exact replay ACK and unchanged revisions permit clearing the draft.,
+//   comment=Idle-only Manager Send saves exact full original and caller UUID before one POST; a collected/ended conversation reconnects first (idempotent, never a resend — an earlier Send on the same conversation still needs its exact durable receipt before a new UUID), every await is bracketed by the frozen-then-rebound target revision, and only exact replay ACK and unchanged revisions permit clearing the draft.,
 // ]
 async function sendClaude() {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
-  if (state.claudeTarget?.lifecycle === 'ended') return status(endedManagerText(state.claudeTarget),'info');
-  if (state.claudeTarget?.source === 'host' && state.claudeTarget.role === 'Manager' && !isClaudeManager()) return status('Connecting · readiness is checked automatically; draft retained','info');
+  const selected = state.claudeTarget;
+  if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return status(endedManagerText(selected),'info');
+  if (selected?.source === 'host' && selected.role === 'Manager' && !isClaudeManager(selected) && !reconnectableManager(selected)) return status('Connecting · readiness is checked automatically; draft retained','info');
   if (state.claudeTargetError) return status('Claude Send blocked: '+state.claudeTargetError,'err');
-  if (!isClaudeManager()) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
+  if (!isClaudeManager(selected) && !reconnectableManager(selected)) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
   if (state.claudeJournalError) return status('native Send blocked: '+state.claudeJournalError,'err');
   if (state.refineAbort || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
-  if (pendingClaudeSend()) {
-    status('previous Send pending/uncertain; checking its receipt, never resending; draft retained','err'); return pollClaudeManager();
+  let prior = pendingConversationSend(selected);
+  if (prior && !reconnectableManager(selected)) {
+    status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err');
+    await pollClaudeManager();
+    if (pendingConversationSend(selected)) return;    // still unresolved: never a blind new UUID
   }
-  const frozen = freezeRefineTarget(), t = frozen.target, full = $('transcript').value, text = full.trim();
+  const frozen = freezeRefineTarget(), full = $('transcript').value, text = full.trim();
   if (!text) return status('nothing to send','err');
   state.sending = true; renderTarget();
   let op;
   try {
+    let t = frozen.target, rebound = false, rebindRevision = null;
+    // The frozen selection must survive every await until the deliberate rebind; the
+    // rebind then advances the target revision, and that new exact revision (not "any")
+    // is the witness every later guard requires, so an away/back retarget cancels too.
+    const original = () => {
+      if (!sameRefineTarget(frozen,true) || $('transcript').value !== full)
+        throw new Error('target/draft changed; check it and Send again');
+    };
+    const reboundExact = () => {
+      if (state.backend !== 'claude' || state.pageEpoch !== frozen.pageEpoch || state.draftRevision !== frozen.draftRevision ||
+          $('transcript').value !== full || state.targetRevision !== rebindRevision ||
+          state.claudeTarget?.targetRef !== t.targetRef || state.claudeTarget?.generation !== t.generation)
+        throw new Error('target/draft changed after reconnect; message not sent');
+    };
+    if (!isClaudeManager(t)) {
+      // Send to a sleeping/ended conversation reconnects it first. The reconnect is
+      // idempotent, carries no message and is never a resend; the message below is one
+      // new journaled Send to the rebounded generation.
+      status('Reconnecting to '+t.title+' …','info');
+      const record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), 60000), t);
+      original();
+      const ready = await awaitReconnectedManager(t, record, original);
+      original();
+      t = await acceptClaudeTarget(ready.targetRef, frozen.targetRevision, () => { original(); return true; });
+      rebindRevision = state.targetRevision;
+      if (!isClaudeManager(t) || t.executionId !== frozen.target.executionId || t.uuid !== frozen.target.uuid ||
+          t.generation !== ready.generation) throw new Error('reconnected generation did not validate; message not sent');
+      rebound = true;
+      // An earlier Send on this conversation (any generation) is never repeated by a new
+      // UUID until it has been reconciled: the generation the pane was sitting on needs
+      // its exact replay ACK, an earlier one its exact durable receipt. The reconnect
+      // above may be what lets the native replay acknowledge it.
+      const earlier = pendingConversationSend(frozen.target);
+      if (earlier) {
+        const sameGeneration = earlier.target.generation === frozen.target.generation;
+        const resolved = () => sameGeneration ? earlier.acknowledged === true : earlier.receipt?.durable === true;
+        if (!resolved()) await pollClaudeManager();
+        if (!resolved())
+          throw new Error('the earlier Send '+earlier.messageUuid+' on this conversation is not reconciled yet (its exact '+(sameGeneration ? 'replay ACK' : 'durable receipt')+' is still missing); the conversation was reconnected, the new message was not sent — inspect its receipt, then Send again');
+      }
+    }
+    (rebound ? reboundExact : original)();
     const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
-    if (!sameRefineTarget(frozen,true) || $('transcript').value !== full) throw new Error('target/draft changed; check it and Send again');
     state.claudeManager = data;
     if (claudeBusy(data.liveState)) { status('Manager busy — draft retained. Choose Wait or explicitly Interrupt; nothing queued.','err'); return; }
     if (!retainOriginal(full,'Claude Send')) return;
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
-    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,frozen,acknowledged:false,uncertain:true};
+    // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
+    // the unchanged draft exactly as an ordinary live Send does.
+    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,
+      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true};
     saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
-    if (!sameRefineTarget(frozen,true) || $('transcript').value !== full) throw new Error('target/draft changed before POST');
+    (rebound ? reboundExact : original)();
     const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text});
     applyClaudeSendReceipt(op,result);
     status('Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
@@ -1423,7 +1564,7 @@ async function sendClaude() {
       op.note = op.refused ? 'server refused; draft retained' : 'response uncertain; querying same UUID only, never resend';
       try { saveClaudeJournal(K.claudeSend,op); } catch (_) {}
     }
-    status('Manager Send '+(op && !op.refused ? 'uncertain' : 'not submitted')+': '+e.message+' · draft retained','err');
+    status((op ? 'Manager Send '+(op.refused ? 'not submitted' : 'uncertain') : 'Manager Send not submitted')+': '+e.message+' · draft retained','err');
     if (!op && (e.targetValidation || [400,403,404,409].includes(e.status))) await blockClaudeTarget(e);
   } finally { state.sending = false; renderTarget(); }
 }

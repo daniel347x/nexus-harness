@@ -402,7 +402,7 @@ class TargetWireContractTests(unittest.TestCase):
         self.assertEqual(status, 409, ended)
         self.assertEqual(ended['status'], 'exit')
         self.assertIn('This Manager has ended.', ended['error'])
-        self.assertIn('Reconnecting old sessions is coming.', ended['error'])
+        self.assertIn('Send to it reconnects the conversation.', ended['error'])
         status, rows = self.request('/api/claude/sessions')
         self.assertEqual(rows['sessions'][0]['state'], 'exited')
         self.assertFalse(rows['sessions'][0]['capabilities']['nativeInput'])

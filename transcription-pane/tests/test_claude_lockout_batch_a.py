@@ -37,7 +37,7 @@ def execution(uuid_value):
 
 
 def host_record(uuid_value, *, role='Manager', cwd=CWD, state='ready', owner='host',
-                initialized=True, generation=1, started_at=1000.0, label=None):
+                initialized=True, generation=1, started_at=1000.0, label=None, close_reason=None):
     record = {'execution_id': execution(uuid_value), 'native_uuid': uuid_value, 'backend': 'claude',
         'generation': generation, 'role': role, 'cwd': cwd, 'state': state, 'owner': owner,
         'initialized': initialized, 'context_generation_started_at': started_at,
@@ -47,6 +47,8 @@ def host_record(uuid_value, *, role='Manager', cwd=CWD, state='ready', owner='ho
         'controls_effective': {'model': 'claude-sonnet-5-5', 'effort': 'high', 'generation': generation}}
     if label is not None:
         record['label'] = label
+    if close_reason is not None:
+        record['close_reason'] = close_reason
     return record
 
 

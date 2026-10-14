@@ -25,6 +25,10 @@ def main():
     parser.add_argument('--state-root', type=Path, default=STATE_ROOT)
     parser.add_argument('--silence-threshold', type=float, default=600,
                         help='observation seconds only; NEVER interrupts/kills/resends')
+    parser.add_argument('--collection-threshold', type=float, default=10800,
+                        help='continuous verified native settlement seconds before proof-gated EOF (default 3 hours)')
+    parser.add_argument('--collection-cadence', type=float, default=180,
+                        help='seconds between rotating one-process collector observations')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('serve', help='foreground service; stdin/pane are not its lifetime')
     commands.add_parser('start', help='explicit detached start; does not reuse/restart any existing host')
@@ -35,14 +39,17 @@ def main():
     os.umask(0o077)
     try:
         if args.command == 'serve':
-            asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold).serve())
+            asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,
+                collection_threshold=args.collection_threshold, collection_cadence=args.collection_cadence).serve())
         elif args.command == 'start':
             root = private_dir(args.state_root)
             with (root / 'service.log').open('ab') as log:
                 (root / 'service.log').chmod(0o600)
                 process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
                     '--socket-path', str(args.socket_path), '--state-root', str(root),
-                    '--silence-threshold', str(args.silence_threshold), 'serve'],
+                    '--silence-threshold', str(args.silence_threshold),
+                    '--collection-threshold', str(args.collection_threshold),
+                    '--collection-cadence', str(args.collection_cadence), 'serve'],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
             print(json.dumps({'host_pid': process.pid, 'status': 'start_requested',
                               'socket_path': str(args.socket_path), 'service_log': str(root / 'service.log')}))

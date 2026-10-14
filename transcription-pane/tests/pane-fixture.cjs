@@ -40,11 +40,12 @@ function streamResponse(input, { sizes = [4096], chunks, readHook, failAt = -1, 
   return { ok: true, headers: new Headers({ 'Content-Type': 'text/event-stream; charset=utf-8' }), body };
 }
 
-function pane({ provider = 'anthropic', response, clipboardFails = false, storage, fetchHook, responseHook } = {}) {
+function pane({ provider = 'anthropic', response, clipboardFails = false, storage, fetchHook, responseHook, manualTimers = false } = {}) {
   storage ||= new Map();
   storage.set('refine_provider', provider);
   storage.set(`refine_${provider}_api_key`, 'offline-fixture-not-a-key');
   const elements = new Map(), requests = [], copies = [];
+  const pendingTimers = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
       value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {},
@@ -62,7 +63,9 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     navigator: { clipboard: { writeText: async t => { copies.push(t); if (clipboardFails) throw new Error('denied'); } } },
     confirm: () => true, prompt: () => { throw new Error('no live keys'); },
     Option: function(text, value) { this.text = text; this.value = value; },
-    setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+    setInterval: () => 1, clearInterval() {},
+    setTimeout: manualTimers ? ((fn) => { pendingTimers.push(fn); return pendingTimers.length; }) : (() => 1),
+    clearTimeout() {},
     fetch: async (url, options) => {
       requests.push([url, options?.body && JSON.parse(options.body)]);
       if (fetchHook) await fetchHook(ctx, url);
@@ -74,7 +77,11 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-    vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, renderClaudeManager, isClaudeManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches};', ctx);
-  return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage, failWrites: () => { failWrite = true; } };
+    vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches};', ctx);
+  return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage,
+    failWrites: () => { failWrite = true; },
+    // Manual-timer mode: reconnect readiness sleeps are driven explicitly by the test.
+    fireTimers: async () => { for (const fn of pendingTimers.splice(0)) fn(); await new Promise((resolve) => setImmediate(resolve)); },
+    pendingTimers: () => pendingTimers.length };
 }
 module.exports = { pane, sseFrame, messageEvents, streamResponse };

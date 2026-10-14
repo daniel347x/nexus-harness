@@ -792,8 +792,8 @@ class Handler(BaseHTTPRequestHandler):
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
-            if path in ('/api/claude/send', '/api/claude/control', '/api/claude/state',
-                        '/api/claude/receipt', '/api/claude/control-receipt'):
+            if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect',
+                        '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
             if path == "/api/claude/inspect":
                 if self.command != "POST":
@@ -876,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _claude_manager_route(self, path, query):
         action = path.rsplit('/', 1)[1]
-        mutation = action in ('send', 'control')
+        mutation = action in ('send', 'control', 'reconnect')
         if self.command != ('POST' if mutation else 'GET'):
             raise ReaderError(405, 'method', 'wrong Manager route method')
         common = {'targetRef', 'executionId', 'generation'}
@@ -889,6 +889,10 @@ class Handler(BaseHTTPRequestHandler):
             allowed = common | {'schemaVersion', 'backend'}
             if action == 'send':
                 allowed |= {'messageUuid', 'original', 'submitted'}
+            elif action == 'reconnect':
+                # A reconnect is identity only: no text, no message UUID and no launch
+                # arguments (cwd/model/effort/UUID) ever come from the browser.
+                pass
             else:
                 operation = args.get('operation')
                 additions = {'set_model': {'model'}, 'apply_effort': {'effort'}, 'interrupt': set()}
@@ -922,7 +926,8 @@ class Handler(BaseHTTPRequestHandler):
         reader = getattr(self.server, 'claude_reader', _claude_reader)
         if not isinstance(reader, ClaudeFacade):
             raise ReaderError(409, 'view-only', 'history is view-only; registered host Manager required')
-        result = reader.manager_operation(action, **args)
+        result = (reader.reconnect(**args) if action == 'reconnect'
+                  else reader.manager_operation(action, **args))
         body = json.dumps(result, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         if len(body) > TOOL_PART_LIMIT:
             # A mutation may already be durable. Never label an observation failure a pre-write

@@ -31,7 +31,7 @@ Defaults:
   `stdout.bin`, `stderr.bin`, `stdin.bin` are append-only exact bytes; `launch.json` is secret-safe;
   `prompt.md`, `settings.json`, `mcp.json` are private immutable-per-run snapshots.
 * `host.lock` plus `<uuid>/owner.lock`: exclusive `flock`; the native child inherits its UUID lock.
-  Records include PID + Linux start ticks + boot ID. Restart reconciles witnesses/locks, exposes
+  Records include PID + Linux start ticks + boot ID. Restart and the periodic orphan recheck reconcile witnesses/locks, expose
   lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed bytes
   as `raw_reconciliation_gap`. Neither permits a second writer or semantic replay. A proved gone
   initialized owner with a missing result can resume the same UUID after its durable recovery claim.
@@ -65,7 +65,8 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 |---|---|
 | `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities. |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record. Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
-| `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/config snapshots; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
+| `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
+| `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; unresolved prior effects refuse, no message replay. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `state`, `list` | `state`: `execution_id`; `list`: `{}`. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
@@ -77,7 +78,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `replay`, `subscribe` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. `subscribe` waits for a nonempty page; client `async for page in client.subscribe(...)` pulls pages. Foreign/ahead cursors refuse visibly. Disconnect cancels only that reader. |
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
-| `close_input` | `execution_id`, `generation`; explicit operator action, only without unsettled input. Queues close behind the single writer, records intent/EOF/exit. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
+| `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues EOF behind the single writer; observed new work before actual EOF revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
 
@@ -222,7 +223,8 @@ Native Agent child frames (`parent_tool_use_id` non-null or `isSidechain:true`) 
 lossless raw feed, but never update the primary's context/model witness, Send receipts, retry
 state or parent tool snapshots. Child permission requests still receive the same logged broker
 decision. `task_started/task_progress/task_notification` retain background task observations.
-Background tasks do not block ordinary Manager Send after its primary turn completes, but do
+Background tasks do not block ordinary Manager Send after its primary turn completes, but native-only
+completion/peer turns in running/requires_action state do. Tasks do
 block intentional `close_input` and guarded restart while the owner is live or unproved:
 closing the native conversation could lose them. After proved exit and settled drains, or host
 reconstruction with the PID/start witness absent and UUID lock free, stale retry/background
@@ -277,7 +279,7 @@ the description cap16384, eager tool setting and empty attribution/no-git-instru
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
-as well as immutable prompt/settings/MCP. Python code changes require an idle guarded host restart;
+as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. Python code changes require an idle guarded host restart;
 use `scripts/claude_restart.sh`, not an occupied-host stop. The script never sends a turn.
 
 Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
@@ -286,7 +288,7 @@ The private snapshot/source hashes are recorded; no inline doctrine enters argv.
 launch-local, never a `~/.claude` or project agent install. The child's `model:inherit`, omitted
 `tools` and `disallowedTools:[Agent]` inherit native model/MCP tools while preventing native
 grandchildren. Inherited child-model override/force environment variables are sanitized. Primary
-prompt/settings/MCP/role policy still remain immutable on resume; refreshed child doctrine does
+prompt/settings/role policy and non-URL MCP bytes still remain immutable on resume; refreshed child doctrine does
 not retrofit Agent availability or the primary overlay into an old Manager. Restart composition
 preflight checks the quick doctrine before host contact, and actual launch regenerates it again.
 
@@ -311,6 +313,13 @@ port8766 `/mcp`. Userinfo/query/fragment endpoints refuse (no credential-in-URL 
 `mcp.json` contains `timeout:3600000` and literal `Bearer ${WORKFLOWY_MCP_BEARER}`, not OpenCode's
 `{file:...}`. The bearer is read from the existing broker file or supplied environment and lives
 only in the child environment; it is not extracted from subscription auth or stored in argv/config.
+
+On resume, re-resolve the current environment/gateway endpoint unless the stored launch records an
+explicit operator URL. Only `mcpServers.workflowy.url`'s JSON string token may change; every other
+snapshot byte remains exact. `workflowy_endpoint_reresolved` records prior/current URL and generation.
+Process collection is native idle/empty-level proof, not silence: see the single
+[lifecycle contract](claude-headless-manager.md#conversation-and-process-lifecycle-contract).
+Health/state expose the default 3 h threshold and rotating cadence; unknown evidence stays running.
 
 **ALLOW BY DEFAULT:** every native `can_use_tool` is immediately journaled and answered:
 

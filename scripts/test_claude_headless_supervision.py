@@ -194,14 +194,14 @@ def test_background_tasks_synthetic_result_never_settles_input(tmp_path):
         host, session, clock = await setup(tmp_path)
         try:
             mid=await held(session)
-            frame(session,{'type':'system','subtype':'task_started','task_id':'background','is_backgrounded':True})
+            frame(session,{'type':'system','subtype':'task_started','task_id':'background','run_id':'run-one','is_backgrounded':True})
             frame(session,{'type':'system','subtype':'api_retry','error_status':429})
             frame(session,{'type':'result','uuid':'synthetic','subtype':'success','is_error':False,
                 'origin':{'kind':'task-notification'},'user_message_uuid':mid,'result_index':1})
             assert mid in session.pending and not host.store.get('receipts',session.sid,mid)['completed']
-            assert session.record['native_retry_active']  # synthetic result is not the main retry's end
+            assert not session.record['native_retry_active']  # any successful native result clears stale retry
             frame(session,{'type':'result','uuid':'main-result','subtype':'success','is_error':False,'user_message_uuid':mid})
-            frame(session,{'type':'system','subtype':'task_notification','task_id':'background','status':'completed'})
+            frame(session,{'type':'system','subtype':'task_notification','task_id':'background','run_id':'run-one','status':'completed'})
             assert not session.record['background_unsettled']
             assert len(session.record['synthetic_results'])==1
         finally:

@@ -269,3 +269,28 @@ test('a measured readout without a native window still shows its tokens and as-o
   assert.match(f.el('history-activity').textContent,/ · context 294K · as of \d{2}:\d{2}$/);
   assert.doesNotMatch(f.el('history-activity').textContent,/context unknown/);
 });
+test('Dan: a collected Manager reads sleeping (reconnects on Send) and stays a selectable Send target',async()=>{
+  const live={...session,source:'host',role:'Manager',state:'ready',lifecycle:'live',cwd:'/private',executionId:'cc-new',title:'New live Manager',capabilities:{nativeInput:true,controls:true}};
+  const asleep={...live,title:'Collected Manager',uuid:'collected-uuid',executionId:'cc-collected',generation:1,
+    state:'exited',lifecycle:'sleeping',close_reason:'collected',capabilities:{nativeInput:false,controls:false,reconnect:true},successor:live};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[asleep,live],status:'complete',hasMore:false}):
+    page([],{targetRef:'archived',targetInfo:{...asleep},liveState:{state:'exited',close_reason:'collected'}}));
+  await f.api.browse(asleep);
+  assert.match(f.el('history-activity').textContent,/^sleeping \(reconnects on Send\)/);
+  assert.match(f.el('history-capabilities').textContent,/sleeping \(reconnects on Send\).*Send reconnects the conversation/);
+  assert.equal(f.el('history-target').disabled,false);      // still selectable as a Send target
+  f.api.useTarget();assert.ok(f.messages.some(m=>m.type==='hello'));
+  await f.api.list();
+  const row=f.el('sessions-list').children[0].children.map(n=>n.textContent).find(t=>/Collected Manager/.test(t));
+  assert.match(row,/sleeping \(reconnects on Send\) · Send reconnects it/);
+  assert.doesNotMatch(row,/history \/ context only/);
+});
+test('ownership-unknown, worker and archived history rows gain no reconnect wording or Send capability',async()=>{
+  const unknown={...session,source:'host',role:'Manager',state:'ownership_unknown',lifecycle:'pending',executionId:'cc-unknown',uuid:'unknown-uuid',title:'Unknown owner',capabilities:{nativeInput:false,controls:false,reconnect:false}};
+  const worker={...session,source:'host',role:'worker',state:'exited',lifecycle:'ended',executionId:'cc-worker',uuid:'worker-uuid',title:'Worker row',capabilities:{nativeInput:false,controls:false,reconnect:false}};
+  const history={...session,title:'Archived history',state:'unmanaged-history'};
+  const f=fixture(()=>env({sessions:[unknown,worker,history],status:'complete',hasMore:false}));await f.api.list();
+  const rows=f.el('sessions-list').children[0].children.slice(1).map(n=>n.textContent);
+  assert.equal(rows.length,3);
+  for(const row of rows){assert.doesNotMatch(row,/reconnects on Send|Send reconnects it/);assert.match(row,/history \/ context only/);}
+});

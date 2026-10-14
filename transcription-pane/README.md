@@ -16,7 +16,8 @@ headless host's **durable event feed** through `claude_live.py`; unmanaged sessi
 still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
-busy/idle or task acceptance. Browsing cannot launch/resume/control a process.
+busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
+explicit Send reconnects a collected/ended registered Manager conversation.
 The selected-session banner stays visible above the viewer: Idle, Thinking (observed
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
 last-event age. Missing evidence/history/offline is explicitly unknown; silence
@@ -71,6 +72,12 @@ Only an explicitly **host-registered Manager** can Send or change native model/t
 from the editor. Selecting its live row in the integrated viewer targets it automatically;
 **Use as Send / Refine target** remains a fallback. Validation runs alongside the history load;
 the server checks role, exact UUID and current generation.
+A **collected** (settled, closed on purpose) or proved-ended registered Manager keeps a
+read-only archived authority for Refine and stays selectable as a Send target: the row reads
+**sleeping (reconnects on Send)**, and Send reconnects that exact conversation first (one
+idempotent host reconnect, no browser launch arguments) and then delivers one new journaled
+Send to the reborn generation. Nothing is lost by the close; a resume restores the
+conversation exactly.
 Workers, Conductors and unmanaged history remain view-only, including direct hotkeys/API calls,
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
@@ -134,11 +141,12 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. Role filters distinguish Manager, Conductor,
 workers and unmanaged history. Live writable Managers lead the inventory, newest first,
-with `live`/`ended` labels and a recorded name when available (otherwise the native UUID).
+with `live`/`sleeping (reconnects on Send)`/`ended` labels and a recorded name when available
+(otherwise the native UUID).
 The first inventory page refreshes every ten seconds while visible, and after an observed
 launch/readiness transition; deliberate later-page browsing stays put until Refresh list.
-An ended Manager identifies and links the newest ready Manager in the same workspace.
-Selecting a live or initializing Manager targets only the integrated panel's actual parent;
+An ended Manager identifies and links the newest ready Manager in the same workspace, and a
+sleeping one says nothing is lost: Send reconnects it. Selecting a live or initializing Manager targets only the integrated panel's actual parent;
 history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
 actual same-origin parent editor: hello → parent presence → metadata target →
 validation with an explicit applied/rejected ACK. BroadcastChannel discovers
@@ -195,8 +203,14 @@ come only from the reader; display options never reserialize them.
 
 Host pages use these same endpoints and opaque handles; labels are not routing
 authority. Inventory/target metadata adds `source:"host"`, `role`, `executionId`
-(`cc-<native-uuid>`), integer `generation`, role-bound `capabilities`, `lifecycle`, and
-`liveState` observations. Pages add resident-only `eventUpdates` for stable
+(`cc-<native-uuid>`), integer `generation`, role-bound `capabilities` (including
+`reconnect`: a registered Manager whose Send may wake the conversation), `lifecycle`
+(`live` / `sleeping` / `ended` / `pending`), and
+`liveState` observations (`close_reason` is the host's durable reason, e.g. `collected`;
+native-origin work — `native_session_state` `running`/`requires_action`, an unverified
+`native_state_required` turn, `native_queued_turns` or `pending_native_requests` — visibly blocks
+an ordinary Send just as the host's idle-only gate does).
+Pages add resident-only `eventUpdates` for stable
 partial→final replacements alongside legacy `summaryUpdates`, and bounded
 incident evidence. Reconnect cursors are opaque server witnesses to the durable
 host cursor; gap, generation or epoch boundaries refuse rather than splice.
@@ -241,6 +255,9 @@ An ended host Manager has separate **archived Refine authority**, never Send/con
 Its fully witnessed main prose can still be read and revalidated; incomplete/conflicting replay
 still refuses context. Replay diagnostics never remove an otherwise writable session's Send
 target. Inspector, subagent and context-readout notices are independent observations, not Send gates.
+A collected/ended registered Manager additionally carries **reconnect authority**: the row stays
+selectable as a Send target and Send reconnects the conversation (see below). Ownership-unknown
+records carry neither, and no reconnect is offered while the old owner is unproved.
 
 ### History Refine
 
@@ -278,9 +295,33 @@ partial→final replacements cannot invalidate it; incomplete/bounded history ma
 block Refine, not session Send authority. After pane reconstruction, handle expiry, transient
 validation errors or a generation change, the same registered execution is automatically
 rediscovered and validated; frozen work is cancelled and drafts/old receipts are retained.
-A selection during initialization is polled until writable. An ended Manager remains Send-refused
-with a named live successor offered explicitly; it can separately supply archived Refine context.
-No automatic recovery picks another execution, launches/resumes a process or repeats an intent.
+A selection during initialization is polled until writable. An ended or **sleeping** Manager
+stays selectable as a Send target with a named live successor offered explicitly; it can
+separately supply archived Refine context. No automatic recovery picks another execution,
+launches/resumes a process or repeats an intent.
+
+**Reconnect on Send.** When the selected target is a registered Manager with no live process —
+a collected conversation (**sleeping (reconnects on Send)**) or a proved-ended one — Send first
+calls `POST /api/claude/reconnect` with the exact identity (`targetRef`, `executionId`,
+expected old `generation`) and nothing else: no text, no message UUID, no model/CWD/UUID launch
+arguments. The server refuses every other role, unregistered history and unproved ownership.
+The host reuses a live generation and launches at most one replacement generation, only when
+the old owner is proved gone and its UUID lock is free; ten concurrent reconnects (tabs, races)
+still produce one process, because the operation is idempotent and **not a Send**. The pane then
+observes readiness through the ordinary `state` read, rebinds the editor to the returned
+generation (a fresh target ref), and only then writes one **new** journaled Send (`messageUuid`,
+exact original/submitted) to that generation. A reconnect alone never carries a message; a lost
+reconnect reply is idempotent (re-read state or Send again), never an uncertain Send retry. The
+pane passes the **original expected generation** through: a live newer owner is reused for it,
+while a stale expectation whose transport already ended refuses with the host's own reason
+instead of resuming behind the pane's back. An earlier unacknowledged Send on the **same
+conversation** (any generation) is never repeated by a new UUID: the reconnect may stand, but
+the pane first queries that exact receipt — the generation it was sitting on needs the exact
+replay ACK, an earlier one its exact durable receipt — and only then sends; a different
+conversation's journal stays independent, and the earlier generation's receipt stays visible
+and query-only. Every await around the reconnect, readiness and the new Send is bracketed by
+the frozen-then-rebound target revision, so an edit, retarget or away/back retarget cancels
+with the draft retained. The visible status reads **Reconnecting to ‹name› …**.
 
 Before one POST, the full untrimmed original is saved/read back in existing browser recovery, then
 an exact operation journal (original, submitted boundary-trimmed text, caller UUID, frozen identity)
@@ -319,7 +360,9 @@ Measured previous-call context is available under supervision; unattended seats 
 Fixed same-origin JSON mutations: `POST /api/claude/send` requires schemaVersion:1, backend:'claude',
 targetRef, executionId, generation, messageUuid, original, submitted; `POST /api/claude/control`
 uses the same identity plus requestId, operation (`set_model`+model, `apply_effort`+effort, or
-`interrupt`+optional reason). Read-only GET `state`, `receipt` (+messageUuid), `control-receipt`
+`interrupt`+optional reason); `POST /api/claude/reconnect` carries the identity alone
+(targetRef, executionId, expected generation) — never text, a message UUID or launch arguments —
+and answers the current generation with a fresh target reference for the rebind. Read-only GET `state`, `receipt` (+messageUuid), `control-receipt`
 (+requestId) take exact targetRef/executionId/generation. Receipts can reconcile their safely
 scoped original generation; mutations always require current registration. No browser launch,
 path/argv/CWD/endpoint control. Strict schemas/origin checks; 8 MiB request bound, never cropping.
@@ -678,7 +721,18 @@ They cover dense40-call pages, host/history overlap, durable reconnect/gaps,
 partial→final/replayed/result pairing, old paging, scoped context exclusions,
 live selected inspector settlement, real DOM selection/focus/scroll, view-only
 Claude refusal, hidden-embed polling and narrow/full-width layout. `claude-manager.test.cjs`
-and `claude-manager.html` add registered Manager receipt/control/recovery/race checks. These are inert
+and `claude-manager.html` add registered Manager receipt/control/recovery/race checks.
+`claude-reconnect.test.cjs` adds the batch B pane flow: Send to a sleeping Manager reconnects,
+waits for readiness and delivers one new journaled Send to the rebounded generation; a refused
+reconnect, an edited draft, an edit away/back, a retarget (including away/back and after the
+rebind), a never-writable generation, a native-origin turn/queued-turn/permission busy refusal
+and an unreconciled earlier Send each leave nothing sent and the draft intact; ownership-unknown,
+worker and history targets gain no reconnect. `test_claude_reconnect.py` adds the identity-only
+facade and HTTP contract, the sleeping/ended lifecycle, expected-generation pass-through (live
+newer reuse; stale expectation against an ended transport refuses) and ten-concurrent-reconnect
+idempotency (one launch, no Send mutation). `claude-sessions.test.cjs` adds the sleeping
+row/label and the no-reconnect rows; the actual-markup `claude-manager.html` fixture adds
+sleeping → reconnect → one new-generation Send, and `claude-sessions.html` the sleeping row. These are inert
 transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
 production activation remain unperformed.
 

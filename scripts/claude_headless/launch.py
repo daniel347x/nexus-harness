@@ -17,7 +17,16 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
   must never re-introduce a sanitized variable or an allow-list;
 - MCP is explicit and strict: Workflowy HTTP and the local launch-bound context stdio adapter,
-  with one-hour per-server timeouts. Credentials/callback capabilities live only in child env.
+  with one-hour per-server timeouts. Credentials/callback capabilities live only in child env;
+- the collector's execution-feature envelope (:func:`collector_envelope`) is computed from the
+  actual profile, role policy and environment — native session-state events published, the native
+  cron gate closed (:data:`FORCED_LAUNCH_ENV`), no Monitor or default tool set, no hooks, empty
+  setting sources, no auxiliary-inference request and compaction/memory/fast-mode off — and is
+  recorded in ``safe``. Anything unrecognized renders the launch ineligible (fail-closed), never
+  silently collectible;
+- a resume re-resolves the Workflowy endpoint (explicit override, then ``WORKFLOWY_MCP_URL``, then
+  the dynamic gateway; an endpoint an operator chose explicitly is preserved) and migrates the
+  stored ``mcp.json`` by replacing only the URL's lexical span—every other byte stays exact.
 
 This module sets no timeouts of its own (the CLI's deadlines come from the maintained profile) and
 it never logs: the bearer token is never an argv, file or launch-record value.
@@ -94,6 +103,21 @@ MCP_SERVER_TIMEOUT_MS = 3600000
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultracode")
 """The effort levels the installed CLI documents; anything else is refused, not silently altered."""
+
+FORCED_LAUNCH_ENV = {
+    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
+    "DISABLE_CRON": "1",
+}
+"""Native gates the collector's feature envelope requires, injected unless the profile speaks.
+
+``CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`` makes the CLI publish ``session_state_changed``
+frames (the settled-span evidence); ``DISABLE_CRON=1`` closes the installed headless scheduler,
+which otherwise runs regardless of the offered tools. A fresh launch materializes both in the
+generated settings profile, and a resume carries them in the child environment, **only where the
+active profile has no value for them**: the settings ``env`` block outranks the child environment,
+so a profile that deliberately enables cron or disables the state push keeps its value and
+:func:`collector_envelope` reports that process ineligible instead of overriding or refusing it.
+"""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -188,22 +212,26 @@ def _profile_bytes() -> bytes:
         raise RuntimeError(f"maintained launch profile is unreadable: {PROFILE_PATH}") from exc
 
 
-def _load_profile(raw: bytes) -> dict:
-    """Validate the maintained profile's bytes; a drifted profile fails the launch loudly."""
+def _load_profile(raw: bytes, where: str | None = None) -> dict:
+    """Validate a profile's bytes; a drifted profile fails the launch loudly."""
+    where = where or str(PROFILE_PATH)
     try:
         profile = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"maintained launch profile is not valid JSON: {PROFILE_PATH}") from exc
+        raise ValueError(f"maintained launch profile is not valid JSON: {where}") from exc
     if not isinstance(profile, dict):
-        raise ValueError(f"maintained launch profile must be a JSON object: {PROFILE_PATH}")
+        raise ValueError(f"maintained launch profile must be a JSON object: {where}")
     env = profile.get("env")
     if not isinstance(env, dict) or not env:
-        raise ValueError(f"maintained launch profile has no env block: {PROFILE_PATH}")
+        raise ValueError(f"maintained launch profile has no env block: {where}")
     for name, value in env.items():
         if not isinstance(name, str) or not isinstance(value, str) or not value:
-            raise ValueError(f"profile env must map names to non-empty strings: {PROFILE_PATH}")
+            raise ValueError(f"profile env must map names to non-empty strings: {where}")
         if _is_removed_env(name):
-            raise ValueError(f"profile env must not carry the sanitized variable {name}: {PROFILE_PATH}")
+            raise ValueError(f"profile env must not carry the sanitized variable {name}: {where}")
+    # A profile may carry the collector gates with any value: a deliberate cron enablement or
+    # state-push disable is legal and is reported as ineligible by collector_envelope (the
+    # Manager's ruling: never collect such a process), never silently overridden or refused.
     if "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS" in env:
         raise ValueError(
             "the positive capacity-wait cap must stay out of the maintained profile: "
@@ -217,6 +245,222 @@ def _load_profile(raw: bytes) -> dict:
         if key in profile:
             raise ValueError(f"the maintained profile must not carry {key}: {PROFILE_PATH}")
     return profile
+
+
+# ---------------------------------------------------------------------------------------------
+# The collector feature envelope
+# ---------------------------------------------------------------------------------------------
+
+ENVELOPE_REVIEWED_PROFILE_KEYS = frozenset({
+    "autoCompactEnabled", "autoMemoryEnabled", "idleCompaction", "fastMode",
+    "attribution", "includeGitInstructions", "bashOutputMaxChars", "env",
+})
+"""Settings keys the feature envelope has reviewed as inert for hidden native work."""
+
+ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV = frozenset({
+    "DISABLE_AUTOUPDATER", "DISABLE_ERROR_REPORTING", "DISABLE_TELEMETRY",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+})
+"""Telemetry/updater opt-outs explicitly reviewed as inert for native hidden work.
+
+Reviewed against the pinned CLI's own environment-variable documentation and exercised by the
+private native acceptance fixture, which launches the CLI with them set: they stop outbound
+telemetry, error reporting, feedback traffic and auto-update (the non-essential-traffic one also
+stops feature-flag evaluation). None of them starts, schedules or hides native work, so an
+inherited value is permitted. Any other inherited ``ENABLE_*``/``DISABLE_*`` name is unknown and
+renders the launch ineligible.
+
+Every other ``DISABLE_``/``ENABLE_`` review candidate must be added here explicitly, with the
+reason it is inert.
+"""
+
+ENVELOPE_REVIEWED_PROFILE_ENV = frozenset({
+    "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "ENABLE_TOOL_SEARCH", "API_TIMEOUT_MS",
+    "API_FORCE_IDLE_TIMEOUT", "CLAUDE_ENABLE_BYTE_WATCHDOG", "CLAUDE_ENABLE_STREAM_WATCHDOG",
+    "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_MAX_RETRIES",
+    "MCP_TIMEOUT", "MCP_CONNECT_TIMEOUT_MS", "CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "MCP_TOOL_TIMEOUT",
+    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+    "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+    "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS", "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS",
+    "CLAUDE_CODE_WEBFETCH_DEADLINE_MS", "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
+    "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS", "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS",
+    "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+    *FORCED_LAUNCH_ENV,
+    *ENVELOPE_REVIEWED_INERT_TELEMETRY_ENV,
+})
+"""Environment names the envelope has reviewed: deadlines, gates and display, not features."""
+
+ENVELOPE_FEATURE_GATE_NAMESPACES = ("CLAUDE_", "ANTHROPIC_", "ENABLE_", "DISABLE_")
+"""Inherited namespaces whose unknown names may enable native features; reviewed names pass.
+
+Native feature gates often live in the ``ENABLE_*``/``DISABLE_*`` families (for example a
+progress-summaries or Monitor gate), so an unreviewed name in any of these namespaces is unknown
+feature enablement. Arbitrary OS environment names outside them are not the envelope's business.
+"""
+
+QUALIFIED_CLI_VERSION = "2.1.299"
+"""The CLI version the collector's readback contract was qualified on; never assumed by launch."""
+
+_AUXILIARY_INERT_VALUES = (False, None, "", "0", "false", "off", "no")
+
+
+def _flatten(text: str) -> str:
+    """A name folded to bare lowercase alphanumerics, for evidence matching only."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _requests_auxiliary(profile: dict, argv: list, env: dict, needle: str) -> list[str]:
+    """Names or arguments whose non-inert value appears to request one auxiliary-inference feature.
+
+    ``env`` is the effective environment — the profile ``env`` block applied over the child
+    environment — so an inherited ``ENABLE_PROGRESS_SUMMARIES=1`` is seen even though no profile
+    key mentions it. Explicitly inert values (``0``/``false``/…), including the reviewed
+    telemetry/updater opt-outs, are not requests.
+    """
+    evidence: list[str] = []
+    settings = dict(profile)
+    profile_env = settings.pop("env", {})
+    for name, value in settings.items():
+        if needle in _flatten(name) and value not in _AUXILIARY_INERT_VALUES:
+            evidence.append(name)
+    for source in (profile_env, env):
+        if not isinstance(source, dict):
+            continue
+        for name, value in source.items():
+            if needle in _flatten(name) and value not in _AUXILIARY_INERT_VALUES:
+                evidence.append(name)
+    for token in argv:
+        if token == "summarized":
+            continue  # --thinking-display: live display only, not a summary request
+        if needle in _flatten(token):
+            evidence.append(token)
+    return sorted(set(evidence))
+
+
+# @beacon[
+#   id=claude-headless@collector_envelope,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Qualifies or refuses one launch for the settled-process collector from the actual profile, role policy and environment; unknown enablement is ineligible, never collectible.,
+# ]
+def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> dict:
+    """Qualify one launch for the host's settled-process collector — fail-closed.
+
+    The envelope is the launch-scope half of the collector's admission: it is computed from the
+    actual settings profile, role policy, fixed argv and effective environment, never asserted.
+    The settings ``env`` block outranks the child environment, so the facts below are the values
+    the native process actually runs with. ``eligible`` is true only when a process built exactly
+    this way can be shown to have no known hidden work: native session-state events are published
+    (``CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`` or ``CLAUDE_CODE_SDK_READS_SESSION_STATE=1``),
+    the native scheduler gate ``DISABLE_CRON=1`` is closed, the role policy names an explicit tool
+    list without Monitor, the settings carry no hooks block and ``--setting-sources`` is empty, no
+    setting, effective environment name or argument appears to request prompt suggestions or
+    progress summaries, automatic and idle compaction, automatic memory and fast mode are off, and
+    every settings key and every environment name in the feature-gate namespaces
+    (:data:`ENVELOPE_FEATURE_GATE_NAMESPACES`) is one this module has reviewed — the reviewed
+    telemetry/updater opt-outs pass; anything else fails closed. Each failing fact adds one reason.
+
+    A deliberate profile value is never overridden: a profile that enables cron or disables the
+    state-event push simply produces ``eligible: false`` (``cron_gate_open`` /
+    ``state_events_missing``) rather than a refusal, exactly as the collection ruling requires.
+
+    ``version_verified_here`` stays false on purpose: the launch never runs the CLI, so the
+    collector's own boundary readback must additionally confirm ``qualified_cli_version`` and the
+    native idle/empty-task evidence before it may collect a process.
+    """
+    profile_env = profile.get("env") if isinstance(profile.get("env"), dict) else {}
+    # The settings env block outranks the child environment, so these are the values the native
+    # process actually runs with; a deliberate profile value always wins over an injected one.
+    effective_env = {**env, **profile_env}
+    tools = policy.get("tools")
+    default_tools = tools == "default"
+    monitor_offered = not isinstance(tools, list) or any(
+        isinstance(tool, str) and tool.lower() == "monitor" for tool in tools)
+    state_variable = next((name for name in
+        ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "CLAUDE_CODE_SDK_READS_SESSION_STATE")
+        if effective_env.get(name) == "1"), None)
+    cron_disabled = effective_env.get("DISABLE_CRON") == "1"
+    hooks_absent = "hooks" not in profile
+    setting_sources = None
+    if "--setting-sources" in argv:
+        index = argv.index("--setting-sources")
+        setting_sources = argv[index + 1] if index + 1 < len(argv) else None
+    setting_sources_empty = setting_sources == ""
+    auto_compaction_off = (profile.get("autoCompactEnabled") is False
+                           and effective_env.get("DISABLE_AUTO_COMPACT") == "1")
+    idle_compaction_off = profile.get("idleCompaction") is False
+    auto_memory_off = profile.get("autoMemoryEnabled") is False
+    fast_mode_off = profile.get("fastMode") is False
+    suggestions = _requests_auxiliary(profile, argv, effective_env, "suggestion")
+    summaries = _requests_auxiliary(profile, argv, effective_env, "summar")
+    unknown_keys = sorted(key for key in profile if key not in ENVELOPE_REVIEWED_PROFILE_KEYS)
+    unknown_env = sorted({name for name in profile_env
+                          if name not in ENVELOPE_REVIEWED_PROFILE_ENV} |
+                         {name for name in effective_env
+                          if name.startswith(ENVELOPE_FEATURE_GATE_NAMESPACES)
+                          and name not in ENVELOPE_REVIEWED_PROFILE_ENV})
+
+    reasons: list[str] = []
+    if state_variable is None:
+        reasons.append("state_events_missing: neither CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS nor "
+                       "CLAUDE_CODE_SDK_READS_SESSION_STATE is '1' in the effective environment")
+    if not cron_disabled:
+        reasons.append("cron_gate_open: DISABLE_CRON is not '1' in the effective environment")
+    if default_tools:
+        reasons.append("default_tools: the role policy uses the default native tool set, which "
+                       "does not exclude Monitor or unknown features")
+    if monitor_offered and not default_tools:
+        reasons.append("monitor_offered: 'Monitor' is in the role tools list")
+    if not hooks_absent:
+        reasons.append("hooks_present: the settings profile carries a hooks block")
+    if not setting_sources_empty:
+        reasons.append(f"setting_sources_not_empty: --setting-sources is {setting_sources!r}")
+    if suggestions:
+        reasons.append("prompt_suggestions_requested: " + ", ".join(suggestions))
+    if summaries:
+        reasons.append("progress_summaries_requested: " + ", ".join(summaries))
+    if not auto_compaction_off:
+        reasons.append("auto_compaction_not_off: autoCompactEnabled is not false or "
+                       "DISABLE_AUTO_COMPACT is not '1'")
+    if not idle_compaction_off:
+        reasons.append("idle_compaction_not_off: idleCompaction is not false")
+    if not auto_memory_off:
+        reasons.append("auto_memory_not_off: autoMemoryEnabled is not false")
+    if not fast_mode_off:
+        reasons.append("fast_mode_not_off: fastMode is not false")
+    if unknown_keys:
+        reasons.append("unknown_profile_keys: " + ", ".join(unknown_keys))
+    if unknown_env:
+        reasons.append("unknown_env_names: " + ", ".join(unknown_env))
+
+    return {
+        "eligible": not reasons,
+        "reasons": reasons,
+        "qualified_cli_version": QUALIFIED_CLI_VERSION,
+        "version_verified_here": False,
+        "version_note": ("the launch never runs the CLI; the collector's boundary readback must "
+                         f"confirm claude_code_version {QUALIFIED_CLI_VERSION} and native idle "
+                         "with an empty task level before any collection"),
+        "facts": {
+            "state_events_enabled": state_variable is not None,
+            "state_events_variable": state_variable,
+            "cron_disabled": cron_disabled,
+            "monitor_not_offered": not monitor_offered,
+            "tools_policy": "default" if default_tools else
+                            sorted(tools) if isinstance(tools, list) else "unknown",
+            "hooks_absent": hooks_absent,
+            "setting_sources_empty": setting_sources_empty,
+            "prompt_suggestions_not_requested": not suggestions,
+            "progress_summaries_not_requested": not summaries,
+            "auto_compaction_off": auto_compaction_off,
+            "idle_compaction_off": idle_compaction_off,
+            "auto_memory_off": auto_memory_off,
+            "fast_mode_off": fast_mode_off,
+            "unknown_profile_keys": unknown_keys,
+            "unknown_env_names": unknown_env,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------------------------
@@ -275,14 +519,206 @@ def _validate_endpoint(url: str) -> str:
     return url
 
 
-def _resolve_endpoint(workflowy_url: str | None, environ: dict) -> str:
-    """Explicit argument, then ``WORKFLOWY_MCP_URL``, then the gateway-derived daemon URL."""
+def resolve_workflowy_endpoint(workflowy_url: str | None = None,
+                               environ: dict | None = None) -> dict:
+    """Resolve the current Workflowy MCP endpoint and where it came from.
+
+    Order: an explicit startup override, then ``WORKFLOWY_MCP_URL``, then the dynamic WSL default
+    gateway. Returns ``{"url": ..., "source": "explicit" | "environment" | "gateway"}``; the source
+    is what lets a resume tell a deliberate operator endpoint from a gateway address that may have
+    changed after a reboot.
+    """
+    env = os.environ if environ is None else environ
     if workflowy_url is not None:
-        return _validate_endpoint(workflowy_url)
-    inherited = environ.get(WORKFLOWY_URL_ENV)
+        return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
+    inherited = env.get(WORKFLOWY_URL_ENV)
     if inherited:
-        return _validate_endpoint(inherited)
-    return _validate_endpoint(f"http://{default_gateway_ip()}:{WORKFLOWY_PORT}{WORKFLOWY_PATH}")
+        return {"url": _validate_endpoint(inherited), "source": "environment"}
+    return {"url": _validate_endpoint(
+        f"http://{default_gateway_ip()}:{WORKFLOWY_PORT}{WORKFLOWY_PATH}"), "source": "gateway"}
+
+
+def _decode_saved_mcp(saved_mcp: bytes) -> str:
+    """The stored snapshot as text, refusing anything but exact UTF-8 bytes."""
+    try:
+        return saved_mcp.decode("utf-8")
+    except (AttributeError, UnicodeDecodeError) as exc:
+        raise ValueError("the stored MCP snapshot is not UTF-8 bytes") from exc
+
+
+def _scan_json_string(text: str, index: int) -> tuple[str, int]:
+    """Decode the JSON string token starting at ``index``; return (value, index after it)."""
+    if index >= len(text) or text[index] != '"':
+        raise ValueError("expected a JSON string")
+    end = index + 1
+    while end < len(text):
+        if text[end] == "\\":
+            end += 2
+            continue
+        if text[end] == '"':
+            token = text[index:end + 1]
+            try:
+                return json.loads(token), end + 1
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"malformed JSON string token: {exc}") from exc
+        end += 1
+    raise ValueError("unterminated JSON string")
+
+
+def _scan_json_value(text: str, index: int, path: tuple, spans: dict) -> int:
+    """Walk one JSON value, recording ``path`` → (start, end) for every string-value token."""
+    while index < len(text) and text[index] in " \t\r\n":
+        index += 1
+    if index >= len(text):
+        raise ValueError("the snapshot ends inside a JSON value")
+    char = text[index]
+    if char == "{":
+        index += 1
+        while True:
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index < len(text) and text[index] == "}":
+                return index + 1
+            key, index = _scan_json_string(text, index)
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index >= len(text) or text[index] != ":":
+                raise ValueError("malformed JSON object member")
+            index += 1
+            start = index
+            while start < len(text) and text[start] in " \t\r\n":
+                start += 1
+            index = _scan_json_value(text, index, path + (key,), spans)
+            if start < len(text) and text[start] == '"':
+                spans[path + (key,)] = (start, index)
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index < len(text) and text[index] == ",":
+                index += 1
+                continue
+            if index < len(text) and text[index] == "}":
+                return index + 1
+            raise ValueError("malformed JSON object")
+    if char == "[":
+        index += 1
+        item = 0
+        while True:
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index < len(text) and text[index] == "]":
+                return index + 1
+            index = _scan_json_value(text, index, path + (item,), spans)
+            item += 1
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index < len(text) and text[index] == ",":
+                index += 1
+                continue
+            if index < len(text) and text[index] == "]":
+                return index + 1
+            raise ValueError("malformed JSON array")
+    if char == '"':
+        _, end = _scan_json_string(text, index)
+        return end
+    end = index
+    while end < len(text) and text[end] not in ",}] \t\r\n":
+        end += 1
+    if end == index:
+        raise ValueError("malformed JSON value")
+    return end
+
+
+def _workflowy_url_span(text: str) -> tuple[int, int, str]:
+    """The exact (start, end, value) of the ``mcpServers.workflowy.url`` string token in *text*."""
+    spans: dict = {}
+    end = _scan_json_value(text, 0, (), spans)
+    while end < len(text) and text[end] in " \t\r\n":
+        end += 1
+    if end != len(text):
+        raise ValueError("the stored MCP snapshot has trailing content")
+    span = spans.get(("mcpServers", "workflowy", "url"))
+    if span is None:
+        raise ValueError("the stored MCP snapshot has no mcpServers.workflowy.url string")
+    value = json.loads(text[span[0]:span[1]])
+    if not isinstance(value, str) or value != json.loads(
+            text)["mcpServers"]["workflowy"]["url"]:
+        raise ValueError("mcpServers.workflowy.url is not a plain JSON string")
+    return span[0], span[1], value
+
+
+# @beacon[
+#   id=claude-headless@migrate_mcp_endpoint,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Rewrites one stored mcp.json to a re-resolved Workflowy URL by replacing only the URL's lexical span; every other byte stays exact.,
+# ]
+def migrate_mcp_endpoint(saved_mcp: bytes, endpoint: str) -> dict:
+    """Rewrite one stored ``mcp.json`` snapshot to ``endpoint``, byte-for-byte elsewhere.
+
+    Only the ``mcpServers.workflowy.url`` JSON string token's lexical span is replaced: key order,
+    indentation, whitespace, escaping and every other value stay exactly as stored, so a resumed
+    generation's snapshot differs from the old one only in the URL and the configuration hash can
+    prove it. The same URL returns the original bytes unchanged. Returns ``{"bytes", "changed",
+    "previous_url", "url", "url_span"}``; a snapshot that is not UTF-8, not valid JSON, or carries
+    no workflowy URL refuses with ``ValueError``.
+    """
+    endpoint = _validate_endpoint(endpoint)
+    text = _decode_saved_mcp(saved_mcp)
+    start, end, previous_url = _workflowy_url_span(text)
+    if previous_url == endpoint:
+        return {"bytes": saved_mcp, "changed": False, "previous_url": previous_url,
+                "url": endpoint, "url_span": [start, end]}
+    migrated_text = text[:start] + json.dumps(endpoint) + text[end:]
+    before = json.loads(text)
+    after = json.loads(migrated_text)
+    expected = json.loads(json.dumps(before))
+    expected["mcpServers"]["workflowy"]["url"] = endpoint
+    if after != expected:
+        raise ValueError("refusing an MCP snapshot migration that changes more than the URL")
+    return {"bytes": migrated_text.encode("utf-8"), "changed": True,
+            "previous_url": previous_url, "url": endpoint, "url_span": [start, end]}
+
+
+def mcp_url_only_change(prior: bytes, current: bytes) -> dict:
+    """Whether *current* is exactly *prior* with only the Workflowy URL value replaced.
+
+    The host's resume admission uses ``url_only``/``identical``: a resume may re-point a stored MCP
+    snapshot at a re-resolved endpoint and nothing else. A snapshot that cannot be parsed or does
+    not carry the URL reports ``url_only: False`` with the reason in ``error`` instead of raising.
+    """
+    if prior == current:
+        try:
+            previous_url = _workflowy_url_span(_decode_saved_mcp(prior))[2]
+        except ValueError:
+            previous_url = None
+        return {"identical": True, "url_only": True, "previous_url": previous_url,
+                "current_url": previous_url}
+    try:
+        previous_url = _workflowy_url_span(_decode_saved_mcp(prior))[2]
+        current_url = _workflowy_url_span(_decode_saved_mcp(current))[2]
+        expected = migrate_mcp_endpoint(prior, current_url)["bytes"]
+    except ValueError as exc:
+        return {"identical": False, "url_only": False, "previous_url": None,
+                "current_url": None, "error": str(exc)}
+    return {"identical": False, "url_only": expected == current,
+            "previous_url": previous_url, "current_url": current_url}
+
+
+def _resume_endpoint(saved_launch: dict, previous_url: str, workflowy_url: str | None,
+                     environ: dict) -> dict:
+    """Where a resumed generation's Workflowy endpoint comes from.
+
+    An explicit startup override wins. Otherwise an endpoint the operator chose explicitly at the
+    original launch is preserved as standing intent; every other source (inherited
+    ``WORKFLOWY_MCP_URL``, the dynamic gateway, or a record from before the source field existed)
+    is re-resolved now, because a gateway address baked into an old snapshot can be stale after a
+    reboot.
+    """
+    if workflowy_url is not None:
+        return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
+    if saved_launch.get("workflowy_url_source") == "explicit":
+        return {"url": _validate_endpoint(previous_url), "source": "explicit"}
+    return resolve_workflowy_endpoint(None, environ)
 
 
 def _resolve_bearer(environ: dict) -> str:
@@ -373,7 +809,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools and launch-local Manager quick agent with Max-only environment; resumes preserve primary prompt and policy.,
+#   comment=Builds repository role tools, forced collector gates and launch-local Manager quick agent with Max-only environment; resumes preserve stored bytes and migrate only the Workflowy URL.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -402,12 +838,25 @@ def build_launch(
     - ``argv``: the fixed argument list, in order, for ``subprocess.Popen(..., shell=False)``. No
       caller-supplied flags, no prompt body and no secret ever enter it.
     - ``env``: the complete child environment — the sanitized inherited environment, the profile's
-      ``env`` block, and the Workflowy bearer injected as ``WORKFLOWY_MCP_BEARER``. It contains
-      the secret; never log it.
+      ``env`` block, the forced collector gates and the Workflowy bearer injected as
+      ``WORKFLOWY_MCP_BEARER``. It contains the secret; never log it.
     - ``safe``: the JSON-serializable launch record — argv, requested choices, paths, the prompt
-      and configuration SHA-256 digests, and the removed environment variable *names*. It carries
-      no prompt text, no environment values and no secret.
-    - ``profile``: the applied maintained profile (the exact object written to ``settings.json``).
+      and configuration SHA-256 digests, the removed environment variable *names*, the Workflowy
+      endpoint's source (``workflowy_url_source``: ``explicit``, ``environment`` or ``gateway``)
+      and the launch-scope ``collector_envelope``. It carries no prompt text, no environment
+      values and no secret. A resume also carries ``workflowy_url_previous`` and
+      ``workflowy_url_changed``.
+    - ``profile``: the applied profile (the exact object written to ``settings.json``): the
+      maintained profile plus the forced collector gates on a fresh launch; the stored profile
+      byte-identical on a resume.
+
+    A fresh launch materializes :data:`FORCED_LAUNCH_ENV` in the generated profile where the
+    maintained profile is silent. A resume keeps the stored ``prompt.md``/``settings.json`` bytes
+    exactly and writes ``mcp.json`` as the stored bytes with only the
+    ``mcpServers.workflowy.url`` span migrated to the endpoint resolved now
+    (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
+    endpoint the original record marked ``explicit`` is preserved as operator intent, and every
+    other source is re-resolved (``WORKFLOWY_MCP_URL``, then the dynamic gateway).
 
     Raises ``ValueError`` for a policy or input violation (bad UUID, missing directory, refused
     endpoint, unknown effort) and ``RuntimeError`` when the profile, the bearer token or the
@@ -434,13 +883,31 @@ def build_launch(
         raise ValueError('snapshot_source is resume-only')
     policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
-    profile = _load_profile(raw_profile)
+    profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None)
     for name, value in profile["env"].items():
         child_env[name] = value
+    for name, value in FORCED_LAUNCH_ENV.items():
+        if name not in profile["env"]:
+            # The settings env block outranks the child environment: inject the gate only while
+            # the profile is silent about it. A deliberate profile value (e.g. DISABLE_CRON=0)
+            # stays exactly as written; collector_envelope reports that process ineligible.
+            child_env[name] = value
 
-    saved_mcp = (source / 'mcp.json').read_bytes() if source else None
-    endpoint = (_validate_endpoint(json.loads(saved_mcp)['mcpServers']['workflowy']['url'])
-                if source else _resolve_endpoint(workflowy_url, base_environ))
+    if source is None:
+        # The generated profile materializes the collector's native gates where the maintained
+        # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
+        # child environment only, and only where the stored profile is silent.
+        profile = {**profile, "env": {**FORCED_LAUNCH_ENV, **profile["env"]}}
+        resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
+        previous_url = None
+        mcp_bytes = None  # built from the resolved endpoint below
+    else:
+        saved_mcp = (source / 'mcp.json').read_bytes()
+        previous_url = _workflowy_url_span(_decode_saved_mcp(saved_mcp))[2]
+        saved_launch = json.loads((source / 'launch.json').read_text(encoding='utf-8'))
+        resolution = _resume_endpoint(saved_launch, previous_url, workflowy_url, base_environ)
+        mcp_bytes = migrate_mcp_endpoint(saved_mcp, resolution['url'])['bytes']
+    endpoint = resolution['url']
     child_env[BEARER_ENV] = _resolve_bearer(base_environ)
 
     prompt_path = run_dir / "prompt.md"
@@ -450,25 +917,26 @@ def build_launch(
     if source and prompt_bytes != (source / 'prompt.md').read_bytes():
         raise ValueError('resume prompt differs from snapshot')
     settings_bytes = raw_profile if source else (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    mcp_config = {
-        "mcpServers": {
-            "context": {
-                "type": "stdio",
-                "command": sys.executable,
-                "args": [str(Path(__file__).resolve().parents[1] / 'claude_context_mcp.py')],
-                "env": {name: '${' + name + '}' for name in
-                        ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET')},
-                "timeout": MCP_SERVER_TIMEOUT_MS,
+    if mcp_bytes is None:
+        mcp_config = {
+            "mcpServers": {
+                "context": {
+                    "type": "stdio",
+                    "command": sys.executable,
+                    "args": [str(Path(__file__).resolve().parents[1] / 'claude_context_mcp.py')],
+                    "env": {name: '${' + name + '}' for name in
+                            ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET')},
+                    "timeout": MCP_SERVER_TIMEOUT_MS,
+                },
+                "workflowy": {
+                    "type": "http",
+                    "url": endpoint,
+                    "headers": {"Authorization": f"Bearer ${{{BEARER_ENV}}}"},
+                    "timeout": MCP_SERVER_TIMEOUT_MS,
+                },
             },
-            "workflowy": {
-                "type": "http",
-                "url": endpoint,
-                "headers": {"Authorization": f"Bearer ${{{BEARER_ENV}}}"},
-                "timeout": MCP_SERVER_TIMEOUT_MS,
-            },
-        },
-    }
-    mcp_bytes = saved_mcp if source else (json.dumps(mcp_config, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        }
+        mcp_bytes = (json.dumps(mcp_config, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _write_private(prompt_path, prompt_bytes)
     _write_private(settings_path, settings_bytes)
     _write_private(mcp_path, mcp_bytes)
@@ -518,6 +986,7 @@ def build_launch(
         "thinking_display_requested": "summarized",
         "role_policy": policy,
         "workflowy_url": endpoint,
+        "workflowy_url_source": resolution['source'],
         "run_dir": str(run_dir),
         "paths": {
             "prompt": str(prompt_path),
@@ -529,7 +998,11 @@ def build_launch(
         "mcp_sha256": _sha256(mcp_bytes),
         "profile_sha256": _sha256(raw_profile),
         "removed_env_names": removed_env_names,
+        "collector_envelope": collector_envelope(profile, policy, argv, child_env),
     }
+    if source is not None:
+        safe['workflowy_url_previous'] = previous_url
+        safe['workflowy_url_changed'] = endpoint != previous_url
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)

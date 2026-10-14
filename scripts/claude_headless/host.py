@@ -86,7 +86,7 @@ async def subscription_preflight():
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer and background tasks; forwarded child records stay separate from primary context models receipts and tool snapshots.,
+#   comment=Owns one journaled CLI writer with native state/task projection and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -102,10 +102,48 @@ class NativeSession:
         self.control_tasks = set()
         self.context_revision = 0
         self.context_stream = None
+        self.settled_since = None  # monotonic, never restored across host/process generations
+        self.work_revision = 0
+        self.frame_number = 0
+        self.collection_in_progress = False
+        self.settlement_probe = None
+        self.close_revision = None
+        self.close_settled_since = None
 
     def update(self, **values):
         self.record.update(values)
+        from .settlement import settlement_blockers
+        blockers = settlement_blockers(self.record, require_native=True,
+            ignore_control=(self.settlement_probe or {}).get('request_id'))
+        if blockers:
+            self.settled_since = None
+        elif self.settled_since is None:
+            self.settled_since = self.host.monotonic()
+        self.record['settled_age_seconds'] = (max(0, self.host.monotonic() - self.settled_since)
+            if self.settled_since is not None else None)
         self.store.put('sessions', self.sid, self.record)
+
+    def reset_settlement(self):
+        self.work_revision += 1
+        self.settled_since = None
+
+    # @beacon[
+    #   id=opc@NativeSession.close_input,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The shared-predicate EOF admission point; native work arriving before the writer closes input revokes the authorization.,
+    # ]
+    def close_input(self, *, reason='manual', settled_age=None):
+        from .settlement import settlement_blockers
+        blockers = settlement_blockers(self.record, ignore_control=(self.settlement_probe or {}).get('request_id'))
+        if blockers:
+            raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
+        self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age})
+        self.close_revision = self.work_revision
+        self.close_settled_since = self.settled_since
+        self.update(state='input_closing', close_reason=reason, collected_settled_age_seconds=settled_age,
+                    collection_proof=None)
+        self.writes.put_nowait('close_input')
 
     def event(self, kind, detail=None, **raw):
         result = self.store.event(self.sid, self.generation, kind, detail, **raw)
@@ -143,8 +181,22 @@ class NativeSession:
             if item is None:
                 return
             if item == 'close_input':
+                from .settlement import settlement_blockers
+                blockers = settlement_blockers({**self.record, 'state': 'ready'},
+                    ignore_control=(self.settlement_probe or {}).get('request_id'))
+                if blockers or self.close_revision != self.work_revision:
+                    self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
+                    self.update(state='ready', close_reason=None, collected_settled_age_seconds=None,
+                                collection_proof=None)
+                    continue
                 self.process.stdin.close()
                 self.event('stdin_closed')
+                if self.record.get('close_reason') == 'collected':
+                    age = (max(0, self.host.monotonic() - self.close_settled_since)
+                        if self.close_settled_since is not None else self.record.get('collected_settled_age_seconds'))
+                    proof = {**(self.record.get('collection_proof') or {}), 'settled_age_seconds': age}
+                    self.update(collection_proof=proof, collected_settled_age_seconds=age)
+                    self.event('process_collected', proof)
                 continue
             data, cursor, kind, detail = item
             if self.infrastructure_error:
@@ -157,6 +209,10 @@ class NativeSession:
                     receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
                     receipt['written'] = True
                     self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
+                elif kind == 'permission':
+                    pending = dict(self.record.get('pending_native_requests') or {})
+                    pending.pop(detail['request_id'], None)
+                    self.update(pending_native_requests=pending)
             except (BrokenPipeError, ConnectionResetError):
                 self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                 if kind == 'user':
@@ -238,6 +294,9 @@ class NativeSession:
         cursor = self.event(kind, {key: event.get(key) for key in
             ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, **raw_ref)
         self.update(last_native_cursor=cursor)
+        self.frame_number += 1
+        if kind == 'unknown_frame' or unterminated:
+            self.update(protocol_attention=True)
         if unterminated:
             self.event('unterminated_frame', {'frame_cursor': cursor})
         try:
@@ -252,12 +311,28 @@ class NativeSession:
         # the lossless feed, but never let child usage/model/results/echoes mutate the
         # Manager's own context, receipt, history leaf or applied-model witness.
         task_lifecycle = typ == 'system' and event.get('subtype') in (
-            'task_started', 'task_progress', 'task_notification', 'background_tasks_changed')
+            'task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed')
+        if (typ == 'system' and event.get('subtype') == 'background_tasks_changed' and
+                (event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True)):
+            # A child-scoped empty registry is never initialize's PRIMARY snapshot.
+            self.reset_settlement()
+            self.update(background_level_known=False, last_subagent_cursor=cursor)
+            return
         if (event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True) and not task_lifecycle:
             if typ == 'control_request':
                 self.permission(event, text, cursor)
             self.update(last_subagent_cursor=cursor)
             return
+        if typ in ('user', 'assistant', 'command_lifecycle', 'stream_event'):
+            self.reset_settlement()
+        if typ == 'system' and event.get('subtype') == 'session_state_changed':
+            state = event.get('state')
+            if state not in ('idle', 'running', 'requires_action'):
+                self.update(protocol_attention=True, native_session_state='unknown')
+            else:
+                if state != self.record.get('native_session_state') or state != 'idle':
+                    self.reset_settlement()
+                self.update(native_session_state=state, native_state_cursor=cursor)
         if (typ in ('user', 'assistant')
                 or (typ == 'system' and event.get('subtype') == 'compact_boundary')
                 or (typ == 'stream_event' and (event.get('event') or {}).get('type') in
@@ -298,8 +373,35 @@ class NativeSession:
                 control.update(status=response.get('subtype', 'unknown'), response=response,
                                response_cursor=cursor, response_at=time.time())
                 self.store.put('controls', self.sid, control, rid)
-                if control['subtype'] == 'initialize':
+                pending = [key for key in self.record.get('pending_control_requests', []) if key != rid]
+                self.update(pending_control_requests=pending)
+                if control['subtype'] == 'initialize' and control.get('settlement_readback'):
+                    probe = self.settlement_probe
+                    body = response.get('response') or {}
+                    if probe and probe['request_id'] == rid:
+                        valid = (response.get('subtype') == 'success' and
+                            type(body.get('pid')) is int and body['pid'] == self.process.pid and
+                            probe['generation'] == self.generation and
+                            body.get('session_state') in ('idle', 'running', 'requires_action') and
+                            body.get('claude_code_version') == '2.1.299' and
+                            not any(response.get(key) or body.get(key) for key in
+                                ('pending_permission_requests', 'pending_user_dialog_requests')))
+                        probe.update(response_frame=self.frame_number, response_cursor=cursor,
+                            response_at=self.host.monotonic(), valid=valid,
+                            session_state=body.get('session_state'))
+                        if valid:
+                            self.update(native_session_state=body['session_state'])
+                    for key in ('pending_permission_requests', 'pending_user_dialog_requests'):
+                        for envelope, path in ((response, ('response', key)),
+                                (body, ('response', 'response', key))):
+                            if envelope.get(key):
+                                for pending_request, pending_raw in array_items_raw(member_raw(text, *path)):
+                                    self.permission(pending_request, pending_raw, cursor)
+                elif control['subtype'] == 'initialize':
                     account = response.get('response', {}).get('account', {})
+                    native_state = response.get('response', {}).get('session_state')
+                    if native_state in ('idle', 'running', 'requires_action'):
+                        self.update(native_session_state=native_state, native_state_cursor=cursor)
                     confirmed = 'max' in str(account.get('subscriptionType', '')).lower()
                     self.update(initialized=response.get('subtype') == 'success',
                                 initialize_max_confirmed=confirmed,
@@ -341,6 +443,11 @@ class NativeSession:
                     receipt.update(started=True, status='started')
                 self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'result':
+            self.reset_settlement()
+            queued = event.get('queued_turn_count')
+            if queued is not None and (type(queued) is not int or queued < 0):
+                self.update(protocol_attention=True)
+            self.update(native_queued_turns=queued or 0)
             windows = dict(self.record.get('context_windows') or {})
             for model, usage in (event.get('modelUsage') or {}).items():
                 if isinstance(usage, dict) and type(usage.get('contextWindow')) is int and usage['contextWindow'] > 0:
@@ -414,22 +521,66 @@ class NativeSession:
                 **{k: event.get(k) for k in ('attempt', 'max_retries', 'retry_delay_ms', 'error_status', 'error')}})
             self.host.supervisor.incident(self.record, 'native_retry', source_cursor=cursor,
                                           detail=self.record['last_retry'])
-        if typ == 'system' and event.get('subtype') in ('task_started', 'task_progress', 'task_notification', 'background_tasks_changed'):
+        if typ == 'system' and event.get('subtype') in ('task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed'):
             tasks = dict(self.record.get('background_tasks') or {})
             sub = event['subtype']
             task_id = event.get('task_id')
+            if sub != 'background_tasks_changed':
+                self.reset_settlement()
             if sub == 'background_tasks_changed':
-                tasks = {t['task_id']: {**t, 'cursor': cursor} for t in event.get('tasks', []) if isinstance(t, dict) and t.get('task_id')}
+                level = event.get('tasks')
+                valid_level = (event.get('session_id') in (None, self.sid) and isinstance(level, list) and all(isinstance(t, dict) and
+                    isinstance(t.get('task_id'), str) and isinstance(t.get('run_id'), str) for t in level))
+                if not valid_level:
+                    self.update(background_level_known=False, protocol_attention=True)
+                    return
+                tasks = {t['task_id']: {**t, 'cursor': cursor} for t in level}
+                self.update(background_level_known=True, background_level_cursor=cursor)
+                probe = self.settlement_probe
+                if probe and probe.get('response_frame') and self.frame_number > probe['response_frame']:
+                    # initialize's fresh task snapshot is the first subsequent level, never a
+                    # cached empty map or a terminal edge. It has no native request_id.
+                    if not probe.get('snapshot_cursor'):
+                        probe.update(snapshot_cursor=cursor, tasks=level,
+                            snapshot_revision=self.work_revision, snapshot_at=self.host.monotonic())
             elif sub == 'task_started' and task_id and event.get('is_backgrounded'):
-                tasks[task_id] = {**event, 'cursor': cursor}
-            elif sub == 'task_progress' and task_id and task_id in tasks:
-                tasks[task_id] = {**tasks[task_id], **event, 'cursor': cursor}
-            elif sub == 'task_notification' and task_id:
-                if event.get('status') in ('completed', 'failed', 'stopped'):
-                    tasks.pop(task_id, None)
+                if task_id in tasks and tasks[task_id].get('run_id') != event.get('run_id'):
+                    self.update(background_level_known=False)
                 else:
                     tasks[task_id] = {**event, 'cursor': cursor}
+            elif sub in ('task_progress', 'task_updated') and task_id:
+                previous = tasks.get(task_id)
+                patch = event.get('patch') or {}
+                same_run = (previous is not None and isinstance(event.get('run_id'), str) and
+                    previous.get('run_id') == event.get('run_id'))
+                if same_run:
+                    if patch.get('status') in ('completed', 'failed', 'killed', 'stopped'):
+                        tasks.pop(task_id, None)
+                    else:
+                        tasks[task_id] = {**previous, **event, **patch, 'cursor': cursor}
+                elif sub == 'task_updated' and patch.get('is_backgrounded') is True:
+                    if previous is not None:
+                        self.update(background_level_known=False)
+                    else:
+                        tasks[task_id] = {**event, **patch, 'cursor': cursor}
+            elif sub == 'task_notification' and task_id:
+                if event.get('status') in ('completed', 'failed', 'stopped'):
+                    if (task_id in tasks and isinstance(event.get('run_id'), str) and
+                            tasks[task_id].get('run_id') == event.get('run_id')):
+                        tasks.pop(task_id, None)
+                else:
+                    if task_id in tasks and tasks[task_id].get('run_id') != event.get('run_id'):
+                        self.update(background_level_known=False)
+                    else:
+                        tasks[task_id] = {**event, 'cursor': cursor}
+            if tasks:
+                self.reset_settlement()
             self.update(background_tasks=tasks, background_unsettled=bool(tasks))
+        if typ == 'system' and event.get('subtype') not in (
+                'init', 'status', 'session_state_changed', 'api_retry', 'task_started', 'task_updated',
+                'task_progress', 'task_notification', 'background_tasks_changed', 'permission_denied',
+                'compact_boundary', 'local_command_output', 'turn_duration'):
+            self.update(protocol_attention=True)
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'permission_denied'):
             if event.get('subtype') == 'permission_denied':
                 self.host.supervisor.incident(self.record, 'permission_denied', source_cursor=cursor,
@@ -467,6 +618,10 @@ class NativeSession:
     def permission(self, event, text, cursor):
         request = event.get('request', {})
         rid = event.get('request_id')
+        self.reset_settlement()
+        pending = dict(self.record.get('pending_native_requests') or {})
+        pending[rid or 'unknown'] = {'subtype': request.get('subtype'), 'cursor': cursor}
+        self.update(pending_native_requests=pending)
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
             mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
                 'tool_name': request.get('tool_name'), 'tool_use_id': request.get('tool_use_id'),
@@ -588,6 +743,10 @@ class NativeSession:
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
             if self.pending:
                 raise RuntimeError('busy: Send is idle-only; wait or explicitly interrupt')
+            if self.record.get('native_session_state') in ('running', 'requires_action'):
+                raise RuntimeError('busy: a native-origin turn or dialog is in progress; wait or explicitly interrupt')
+            if self.record.get('native_state_required') and self.record.get('native_session_state') != 'idle':
+                raise RuntimeError('native current turn state is unverified; Send withheld')
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
                 raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld')
             # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the
@@ -614,6 +773,7 @@ class NativeSession:
             if self.store.get('receipts', self.sid, mid) != receipt:
                 raise OSError('exact original receipt readback failed')
             self.pending.add(mid)
+            self.reset_settlement()
             self.context_revision += 1
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
                         last_retry=None, last_rate_limit_info=None)
@@ -624,7 +784,13 @@ class NativeSession:
             self.store.put('receipts', self.sid, receipt, mid)
             return receipt
 
-    def control(self, subtype, request=None, request_id=None):
+    def control(self, subtype, request=None, request_id=None, *, settlement_readback=False):
+        if self.collection_in_progress and not settlement_readback:
+            raise RuntimeError('process settlement check in progress; wait or reconnect')
+        if self.record.get('state') in ('input_closing', 'exited', 'exited_draining'):
+            raise RuntimeError('native input is closing or closed; reconnect first')
+        if not settlement_readback:
+            self.reset_settlement()
         if subtype in ('set_model', 'apply_flag_settings'):
             self.context_revision += 1
         rid = native_id(request_id) if request_id is not None else str(uuid.uuid4())
@@ -633,6 +799,9 @@ class NativeSession:
         payload = {'type': 'control_request', 'request_id': rid,
                    'request': {'subtype': subtype, **(request or {})}}
         body = {'request_id': rid, 'subtype': subtype, 'generation': self.generation, 'status': 'pending'}
+        if settlement_readback:
+            body['settlement_readback'] = True
+        self.record['pending_control_requests'] = [*self.record.get('pending_control_requests', []), rid]
         self.update(last_activity_at=self.host.supervisor.clock())
         self.store.put('controls', self.sid, body, rid)
         body['intent_cursor'] = self.enqueue((json.dumps(payload) + '\n').encode(), 'control', {'request_id': rid})
@@ -660,7 +829,19 @@ class NativeSession:
 # ]
 class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
-                 clock=time.time, silence_threshold=600):
+                 clock=time.time, silence_threshold=600, monotonic=time.monotonic,
+                 collection_threshold=10800, collection_cadence=180):
+        import math
+        if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
+                not math.isfinite(collection_cadence) or collection_cadence <= 0):
+            raise ValueError('collection threshold must be finite nonnegative; cadence positive')
+        self.monotonic = monotonic
+        self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
+        self.reconnect_locks = {}
+        self.collection_task = None
+        self.collection_cursor = 0
+        self.next_collection = monotonic() + collection_cadence
+        self.next_orphan_check = monotonic() + 60
         self.root, self.socket_path = Path(root), Path(socket_path)
         private_dir(self.root)
         self.host_lock = owner_lock(self.root / 'host.lock')
@@ -798,17 +979,38 @@ class Host:
                     workflowy_url=workflowy_url,
                     **({'role': role, **({'snapshot_source': old['run_dir']} if old else {})}
                        if not self.launch_builder else {}))
+                if (old and not self.launch_builder and '--resume' in spec['argv'] and
+                        self.empty_conversation_proved(sid, old)):
+                    # Native --resume refuses a UUID that never had a turn (no transcript file).
+                    # Restore that provably EMPTY registered conversation with the same UUID,
+                    # original snapshots and new host generation, never a history-loss fallback.
+                    index = spec['argv'].index('--resume')
+                    spec['argv'][index] = '--session-id'
+                    spec['safe']['argv'] = list(spec['argv'])
+                    spec['safe']['resume_strategy'] = 'same-uuid empty registered conversation'
                 # Config carries literal env references so it stays byte-identical on resume;
                 # the callback capability rotates each generation and never enters raw launch logs.
                 context_binding = secrets.token_urlsafe(32)
                 spec['env'].update(CC_CONTEXT_EXECUTION_ID='cc-' + sid,
                     CC_CONTEXT_BINDING=context_binding, CC_CONTEXT_HOST_SOCKET=str(self.socket_path))
                 if old:
+                    endpoint_change = None
                     for name in ('settings.json', 'mcp.json', 'prompt.md'):
                         prior = Path(old['run_dir']) / name
                         current = run_dir / name
                         if prior.read_bytes() != current.read_bytes():
+                            if name == 'mcp.json' and not self.launch_builder:
+                                from .launch import mcp_url_only_change
+                                migration = mcp_url_only_change(prior.read_bytes(), current.read_bytes())
+                                if (migration.get('url_only') and
+                                        migration.get('current_url') == spec['safe'].get('workflowy_url')):
+                                    endpoint_change = migration
+                                    continue
                             raise ValueError('resume configuration differs; explicit U04 correction required')
+                    if endpoint_change:
+                        self.store.event(sid, generation, 'workflowy_endpoint_reresolved',
+                            {**endpoint_change, 'source': spec['safe'].get('workflowy_url_source'),
+                                'all_other_snapshot_bytes': 'identical', 'prior_generation': old['generation']})
                 private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
                 if role == 'Manager':
                     from .manager import publish_manager_prompt
@@ -829,6 +1031,10 @@ class Host:
                     # A resume starts a fresh native generation; the old generation's retry and
                     # background markers are dead evidence and are never copied into it.
                     'background_tasks': {}, 'background_unsettled': False,
+                    'background_level_known': False, 'native_session_state': 'unknown',
+                    'native_state_required': (not bool(self.launch_builder) or
+                        bool(spec['safe'].get('collector_envelope'))),
+                    'pending_native_requests': {}, 'pending_control_requests': [],
                     'pending_recovery': (old or {}).get('pending_recovery'),
                     'pending_escalations': (old or {}).get('pending_escalations', []),
                     'recovery_attempt_failed': (old or {}).get('recovery_attempt_failed', False),
@@ -880,10 +1086,152 @@ class Host:
             resume=True, role=old['role'], agent=old.get('agent'), program=old.get('program'),
             socket_handle=old.get('socket'), parent=old.get('parent'), owning_conductor=old.get('owning_conductor'))
 
+    # @beacon[
+    #   id=opc@Host.empty_conversation_proved,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Allows same-UUID genesis only when the complete host journal proves no accepted message or native turn ever existed; never infer emptiness from missing native history.,
+    # ]
+    def empty_conversation_proved(self, sid, record):
+        """Only the completely witnessed absence of any turn allows same-UUID genesis.
+
+        Never use missing native files as proof: a deleted/lost worked transcript must fail.
+        """
+        if (self.store.receipts(sid) or record.get('protocol_attention') or
+                record.get('infrastructure_error') or record.get('last_assistant_cursor') or
+                record.get('last_result_cursor') or record.get('pending_escalations')):
+            return False
+        for row in self.store.db.execute('SELECT kind, detail FROM events WHERE sid=?', (sid,)):
+            if row['kind'] in ('raw_reconciliation_gap', 'malformed_frame', 'unknown_frame', 'unsupported_frame'):
+                return False
+            detail = json.loads(row['detail'] or '{}')
+            if row['kind'] == 'native_frame' and detail.get('type') in (
+                    'user', 'assistant', 'result', 'stream_event', 'command_lifecycle'):
+                return False
+        return True
+
+    # @beacon[
+    #   id=opc@Host.reconnect,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Idempotent exact-conversation transport restoration; concurrent old-generation requests reuse one live owner and never send or replay a message.,
+    # ]
+    async def reconnect(self, *, execution_id, generation):
+        sid = native_id(execution_id)
+        lock = self.reconnect_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            old = self.state(sid)
+            if old.get('role') != 'Manager':
+                raise ValueError('pane reconnect is registered Manager-only')
+            if type(generation) is not int or generation < 1 or generation > old['generation']:
+                raise ValueError('invalid expected conversation generation')
+            session = self.sessions.get(sid)
+            if session and session.process.returncode is None:
+                # Collection uses the same per-process Send gate. Wait until it either abandons
+                # collection or queues EOF; never reuse a transport already closing its input.
+                async with session.command_lock:
+                    if session.record['state'] not in ('input_closing', 'exited_draining', 'exited'):
+                        return self.state(sid)
+                while session.record.get('owner') != 'gone':
+                    if session.infrastructure_error:
+                        raise RuntimeError('old transport drain is uncertain; reconnect withheld')
+                    if (session.process.returncode is None and
+                            session.record.get('state') not in ('input_closing', 'exited_draining', 'exited')):
+                        return self.state(sid)  # writer revoked EOF after observing new native work
+                    await asyncio.sleep(.05)
+                old = self.state(sid)
+            if session and session.record.get('owner') != 'gone':
+                raise RuntimeError('old owner drains are unsettled; reconnect withheld')
+            if old.get('owner') != 'gone' or old.get('state') not in ('exited', 'launch_failed'):
+                raise RuntimeError('old owner is not proved gone; reconnect withheld')
+            if old.get('state') != 'launch_failed' and (not old.get('process_witness') or not old.get('pid')):
+                raise RuntimeError('old PID/start identity is unknown; reconnect withheld')
+            if old.get('process_witness') and witness(old['pid']) == old['process_witness']:
+                raise RuntimeError('old PID/start witness still alive; reconnect withheld')
+            # launch rechecks witness and acquires the UUID flock before spawning. These holds
+            # describe uncertain semantic effects, not permission to erase/replay old receipts.
+            if (old.get('pending_message_uuids') or old.get('pending_recovery') or
+                    old.get('pending_escalations') or old.get('infrastructure_error') or
+                    old.get('protocol_attention') or old.get('settings_mismatch')):
+                raise RuntimeError('conversation has unresolved prior work/effects; inspect receipts before reconnect')
+            if generation != old['generation']:
+                raise RuntimeError('conversation changed and is no longer live; select its current generation')
+            row = await self.resume_snapshot(sid)
+            session = self.sessions[sid]
+            session.event('conversation_reconnected', {'expected_generation': generation,
+                'generation': row['generation'], 'message_replayed': False})
+            return row
+
+    # @beacon[
+    #   id=opc@Host.recheck_orphans,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks; only proved absence frees reconnect and prior evidence is retained.,
+    # ]
+    def recheck_orphans(self):
+        for record in self.store.sessions():
+            if record.get('state') != 'ownership_unknown' or record['native_uuid'] in self.sessions:
+                continue
+            if not record.get('process_witness') or not record.get('pid'):
+                continue  # missing identity is not a proved-gone PID/start witness
+            if witness(record['pid']) == record['process_witness']:
+                continue
+            try:
+                fd = owner_lock(self.root / record['native_uuid'] / 'owner.lock')
+            except RuntimeError:
+                continue
+            try:
+                before = {'owner': record.get('owner'), 'state': record.get('state'),
+                    'process_witness': record.get('process_witness')}
+                record.update(owner='gone', state='exited', orphan_exit_rechecked=True)
+                stale = clear_stale_native_markers(record)
+                self.store.event(record['native_uuid'], record['generation'], 'orphan_owner_proved_gone',
+                    {'prior': before, 'lock_free': True, 'stale_native_markers': stale,
+                        'effects': 'unchanged; no message replay'})
+                self.store.put('sessions', record['native_uuid'], record)
+                self.changed.set()
+            finally:
+                os.close(fd)
+
+    # @beacon[
+    #   id=opc@Host.lifecycle_tick,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Monotonic slow rotation over live processes plus witness/lock orphan rechecks; collection runs independently without blocking the Supervisor.,
+    # ]
+    async def lifecycle_tick(self):
+        now = self.monotonic()
+        if now >= self.next_orphan_check:
+            self.next_orphan_check = now + 60
+            self.recheck_orphans()
+        if now < self.next_collection or (self.collection_task and not self.collection_task.done()):
+            return
+        self.next_collection = now + self.collection_cadence
+        rows = [session for session in self.sessions.values() if session.process.returncode is None]
+        if rows:
+            from .collection import collect_session
+            session = rows[self.collection_cursor % len(rows)]
+            self.collection_cursor += 1
+            self.collection_task = asyncio.create_task(collect_session(self, session))
+            def finished(task):
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception as error:
+                    session.failed_storage(error)
+            self.collection_task.add_done_callback(finished)
+
     def state(self, execution_id):
         sid = native_id(execution_id)
         if sid in self.sessions:
-            return dict(self.sessions[sid].record)
+            session = self.sessions[sid]
+            from .collection import eligible
+            return {**session.record, 'settled_age_seconds': (max(0, self.monotonic() - session.settled_since)
+                if session.settled_since is not None else None),
+                'collection_threshold_seconds': self.collection_threshold,
+                'collection_eligible': eligible(session),
+                'collection_check_in_progress': session.collection_in_progress}
         record = self.store.get('sessions', sid)
         if record is None:
             raise ValueError('unknown exact execution ID')
@@ -1000,10 +1348,13 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
-                         'resume', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
+                         'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
                     'silence_observation_seconds': self.supervisor.silence_threshold,
+                    'collection_threshold_seconds': self.collection_threshold,
+                    'collection_cadence_seconds': self.collection_cadence,
+                    'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
                     'supervision_error': getattr(self, 'supervision_error', None),
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
                     'unattended_roles_enabled': False,
@@ -1014,11 +1365,13 @@ class Host:
             return await self.launch(**params)
         if method == 'resume':
             return await self.resume_snapshot(**params)
+        if method == 'reconnect':
+            return await self.reconnect(**params)
         if method == 'state':
             return self.state(**params)
         if method == 'list':
             records = {row['native_uuid']: row for row in self.store.sessions()}
-            records.update({sid: session.record for sid, session in self.sessions.items()})
+            records.update({sid: self.state(sid) for sid in self.sessions})
             return list(records.values())
         if method == 'send':
             session = self.session(params.pop('execution_id'), params.pop('generation'))
@@ -1082,13 +1435,8 @@ class Host:
             return self.tool_snapshot(**params)
         if method == 'close_input':
             session = self.session(params['execution_id'], params['generation'])
-            if session.pending:
-                raise RuntimeError('cannot intentionally close input with unsettled send')
-            if session.record.get('background_unsettled'):
-                raise RuntimeError('cannot close input while background work is unsettled; wait or explicitly stop it')
-            session.event('input_close_authorized')
-            session.update(state='input_closing')
-            session.writes.put_nowait('close_input')
+            async with session.command_lock:
+                session.close_input()
             return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
         if method in ('interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings'):
             from .controls import dispatch_control
@@ -1174,3 +1522,6 @@ class Host:
         finally:
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
+            if self.collection_task and not self.collection_task.done():
+                self.collection_task.cancel()
+                await asyncio.gather(self.collection_task, return_exceptions=True)

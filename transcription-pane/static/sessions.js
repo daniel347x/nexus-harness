@@ -63,9 +63,14 @@
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
     function writable(row) { return row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
-    function ended(row) { return row?.lifecycle==='ended' || ['exited','exited_draining','launch_failed','stopped'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped'].includes(state.liveState?.state) && row===state.session; }
+    function ended(row) { return row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session; }
+    // A collected conversation sleeps, not ended: nothing is lost and the next Send
+    // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
+    function sleeping(row) { return row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected'); }
+    function reconnectable(row) { return row?.source==='host' && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
     function successor(row) { return row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
-    function endedText(row) { const live=successor(row);return 'This Manager has ended. '+(live?'The live Manager is '+(live.title || live.executionId)+'.':'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' (Reconnecting old sessions is coming.)'; }
+    function endedText(row) { const live=successor(row);const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':' No live Manager in this workspace is ready yet; the list refreshes automatically.';
+      return sleeping(row) ? 'This Manager is sleeping (reconnects on Send).'+replacement : 'This Manager has ended.'+replacement+' Send to it reconnects the conversation.'; }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
     // The context figure rides the same page responses as the conversation; it is the
     // last completed model call's prompt (input + cache read + cache creation, no output)
@@ -105,7 +110,7 @@
       else if(row && row.source!=='host')label='Stored history · live activity unknown';
       else if(row) {
         const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
-        if(ended(row))label=endedText(row);
+        if(ended(row))label=sleeping(row)?'sleeping (reconnects on Send)':endedText(row);
         else if(offline)label='Offline / observation unavailable · activity unknown';
         else switch(observed?.state) {
           case 'idle':label='Idle';break;
@@ -133,7 +138,7 @@
         const workspace=row.cwd || 'unknown';let group=groups.get(workspace);
         if(!group){group=element('div');group.append(element('h3',workspace));groups.set(workspace,group);fragment.append(group);}
         const label=row.title && row.title!==row.uuid ? row.title+' · '+row.uuid : row.uuid;
-        const button=element('button',`Claude · ${roleLabel(row)} · ${label} · ${row.source} · ${row.source==='host' ? ended(row)?'ended':writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':' · history / context only'}`);
+        const button=element('button',`Claude · ${roleLabel(row)} · ${label} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`);
         button.type='button';button.dataset.role=role(row);button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
         button.onclick=()=>void browse(row);group.append(button);shown++;
       }
@@ -166,7 +171,7 @@
       }
       const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
       $('history-source').textContent=`Claude · ${roleLabel(row)} · ${row.uuid || 'unknown'} · ${row.source || 'unknown'} · ${row.cwd || 'unknown'}${host?` · ${info.executionId || row.executionId || 'execution unknown'} · generation ${info.generation ?? row.generation ?? 'unknown'}`:''}`;
-      $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine. ':writable(info)?
+      $('history-capabilities').textContent=(ended(row)?endedText(row)+' Archived, fully witnessed prose can still be used for Refine.'+(reconnectable(row)?' Send reconnects the conversation.':''):writable(info)?
         (parentEditor?'Live Manager · selecting this row targets Send/Refine in the editor. ':'Live Manager · open the integrated pane to select it for Send. '):host && role(row)==='manager'?
         'Connecting · readiness is checked automatically; your draft stays in the editor. ':'History / context only · no live input authority. ')+
         'Browsing never launches or resumes a process. Inspector, subagent and context-readout notices do not revoke a live Manager’s Send authority.';

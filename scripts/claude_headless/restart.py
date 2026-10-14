@@ -64,34 +64,9 @@ def socket_path_of(client) -> str:
 #   comment=Names every marker that makes a host session unsettled; only records with a live or unproved owner are held by it.,
 # ]
 def settlement_blockers(record: dict) -> list[str]:
-    """Human-readable reasons this record is unsettled. Empty means settled.
-
-    The five durable fields of the doc's guarded restart block (accepted input, settings control,
-    background tasks, recovery, escalation) plus the two extra Send gates the host enforces
-    (settings mismatch, native retry) and a host-reported durability failure. A session with any
-    blocker and a live or unproved owner is never closed and never signalled past; markers on a
-    record whose native owner is proved dead are reported history (``partition_unsettled``), never
-    a hold.
-    """
-    reasons = []
-    pending = record.get("pending_message_uuids") or []
-    if pending:
-        reasons.append(f"accepted input awaiting a result ({len(pending)} message UUID(s))")
-    if record.get("setting_control_pending"):
-        reasons.append("settings control pending (native applied readback unfinished)")
-    if record.get("settings_mismatch"):
-        reasons.append("effective settings unverified or mismatched")
-    if record.get("native_retry_active"):
-        reasons.append("native retry active")
-    if record.get("background_unsettled"):
-        reasons.append("background tasks unsettled")
-    if record.get("pending_recovery"):
-        reasons.append("a scheduled recovery is pending")
-    if record.get("pending_escalations"):
-        reasons.append("pending escalation(s) awaiting operator disposition")
-    if record.get("infrastructure_error"):
-        reasons.append(f"host-reported durability failure: {record['infrastructure_error']}")
-    return reasons
+    """Use the host's process-close predicate, not a second restart-specific rule."""
+    from .settlement import settlement_blockers as process_blockers
+    return process_blockers(record)
 
 
 def owner_proved_dead(record: dict) -> bool:

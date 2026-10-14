@@ -184,6 +184,8 @@ class Supervisor:
         summary.update(classification)
         if user_origin(event.get('origin')):
             session.update(native_retry_active=False, interrupt_authorized=None)
+        elif not classification['terminal_error']:
+            session.update(native_retry_active=False)
         if event.get('permission_denials'):
             self.incident(session.record, 'permission_denials', source_cursor=cursor, mids=mids,
                           detail={'permission_denials': event['permission_denials']})
@@ -278,6 +280,7 @@ class Supervisor:
             await asyncio.sleep(1)  # observation cadence, NEVER an execution deadline
 
     async def tick(self):
+        await self.host.lifecycle_tick()
         now = self.clock()
         for session in list(self.host.sessions.values()):
             record = session.record

@@ -176,7 +176,8 @@ def test_resume_rotates_binding_preserves_target_and_refuses_old_generation(tmp_
             old_token = specs[0]['env']['CC_CONTEXT_BINDING']
             identity = session.record['execution_id']
             assert (await client.context(identity, 1))['ok']
-            session.writes.put_nowait('close_input')
+            await host.dispatch({'method': 'close_input', 'params': {
+                'execution_id': session.record['execution_id'], 'generation': session.generation}})
             await asyncio.gather(*session.tasks)
             assert (await client.context(identity, 1))['occupancy_tokens'] == 600000
             await host.resume_snapshot(identity)
@@ -234,7 +235,8 @@ def test_missing_native_fields_no_fallback_and_dead_host_record_not_fresh(tmp_pa
         try:
             result = await client.context(session.record['execution_id'], 1)
             assert result['state'] == 'unknown' and result['occupancy_tokens'] is None
-            session.writes.put_nowait('close_input')
+            await host.dispatch({'method': 'close_input', 'params': {
+                'execution_id': session.record['execution_id'], 'generation': session.generation}})
             await asyncio.gather(*session.tasks)
             host.sessions.pop(session.sid)
             result = await client.context(session.record['execution_id'], 1)

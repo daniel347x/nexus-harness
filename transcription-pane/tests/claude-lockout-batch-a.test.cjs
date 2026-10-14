@@ -75,7 +75,7 @@ test('ended Manager supplies fully witnessed archived Refine context but Send st
   f.ctx.fetch=async(url,options)=>{calls.push(url);if(url.startsWith('https://'))return provider(url,options);
     if(url.startsWith('/api/claude/context?'))return response({...t,status:'stored',contextIdentity:ref('C'),targetRevision:0,text:'[ASSISTANT]\narchived prose',bytes:26,turns:1,users:0,readAt:100});
     if(url.startsWith('/api/claude/events?'))return response(env({...t,contextIdentity:ref('C')}));throw new Error('must not contact native writer: '+url);};
-  await f.api.send();assert.equal(calls.length,0);assert.equal(f.box.value,'original');assert.match(f.el('status').textContent,/This Manager has ended.*live Manager is New Manager.*Reconnecting old sessions is coming/);
+  await f.api.send();assert.equal(calls.length,0);assert.equal(f.box.value,'original');assert.match(f.el('status').textContent,/This Manager has ended.*live Manager is New Manager.*Send to it reconnects the conversation/);
   await f.api.refine();assert.equal(f.box.value,'cleaned with old context');assert.ok(calls.some(u=>u.startsWith('/api/claude/context?')));assert.ok(calls.every(u=>!u.includes('/send')&&!u.includes('/control')));
 });
 test('Claude startup never awaits OpenCode and never overwrites a red journal recovery status',async()=>{

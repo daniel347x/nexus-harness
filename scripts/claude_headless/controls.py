@@ -677,6 +677,10 @@ def resolve_readback(session, readback, *, request_id=None, source='readback'):
     uncertain; one that differs after a reply is a disclosed mismatch. ``{'disposition', ...}``.
     """
     prior_effective = session.record.get('controls_effective')
+    # Collection's envelope must not ignore a native/managed-policy override. This is the
+    # complete get_settings effective snapshot, distinct from the two applied choices.
+    session.update(native_effective_settings=readback.get('effective'),
+                   native_effective_settings_generation=session.generation)
     effective = _merge_effective(session, readback, request_id, source)
     session.update(controls_effective=effective)
     pending_id = _pending_setting_id(session)
