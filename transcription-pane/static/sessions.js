@@ -9,13 +9,13 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read-only host/history browser with explicit roles/capabilities and bounded keyed live updates; deliberate Refine target ACK and Inspect reuse the existing editor/mailbox without body fetch storms.,
+  //   comment=Read-only host/history browser with bounded keyed updates and automatic tail replay continuations; deliberate Refine target ACK and Inspect reuse the existing editor/mailbox without body fetch storms.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listCursor:null, listBack:[], listNext:null, listAbort:null, abort:null, loading:false,
-      pages:[], pageAt:-1, rows:new Map(), order:[], used:0, delta:null, next:null, firstCursor:null,
+      pages:[], pageAt:-1, rows:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null };
@@ -140,7 +140,7 @@
     }
     function reset() {
       state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
-      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;
+      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
       state.rows.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
@@ -373,7 +373,10 @@
           if(bookmark!==null)state.pageAt=bookmark;else {state.pages.splice(state.pageAt+1);state.pages.push(checkpoint);state.pageAt=state.pages.length-1;}
           if(state.pages.length>BOOKMARKS){state.pages.shift();state.pageAt--;}
         }
-        state.next=checkpoint.next;state.delta=data.deltaCursor;state.failures=0;state.nextPoll=readStartedAt+pollDelay();
+        if(data.indexingContinuation!=null && (state.session.source!=='host' || !ref(data.indexingContinuation) ||
+          data.status!=='indexing' || !data.hasMore || data.indexingContinuation!==data.nextCursor))throw new Error('invalid indexing continuation schema');
+        state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
+        state.failures=0;state.nextPoll=readStartedAt+pollDelay();
         const limit=data.indexLimit;
         message('history-status',`${data.status} · ${data.change} · ${state.newCount} new events${data.hasMore?' · Later pages available':''}\n`+
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
@@ -444,12 +447,23 @@
       message('target-status','Waiting for editor presence; target not yet applied');state.channel.postMessage({schemaVersion:1,type:'hello',clientId,requestId:action.id});
     }
     function pollDelay() {return state.session?.source==='host'?600:3000;}
+    // @beacon[
+    //   id=opc-pane@pollClaudeHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Observe one bounded tail replay continuation or live delta per cadence; pause hidden views and preserve explicit older-history paging, backoff and no-overlap guards.,
+    // ]
     async function poll() {
       flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
-        if(state.delta && !state.next && !state.loading && !state.blocked && Date.now()>=state.nextPoll)await page(state.delta,'delta');
+        if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
+          // Only the server's tail-only scan witness may auto-continue. Ordinary
+          // unloaded conversation pages remain an explicit More/Jump action.
+          if(state.indexingContinuation)await page(state.indexingContinuation,'forward');
+          else if(state.delta && !state.next)await page(state.delta,'delta');
+        }
       } finally {state.pollBusy=false;}
     }
     function wire() {

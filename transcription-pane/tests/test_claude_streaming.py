@@ -1,16 +1,63 @@
 """U06b inert stream/history/activity contracts; no native process or production IPC."""
 import json
+import hashlib
+import http.client
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_live as cl
 import claude_reader as cr
+import server
 from test_claude_live import InertHost, EX, UUID
 from test_claude_reader import record, SESSION
+
+
+def last_reply_fixture():
+    """Expand a sanitized native turn, retaining its actual frame/chunk boundaries."""
+    path = Path(__file__).parent / 'fixtures/claude/last-reply-2.1.299.json'
+    data = json.loads(path.read_text())
+    seed, size, tail = data['replySeed'], data['replyCharacters'], data['replyTail']
+    reply = (seed * size)[:size - len(tail)] + tail
+    frames = []
+    def stream(event):
+        frames.append({'type': 'stream_event', 'session_id': UUID, 'parent_tool_use_id': None, 'event': event})
+    def final(uuid, block):
+        frames.append({'type': 'assistant', 'uuid': uuid, 'session_id': UUID, 'parent_tool_use_id': None,
+            'message': {'id': data['messageId'], 'role': 'assistant', 'content': [block]}})
+    stream({'type': 'message_start', 'message': {'id': data['messageId'], 'role': 'assistant'}})
+    stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': ''}})
+    for n in range(data['thinkingTelemetryCount']):
+        if n:
+            stream({'type': 'content_block_delta', 'index': 0,
+                    'delta': {'type': 'thinking_delta', 'thinking': data['thinkingDelta']}})
+        frames.append({'type': 'system', 'subtype': 'thinking_tokens', 'estimated_tokens': n + 1})
+    stream({'type': 'content_block_delta', 'index': 0,
+            'delta': {'type': 'signature_delta', 'signature': data['signature']}})
+    final(data['thinkingUuid'], {'type': 'thinking', 'thinking': data['thinkingDelta'] * 59,
+                                'signature': data['signature']})
+    stream({'type': 'content_block_stop', 'index': 0})
+    stream({'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}})
+    offset = 0
+    for count in data['textDeltaCharacters']:
+        stream({'type': 'content_block_delta', 'index': 1,
+                'delta': {'type': 'text_delta', 'text': reply[offset:offset + count]}})
+        offset += count
+    assert offset == size
+    final(data['textUuid'], {'type': 'text', 'text': reply})
+    stream({'type': 'content_block_stop', 'index': 1})
+    stream({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}})
+    stream({'type': 'message_stop'})
+    frames.append({'type': 'rate_limit_event'})  # unprojected native frame still consumes replay work
+    frames.append({**data['result'], 'uuid': 'fixture-result', 'result': reply})
+    assert len(frames) == 266
+    return frames, reply
 
 
 class StreamingTests(unittest.TestCase):
@@ -34,6 +81,84 @@ class StreamingTests(unittest.TestCase):
 
     def page(self, previous=None):
         return self.reader.events(**self.address, **({'cursor': previous['deltaCursor']} if previous else {}))
+
+    def test_native_last_reply_forward_scan_updates_earlier_rows_over_actual_http(self):
+        frames, reply = last_reply_fixture()
+        for f in frames: self.add(f)
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        httpd.claude_reader = self.reader
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        mounted, pages, args = {}, [], dict(self.address)
+        try:
+            for _ in range(4):
+                connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=12)
+                connection.request('GET', '/api/claude/events?' + urlencode(args))
+                response = connection.getresponse()
+                page = json.loads(response.read()); connection.close()
+                self.assertEqual(response.status, 200, page)
+                pages.append(page)
+                for e in page['events'] + page['eventUpdates']: mounted[e['recordRef']] = e
+                if not page['hasMore']: break
+                self.assertEqual(page['indexingContinuation'], page['nextCursor'])
+                args.update(cursor=page['nextCursor'], fileEpoch=page['fileEpoch'])
+            self.assertEqual([p['status'] for p in pages], ['indexing', 'indexing', 'complete'])
+            self.assertEqual(len(pages[1]['events']), 0)  # only the earlier assistant changed
+            partial = pages[1]['eventUpdates'][0]
+            self.assertTrue(partial['partial'])
+            self.assertTrue(reply.startswith(partial['text']))
+            self.assertGreater(len(partial['text']), 100)
+            assistants = [e for e in mounted.values() if e['kind'] == 'assistant']
+            self.assertEqual(len(assistants), 1)
+            self.assertEqual(assistants[0]['recordRef'], pages[0]['events'][0]['recordRef'])
+            self.assertEqual(assistants[0]['text'], reply)
+            self.assertEqual(assistants[0]['textBytes'], len(reply.encode()))
+            self.assertFalse(assistants[0]['partial'])
+            self.assertIsNone(pages[-1]['indexingContinuation'])
+            self.assertEqual(self.page(pages[-1])['eventUpdates'], [])
+            self.assertEqual(self.reader.context(pages[-1]['targetRef'], 1)['text'], '[ASSISTANT]\n' + reply)
+        finally:
+            httpd.shutdown(); httpd.server_close(); thread.join()
+
+    def test_native_stream_larger_than_one_delta_replay_keeps_full_last_reply(self):
+        frames, reply = last_reply_fixture()
+        # A first observation during text streaming, then >100 queued native frames.
+        for f in frames[:130]: self.add(f)
+        first = self.page()
+        first = self.reader.events(**self.address, cursor=first['nextCursor'])
+        self.assertEqual(first['status'], 'complete')
+        partial = first['eventUpdates'][0]
+        self.assertTrue(partial['partial'])
+        self.assertGreater(len(partial['text']), 0)
+        for f in frames[130:]: self.add(f)
+        middle = self.page(first)
+        self.assertEqual(middle['status'], 'indexing')
+        self.assertEqual(middle['indexingContinuation'], middle['nextCursor'])
+        growing = middle['eventUpdates'][0]
+        self.assertGreater(len(growing['text']), len(partial['text']))
+        last = self.reader.events(**self.address, cursor=middle['indexingContinuation'])
+        self.assertEqual(last['eventUpdates'][0]['text'], reply)
+        self.assertEqual(last['eventUpdates'][0]['recordRef'], partial['recordRef'])
+        self.assertFalse(last['eventUpdates'][0]['partial'])
+        self.assertEqual([e['kind'] for e in last['events']], ['result'])
+
+    def test_replay_continuation_never_auto_pages_unloaded_conversation_events(self):
+        for n in range(101): self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], str(n))
+        first = self.page()
+        self.assertTrue(first['hasMore'])
+        self.assertEqual(first['indexingContinuation'], first['nextCursor'])  # exactly at the indexed tail
+        self.reader._refresh(self.reader.indexes[EX])
+        with patch.object(cl, 'PAGE_EVENTS', 10): page = self.page()
+        self.assertTrue(page['hasMore'])
+        self.assertEqual(len(page['events']), 10)
+        self.assertIsNone(page['indexingContinuation'])  # later indexed rows require deliberate paging
+
+    def test_last_reply_fixture_has_documented_native_provenance(self):
+        root = Path(__file__).parent / 'fixtures/claude'
+        metadata = json.loads((root / 'provenance.json').read_text())['last-reply-2.1.299.json']
+        self.assertEqual(metadata['fixtureSha256'], hashlib.sha256((root / 'last-reply-2.1.299.json').read_bytes()).hexdigest())
+        self.assertEqual(metadata['sourceLines'], [8, 273])
+        self.assertEqual(metadata['sourceRecords'], 266)
 
     def test_real_shaped_per_block_finals_keep_one_row_stream_text_tools_and_summary(self):
         self.host.user('human')

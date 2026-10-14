@@ -1115,6 +1115,12 @@ class ClaudeFacade:
                 'replayGenerations': row.get('replay_generations', []),
                 **({'receipt': receipt} if receipt is not None else {})}
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.events,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Bounded live paging carries earlier row replacements across every cursor continuation and identifies tail-only replay work for automatic observation.,
+    # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None):
@@ -1169,7 +1175,11 @@ class ClaudeFacade:
                 used += size
                 end = number + 1
             updates, summaries = [], []
-            if mode == 'delta':
+            # A forward continuation also refreshes the durable index. Its earlier
+            # rows may still be streaming (even when opening completed history).
+            # Advancing the cursor revision without their replacements permanently
+            # strands the browser on that first partial body.
+            if cursor:
                 for row in rows[:start]:
                     if row['changed'] <= old_revision:
                         continue
@@ -1210,7 +1220,10 @@ class ClaudeFacade:
                 hasMore=more,
                 nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
                 deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
-                change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries)
+                change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries,
+                indexingContinuation=self._ref('events', (execution, idx.epoch, scope, generation, end,
+                    'forward', idx.revision, diagnostic_end, incident_end))
+                    if idx.status == 'indexing' and end == len(rows) else None)
             if target:
                 result['targetInfo'] = self.target_info(result)
             return result

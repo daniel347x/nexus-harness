@@ -34,7 +34,7 @@
       window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);}};
       window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
         if(url.startsWith('/api/claude/sessions'))data=env({sessions:fixture.sessions,hasMore:false,status:'complete'});
-        else if(url.startsWith('/api/claude/events'))data=fixture.data;
+         else if(url.startsWith('/api/claude/events'))data=fixture.eventQueue?.length?fixture.eventQueue.shift():fixture.data;
         else if(url==='/api/tool-selection')data=parent.liveFixture.mail;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);parent.liveFixture.mail={epoch:'mail',revision:parent.liveFixture.mail.revision+1,selection:{...c,source:'host',identity:parent.liveFixture.identity,toolName:'mcp__workflowy__node',sessionTitle:'Manager',scope:'main'}};data=parent.liveFixture.mail;}
         else throw new Error('No live history request: '+url);return new Response(JSON.stringify(data));};
@@ -98,7 +98,22 @@
      check('actual native result is one end-of-turn marker, never a duplicate assistant reply',!resultRow.node.querySelector('.event-prose')&&[...el('history-events').querySelectorAll('.event-prose')].filter(n=>n.textContent.includes(finalReply)).length===1&&marker.textContent.includes('End of turn · success'));
      check('actual result marker labels estimated cost, numeric usage and denials, no raw receipt body',marker.textContent.includes('list-price estimate $0.0123 (not billed spend)')&&marker.textContent.includes('input 100, output 40, cache read 0')&&marker.textContent.includes('permission denials 1')&&!marker.textContent.includes('U06B')&&!marker.textContent.includes('hidden raw detail')&&!marker.querySelector('img'));
      check('actual host poll cadence is 600ms, prior history source retains 3000ms',api.pollDelay()===600);api.state.session={...api.state.session,source:'linux-history'};check('history polling retains three seconds',api.pollDelay()===3000);api.state.session={...api.state.session,source:'host'};
-     check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
+      const completeReply='Sanitized full last reply line.\n'.repeat(65)+'LAST-REPLY-TAIL',firstLines=completeReply.slice(0,62);
+      const lastPartial={...w.fixture.event(600,firstLines),partial:true},lastFinal={...lastPartial,text:completeReply,partial:false,status:'stored'};
+      w.fixture.eventQueue=[w.fixture.page([lastPartial],{status:'indexing',hasMore:true,nextCursor:'scan-first',indexingContinuation:'scan-first'}),
+        w.fixture.page([],{eventUpdates:[{...lastPartial,text:completeReply.slice(0,900)}],status:'indexing',hasMore:true,nextCursor:'scan-final',indexingContinuation:'scan-final'}),
+        w.fixture.page([{...w.fixture.event(601,completeReply),kind:'result',receipt:{subtype:'success'}}],{eventUpdates:[lastFinal]})];
+      await api.browse(w.fixture.host);const lastRow=api.state.rows.get('r600'),lastProse=lastRow.prose;
+      api.state.nextPoll=0;await api.poll();check('automatic cold tail replay grows existing last prose on a forward continuation',lastProse.textContent===completeReply.slice(0,900)&&api.state.indexingContinuation==='scan-final');
+      api.state.nextPoll=0;await api.poll();
+      check('completed last assistant is full through its tail, with same DOM node and no prose clamp',lastRow.prose===lastProse&&lastProse.textContent===completeReply&&lastProse.scrollHeight<=lastProse.clientHeight+1&&getComputedStyle(lastProse).webkitLineClamp==='none'&&api.state.indexingContinuation===null);
+      check('final reply appears once, result marker does not hide lost text',el('history-events').textContent.split('LAST-REPLY-TAIL').length-1===1&&api.state.rows.size===2);
+      w.fixture.data=w.fixture.page([]);w.fixture.eventQueue=[w.fixture.page([],{eventUpdates:[{...lastPartial,text:firstLines}],status:'indexing',hasMore:true,nextCursor:'stream-scan',indexingContinuation:'stream-scan'}),w.fixture.page([],{eventUpdates:[lastFinal]})];
+      api.state.nextPoll=0;await api.poll();check('new streamed backlog shows observed first lines',lastProse.textContent===firstLines);
+      const heldRange=d.createRange();heldRange.selectNodeContents(lastProse);w.getSelection().addRange(heldRange);
+      api.state.nextPoll=0;await api.poll();check('automatic final continuation retains selected prefix until release',lastProse.textContent===firstLines&&lastRow.deferred);
+      w.getSelection().removeAllRanges();await sleep(30);check('release exposes whole streamed last reply without remount or duplicate',lastProse.textContent===completeReply&&lastRow.prose===lastProse&&!lastRow.deferred&&api.state.rows.size===2);
+      check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);document.body.dataset.testPassed=String(results.every(x=>x.passed));
 })();

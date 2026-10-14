@@ -21,7 +21,10 @@ The selected-session banner stays visible above the viewer: Idle, Thinking (obse
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
 last-event age. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
-rows until their final replacements. Thinking summaries are separate safe-text
+rows until their final replacements. Bounded host replay continuations automatically
+finish scanning the indexed tail, including an already-completed last reply on
+first opening; later pages carry replacements for earlier streaming rows too.
+Unloaded conversation history still requires More/Jump to latest. Thinking summaries are separate safe-text
 disclosures above the reply, initially expanded while streaming and collapsed for
 stored history; updates retain your disclosure state, selection and viewport.
 Omitted/redacted/body-limit summaries are labeled, not reconstructed. Summaries are

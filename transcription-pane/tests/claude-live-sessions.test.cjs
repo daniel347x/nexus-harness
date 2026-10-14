@@ -100,6 +100,55 @@ test('backend eventUpdates completes a mounted partial event without duplicate r
   let delta=false;const f=fixture(()=>delta?page([],{eventUpdates:[{...tool(1,'stored','complete input'),text:'complete text'},tool(99)]}):page([tool(1)]));await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');
   assert.equal(f.api.state.rows.get('r1'),row);assert.match(row.node.textContent,/complete text.*complete input/s);assert.equal(f.api.state.rows.has('r99'),false);assert.equal(f.api.state.rows.size,1);assert.equal(f.requests.length,2);
 });
+test('cold host tail scans continue automatically and forward pages replace the same last prose row in full',async()=>{
+  const reply='Sanitized full reply line.\n'.repeat(70)+'LAST-REPLY-TAIL',prefix=reply.slice(0,31);
+  let stage=0;const f=fixture(url=>url.startsWith('/api/claude/events')?[
+    page([{...event(1,prefix),partial:true}],{status:'indexing',hasMore:true,nextCursor:'scan1',indexingContinuation:'scan1'}),
+    page([],{eventUpdates:[{...event(1,reply.slice(0,900)),partial:true}],status:'indexing',hasMore:true,nextCursor:'scan2',indexingContinuation:'scan2'}),
+    page([{...event(2,reply),kind:'result',receipt:{subtype:'success'}}],{eventUpdates:[{...event(1,reply),partial:false}]})
+  ][stage++]:undefined);
+  await f.api.browse(host);const row=f.api.state.rows.get('r1'),prose=row.prose;
+  assert.equal(prose.textContent,prefix);assert.equal(f.api.state.next,'scan1');
+  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(prose.textContent,reply.slice(0,900));
+  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(prose.textContent,reply);
+  assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose,prose);assert.equal(f.api.state.rows.size,2);
+  assert.equal(f.api.state.indexingContinuation,null);assert.equal(f.api.state.next,null);
+  assert.deepEqual(f.requests.map(([u])=>new URLSearchParams(u.split('?')[1]).get('cursor')),[null,'scan1','scan2']);
+  assert.equal(f.el('history-events').textContent.split('LAST-REPLY-TAIL').length-1,1);assert.equal(f.messages.length,0);
+});
+test('a live delta replay backlog continues after hasMore instead of stranding the last streamed prefix',async()=>{
+  const reply='Line one\nLine two\nLine three\n'+('Later complete paragraph 🌈\n'.repeat(60))+'FINAL-TAIL';
+  let stage=0;const f=fixture(url=>url.startsWith('/api/claude/events')?[
+    page([{...event(1,'Line one'),partial:true}]),
+    page([],{eventUpdates:[{...event(1,reply.slice(0,30)),partial:true}],status:'indexing',hasMore:true,nextCursor:'live-scan',indexingContinuation:'live-scan'}),
+    page([{...event(2,reply),kind:'result'}],{eventUpdates:[{...event(1,reply),partial:false}]})
+  ][stage++]:undefined);
+  await f.api.browse(host);const row=f.api.state.rows.get('r1');
+  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.ok(f.api.state.next);assert.equal(row.prose.textContent,reply.slice(0,30));
+  f.select(row.prose);f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(row.prose.textContent,reply.slice(0,30));assert.ok(row.deferred);
+  f.select(null);assert.equal(row.prose.textContent,reply);assert.equal(row.deferred,null);assert.equal(f.api.state.order.filter(k=>k==='r1').length,1);
+  assert.match(f.requests[1][0],/cursor=delta/);assert.match(f.requests[2][0],/cursor=live-scan/);
+});
+test('scan observation respects hidden/no-overlap/backoff and never auto traverses ordinary later history',async()=>{
+  let fail=false,hold=false,release,stage=0;const f=fixture(async url=>{
+    if(!url.startsWith('/api/claude/events'))return;
+    if(fail)throw new Error('offline replay');if(hold)await new Promise(r=>release=r);
+    return stage++===0?page([event(1)],{status:'indexing',hasMore:true,nextCursor:'scan',indexingContinuation:'scan'}):page([event(2)],{hasMore:true,nextCursor:'older-history'});
+  });
+  await f.api.browse(host);f.setNow(f.api.state.nextPoll);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,1);f.doc.hidden=false;
+  hold=true;const pending=f.api.poll();await f.flush();await f.api.poll();assert.equal(f.requests.length,2);release();await pending;hold=false;
+  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(f.requests.length,2); // ordinary history remains explicit
+  f.api.state.indexingContinuation='scan';fail=true;await f.api.poll();assert.equal(f.requests.length,3);
+  await f.api.poll();assert.equal(f.requests.length,3);assert.equal(f.api.state.indexingContinuation,'scan');assert.equal(f.api.state.failures,1);
+  f.api.state.indexingContinuation=null;await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.state.indexingContinuation,null);
+});
+test('foreign, malformed or non-indexing automatic continuation is visibly refused',async()=>{
+  for(const [session,extra] of [[host,{indexingContinuation:'bad/ref'}],[host,{indexingContinuation:'other'}],
+    [host,{status:'complete'}],[host,{hasMore:false}],[{...host,source:'linux-history'},{}]]) {
+    const f=fixture(()=>page([event(1)],{status:'indexing',hasMore:true,nextCursor:'scan',indexingContinuation:'scan',...extra}));
+    await f.api.browse(session);assert.equal(f.api.state.blocked,true);assert.match(f.el('history-status').textContent,/invalid indexing continuation schema/);
+  }
+});
 test('an oversized deferred repaint refuses before changing the selected mounted snapshot or view accounting',async()=>{
   const f=fixture(()=>page([event(1,'a'.repeat(5*1024*1024))]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),used=f.api.state.used;f.select(row.prose);
   assert.throws(()=>f.api.reconcile([event(1,'b'.repeat(5*1024*1024))],'delta','epoch'),/view limit while text\/focus is held/);assert.equal(row.prose.textContent[0],'a');assert.equal(row.deferred,null);assert.equal(f.api.state.used,used);
