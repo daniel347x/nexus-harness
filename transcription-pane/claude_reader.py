@@ -1333,6 +1333,9 @@ class ClaudeReader:
                     "sourceWitness": {"incarnation":list(index.signature[:2]) if index.signature is not None else None, "offset":index.offset,
                                       "prefixHash":index.prefix_hash.hexdigest()},
                     "leafUuid": selected[-1].uuid if selected else None, "eligible": eligible, "assistants": assistants,
+                    # The last conversation record. Claude Code appends system records (stop_hook_summary,
+                    # turn_duration) after the reply, so the chain's last record is not the turn's end.
+                    "lastActivityPosition": max((n for n, r in enumerate(selected) if r.kind in ("user", "assistant")), default=-1),
                     "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown"}
 
     # @beacon[

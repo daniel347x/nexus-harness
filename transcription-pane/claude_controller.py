@@ -788,7 +788,7 @@ class ClaudeController:
                             entry > active["entryBoundary"]):
                         self.turn.update(minimumPosition=active["boundary"]["count"],
                                          browserTarget=active["identity"]["targetRef"], browserBoundary={
-                                             k:v for k,v in active["boundary"].items() if k not in ("eligible", "assistants", "chain")},
+                                             k:v for k,v in active["boundary"].items() if k not in ("eligible", "assistants", "chain", "lastActivityPosition")},
                                          browserOperation=active["operationId"], browserSubmissions=(
                                              previous_turn.get("browserSubmissions", 0) + 1 if previous_turn and
                                              previous_turn.get("browserOperation") == active["operationId"] else 1))
@@ -824,8 +824,7 @@ class ClaudeController:
                 cp = self.reader.operation_checkpoint(self.turn["browserTarget"], self.identity,
                         self.session, self.turn["browserBoundary"])
                 cp = {**cp, "prose": [{**r, "kind": "user"} for r in cp["eligible"]] +
-                                     [{**r, "kind": "assistant"} for r in cp["assistants"]],
-                      "lastActivityPosition": cp["count"] - 1}
+                                     [{**r, "kind": "assistant"} for r in cp["assistants"]]}
             else:
                 cp = self.checkpoint()
             assistants = [r for r in cp["prose"] if r["kind"] == "assistant" and r["endTurn"]]

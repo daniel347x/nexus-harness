@@ -104,6 +104,19 @@ class ReaderTests(unittest.TestCase):
         cp=reader.native_checkpoint(str(self.path),SESSION,None)
         with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
 
+    def test_operation_checkpoint_last_activity_ignores_trailing_system_records(self):
+        """Run 10: Claude Code appends stop_hook_summary and turn_duration after the reply, so the
+        browser Send's Stop never matched the chain's last record and the cockpit stayed busy."""
+        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
+        system=lambda n,p,sub:{"sessionId":SESSION,"uuid":uid(n),"parentUuid":uid(p),"type":"system","subtype":sub,
+                               "version":"synthetic-v1","isSidechain":False,"cwd":"/fixture"}
+        reply=record(2,1,"assistant",[{"type":"text","text":"answer"}]);reply["message"]["stop_reason"]="end_turn"
+        self.write([record(1,content="prompt"),reply,system(3,2,"stop_hook_summary"),system(4,3,"turn_duration")])
+        cp=self.reader.operation_checkpoint(self.events()["targetRef"],str(self.path),SESSION)
+        self.assertEqual(cp["count"],4)
+        self.assertEqual(cp["lastActivityPosition"],1)
+        self.assertEqual(cp["assistants"][-1]["position"],1)
+
     def test_operation_checkpoint_full_new_prose_logical_prefix_and_private_recovery(self):
         self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
         rows=[record(1,content="old"),record(2,1,"assistant",[{"type":"text","text":"answer"}])]

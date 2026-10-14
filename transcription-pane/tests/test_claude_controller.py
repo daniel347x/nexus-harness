@@ -1533,6 +1533,17 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(self.controller.arm("hello", attended=True, normal_empty_prompt=True))
         self.assertEqual(landed, [True])
 
+    def test_browser_send_stop_correlates_despite_trailing_system_records(self):
+        prompt, answer = hashlib.sha256(b"browser prompt").hexdigest(), hashlib.sha256(b"browser answer").hexdigest()
+        self.controller.observe(self.event(3, "UserPromptSubmit", promptHash=prompt))
+        self.controller.turn.update(minimumPosition=2, browserTarget="target", browserBoundary={})
+        self.reader.operation_checkpoint.return_value = {
+            "count": 6, "lastActivityPosition": 3,  # positions 4 and 5: stop_hook_summary, turn_duration
+            "eligible": [{"position": 2, "textHash": prompt}], "assistants": [{"position": 3, "textHash": answer, "endTurn": True}]}
+        self.controller.observe(self.event(4, "Stop", lastAssistantHash=answer))
+        self.assertEqual(self.controller.activity, "idle-candidate")
+        self.assertEqual(self.controller.settled_position, 4)
+
     def test_typed_terminal_turn_returns_to_idle(self):
         self.assertEqual(self.controller.settled_position, 2)  # setUp's correlated Stop ended at position 1
         self.assertEqual(self.typed_turn(), "idle-candidate")
