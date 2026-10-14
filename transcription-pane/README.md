@@ -109,7 +109,8 @@ successful result/exit proves task acceptance or an idle process.
 
 History/live overlap is conservative: a complete supported native main path is
 hidden as a mirror only when **every** conversation record matches a durable
-UUID/scope/kind/exact lexical-content witness. Otherwise it remains explicitly
+UUID/scope/kind/exact lexical-content witness and a freshly verified prefix within
+the reader's scan budget. Larger prefixes or unproved overlap remain explicitly
 labeled **Native history boundary**, not another live target. Native-only prior
 history is not guessed into the host's Refine context; select that history source
 deliberately if needed. No text-only or provider-message-ID-only deduplication.

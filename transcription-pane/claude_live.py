@@ -6,6 +6,7 @@ contain host cursors, paths or execution IDs. No call here can drive a native tu
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import secrets
 import socket
@@ -19,7 +20,7 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
                            parse_record, projection, result_projection,
-                           preview_data, scalar, utf8_tail, unwrap_paste)
+                           preview_data, scalar, utf8_tail, unwrap_paste, open_contained)
 
 
 # @beacon[
@@ -274,6 +275,20 @@ class ClaudeFacade:
                         exact_mirror = bool(idx and idx.status == 'complete' and index.status == 'complete' and conversations and
                             all(not r.reason and (r.kind, r.scope, r.uuid, r.content_hash) in idx.content_witnesses
                                 for r in conversations))
+                        if exact_mirror:
+                            # Same-size writes can share a filesystem timestamp tick.
+                            # Cached content witnesses alone must never hide changed
+                            # history. Verify one bounded current prefix, or retain the
+                            # explicit boundary rather than scan all tool bodies.
+                            if index.offset > self.history.scan_bytes:
+                                exact_mirror = False
+                            else:
+                                with open_contained(index.root, index.path) as source:
+                                    current = source.read(index.offset + 1)
+                                exact_mirror = (len(current) == index.offset and
+                                    hashlib.sha256(current).digest() == index.prefix_hash.digest())
+                                if not exact_mirror:
+                                    self.history._reset(index)
                     if exact_mirror:
                         continue
                     row['title'] = 'Native history boundary · ' + row['title']

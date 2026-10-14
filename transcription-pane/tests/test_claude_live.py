@@ -419,7 +419,16 @@ class LiveTests(unittest.TestCase):
         _, _, mirror = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
         self.assertEqual(mirror['sessions'], [])
         native['uuid'] = '33333333-3333-4333-8333-333333333333'
+        old_signature = path.stat()
         path.write_text(json.dumps(native)+'\n')
+        # Prove the mirror guard is not dependent on mtime granularity. ctime may
+        # change normally; the test below also pins the cached signature to the
+        # new stat so that only a fresh content witness can catch the rewrite.
+        import os
+        os.utime(path, ns=(old_signature.st_atime_ns, old_signature.st_mtime_ns))
+        index = next(iter(self.reader.history.files.values()))
+        fresh = path.stat()
+        index.signature = (fresh.st_dev, fresh.st_ino, fresh.st_size, fresh.st_mtime_ns, fresh.st_ctime_ns)
         _, _, inventory = self.request('/api/claude/sessions')
         _, _, unrelated = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
         self.assertEqual(len(unrelated['sessions']), 1)  # same text/provider is not identity
