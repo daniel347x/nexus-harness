@@ -257,6 +257,16 @@ and strict explicit Workflowy + session-bound context MCP. No shell string, arbi
 `claude.ai` / `firstParty` / `max`; initialize must corroborate Claude Max before Send. Version is
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.
 
+Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
+coding prompt, explicitly selects nine built-ins (including Grep/Glob and background Bash/TaskStop),
+and disables skills; MCP tools remain strict/eager. `config/claude-headless-settings.json` carries
+the description cap16384, eager tool setting and empty attribution/no-git-instructions policy.
+The single inventory, rationale and rollback switches are in
+[Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
+Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
+as well as immutable prompt/settings/MCP. Python code changes require an idle guarded host restart;
+use `scripts/claude_restart.sh`, not an occupied-host stop. The script never sends a turn.
+
 `launch.thinking_display_requested:"summarized"` records the requested display mode, not verified
 settings readback. The hidden native CLI seam is pinned/probed on **2.1.299**; the public Agent SDK
 equivalent is `thinking:{type:"adaptive",display:"summarized"}`. `showThinkingSummaries:true` alone

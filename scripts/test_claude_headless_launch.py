@@ -48,6 +48,7 @@ EXPECTED_PROFILE_ENV = {
     "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS",
     "DISABLE_AUTO_COMPACT", "MAX_MCP_OUTPUT_TOKENS", "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "ENABLE_TOOL_SEARCH",
 }
 
 
@@ -95,6 +96,7 @@ def expected_argv(settings, mcp, prompt, session_flag="--session-id"):
         "--model", MODEL,
         "--effort", EFFORT,
         "--append-system-prompt-file", str(prompt),
+        "--tools", "default",
         session_flag, SESSION_ID,
     ]
 
@@ -120,7 +122,7 @@ def test_argv_carries_no_forbidden_flags_or_extra_arguments(tmp_path):
         "--allowedTools", "--allowed-tools",  # no allow-list: the host decides every tool
         "--max-turns", "--max-budget-usd",    # no turn/budget cap
         "--continue", "--fork-session", "-c",
-        "--add-dir", "--tools", "--system-prompt",  # prompt body paths only, never inline
+        "--add-dir", "--system-prompt",  # prompt body paths only, never inline
     ):
         assert forbidden not in argv
 
@@ -129,7 +131,7 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
-        "resume", "environ", "workflowy_url", "snapshot_source",
+        "resume", "environ", "workflowy_url", "snapshot_source", "role",
     ]
     assert parameters["run_dir"].default is inspect.Parameter.empty
     for name, parameter in parameters.items():
@@ -169,6 +171,7 @@ def test_summarized_resume_keeps_immutable_configuration_snapshots(tmp_path):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
     first = build(old)
+    (old / 'launch.json').write_text(json.dumps(first['safe']))
     before = {name: (old / name).read_bytes() for name in ("prompt.md", "settings.json", "mcp.json")}
     resumed = build(new, resume=True, snapshot_source=str(old))
     assert pair(resumed["argv"], "--thinking-display") == "summarized"
@@ -207,6 +210,7 @@ def test_safe_record_is_json_serializable_and_free_of_prompt_secret_and_env_valu
         "run_dir", "paths", "prompt_sha256", "settings_sha256", "mcp_sha256", "profile_sha256",
         "removed_env_names",
         "thinking_display_requested",
+        "role_policy",
     }
     assert safe["cli"] == launch.CLI
     assert safe["paths"] == {

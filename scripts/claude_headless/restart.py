@@ -1,0 +1,479 @@
+"""Guarded Claude host restart — the operator's stop/start with a proved-exit gate.
+
+The one-command form of the guarded restart recipe in ``docs/claude-headless-manager.md``. It closes
+nothing on a guess and signals nothing on a guess:
+
+1. read the live session list; refuse if **any** session is unsettled (accepted input awaiting a
+   result, pending/mismatched settings, a native retry, unsettled background tasks, a scheduled
+   recovery or a pending escalation) — a restart never drops unsettled work;
+2. without ``--close-idle``, refuse while **any** native owner is not proved gone; with it, close
+   **only** settled ``ready`` sessions through the host's own ``close_input`` (which itself refuses
+   unsettled input) and wait for every native exit;
+3. re-read ``list``/``health``, verify the host PID/start witness, and send **one** explicit
+   operator SIGTERM to that exact process — never a watchdog, never because of silence;
+4. wait until the host's PID/start witness is observed gone;
+5. start a fresh host through ``claude_host.py start`` and health-confirm the exact new PID/start
+   witness;
+6. optionally ``--resume <uuid>`` (the host's stored Manager snapshot) or ``--launch-manager
+   --model … --effort …`` (a freshly composed Manager prompt) through the existing manager
+   launcher. Neither ever sends a turn.
+
+Exit codes: 0 = restarted (and any requested follow-up succeeded); 3 = REFUSED, nothing was
+signalled; 1 = a phase failed after the SIGTERM (inspect the exact state); 2 = usage; 130 =
+interrupted. POSIX/WSL only — the host endpoint is a Unix socket. No inference, no global settings,
+no pane, no OpenCode restart.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+REFUSED_EXIT = 3
+ERROR_EXIT = 1
+DEFAULT_TIMEOUT = 120.0
+DEFAULT_POLL_SECONDS = 0.25
+START_TIMEOUT_SECONDS = 60.0
+
+
+class RestartRefused(RuntimeError):
+    """No host signal was sent; explicitly authorized idle EOFs may already have occurred."""
+
+
+class RestartError(RuntimeError):
+    """The host was signalled and a later phase failed: inspect the exact host state."""
+
+
+def socket_path_of(client) -> str:
+    """The endpoint under inspection, for messages and for starting the same endpoint's host."""
+    return str(getattr(client, "socket_path", "") or "")
+
+
+# @beacon[
+#   id=opc@claude_restart_settlement,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Names every marker that makes a host session unsettled; an empty list is the only restart permission.,
+# ]
+def settlement_blockers(record: dict) -> list[str]:
+    """Human-readable reasons this record is unsettled. Empty means settled.
+
+    The five durable fields of the doc's guarded restart block (accepted input, settings control,
+    background tasks, recovery, escalation) plus the two extra Send gates the host enforces
+    (settings mismatch, native retry) and a host-reported durability failure. A session with any
+    blocker is never closed and never signalled past.
+    """
+    reasons = []
+    pending = record.get("pending_message_uuids") or []
+    if pending:
+        reasons.append(f"accepted input awaiting a result ({len(pending)} message UUID(s))")
+    if record.get("setting_control_pending"):
+        reasons.append("settings control pending (native applied readback unfinished)")
+    if record.get("settings_mismatch"):
+        reasons.append("effective settings unverified or mismatched")
+    if record.get("native_retry_active"):
+        reasons.append("native retry active")
+    if record.get("background_unsettled"):
+        reasons.append("background tasks unsettled")
+    if record.get("pending_recovery"):
+        reasons.append("a scheduled recovery is pending")
+    if record.get("pending_escalations"):
+        reasons.append("pending escalation(s) awaiting operator disposition")
+    if record.get("infrastructure_error"):
+        reasons.append(f"host-reported durability failure: {record['infrastructure_error']}")
+    return reasons
+
+
+def owner_gone(record: dict) -> bool:
+    """The doc's exact proved-exit proof: native owner gone, state the settled exit state."""
+    return record.get("owner") == "gone" and record.get("state") == "exited"
+
+
+def owner_hold(record: dict) -> str:
+    return f"native owner {record.get('owner')!r} in state {record.get('state')!r}"
+
+
+def session_label(record: dict) -> str:
+    sid = record.get("execution_id") or record.get("native_uuid") or "?"
+    return f"{sid} (generation {record.get('generation')}, role {record.get('role')})"
+
+
+def pid_witness_alive(record: dict, witness_fn) -> bool:
+    """True while the recorded native PID is still the exact process it was at launch."""
+    recorded = record.get("process_witness")
+    if not recorded:
+        return False
+    try:
+        return witness_fn(record.get("pid")) == recorded
+    except OSError:
+        return False
+
+
+def session_summary(record: dict) -> dict:
+    """A small, secret-free report row; full records may carry auth/provenance details."""
+    return {key: record.get(key) for key in
+            ("execution_id", "role", "generation", "state", "owner")}
+
+
+def poll_until(predicate, *, timeout, clock, sleep, interval, error, message):
+    """Bounded operator observation of the host — never an execution deadline on the host.
+
+    Returns the first truthy predicate value. Raises ``error(message)`` when the timeout elapses;
+    this function itself never signals, closes or writes anything.
+    """
+    deadline = clock() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if clock() >= deadline:
+            raise error(message)
+        sleep(interval)
+
+
+def start_host_fresh(socket_path=None, state_root=None, *, python=None, host_script=None,
+                     runner=subprocess.run, timeout=START_TIMEOUT_SECONDS) -> dict:
+    """Start a fresh detached host through ``claude_host.py start`` and parse its start record.
+
+    One explicit operator start: the host's own ``serve`` refuses an endpoint another host already
+    answers, and never reuses or restarts an existing host.
+    """
+    host_script = Path(host_script) if host_script is not None else (
+        Path(__file__).resolve().parent.parent / "claude_host.py")
+    argv = [python or sys.executable, str(host_script)]
+    if socket_path:
+        argv += ["--socket-path", str(socket_path)]
+    if state_root:
+        argv += ["--state-root", str(state_root)]
+    argv.append("start")
+    completed = runner(argv, capture_output=True, text=True, timeout=timeout)
+    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    if completed.returncode != 0 or not lines:
+        detail = (completed.stderr or "").strip()
+        raise RestartError(
+            f"claude_host.py start failed (exit {completed.returncode}): {detail or 'no output'}")
+    try:
+        payload = json.loads(lines[-1])
+    except ValueError as error:
+        raise RestartError(f"claude_host.py start printed no start record: {lines[-1]!r}") from error
+    if not payload.get("host_pid"):
+        raise RestartError(f"claude_host.py start printed no host PID: {payload!r}")
+    return payload
+
+
+def _sigterm(pid):
+    """Dan's explicit operator stop: one SIGTERM to the verified host PID; never a watchdog."""
+    os.kill(pid, signal.SIGTERM)
+
+
+def _posix_witness(pid):
+    """Lazy POSIX import so this module stays importable (and testable) anywhere."""
+    from .host import witness
+    return witness(pid)
+
+
+# @beacon[
+#   id=opc@claude_restart_guarded,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One guarded restart: refuse on unsettled work, close only explicitly flagged idle sessions, prove every owner gone, witness-checked SIGTERM, fresh host health-confirmed.,
+# ]
+def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
+                    witness_fn=None, clock=time.monotonic, sleep=time.sleep,
+                    interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None) -> dict:
+    """Run the guarded restart; every pre-SIGTERM failure is a refusal, nothing signalled.
+
+    ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
+    tests; production callers leave them alone. ``starter`` defaults to
+    ``start_host_fresh(socket, state_root)`` on the inspected endpoint.
+    """
+    witness_fn = witness_fn or _posix_witness
+    kill_fn = kill_fn or _sigterm
+    socket_path = socket_path_of(client)
+    report = {"socket_path": socket_path, "close_idle": bool(close_idle), "phases": {}}
+
+    try:
+        rows = list(client.call("list") or [])
+    except Exception as error:  # transport only; nothing has been read or touched yet
+        raise RestartRefused(
+            f"no reachable host at {socket_path!r}; refusing to start a second host blindly - "
+            f"nothing was signalled. If the host is genuinely stopped, start it explicitly with "
+            f"claude_host.sh start ({type(error).__name__}: {error})") from error
+
+    try:
+        unsettled = []
+        for record in rows:
+            reasons = settlement_blockers(record)
+            if reasons:
+                unsettled.append((record, reasons))
+        if unsettled:
+            raise RestartRefused(
+                "refusing to restart: unsettled work must be reviewed first - " + "; ".join(
+                    f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in unsettled))
+
+        initial = client.call("health")
+        if initial.get("supervision_error"):
+            raise RestartRefused(
+                "refusing to restart: the live host reports a supervision failure "
+                f"({initial['supervision_error']!r}); inspect it before stopping the host")
+        if state_root is not None:
+            observed = initial.get("state_root")
+            if observed and str(Path(observed)) != str(Path(state_root)):
+                raise RestartRefused(
+                    f"--state-root {state_root} is not the inspected host's state root {observed}")
+        report["phases"]["inspected"] = {
+            "host_pid": initial.get("host_pid"),
+            "state_root": initial.get("state_root"),
+            "sessions": [session_summary(record) for record in rows],
+        }
+
+        holds = [record for record in rows if not owner_gone(record)]
+        if holds and not close_idle:
+            raise RestartRefused(
+                "refusing to restart: native owner(s) still present - " + "; ".join(
+                    f"{session_label(record)}: {owner_hold(record)}" for record in holds) +
+                ". Pass --close-idle ONLY if each session is idle and should end: it is closed "
+                "through the host's own close_input and its exit is awaited, never killed.")
+        closed = []
+        for record in holds:
+            state = record.get("state")
+            if state in ("input_closing", "exited_draining"):
+                continue  # already closing/draining; wait for the proved exit below
+            if state != "ready" or not record.get("initialized") or record.get("owner") == "gone":
+                raise RestartRefused(
+                    f"refusing to close or signal {session_label(record)}: {state!r} is not an idle "
+                    "ready session; review it before restarting")
+            if not pid_witness_alive(record, witness_fn):
+                raise RestartRefused(
+                    f"refusing to close {session_label(record)}: its recorded PID/start witness is "
+                    "not verifiably alive; review it before restarting")
+            client.call("close_input", execution_id=record.get("execution_id"),
+                        generation=record.get("generation"))
+            closed.append(session_label(record))
+        report["phases"]["closed_idle"] = closed
+
+        if holds:
+            def owners_proved_gone():
+                current = client.call("list") or []
+                return all(owner_gone(record) and not pid_witness_alive(record, witness_fn)
+                           for record in current)
+
+            poll_until(
+                owners_proved_gone, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
+                error=RestartRefused,
+                message=(f"native owner(s) did not reach a proved exit within {timeout:g}s; nothing "
+                         "was signalled - inspect receipts/state (a drain may still be settling; "
+                         "never kill it)"))
+
+        # Final guard: fresh reads immediately before the signal.
+        final_rows = list(client.call("list") or [])
+        late_unsettled = [(record, settlement_blockers(record)) for record in final_rows
+                          if settlement_blockers(record)]
+        if late_unsettled:
+            raise RestartRefused(
+                'work became unsettled during restart; nothing was signalled - ' + '; '.join(
+                    f'{session_label(record)}: {", ".join(reasons)}'
+                    for record, reasons in late_unsettled))
+        remaining = [record for record in final_rows if not owner_gone(record)]
+        still_alive = [record for record in final_rows if pid_witness_alive(record, witness_fn)]
+        if remaining or still_alive:
+            raise RestartRefused(
+                "ownership changed while restarting; nothing was signalled - " + "; ".join(
+                    f"{session_label(record)}: {owner_hold(record)}"
+                    for record in (remaining or still_alive)))
+        final = client.call("health")
+        if final.get("supervision_error"):
+            raise RestartRefused(
+                "refusing to signal the host: it now reports a supervision failure "
+                f"({final['supervision_error']!r}); inspect it")
+        if (final.get("host_pid") != initial.get("host_pid")
+                or final.get("process_witness") != initial.get("process_witness")):
+            raise RestartRefused(
+                "the host changed between inspection and the signal; refusing to signal an "
+                "unverified process")
+        host_pid = final.get("host_pid")
+        if (not host_pid or not final.get("process_witness")
+                or witness_fn(host_pid) != final.get("process_witness")):
+            raise RestartRefused(
+                "cannot verify the live host's PID/start witness; refusing to signal it")
+    except RestartRefused:
+        raise
+    except Exception as error:
+        raise RestartRefused(
+            f"restart refused before any signal: {type(error).__name__}: {error}; nothing was "
+            "signalled") from error
+
+    try:
+        kill_fn(host_pid)
+        report["phases"]["host_sigterm"] = {"pid": host_pid, "process_witness": final["process_witness"]}
+        poll_until(
+            lambda: witness_fn(host_pid) != final["process_witness"], timeout=timeout, clock=clock,
+            sleep=sleep, interval=interval, error=RestartError,
+            message=(f"host {host_pid} was sent SIGTERM but its PID/start witness was still present "
+                     f"after {timeout:g}s; refusing to start a replacement - inspect it"))
+        report["phases"]["host_exit_observed"] = True
+
+        starter = starter or (
+            lambda: start_host_fresh(socket_path, state_root or initial.get("state_root")))
+        started = starter() or {}
+        new_pid = started.get("host_pid")
+        if not new_pid:
+            raise RestartError(f"the fresh host start reported no host PID: {started!r}")
+
+        def new_host_healthy():
+            try:
+                observed = client.call("health")
+            except (OSError, RuntimeError):
+                return None  # the fresh endpoint may not be bound yet; keep observing
+            if (observed.get("host_pid") == new_pid and observed.get("process_witness")
+                    and witness_fn(new_pid) == observed.get("process_witness")):
+                return observed
+            return None
+
+        health = poll_until(
+            new_host_healthy, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
+            error=RestartError,
+            message=(f"the fresh host did not health-confirm its exact PID/start witness within "
+                     f"{timeout:g}s; inspect the endpoint before use"))
+        if health.get("supervision_error"):
+            raise RestartError(
+                f"the fresh host {new_pid} reports a supervision failure "
+                f"({health['supervision_error']!r}); inspect it before use")
+        report["phases"]["host_started"] = {
+            "pid": new_pid, "process_witness": health.get("process_witness"),
+            "state_root": health.get("state_root"),
+        }
+    except RestartError:
+        raise
+    except Exception as error:
+        raise RestartError(
+            f"a phase after the operator SIGTERM failed: {type(error).__name__}: {error}; inspect "
+            "the host's exact state before retrying") from error
+    return report
+
+
+def run_followup(client, *, resume=None, launch_manager=False, model=None, effort=None) -> dict:
+    """Ask the (fresh) host for one Manager resume or launch through the manager launcher.
+
+    Reuses ``claude_manager_headless`` exactly: a resume uses the host's stored prompt snapshot and
+    the record's own choices; a fresh launch composes the real Manager doctrine. Neither sends.
+    """
+    if resume and launch_manager:
+        raise ValueError("--resume and --launch-manager are mutually exclusive")
+    if resume:
+        import claude_manager_headless as launcher
+        return launcher.run_resume(client, argparse.Namespace(socket_path=None, uuid=resume))
+    if launch_manager:
+        if not model or not effort:
+            raise ValueError("--launch-manager requires explicit --model and --effort")
+        import claude_manager_headless as launcher
+        return launcher.run_launch(client, argparse.Namespace(
+            socket_path=None, uuid=None, cwd=None, model=model, effort=effort, agent=None,
+            program=None, socket_handle=None, parent=None, workflowy_url=None))
+    raise ValueError("the follow-up requires --resume <uuid> or --launch-manager")
+
+
+def open_client(args):
+    """Open the local host client for the chosen endpoint; imported lazily (POSIX-only host)."""
+    from .client import Client
+    return Client(args.socket_path) if args.socket_path else Client()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="claude_restart.sh", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--socket-path", type=Path, default=None,
+                        help="operator-only test override for the host endpoint; default is the host's own")
+    parser.add_argument("--state-root", type=Path, default=None,
+                        help="operator-only test override for the state root; must match the inspected host")
+    parser.add_argument("--close-idle", action="store_true",
+                        help="close settled, ready sessions through close_input before stopping the host; "
+                             "without it any native owner refuses the restart")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
+                             "itself gets no execution deadline")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--resume", metavar="UUID", default=None,
+                       help="after a successful restart, resume the host-owned exact UUID with its stored "
+                            "Manager snapshot; nothing is sent")
+    group.add_argument("--launch-manager", action="store_true",
+                       help="after a successful restart, compose and request one fresh Manager launch; "
+                            "nothing is sent")
+    parser.add_argument("--model", default=None,
+                        help="with --launch-manager: explicit native model (e.g. claude-opus-5-5)")
+    parser.add_argument("--effort", default=None,
+                        help="with --launch-manager: explicit native effort (e.g. high)")
+    return parser
+
+
+# @beacon[
+#   id=opc@claude_restart_main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Operator entry point: refuse (exit 3) before any signal, restart (exit 0), then optionally resume or launch one Manager; never sends a turn.,
+# ]
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (args.model or args.effort) and not args.launch_manager:
+        parser.error("--model/--effort require --launch-manager")
+    if args.launch_manager and not (args.model and args.effort):
+        parser.error("--launch-manager requires explicit --model and --effort")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
+
+    # Refuse bad follow-up choices BEFORE closing any idle session or signalling the host.
+    if args.resume:
+        import claude_manager_headless as launcher
+        try:
+            launcher.exact_uuid(args.resume)
+        except ValueError as error:
+            parser.error(str(error))
+    if args.launch_manager:
+        from .launch import _validated_model, _validated_effort
+        try:
+            _validated_model(args.model)
+            _validated_effort(args.effort)
+        except ValueError as error:
+            parser.error(str(error))
+
+    try:
+        client = open_client(args)
+        report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
+                                 state_root=args.state_root)
+    except RestartRefused as error:
+        print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)
+        return REFUSED_EXIT
+    except RestartError as error:
+        print(f"ERROR - the host was signalled; inspect before retrying: {error}", file=sys.stderr)
+        return ERROR_EXIT
+    except KeyboardInterrupt:
+        return 130
+    except Exception as error:
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        return ERROR_EXIT
+
+    if args.resume or args.launch_manager:
+        try:
+            report["followup"] = run_followup(
+                client, resume=args.resume, launch_manager=args.launch_manager,
+                model=args.model, effort=args.effort)
+        except Exception as error:
+            report["followup_error"] = f"{type(error).__name__}: {error}"
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            print(f"the host restarted, but the follow-up failed: {report['followup_error']}",
+                  file=sys.stderr)
+            return ERROR_EXIT
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

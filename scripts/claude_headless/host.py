@@ -739,7 +739,8 @@ class Host:
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume,
                     workflowy_url=workflowy_url,
-                    **({'snapshot_source': old['run_dir']} if old and not self.launch_builder else {}))
+                    **({'role': role, **({'snapshot_source': old['run_dir']} if old else {})}
+                       if not self.launch_builder else {}))
                 # Config carries literal env references so it stays byte-identical on resume;
                 # the callback capability rotates each generation and never enters raw launch logs.
                 context_binding = secrets.token_urlsafe(32)

@@ -3,8 +3,12 @@
   "autoMemoryEnabled": false,
   "idleCompaction": false,
   "fastMode": false,
+  "attribution": {"commit": "", "pr": ""},
+  "includeGitInstructions": false,
   "bashOutputMaxChars": 128000,
   "env": {
+    "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "16384",
+    "ENABLE_TOOL_SEARCH": "false",
     "API_TIMEOUT_MS": "3600000",
     "API_FORCE_IDLE_TIMEOUT": "0",
     "CLAUDE_ENABLE_BYTE_WATCHDOG": "0",

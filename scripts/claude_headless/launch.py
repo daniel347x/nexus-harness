@@ -48,6 +48,37 @@ BROKER_TOKEN_PATH = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_
 PROFILE_PATH = Path(__file__).resolve().parents[2] / "config" / "claude-headless-settings.json"
 """The maintained launch profile: the one-hour deadline profile materialized from the limits run."""
 
+ROLE_POLICY_PATH = PROFILE_PATH.with_name("claude-headless-roles.json")
+
+
+# @beacon[
+#   id=claude-headless@role_policy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validates repository persona and built-in tool choices per role; stored generations retain their original policy on resume.,
+# ]
+def role_policy(role: str, source: Path | None = None) -> dict:
+    """Repository-owned tool/persona policy; resumes retain their original launch choices."""
+    if source:
+        saved = json.loads((source / 'launch.json').read_text(encoding='utf-8'))
+        # Pre-policy generations used append mode and the default native tool set.
+        policy = saved.get('role_policy', {
+            'system_prompt_mode': 'append', 'tools': 'default', 'disable_skills': False})
+    else:
+        policies = json.loads(ROLE_POLICY_PATH.read_text(encoding='utf-8'))
+        policy = policies.get(role, policies['default'])
+    if (not isinstance(policy, dict) or set(policy) !=
+            {'system_prompt_mode', 'tools', 'disable_skills'}):
+        raise ValueError('invalid native role policy fields')
+    tools = policy['tools']
+    if (policy['system_prompt_mode'] not in ('append', 'replace') or
+            type(policy['disable_skills']) is not bool or
+            not (tools == 'default' or isinstance(tools, list) and tools and
+                 all(isinstance(t, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', t) for t in tools) and
+                 len(set(tools)) == len(tools))):
+        raise ValueError('invalid native role persona/tools policy')
+    return policy
+
 WORKFLOWY_URL_ENV = "WORKFLOWY_MCP_URL"
 """Environment variable that overrides the derived Workflowy MCP endpoint."""
 
@@ -79,6 +110,7 @@ _REMOVED_ENV_NAMES = (
     "CLAUDE_CODE_API_KEY_HELPER",
     "CLAUDE_CODE_BARE",
     "CLAUDE_CODE_FAST_MODE",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",  # Manager waits rely on background completion notices
     "CLAUDE_CODE_MAX_BUDGET_USD",
     # base URL and custom routing headers: a wrong route is no longer the Max route
     "ANTHROPIC_BASE_URL",
@@ -339,7 +371,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds fixed summarized-thinking launch and resume: sanitized Max-only environment, immutable snapshots, secret-free requested-display provenance.,
+#   comment=Builds repository-owned role persona and tool set with Max-only environment; resumes preserve original policy and immutable snapshots.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -353,6 +385,7 @@ def build_launch(
     environ: dict | None = None,
     workflowy_url: str | None = None,
     snapshot_source: str | None = None,
+    role: str = 'worker',
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -397,6 +430,7 @@ def build_launch(
     source = Path(snapshot_source) if snapshot_source is not None else None
     if source is not None and not resume:
         raise ValueError('snapshot_source is resume-only')
+    policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
     profile = _load_profile(raw_profile)
     for name, value in profile["env"].items():
@@ -455,7 +489,10 @@ def build_launch(
         "--mcp-config", str(mcp_path),
         "--model", model,
         "--effort", effort,
+        "--system-prompt-file" if policy['system_prompt_mode'] == 'replace' else
         "--append-system-prompt-file", str(prompt_path),
+        "--tools", ','.join(policy['tools']) if isinstance(policy['tools'], list) else policy['tools'],
+        *(['--disable-slash-commands'] if policy['disable_skills'] else []),
         "--resume" if resume else "--session-id", session_id,
     ]
 
@@ -468,6 +505,7 @@ def build_launch(
         "model": model,
         "effort": effort,
         "thinking_display_requested": "summarized",
+        "role_policy": policy,
         "workflowy_url": endpoint,
         "run_dir": str(run_dir),
         "paths": {

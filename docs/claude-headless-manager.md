@@ -38,6 +38,87 @@ bytes), `prompt_sha256` (the composed text's bytes), `bytes`, and the applied ov
 Composition is deterministic and fail-closed: doctrine drift (a missing override anchor or missing
 frontmatter) refuses loudly instead of silently composing a stale prompt.
 
+## Repository-owned Claude Code customizations (U06c)
+
+**This repository is the whole launch configuration.** `--setting-sources ""` excludes user,
+project and local settings; strict MCP loads only our generated configuration. No script edits
+`~/.claude` settings, memory, skills or login. Claude Code still owns its normal native transcripts
+there, and administrative/account policy remains Claude's. Never use `--bare` or an API-key fallback.
+
+Fresh launches read the settings and role policy below and compose today's prompt/MCP snapshots.
+The host imports Python when it starts: changing host/composer/launcher code requires an **idle,
+guarded host restart**. Repository JSON changes need only a fresh launch. Resume deliberately keeps
+the stored prompt/settings/MCP **and original role policy**; old generations without a role policy
+keep append/default tools. Native system-prompt snapshots also persist on resume: **Session 181
+must be fresh**, not a resume of the old Manager. No manual setup or home-directory copy is needed.
+
+| Customization | Why / repository authority | Switch back for a future fresh launch |
+|---|---|---|
+| Manager `system_prompt_mode:"replace"` → `--system-prompt-file` | `config/claude-headless-roles.json`, read by `launch.role_policy/build_launch`. The composed Manager is the persona, not an appendix after Claude's coding/automatic-compaction instructions. Billing tag + SDK identity remain. Other roles default to append. | Set **Manager** mode to `"append"`; no other role changes. |
+| Manager `tools:[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` → `--tools` | Same role file. Explicitly restores WSL Grep/Glob, retains background Bash/TaskStop + all strict MCP tools, excludes Agent, AskUserQuestion, plan/cron/wakeup/worktree/Workflow/NotebookEdit/Skill. Incidental agent/resource tools are absent too. This controls availability, **not** permission preapproval; no `--allowedTools`. | Edit that list; `"default"` restores the native set but WSL can omit Grep/Glob. Do not substitute an allow-list. |
+| Manager `disable_skills:true` → `--disable-slash-commands` | Same role file. Drops Skill and the skills catalog cleanly; does not disable background completion notifications or file expansion globally. | Set false and add Skill to the tools list if intentionally restoring calls. |
+| `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |
+| `ENABLE_TOOL_SEARCH="false"` | Same profile env; eager first-request schemas on Max, so the Manager's opening Workflowy availability check is meaningful. | Remove/set true only with a ToolSearch-aware runtime and a tool-set review; current opening check assumes eager tools. |
+| `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
+| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. No OpenCode subagent in Claude: default `oc.sh quick`, or `oc.sh seat quick --no-wait` then background `oc.sh seat wait`; no native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
+| `--setting-sources ""`, strict `--mcp-config`, Workflowy HTTP + bound context stdio, timeout3600000 | `launch.py`; dynamic WSL gateway/operator endpoint and environment-only broker token, no secret in argv/files. Context binding rotates per generation. | Code change + restart; widening settings/MCP sources is a new policy decision, not home-file setup. |
+| Pinned Linux CLI; stream-json/verbose/replay/partial; host/manual stdio permissions; explicit model/effort/UUID | `launch.py`, host/controls. Logged allow-by-default original input, no persisted permissions; verified applied settings gate Send; exact same-UUID ownership on resume. | Review code + restart; never replace with bypass/dontAsk/bare or silent model/provider fallback. |
+| Max-only environment sanitization; removes API/provider/helper/simple/bare/alternate-config/turn/budget overrides and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `launch.sanitize_environment`; subscription auth remains native, background waiting stays enabled. No new host execution deadline. | Review sanitization code + restart; API fallback and background-disable are not supported rollbacks. |
+| `autoCompactEnabled:false`, `idleCompaction:false`, `DISABLE_AUTO_COMPACT:"1"`; `autoMemoryEnabled:false`, `fastMode:false` | Settings profile + `_load_profile` invariants. No automatic/idle summary, hidden memory or fast-mode billing. | Enabling any invariant requires **both** code validation and profile/runtime review + restart; not a JSON-only supported toggle. |
+| `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
+| `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default1h/max2h on2.1.299); bounded `seat wait --max 540` exits2 and can be waited again. Host silence never kills/interrupts/resends. | Remove/change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
+| `API_FORCE_IDLE_TIMEOUT:"0"`, `CLAUDE_ENABLE_BYTE_WATCHDOG:"0"`, `CLAUDE_ENABLE_STREAM_WATCHDOG:"1"`, `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS:"0"` | Profile: separate body-idle/byte clocks off, parsed-event clock on, MCP auto-background off. **Bash** background stays on. | Remove/change individual profile values, retaining truthful deadline/output documentation. |
+| `CLAUDE_CODE_RETRY_WATCHDOG:"1"`, `CLAUDE_CODE_MAX_RETRIES:"15"`; positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` absent/stripped | Profile + validation/sanitization; unbounded native capacity waiting, not infinite retry of auth/malformed/unknown errors. | Positive wait cap or watchdog off requires explicit ruling and validation/sanitization change, not an inherited variable. |
+| Native context qualification guard, shared role targets; silence threshold600s; one incident feed and one terminal recovery lineage | `context.py` + bound `claude_context_mcp.py`, `supervision.py`, `controls.py`; targets from `plugins/context-status.ts`. Tool-time occupancy UNKNOWN on2.1.299; supervised Manager only, no unattended-role rollout. Silence is observation-only. | Silence threshold is operator configurable; changing context/financial/recovery/permission doctrine is a separate decision, not a cosmetic toggle. |
+
+**Restart / Session 181:** save dictation and inspect all current receipts, controls, background
+tasks, recoveries and escalations. Stop submitting Send/controls/launches during this operator
+deployment; it is not a concurrent-use maintenance lock. Then, at Dan's explicit settled boundary:
+
+```sh
+C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
+# Refuses unsettled sessions. --close-idle explicitly authorizes EOF for idle owners only.
+bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
+  --model claude-opus-5-5 --effort high
+# Or restart without launching, then choose the model/effort explicitly:
+# bash "$C/scripts/claude_restart.sh" --close-idle
+# bash "$C/scripts/claude_manager_headless.sh" launch --model claude-sonnet-5-5 --effort low
+# Conversation preservation ONLY (keeps old prompt/config, not Session 181 parity):
+# bash "$C/scripts/claude_restart.sh" --close-idle --resume EXACT-STOPPED-UUID
+```
+
+Choose the returned fresh Manager row → **Use for target**, verify ready/applied model+effort,
+then send the normal Session181 ignition. The Manager scripts' `.oc_config.json` stamp is an
+OpenCode job-label setting, not a native session identity: explicitly set it to181 through the
+normal Manager Session workflow when starting that numbered session (the file currently contains
+`{"manager_session":"180"}`; after the181 Dock exists, set `{"manager_session":"181"}` explicitly,
+or the next un-stamped steer/seal auto-syncs to the newest Dock). `oc.sh session list` manages
+OpenCode Manager sub-session pages; it does not number or own native Claude sessions. Never pass the
+Claude UUID to `oc.sh` session resolvers. Pane activation is independent (Dan restarts it at idle);
+no OpenCode/Workflowy/production restart was performed by this unit.
+
+After the Manager-Session-181 Dock exists, this explicit operator command preserves other config
+keys and stamps future OpenCode jobs (the unit itself leaves the current180 file unchanged):
+
+```sh
+python3 - "$C/scripts/.oc_config.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+config = json.loads(p.read_text(encoding="utf-8"))
+config["manager_session"] = "181"
+p.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+PY
+```
+
+Verification2.1.299: isolated dummy-key loopback request (never bare/subscription capture) has
+billing74B + SDK identity62B + exact composed Manager75271B, **18 tools** (nine built-ins + context
++ eight Workflowy), full descriptions, no deferred placeholder, no Skill/catalog, no attribution
+or git-status reminders. Before:180943B/35 tools; after:137366B/18 tools. Real owned full-prompt
+Sonnet5.5/low Max smoke performed Workflowy ping + Grep + background Bash, then received and
+answered its completion notification. Fresh launches pick up this configuration; resumes do not
+retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/hc-u06c/`.
+
 ## Commands
 
 From WSL (stdlib Python only; the host socket is a POSIX Unix socket; from a Windows shell, prefix
@@ -158,27 +239,14 @@ against `/proc`. Retain exact UUIDs and receipts. Only once **all** native owner
 read `health` and compare the host PID/start witness before an explicit operator SIGTERM. Start the
 host using step 3; confirm its new health. Never close/kill/restart because of silence or a pane outage.
 
-After the explicit session-close review, this final operator guard refuses to signal a host if any
-owner remains or its PID/start witness changed (run from the companion repository):
+After the explicit session-close review, the repository restart script refuses unsettled work or
+unproved owners, checks the host PID/start witness, waits for its exit, starts a new host and
+health-confirms that exact new process. Without `--close-idle` it closes no native session:
 
 ```sh
-PYTHONPATH="$C/scripts" python3 - <<'PY'
-import os, signal, time
-from claude_headless.client import Client
-from claude_headless.host import witness
-c = Client()
-rows = c.call('list')
-assert all(r.get('owner') == 'gone' and r.get('state') == 'exited' for r in rows), 'native owner remains'
-assert all(not any(r.get(k) for k in ('pending_message_uuids', 'setting_control_pending', 'background_unsettled', 'pending_recovery', 'pending_escalations')) for r in rows), 'unsettled work; review first'
-assert all(not r.get('process_witness') or witness(r['pid']) != r['process_witness'] for r in rows), 'native PID witness remains'
-h = c.call('health')
-assert witness(h['host_pid']) == h['process_witness'], 'host witness changed'
-os.kill(h['host_pid'], signal.SIGTERM)  # Dan's explicit idle deployment, never a watchdog
-while witness(h['host_pid']) == h['process_witness']:
-    time.sleep(.1)  # observe explicit host exit before starting its replacement
-PY
-bash "$C/scripts/claude_host.sh" start
-printf '{}' | bash "$C/scripts/claude_host.sh" call health
+bash "$C/scripts/claude_restart.sh"
+# Or explicitly authorize idle session EOF as part of the restart:
+# bash "$C/scripts/claude_restart.sh" --close-idle
 ```
 
 Then preserve this Manager's conversation with an explicit resume:
@@ -195,6 +263,11 @@ prompt/settings/MCP and current verified model/effort; the new native process ad
 ready state and applied readback, reselect its Manager row, and **Use for target**. Prior empty
 thinking blocks stay unavailable; new nonempty summaries stream on subsequent turns. This switch
 does not retrofit prompts/MCP, grant unattended seats, change Refine billing or enable paid overage.
+
+Restart exit3 means refused before any host signal (some explicitly authorized idle EOFs may have
+already happened); exit1 means inspect a failed restart/follow-up. `--timeout` bounds **observation**
+waits only, never kills native work. If the host is genuinely absent use `claude_host.sh start`:
+the restart script refuses an unreachable endpoint rather than guessing that no owner exists.
 
 ### Receipt, incident, resume and stop commands
 
