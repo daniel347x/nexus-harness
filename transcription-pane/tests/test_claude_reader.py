@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -72,84 +71,6 @@ class ReaderTests(unittest.TestCase):
                 with self.assertRaises(cr.ReaderError):
                     self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"], fileEpoch=first["fileEpoch"], cursor=first["nextCursor"])
 
-    def test_controller_version_promotion_is_exact_source_epoch_and_preserves_general_bounds(self):
-        import claude_reader as cr
-        rows=[record(1,content="observed native user",cwd=str(self.root)),
-              record(2,1,"assistant",[{"type":"text","text":"observed native answer"}],cwd=str(self.root))]
-        for row in rows:row["version"]="2.1.296"
-        self.write(rows)
-        reader=cr.ClaudeReader([{"id":"native","root":str(self.root),"native":True}],probe_version="2.1.296")
-        cp=reader.native_checkpoint(str(self.path),SESSION,None)
-        reader.qualify_native_source(cp,"2.1.296")
-        session=reader.sessions()["sessions"][0]
-        scope=next(s["scopeRef"] for s in session["scopes"] if s["label"]=="main")
-        events=reader.events(sessionRef=session["sessionRef"],scopeRef=scope)
-        target=events["targetRef"]
-        self.assertEqual(reader.operation_checkpoint(target,str(self.path),SESSION)["count"],2)
-        # General operation witnesses do not inherit the SMALL smoke's 8KiB prose limit.
-        row=record(3,2,content="x"*200000,cwd=str(self.root));row["version"]="2.1.296"
-        with self.path.open("a") as stream:stream.write(json.dumps(row)+"\n")
-        reader.qualify_native_source(cp,"2.1.296")
-        self.assertEqual(len(reader.operation_checkpoint(target,str(self.path),SESSION)["eligible"]),2)
-        self.assertNotIn("2.1.296",cr.SUPPORTED_VERSIONS)
-        replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());replacement.replace(self.path)
-        with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
-
-    def test_qualified_native_build_cannot_promote_a_different_supported_record_version(self):
-        import claude_reader as cr
-        rows=[record(1,content="old supported native format",cwd=str(self.root))]
-        rows[0]["version"]="2.1.185"
-        self.write(rows)
-        reader=cr.ClaudeReader([{"id":"native","root":str(self.root),"native":True}],probe_version="2.1.296")
-        cp=reader.native_checkpoint(str(self.path),SESSION,None)
-        with self.assertRaises(cr.ReaderError):reader.qualify_native_source(cp,"2.1.296")
-
-    def test_operation_checkpoint_last_activity_ignores_trailing_system_records(self):
-        """Run 10: Claude Code appends stop_hook_summary and turn_duration after the reply, so the
-        browser Send's Stop never matched the chain's last record and the cockpit stayed busy."""
-        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
-        system=lambda n,p,sub:{"sessionId":SESSION,"uuid":uid(n),"parentUuid":uid(p),"type":"system","subtype":sub,
-                               "version":"synthetic-v1","isSidechain":False,"cwd":"/fixture"}
-        reply=record(2,1,"assistant",[{"type":"text","text":"answer"}]);reply["message"]["stop_reason"]="end_turn"
-        self.write([record(1,content="prompt"),reply,system(3,2,"stop_hook_summary"),system(4,3,"turn_duration")])
-        cp=self.reader.operation_checkpoint(self.events()["targetRef"],str(self.path),SESSION)
-        self.assertEqual(cp["count"],4)
-        self.assertEqual(cp["lastActivityPosition"],1)
-        self.assertEqual(cp["assistants"][-1]["position"],1)
-
-    def test_operation_checkpoint_full_new_prose_logical_prefix_and_private_recovery(self):
-        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
-        rows=[record(1,content="old"),record(2,1,"assistant",[{"type":"text","text":"answer"}])]
-        self.write(rows);target=self.events()["targetRef"]
-        initial=self.reader.operation_checkpoint(target,str(self.path),SESSION)
-        text="🌈\n"*60000+"TAIL"
-        rows.extend([record(3,2,content=[{"type":"text","text":text},{"type":"tool_result","tool_use_id":"c","content":"not prose"}]),
-                     record(4,3,content=text,promptSource="queued"),record(5,4,content=text)])
-        with self.path.open("a") as f:f.write("".join(json.dumps(r,ensure_ascii=False)+"\n" for r in rows[2:]))
-        current=self.reader.operation_checkpoint(target,str(self.path),SESSION,initial,text)
-        self.assertEqual([r["uuid"] for r in current["eligible"]],[uid(1),uid(5)])
-        self.assertTrue(current["eligible"][-1]["exactText"])
-        self.assertEqual(current["eligible"][-1]["textHash"],cr.digest(text.encode()))
-        self.assertEqual(current["chain"][:2],initial["chain"])
-        restarted=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
-        recovered=restarted.operation_checkpoint(target,str(self.path),SESSION,initial,text)
-        self.assertEqual(recovered["fileEpoch"],initial["fileEpoch"])
-        self.assertTrue(recovered["eligible"][-1]["exactText"])
-        wrong={**initial,"sourceWitness":{**initial["sourceWitness"],"prefixHash":"0"*64}}
-        with self.assertRaises(cr.ReaderError):
-            cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}]).operation_checkpoint(target,str(self.path),SESSION,wrong,text)
-
-    def test_operation_checkpoint_source_change_inside_projection_never_returns_witness(self):
-        self.reader=cr.ClaudeReader([{"id":"test","root":str(self.root),"native":True}])
-        self.write([record(1,content="intended")]);target=self.events()["targetRef"]
-        original=self.reader._read
-        def inside(index,record_ref):
-            value=original(index,record_ref)
-            replacement=self.path.with_suffix(".replacement");replacement.write_bytes(self.path.read_bytes());os.replace(replacement,self.path)
-            return value
-        with patch.object(self.reader,"_read",side_effect=inside):
-            with self.assertRaises(cr.ReaderError):self.reader.operation_checkpoint(target,str(self.path),SESSION)
-
     def test_preview_data_preserves_transport_edges_original_lengths_and_raw(self):
         values = []
         for tail in ("TAIL-A😀", "TAIL-B😀"):
@@ -195,9 +116,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(self.reader.snapshot(call["callRef"], page["fileEpoch"])["input"], '{"a":1,"a":2}')
 
     def setUp(self):
-        base = Path.home() / ".local/state/opencode-companion/claude-cockpit-tests"
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.temp = tempfile.TemporaryDirectory(dir=base)
+        self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.path = self.root / "project" / (SESSION + ".jsonl")
         self.path.parent.mkdir()
@@ -231,153 +150,6 @@ class ReaderTests(unittest.TestCase):
         return [record(1, kind="assistant", content=[{"type": "tool_use", "id": "tool", "name": "same", "input": inp}]),
                 record(2, 1, content=[{"type": "tool_result", "tool_use_id": "tool", "content": out, **extra}], sourceToolAssistantUUID=uid(1))]
 
-    def native_reader(self, **kwargs):
-        return cr.ClaudeReader([{"id": "native-test", "root": str(self.root), "native": True}], **kwargs)
-
-    def test_native_checkpoint_exact_new_ancestry_and_full_prose(self):
-        self.write([record(1, content="old"), record(2, 1, kind="assistant", content="old response")])
-        reader = self.native_reader()
-        cp = reader.native_checkpoint(str(self.path), SESSION)
-        boundary = {k: cp[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
-        with self.path.open("a") as f:
-            f.write(json.dumps(record(3, 2, content="full 🌈\n\ntail")) + "\n")
-        updated = reader.native_checkpoint(str(self.path), SESSION, boundary)
-        self.assertEqual(updated["fileEpoch"], cp["fileEpoch"])
-        self.assertEqual(updated["prose"][-1]["text"], "full 🌈\n\ntail")
-        self.assertGreaterEqual(updated["prose"][-1]["position"], boundary["count"])
-        # Distinguish witness rejection from the transient reindexing refusal
-        # below; otherwise a omitted-witness mutation can hide behind indexing.
-        with self.assertRaises(cr.ReaderError):
-            reader.native_checkpoint(str(self.path), SESSION, {**boundary, "fileEpoch": "wrong-epoch"})
-        with self.assertRaises(cr.ReaderError):
-            reader.native_checkpoint(str(self.path), SESSION, {**boundary, "chainHash": "wrong-prefix"})
-        self.path.write_text(self.path.read_text().replace('"old"', '"OLD"'))
-        with self.assertRaises(cr.ReaderError):
-            reader.native_checkpoint(str(self.path), SESSION, boundary)
-
-    def test_native_checkpoint_filtered_mixed_user_is_not_full_acceptance(self):
-        self.write([record(1, content=[{"type": "text", "text": "intended"},
-                                      {"type": "text", "text": "<system-reminder>excluded but stored"}])])
-        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
-        self.assertEqual(cp["prose"], [])
-        self.assertEqual(cp["lastActivityPosition"], 0)
-
-    def test_native_checkpoint_unknown_version_is_candidate_only(self):
-        self.write([record(1, version="2.1.296")])
-        with self.assertRaises(cr.ReaderError):
-            self.native_reader().native_checkpoint(str(self.path), SESSION)
-        candidate = self.native_reader(probe_version="2.1.296")
-        self.assertEqual(candidate.native_checkpoint(str(self.path), SESSION)["prose"][0]["text"], "hello")
-        page = candidate.sessions()["sessions"][0]
-        events = candidate.events(sessionRef=page["sessionRef"], scopeRef=page["scopes"][0]["scopeRef"])
-        self.assertEqual(candidate.context(events["targetRef"], 0)["text"], "")
-        self.assertNotIn("2.1.296", cr.SUPPORTED_VERSIONS)
-
-    def test_native_checkpoint_branch_trace_containment_and_wrong_session_refused(self):
-        self.write([record(1), record(2, 1), record(3, 1)])
-        with self.assertRaises(cr.ReaderError):
-            self.native_reader().native_checkpoint(str(self.path), SESSION)
-        with self.assertRaises(cr.ReaderError):
-            self.native_reader().native_checkpoint(str(self.path), uid(999))
-        outside = self.root.parent / (uid(888) + ".jsonl")
-        with self.assertRaises(cr.ReaderError):
-            self.native_reader().native_checkpoint(str(outside), uid(888))
-
-    def test_native_checkpoint_tool_pair_and_endturn_keep_real_positions(self):
-        rows = [record(1, content="probe"),
-                record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "ping", "name": "mcp__workflowy__system", "input": {"verb": "ping", "params": {}}}]),
-                record(3, 2, content=[{"type": "tool_result", "tool_use_id": "ping", "content": "safe health"}], sourceToolAssistantUUID=uid(2)),
-                record(4, 3, kind="assistant", content=[{"type": "text", "text": "small reply"}])]
-        rows[-1]["message"]["stop_reason"] = "end_turn"
-        self.write(rows)
-        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
-        self.assertEqual(cp["lastActivityPosition"], 3)
-        self.assertTrue(cp["prose"][-1]["endTurn"])
-        self.assertEqual(cp["calls"][0]["resultUuid"], uid(3))
-        self.assertEqual(cp["calls"][0]["status"], "stored")
-        self.assertEqual(cp["calls"][0]["verb"], "ping")
-        self.assertTrue(cp["calls"][0]["emptyParams"])
-        self.assertEqual(cp["calls"][0]["inputBytes"], len('{"verb": "ping", "params": {}}'.encode()))
-        self.assertEqual(cp["calls"][0]["outputHash"], cr.digest(b"safe health"))
-
-    def rejected_turn(self):
-        """Claude Code 2.1.296's shape when the human answers No to a permission dialog."""
-        call = record(2, 1, kind="assistant", content=[{"type": "tool_use", "id": "write", "name": "Write", "input": {"file_path": "x"}}])
-        call["message"]["stop_reason"] = "tool_use"
-        result = record(3, 2, content=[{"type": "tool_result", "tool_use_id": "write", "content": "rejected", "is_error": True}],
-                        sourceToolAssistantUUID=uid(2), toolUseResult="User rejected tool use", toolDenialKind="user-rejected")
-        marker = record(4, 3, content=[{"type": "text", "text": "[Request interrupted by user for tool use]"}])
-        end = {"sessionId": SESSION, "uuid": uid(5), "parentUuid": uid(4), "type": "system", "subtype": "turn_duration",
-               "isMeta": False, "version": "synthetic-v1", "isSidechain": False, "cwd": "/fixture"}
-        del result["origin"], marker["origin"]
-        return [record(1, content="write it"), call, result, marker, end]
-
-    def test_native_checkpoint_rejected_tool_turn_end(self):
-        rows = self.rejected_turn()
-        self.write(rows)
-        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
-        self.assertEqual(cp["interrupt"], {"callPosition": 1, "resultPosition": 2, "markerPosition": 3, "endPosition": 4,
-                                           "callId": "write", "callUuid": uid(2), "endUuid": uid(5)})
-        self.assertEqual([r["kind"] for r in cp["prose"]], ["user"])  # the marker is never human prose
-        # Live 2.1.296 chains an attachment between the tool_result and the marker.
-        rows = self.rejected_turn()
-        rows[3]["parentUuid"] = uid(7)
-        rows.insert(3, {"sessionId": SESSION, "uuid": uid(7), "parentUuid": uid(3), "type": "attachment",
-                        "attachment": {"type": "reminder"}, "version": "synthetic-v1", "isSidechain": False, "cwd": "/fixture"})
-        self.write(rows)
-        self.assertEqual(self.native_reader().native_checkpoint(str(self.path), SESSION)["interrupt"]["markerPosition"], 4)
-        # Every piece is required: no turn_duration yet, an approval, a human-typed lookalike, a later record.
-        for mutate in (lambda r: r.pop(),
-                       lambda r: r[2].update(toolDenialKind="user-approved"),
-                       lambda r: r[3].update(origin={"kind": "human"}),
-                       lambda r: r[3]["message"].update(content="[Request interrupted by user]"),
-                       lambda r: r[1]["message"].update(stop_reason="end_turn"),
-                       lambda r: r.append(record(6, 5, content="next"))):
-            with self.subTest(mutate=mutate):
-                rows = self.rejected_turn()
-                mutate(rows)
-                self.write(rows)
-                self.assertIsNone(self.native_reader().native_checkpoint(str(self.path), SESSION)["interrupt"])
-
-    def test_native_fresh_missing_file_boundary_survives_first_creation(self):
-        reader = self.native_reader()
-        cp = reader.native_checkpoint(str(self.path), SESSION)
-        self.assertEqual(cp["count"], 0)
-        boundary = {k: cp[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
-        self.write([record(1, content="first")])
-        created = reader.native_checkpoint(str(self.path), SESSION, boundary)
-        self.assertEqual(created["fileEpoch"], cp["fileEpoch"])
-        self.assertEqual(created["prose"][0]["text"], "first")
-        self.path.unlink()
-        with self.assertRaises(cr.ReaderError):
-            reader.native_checkpoint(str(self.path), SESSION, boundary)
-
-    def test_checkpoint_probe_metadata_never_reinterprets_opaque_duplicates(self):
-        rows = self.pair(inp={"verb": "ping", "params": {}}, out="stored result")
-        wire = json.dumps(rows[0]).replace('"verb": "ping"', '"verb": "ping", "verb": "edit"')
-        self.path.write_text(wire + "\n" + json.dumps(rows[1]) + "\n")
-        cp = self.native_reader().native_checkpoint(str(self.path), SESSION)
-        self.assertIsNone(cp["calls"][0]["verb"])
-        self.assertFalse(cp["calls"][0]["emptyParams"])
-        self.assertIn('"verb": "ping", "verb": "edit"', self.snapshot()["input"])
-
-    def test_native_acquired_fixture_is_sanitized_layout_not_original_body(self):
-        rows = [record(1, content="PRIVATE HUMAN CONTENT"), *self.pair(inp={"private": "PRIVATE INPUT"}, out="PRIVATE OUTPUT")]
-        rows[1]["parentUuid"] = uid(1)
-        rows[1]["uuid"] = uid(2)
-        rows[2]["uuid"] = uid(3)
-        rows[2]["parentUuid"] = rows[2]["sourceToolAssistantUUID"] = uid(2)
-        self.write(rows)
-        reader = self.native_reader()
-        fixture = reader.native_fixture(str(self.path), SESSION)
-        raw = json.dumps(fixture)
-        for private in ("PRIVATE HUMAN CONTENT", "PRIVATE INPUT", "PRIVATE OUTPUT", str(self.path)):
-            self.assertNotIn(private, raw)
-        self.assertEqual(fixture["sourceHash"], cr.digest(self.path.read_bytes()))
-        self.assertIn("NOT original bytes", fixture["origin"])
-        self.assertEqual(len(fixture["rawSnapshotEvidence"]), 2)
-        self.assertEqual(fixture["records"][2]["sourceToolAssistantUUID"], fixture["records"][1]["uuid"])
-
     def test_lexical_payload_duplicates_and_numbers(self):
         wire = json.dumps(self.pair()[0])
         wire = wire.replace('"input": false', '"input": { "x":90071992547409931234567890,"x":-0,"e":1.230e+500,"s":"\\u0041" }')
@@ -407,21 +179,22 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(page["diagnostics"], [])
         self.assertEqual([e.get("text") for e in page["events"] if e.get("kind") == "user"], ["hello\nworld"])
 
-    def test_bookkeeping_only_file_is_an_empty_conversation_then_the_prompt_confirms(self):
+    def test_bookkeeping_only_file_is_an_empty_history_then_reselect_sees_the_prompt(self):
         path = self.path
+        path.unlink(missing_ok=True)
+        self.assertEqual(self.reader.sessions()["sessions"], [])  # a missing transcript is never invented
         bookkeeping = "".join(json.dumps({"type": k, "sessionId": SESSION}) + "\n"
                               for k in ("custom-title", "agent-name", "mode", "permission-mode", "atis-latch"))
-        path.unlink(missing_ok=True)
-        reader = self.native_reader()
-        before = reader.native_checkpoint(str(path), SESSION)
-        boundary = {k: before[k] for k in ("session", "transcript", "fileEpoch", "count", "chainHash")}
         path.write_text(bookkeeping)
-        during = reader.native_checkpoint(str(path), SESSION, boundary)
-        self.assertEqual((during["count"], during["prose"]), (0, []))
+        address = self.address()
+        empty = self.reader.events(**address)
+        self.assertEqual(empty["events"], [])
+        self.assertIsNone(empty["targetRef"])  # bookkeeping alone is an empty history, not a conversation
         with path.open("a") as stream:
             stream.write(json.dumps(record(1, content="hello")) + "\n")
-        after = reader.native_checkpoint(str(path), SESSION, boundary)
-        self.assertEqual([p["text"] for p in after["prose"] if p["kind"] == "user"], ["hello"])
+        page = self.reader.events(**address)  # explicit reselect: a fresh snapshot, no cursor
+        self.assertEqual([e["text"] for e in page["events"] if e.get("kind") == "user"], ["hello"])
+        self.assertEqual([e["uuid"] for e in page["events"]], [uid(1)])
 
     def test_all_diagnostic_boundaries_page_even_without_main_leaf(self):
         # Unknown kinds that carry conversation identity stay diagnostics (bookkeeping is ignored).

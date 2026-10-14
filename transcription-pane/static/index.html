@@ -49,43 +49,6 @@
     <span id="cost-info" class="dim small"></span>
   </section>
 
-  <details id="native-input" hidden>
-    <summary>Claude native input · attended ownership & delivery</summary>
-    <div id="native-state" class="small" role="status">binding unbound · ownership released · activity unknown · arm none</div>
-    <div id="native-blocked" class="small">BLOCKED · attended N1–N3 qualification absent</div>
-    <div class="row native-actions">
-      <button id="native-current-conversation" class="mini" hidden>Use current Claude conversation</button>
-      <button id="native-arm-send" class="mini" disabled>Arm & Send this one draft</button>
-      <button id="native-release" class="mini" disabled>Release input for terminal approval</button>
-      <button id="native-read-status" class="mini">Read status (never resend)</button>
-      <button id="native-recover-text" class="mini" disabled>Restore native original (not resend)</button>
-    </div>
-    <div id="native-delivery" class="small" role="status">No native delivery receipt</div>
-    <fieldset id="native-controls">
-      <legend>Native model / effort · independent of Refine and OpenCode</legend>
-      <div id="native-requested" class="small">Requested (not ACK): unknown</div>
-      <div id="native-effective" class="small">Effective observed: unknown</div>
-      <div id="native-control-state" class="small" role="status">Control none · support unqualified</div>
-      <div class="row native-actions">
-        <label for="native-model">Request native model</label>
-        <select id="native-model"><option>claude-opus-5-5</option><option>claude-sonnet-5</option><option>claude-haiku-4-5</option></select>
-        <button id="native-model-apply" class="mini" disabled>Arm one /model request</button>
-      </div>
-      <div id="native-model-support" class="small">unsupported / unqualified; zero input</div>
-      <div id="native-model-persistence" class="small">Direct /model can save the user model default.</div>
-      <div class="row native-actions">
-        <label for="native-effort">Request native effort</label>
-        <select id="native-effort"><option>low</option><option>medium</option><option>high</option><option selected>xhigh</option><option>max</option></select>
-        <button id="native-effort-apply" class="mini" disabled>Arm one /effort request</button>
-      </div>
-      <div id="native-effort-support" class="small">unsupported / unqualified; zero input</div>
-      <div id="native-effort-persistence" class="small">Direct non-max /effort can save the per-model effort default; max needs its actual tested disclosure.</div>
-      <label class="small"><input id="native-control-consent" type="checkbox"> I consent to the disclosed persistent-default effect for THIS ONE direct command.</label>
-      <p class="small dim">Candidate values are not account/build support. No GPT/OpenCode or Refine settings change. Requested ≠ effective; absent effort is unknown, not Default. Changes affect subsequent requests. Cache warning/modal: release for official terminal action; never extra Enter or automatic command repeat. Session-only picker is an official terminal option after Release, not a browser ACK. No hidden default rollback.</p>
-    </fieldset>
-    <p class="small dim">Observe the exact official terminal at a normal EMPTY prompt with sole controller input ownership. Arm is one-shot, not atomic modal detection. Busy/dialog/permission/unknown blocks. Release for official approvals, then revalidate and Arm anew. Pending/uncertain retains text globally; inspect the exact transcript, wait/read status or release. Manual abandonment/resend needs an explicit duplicate-warning recovery decision through Dan/Conductor.</p>
-  </details>
-
   </section>
   <div id="inspector-outer-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize dictation and tool inspector" aria-orientation="horizontal" hidden></div>
   <section id="tool-inspector" aria-label="Selected tool call" hidden>

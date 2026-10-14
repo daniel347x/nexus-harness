@@ -66,7 +66,7 @@ test('explicit validated native target has full server identity, ACK, versioned 
   await f.api.handleTargetMessage({data:f.message()});
   assert.equal(f.posted.at(-1).applied,true); assert.equal(f.api.state.backend,'claude');
   assert.equal(f.api.state.targetRevision,1); assert.equal(f.api.state.ctx,null);
-  assert.equal(f.api.state.bindingRef,null); assert.equal(f.api.state.claudeTarget.bindingRef,null);
+  assert.equal('bindingRef' in f.api.state,false); assert.equal(f.api.state.claudeTarget.bindingRef,null);
   const saved = JSON.parse(f.storage.get('pane_claude_target_v1'));
   assert.equal(saved.uuid,nativeTarget().targetInfo.uuid); assert.equal(saved.fileEpoch,ref('E'));
   assert.equal(saved.events,undefined); assert.equal(saved.text,undefined); assert.equal(saved.bindingRef,null);
@@ -136,7 +136,7 @@ test('reload revalidates saved opaque target and discards saved binding; stale s
     const f = targets({storage}); let reads = 0;
     f.ctx.fetch = async () => { reads++; return stale ? {ok:false,status:409,text:async()=>JSON.stringify({error:'expired'})} : response(nativeTarget()); };
     await f.api.initializeTargetState();
-    assert.equal(reads,1); assert.equal(f.api.state.bindingRef,null); assert.equal(f.api.state.nativeArm,null);
+    assert.equal(reads,1); assert.equal('bindingRef' in f.api.state,false); assert.equal('nativeArm' in f.api.state,false);
     assert.equal(f.channels[0].name,'pane-target-v1'); assert.equal(f.api.state.backend,'claude');
     assert.equal(f.api.state.claudeTarget === null,stale);
     assert.match(f.el('target-pill').textContent,stale ? /blocked.*expired/ : /read-only/);

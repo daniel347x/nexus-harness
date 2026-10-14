@@ -1,7 +1,8 @@
 """Configured-root Claude history. Bodies stay in JSONL; opaque refs never contain paths.
 
-Windows 2.1.185 and synthetic-v1 are fixture validated. Other versions are
-browse-with-diagnostics, never a native control/readiness qualification.
+Windows 2.1.185, native 2.1.296, headless 2.1.299 and synthetic-v1 are independently
+fixture validated. Other versions remain browse-with-diagnostics; history is never
+native input authority.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ SUMMARY_FILES_PER_PAGE = 8
 PREVIEW_DATA_LIMIT = 64 * 1024
 PREVIEW_DATA_NODES = 2048
 PREVIEW_DATA_DEPTH = 32
-SUPPORTED_VERSIONS = {"2.1.185", "synthetic-v1"}
+SUPPORTED_VERSIONS = {"2.1.185", "2.1.296", "2.1.299", "synthetic-v1"}
 # Claude Code 2.1.2xx stores a pasted prompt as <pasted_content id=X>\nTEXT\n</pasted_content id=X>
 # (and its UserPromptSubmit hook reports it so); the human's prompt is TEXT.
 PASTE_WRAPPER = re.compile(r'\s*<pasted_content id="([^"\n]{1,64})">\n(.*)\n</pasted_content id="\1">\s*', re.S)
@@ -328,11 +329,11 @@ class FileIndex:
 #   id=opc-pane@ClaudeReader,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Single configured-root native history authority: incremental offset index, type-valid structural paths/epochs, lexical opaque snapshots and independently classified prose context.,
+#   comment=Read-only configured-root Claude history: incremental offset index, type-valid structural paths/epochs, lexical opaque snapshots and independently classified prose context.,
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
-                 index_records=INDEX_RECORDS, summary_limit=INDEX_SUMMARY_BYTES, probe_version=None):
+                 index_records=INDEX_RECORDS, summary_limit=INDEX_SUMMARY_BYTES):
         stores = stores if stores is not None else [{"id": "native", "root": "/home/daniel347x/.claude/projects", "native": True}]
         self.stores = {}
         for config in stores:
@@ -342,10 +343,6 @@ class ClaudeReader:
             self.stores[config["id"]] = {**config, "root": root, "ref": secrets.token_urlsafe(24)}
         self.scan_bytes, self.index_files, self.index_records = scan_bytes, index_files, index_records
         self.summary_limit = summary_limit
-        self.probe_version = probe_version  # narrow opt-in candidate evidence, not general fixture support
-        self.qualified_sources = {}  # exact controller-qualified native source/epoch, never global version support
-        self.managed_sources = {}  # build/self-check authorized native incarnations; never a public version/root option
-        self.owned_scope = None  # isolated coordinator restriction only, not a browser path selector
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
         self.discovery = None
@@ -379,9 +376,6 @@ class ClaudeReader:
         return value[1]
 
     def _walk(self):
-        if self.owned_scope is not None:
-            yield ("file", self.owned_scope)
-            return
         for sid, config in self.stores.items():
             root = config["root"]
             if not root.is_dir():
@@ -451,8 +445,6 @@ class ClaudeReader:
         return diagnostics, complete
 
     def _index(self, sid, path):
-        if self.owned_scope is not None and (sid, Path(path)) != self.owned_scope:
-            raise ReaderError(403, "contained", "isolated qualification reads only its exact owned transcript")
         key = (sid, path)
         if key not in self.files:
             self.files[key] = FileIndex(path, self.stores[sid]["root"], self.inventory[key]["session"], sid)
@@ -460,13 +452,7 @@ class ClaudeReader:
         while len(self.files) > self.index_files:
             self.files.popitem(last=False)
         index = self.files[key]
-        try:
-            self._refresh(index)
-        except ReaderError as e:
-            if not (e.status == "missing" and index.signature is None and not index.records and
-                    (sid, path, index.epoch) in self.managed_sources):
-                raise
-            index.status = "complete"  # SessionStart may precede native creation; never create JSONL ourselves
+        self._refresh(index)
         self.inventory[key]["status"] = index.status
         while len(self.files) > 1 and sum(i.summary_bytes for i in self.files.values()) > self.summary_limit:
             self.files.popitem(last=False)
@@ -483,10 +469,6 @@ class ClaudeReader:
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     def _stable(self, index):
-        if index.signature is None and (index.store, index.path, index.epoch) in self.managed_sources:
-            if index.path.exists() or index.path.is_symlink():
-                raise ReaderError(409, "changed-index", "fresh managed transcript appeared; refresh before use")
-            return
         with open_contained(index.root, index.path) as source:
             current = self._signature(source)
         if current != index.signature:
@@ -621,11 +603,7 @@ class ClaudeReader:
             record.scope = ("agent:" + (agent or index.path.stem)) if trace or agent else "sidechain" if side else "main"
             version = scalar(fields, "version", "string")
             record.version = version
-            managed_version = self.managed_sources.get((index.store, index.path, index.epoch))
-            same_major = bool(managed_version and version and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) and
-                              version.split(".")[0] == managed_version.split(".")[0])
-            if version not in (None, *SUPPORTED_VERSIONS) and self.qualified_sources.get(
-                    (index.store, index.path, index.epoch)) != version and not same_major:
+            if version not in (None, *SUPPORTED_VERSIONS):
                 record.reason = "unsupported-version:" + version
             if uuid:
                 key = (record.scope, uuid)
@@ -718,7 +696,17 @@ class ClaudeReader:
         content = message.get("content")
         if record.kind == "user":
             origin = fields.get("origin")
-            if origin is None or scalar(origin.members(), "kind", "string") != "human":
+            # Observed 2.1.299 stream-json input has no origin field. Admit only
+            # that exact external SDK string-message provenance, not tool results,
+            # queued/unknown/internal records or an inferred newest conversation.
+            sdk_input = (origin is None and record.version == "2.1.299" and
+                         content.kind == "string" and
+                         scalar(fields, "promptSource", "string") == "sdk" and
+                         scalar(fields, "turnOrigin", "string") == "sdk" and
+                         scalar(fields, "entrypoint", "string") == "sdk-cli" and
+                         scalar(fields, "userType", "string") == "external" and
+                         "sourceToolAssistantUUID" not in fields)
+            if not sdk_input and (origin is None or scalar(origin.members(), "kind", "string") != "human"):
                 return ""
         def permitted(value):
             if not isinstance(value, str):
@@ -850,16 +838,12 @@ class ClaudeReader:
                     "uuid": r.uuid} for r in leaves]
         if leafRef:
             sid, path, sc, uid, epoch = self._get(leafRef, "leaf")
-            if uid is None and (sid, path, epoch) in self.managed_sources and (sid, path, sc, epoch) == (index.store, index.path, scope, index.epoch):
-                return [], choices  # private empty root target, not an invented human record
             if (sid, path, sc, epoch) != (index.store, index.path, scope, index.epoch) or uid not in records:
                 raise ReaderError(409, "stale-epoch", "leaf identity changed; reselect")
             leaf = records[uid]
         elif len(leaves) == 1:
             leaf = leaves[0]
         else:
-            if not records and (index.store, index.path, index.epoch) in self.managed_sources:
-                return [], choices
             return None, choices
         path, seen = [], set()
         at = leaf
@@ -880,7 +864,7 @@ class ClaudeReader:
         current, choices = self._path(index, scope)
         if not selected:
             if current is None:
-                raise ReaderError(409, "ambiguous", "empty managed root has multiple descendant leaves")
+                raise ReaderError(409, "ambiguous", "multiple descendant leaves; explicitly reselect")
             return current, choices
         if current is None:
             descendants = []
@@ -957,8 +941,8 @@ class ClaudeReader:
                     identity = (index.store, index.path, scope, uid, index.epoch)
                     snapshot_revision = index.revision
             # Incomplete history remains browseable, never a complete context/input
-            # target. Keep the existing _target/checkpoint/snapshot refusals intact.
-            target = self._ref("target", identity) if scope == "main" and (selected or (index.store, index.path, index.epoch) in self.managed_sources) and index.status != "index-limit" else None
+            # target. Keep the existing _target/snapshot refusals intact.
+            target = self._ref("target", identity) if scope == "main" and selected and index.status != "index-limit" else None
             rows, diagnostics, used, end = [], [], 0, start
             for number in range(start, len(selected)):
                 record = selected[number]
@@ -1033,576 +1017,6 @@ class ClaudeReader:
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
                 "calls": calls, "orphanResults": orphans, "replays": record.replay}
 
-    # @beacon[
-    #   id=opc-pane@qualify_native_source,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-only observed-version promotion for one exact native source/epoch/logical prefix; preserve parser/layout refusals and general operation bounds, never global version support or an HTTP flag.,
-    # ]
-    def qualify_native_source(self, previous, version):
-        """Controller-only observed-layout promotion, scoped to original incarnation.
-
-        No HTTP root/version flag; a replacement or evicted epoch loses promotion.
-        Source witnesses are rechecked through the existing native reader before
-        changing ONLY unsupported-version diagnostics in that exact cached source.
-        """
-        with self.lock:
-            matches = [(sid, c) for sid, c in self.stores.items() if c.get("native") and
-                       c["root"] in Path(previous["transcript"]).resolve().parents]
-            if len(matches) != 1:
-                raise ReaderError(409, "ambiguous", "qualified native index unavailable")
-            sid, config = matches[0]
-            path = Path(previous["transcript"])
-            if path.stem != previous["session"] or self.probe_version != version:
-                raise ReaderError(409, "identity", "qualified native source identity unavailable")
-            index = self._index(sid, path)
-            selected, choices = self._path(index, "main")
-            if (index.epoch != previous["fileEpoch"] or index.status != "complete" or not selected or
-                    len(choices) != 1 or len(selected) < previous["count"] or
-                    any(r.kind in ("user", "assistant") and r.version != version for r in selected) or
-                    any(r.reason and r.reason != "unsupported-version:" + version for r in selected)):
-                raise ReaderError(409, "stale-epoch", "qualified native source incarnation/layout unavailable")
-            prefix = digest(json.dumps([[r.uuid, r.hash] for r in selected][:previous["count"]],
-                                       separators=(",", ":")).encode())
-            if prefix != previous["chainHash"]:
-                raise ReaderError(409, "stale-epoch", "qualified native logical prefix changed")
-            self.qualified_sources = {k: v for k, v in self.qualified_sources.items()
-                                      if k[1] != path and k in {(i.store, i.path, i.epoch) for i in self.files.values()}}
-            self.qualified_sources[(index.store, index.path, index.epoch)] = version
-            for row in index.records:
-                if row.reason == "unsupported-version:" + version:
-                    row.reason = None
-            self._stable(index)
-
-    def restrict_owned_scope(self, transcript, session):
-        """Isolated coordinator: discovery and indexed reads see only its bound UUID.
-
-        Never an HTTP/config root option. Normal reader behavior is unchanged.
-        Return the previous restriction so the owned ephemeral server can restore
-        it when closed; the transcript itself is never copied or modified.
-        """
-        with self.lock:
-            path = Path(transcript)
-            matches = [(sid, c) for sid, c in self.stores.items() if c.get("native") and
-                       c["root"] in path.resolve().parents]
-            if len(matches) != 1 or path.stem != session:
-                raise ReaderError(403, "contained", "exact managed native source required")
-            with open_contained(matches[0][1]["root"], path):
-                pass
-            previous = self.owned_scope
-            self.owned_scope = (matches[0][0], path)
-            return previous
-
-    # @beacon[
-    #   id=opc-pane@adopt_qualified_source,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-private qualified-generation adoption: revalidate configured native store and file incarnation plus complete byte/logical/version witnesses; issue fresh target/epoch identities rather than copying browser handles.,
-    # ]
-    def adopt_qualified_source(self, previous, version):
-        """Consume a controller-validated FINAL proof, never a browser selector.
-
-        Cache identities and probe_version are not authority in a distinct reader.
-        Keep this reader's epoch/handles; only the exact witnessed layout is promoted.
-        """
-        with self.lock:
-            sid = previous["storeKey"]
-            config = self.stores.get(sid)
-            path = Path(previous["transcript"])
-            if (not config or not config.get("native") or str(config["root"]) != previous["storeRoot"] or
-                    not path.is_absolute() or path.stem != previous["session"] or
-                    path.resolve() != path or config["root"] not in path.parents):
-                raise ReaderError(409, "identity", "qualified configured native source unavailable")
-            witness = previous["sourceWitness"]
-            with open_contained(config["root"], path) as stream:
-                st = os.fstat(stream.fileno())
-                if (list((st.st_dev, st.st_ino)) != witness["incarnation"] or
-                        type(witness["offset"]) is not int or witness["offset"] <= 0 or st.st_size < witness["offset"]):
-                    raise ReaderError(409, "stale-epoch", "qualified file replaced/truncated")
-                prefix = hashlib.sha256()
-                remaining = witness["offset"]
-                while remaining:
-                    block = stream.read(min(SCAN_BYTES, remaining))
-                    if not block:
-                        raise ReaderError(409, "stale-epoch", "qualified byte prefix unavailable")
-                    prefix.update(block); remaining -= len(block)
-                if prefix.hexdigest() != witness["prefixHash"]:
-                    raise ReaderError(409, "stale-epoch", "qualified byte prefix rewritten")
-            self.inventory.setdefault((sid, path), {"session": previous["session"], "sequence": 0,
-                "cwd": "unknown", "title": previous["session"], "status": "indexing"})
-            index = self._index(sid, path)
-            selected, choices = self._path(index, "main")
-            count = previous["count"]
-            chain = [[r.uuid, r.hash] for r in selected or []]
-            if (list(index.signature[:2]) != witness["incarnation"] or
-                    index.status != "complete" or not selected or len(choices) != 1 or
-                    type(count) is not int or count <= 0 or len(chain) < count or
-                    chain[:count] != previous["chain"] or
-                    digest(json.dumps(chain[:count], separators=(",", ":")).encode()) != previous["chainHash"] or
-                    any(r.kind in ("user", "assistant") and r.version != version for r in selected) or
-                    any(r.reason and r.reason != "unsupported-version:" + version for r in selected)):
-                raise ReaderError(409, "unsupported", "qualified logical prefix/version/layout changed")
-            self._stable(index)
-            self.qualified_sources[(index.store, index.path, index.epoch)] = version
-            for row in index.records:
-                if row.reason == "unsupported-version:" + version:
-                    row.reason = None
-            target = self._ref("target", (index.store, index.path, "main", selected[-1].uuid, index.epoch))
-            return self.operation_checkpoint(target, str(path), previous["session"])
-
-    # @beacon[
-    #   id=opc-pane@adopt_managed_source,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-private build/self-check adoption for one contained native conversation, including a fresh empty root; validate layout and prior incarnation/prefix, issue fresh handles and accept same-major record versions only in this source.,
-    # ]
-    def adopt_managed_source(self, transcript, session, version, previous=None):
-        with self.lock:
-            path = Path(transcript)
-            matches = [(sid, c) for sid, c in self.stores.items() if c.get("native") and c["root"] in path.resolve().parents]
-            if (len(matches) != 1 or not path.is_absolute() or path.resolve() != path or
-                    path.stem != session or "subagents" in path.parts or not UUID.fullmatch(session) or
-                    not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)):
-                raise ReaderError(409, "identity", "managed native conversation identity unavailable")
-            sid, config = matches[0]
-            if previous:
-                if previous["session"] != session or previous["transcript"] != transcript or previous["storeRoot"] != str(config["root"]):
-                    raise ReaderError(409, "identity", "managed source changed during reader adoption")
-                witness = previous["sourceWitness"]
-                if witness["incarnation"] is not None:
-                    with open_contained(config["root"], path) as stream:
-                        st = os.fstat(stream.fileno())
-                        if [st.st_dev, st.st_ino] != witness["incarnation"] or st.st_size < witness["offset"]:
-                            raise ReaderError(409, "stale-epoch", "managed file replaced/truncated")
-                        prefix, remaining = hashlib.sha256(), witness["offset"]
-                        while remaining:
-                            block = stream.read(min(SCAN_BYTES, remaining))
-                            if not block:
-                                raise ReaderError(409, "stale-epoch", "managed prefix unavailable")
-                            prefix.update(block); remaining -= len(block)
-                        if prefix.hexdigest() != witness["prefixHash"]:
-                            raise ReaderError(409, "stale-epoch", "managed byte prefix rewritten")
-            self.inventory.setdefault((sid, path), {"session": session, "sequence": 0, "cwd": "unknown", "title": session, "status": "indexing"})
-            try:
-                index = self._index(sid, path)
-            except ReaderError as e:
-                if e.status != "missing":
-                    raise
-                index = self.files[(sid, path)]
-                if index.signature is not None or index.records:
-                    raise
-                index.status = "complete"
-            selected, choices = self._path(index, "main") if index.signature is not None else ([], [])
-            if selected is None and not choices and not index.records:
-                selected = []
-            if (index.status != "complete" or selected is None or len(choices) > 1 or
-                    any(r.kind in ("user", "assistant") and (not r.version or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", r.version) or
-                        r.version.split(".")[0] != version.split(".")[0]) for r in selected) or
-                    any(r.reason and r.reason != "unsupported-version:" + str(r.version) for r in index.records)):
-                raise ReaderError(409, "unsupported", "managed source layout/version/main path unavailable")
-            chain = [[r.uuid, r.hash] for r in selected]
-            if previous and (chain[:previous["count"]] != previous["chain"] or len(chain) < previous["count"]):
-                raise ReaderError(409, "stale-epoch", "managed logical prefix changed")
-            resident = {(i.store, i.path, i.epoch) for i in self.files.values()}
-            self.managed_sources = {k: v for k, v in self.managed_sources.items() if k in resident}
-            self.managed_sources[(sid, path, index.epoch)] = version
-            for row in index.records:
-                if row.reason == "unsupported-version:" + str(row.version):
-                    row.reason = None
-            target = self._ref("target", (sid, path, "main", selected[-1].uuid if selected else None, index.epoch))
-            return self.operation_checkpoint(target, transcript, session)
-
-    # @beacon[
-    #   id=opc-pane@operation_checkpoint,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-only acceptance witness: exact original main path/epoch/prefix and NEW full human hashes; private receipt recovery never copies old browser epochs into the current reader, including fresh empty roots.,
-    # ]
-    def operation_checkpoint(self, target_ref, transcript, session, previous=None, expected_text=None):
-        """Metadata only; never another parser/body store or a browser path route.
-
-        The selected target may be an ancestor of the current unique main leaf.
-        Every prior logical record/hash must still be its prefix. Replays do not
-        create candidates, and filtered mixed user content cannot acknowledge input.
-        """
-        with self.lock:
-            recovered_epoch = None
-            try:
-                index, scope, pinned, _ = self._target(target_ref)
-            except ReaderError as error:
-                if not previous or error.status != "stale":
-                    raise
-                # Only the controller's PRIVATE durable witness can restore a
-                # lost cache handle. No public request can select a filesystem path.
-                config = self.stores.get(previous["storeKey"])
-                if (not config or not config.get("native") or str(config["root"]) != previous["storeRoot"] or
-                        previous["session"] != session or previous["transcript"] != transcript or
-                        previous["targetRef"] != target_ref):
-                    raise ReaderError(409, "identity", "original durable native store identity unavailable")
-                self.inventory.setdefault((previous["storeKey"], Path(transcript)), {
-                    "session":session, "sequence":0, "cwd":"unknown", "title":session, "status":"indexing"})
-                index = self._index(previous["storeKey"], Path(transcript))
-                if index.status != "complete":
-                    raise ReaderError(409, "indexing", "restored native index still incomplete")
-                witness = previous.get("recoveryWitness", previous["sourceWitness"])
-                if witness["incarnation"] is None and (previous["count"] != 0 or witness["offset"] != 0 or
-                        witness["prefixHash"] != hashlib.sha256(b"").hexdigest()):
-                    raise ReaderError(409, "stale-epoch", "invalid original empty-root source witness")
-                still_empty = (index.signature is None and witness["incarnation"] is None and
-                               (index.store, index.path, index.epoch) in self.managed_sources)
-                if not still_empty:
-                    with open_contained(config["root"], Path(transcript)) as f:
-                        st = os.fstat(f.fileno())
-                        if witness["incarnation"] is not None and ([st.st_dev, st.st_ino] != witness["incarnation"] or st.st_size < witness["offset"]):
-                            raise ReaderError(409, "stale-epoch", "original file incarnation replaced/truncated")
-                        prefix = hashlib.sha256()
-                        remaining = witness["offset"]
-                        while remaining:
-                            block = f.read(min(SCAN_BYTES, remaining))
-                            if not block:
-                                raise ReaderError(409, "stale-epoch", "original prefix unavailable")
-                            prefix.update(block); remaining -= len(block)
-                        if prefix.hexdigest() != witness["prefixHash"]:
-                            raise ReaderError(409, "stale-epoch", "original durable byte prefix changed")
-                # Incarnation/prefix/record hashes prove the SAME epoch; do not
-                # invent acceptance from merely equal text in a new file/run.
-                # Echo it only in this PRIVATE original-operation witness. The
-                # new reader's live epoch/targets remain fresh and independently valid.
-                recovered_epoch = previous["fileEpoch"]
-                scope = "main"
-                leaf = self._ref("leaf", (index.store, index.path, scope, previous["targetLeafUuid"], index.epoch))
-                pinned, _ = self._path(index, scope, leaf)
-            if (scope != "main" or not self.stores[index.store].get("native") or
-                    str(index.path) != transcript or index.session != session):
-                raise ReaderError(409, "identity", "operation requires exact bound native main target")
-            if index.status != "complete":
-                raise ReaderError(409, "indexing", "complete native operation index required")
-            selected, choices = self._path(index, "main")
-            managed = (index.store, index.path, index.epoch) in self.managed_sources
-            if selected is None or len(choices) > 1 or (not selected and not managed) or selected[:len(pinned)] != pinned:
-                raise ReaderError(409, "ambiguous", "operation main path is not uniquely extending target")
-            if any(r.reason for r in selected):
-                raise ReaderError(409, "unsupported", "operation path contains unsupported records")
-            chain = [[r.uuid, r.hash] for r in selected]
-            base = previous["count"] if previous else len(chain)
-            prefix = digest(json.dumps(chain[:base], separators=(",", ":")).encode())
-            full_identity = {"storeRef": self.stores[index.store]["ref"],
-                             "sessionRef": self._ref("session", (index.store, index.path)), "scope": scope, "targetRef": target_ref,
-                             "session": session, "transcript": transcript, "fileEpoch": recovered_epoch or index.epoch,
-                             "storeKey": index.store, "storeRoot": str(index.root), "targetLeafUuid": pinned[-1].uuid if pinned else None}
-            if previous:
-                # Opaque store/session handles are cache-local; the durable store,
-                # UUID/path/incarnation and complete byte/logical prefix are authority.
-                full_identity.update(storeRef=previous["storeRef"], sessionRef=previous["sessionRef"])
-            if previous and (any(previous[k] != v for k, v in full_identity.items()) or
-                             base > len(chain) or previous["chainHash"] != prefix):
-                raise ReaderError(409, "stale-epoch", "original operation path/epoch/logical prefix changed")
-            eligible, assistants = [], []
-            for position, record in enumerate(selected):
-                if record.kind not in ("user", "assistant") or record.calls or record.results:
-                    continue
-                wire, tree = self._read(index, record)
-                fields = tree.members()
-                message = fields["message"].members()
-                text = self._prose(fields, message, record)
-                content = message["content"]
-                pure = content.kind == "string" or (content.kind == "array" and all(
-                    scalar(b.members(), "type", "string") == "text" for b in content.children))
-                full = content.scalar if content.kind == "string" else "\n\n".join(
-                    scalar(b.members(), "text", "string", default="") for b in content.children
-                    if scalar(b.members(), "type", "string") == "text") if content.kind == "array" else None
-                if not text or not pure or text != (unwrap_paste(full) if record.kind == "user" else full):
-                    continue
-                raw = text.encode("utf-8", "strict")
-                if len(raw) > BODY_LIMIT:
-                    raise ReaderError(413, "body-limit", "full operation prose exceeds reader bound")
-                witness = {"uuid": record.uuid, "hash": record.hash, "offset": record.offset,
-                           "position": position, "textHash": digest(raw),
-                           "recordRef": self._ref("record", (index.store, index.path, record.scope,
-                                                           index.epoch, record.uuid, record.offset)),
-                           "exactText": expected_text is not None and text == expected_text}
-                if record.kind == "user":
-                    # Queued/delayed-origin rows are not a production acceptance witness.
-                    if scalar(fields, "promptSource", "string") != "queued":
-                        eligible.append(witness)
-                else:
-                    assistants.append({**witness, "endTurn": scalar(message, "stop_reason", "string") == "end_turn"})
-            self._stable(index)
-            return {**full_identity, "count": len(chain), "chain": chain,
-                    "chainHash": digest(json.dumps(chain, separators=(",", ":")).encode()),
-                    "sourceWitness": {"incarnation":list(index.signature[:2]) if index.signature is not None else None, "offset":index.offset,
-                                      "prefixHash":index.prefix_hash.hexdigest()},
-                    "leafUuid": selected[-1].uuid if selected else None, "eligible": eligible, "assistants": assistants,
-                    # The last conversation record. Claude Code appends system records (stop_hook_summary,
-                    # turn_duration) after the reply, so the chain's last record is not the turn's end.
-                    "lastActivityPosition": max((n for n, r in enumerate(selected) if r.kind in ("user", "assistant")), default=-1),
-                    "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown"}
-
-    # @beacon[
-    #   id=opc-pane@native_checkpoint,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Controller-only native witness: bounded fresh-run main ancestry/full prose and tool snapshot hashes/counts, exact safe system-ping envelope; never browser paths, arbitrary body logs or transport ACKs.,
-    # ]
-    def native_checkpoint(self, transcript, session, previous=None):
-        """Trusted controller seam, not an HTTP path parameter.
-
-        A checkpoint is metadata plus small, exact prose for the attended probe,
-        not a second history store. Fresh smoke is bounded to 1000 records/2 KiB
-        per human prompt; the general history reader retains its larger limits.
-        """
-        path = Path(transcript)
-        with self.lock:
-            stores = [(sid, c) for sid, c in self.stores.items()
-                      if c.get("native") and c["root"] in path.resolve().parents]
-            if len(stores) != 1 or path.stem != session or "subagents" in path.parts:
-                raise ReaderError(409, "ambiguous", "native checkpoint requires exact main native path")
-            sid, config = stores[0]
-            # Validate the original path, not only its resolved symlink target.
-            self.inventory.setdefault((sid, path), {"session": session, "sequence": 0,
-                                                   "cwd": "unknown", "title": session, "status": "indexing"})
-            try:
-                with open_contained(config["root"], path):
-                    pass
-                index = self._index(sid, path)
-            except ReaderError as e:
-                # Fresh native SessionStart may precede creation of its JSONL.
-                # Preserve ONE empty FileEpoch in the same index, never create or
-                # repair source history. Once any file existed, missing is an outage.
-                if e.status != "missing":
-                    raise
-                index = self.files.setdefault((sid, path), FileIndex(path, config["root"], session, sid))
-                if index.signature is not None or index.records or (previous and previous["count"]):
-                    raise
-                index.status = "complete"
-            if index.status != "complete" or len(index.records) > 1000:
-                raise ReaderError(409, "indexing", "complete bounded fresh-run native index required")
-            if any(r.reason and r.reason != "unsupported-version:" + str(self.probe_version) for r in index.records):
-                raise ReaderError(409, "unsupported", "native probe has unsupported/malformed records")
-            selected, choices = self._path(index, "main") if index.signature is not None else ([], [])
-            if selected is None:
-                # Ambiguity is two or more competing leaves. A file holding only session bookkeeping
-                # (Claude Code 2.1.2xx writes title/mode/... lines before the first prompt) is an
-                # empty conversation, not an ambiguous one.
-                if choices:
-                    raise ReaderError(409, "ambiguous", "native main ancestry is ambiguous")
-                selected = []
-            chain = [(r.uuid, r.hash) for r in selected]
-            count = previous["count"] if previous else len(chain)
-            prefix = digest(json.dumps(chain[:count], separators=(",", ":")).encode())
-            if previous and (previous["fileEpoch"] != index.epoch or previous["count"] > len(chain) or
-                             previous["chainHash"] != prefix or previous["transcript"] != str(path) or
-                             previous["session"] != session):
-                raise ReaderError(409, "stale-epoch", "native pre-operation ancestry changed")
-            prose, calls = [], []
-            for position, record in enumerate(selected):
-                if record.kind not in ("user", "assistant"):
-                    continue
-                wire, tree = self._read(index, record)
-                fields = tree.members()
-                message = fields["message"].members()
-                text = self._prose(fields, message, record)
-                if text and not record.calls and not record.results:
-                    if len(text.encode()) > 8192:
-                        raise ReaderError(413, "body-limit", "bounded native probe prose exceeded")
-                    # User acceptance must be the complete content, not a filtered
-                    # mixed array which happens to contain the intended substring.
-                    content = message["content"]
-                    pure = content.kind == "string" or all(
-                        scalar(b.members(), "type", "string") == "text" for b in content.children)
-                    full = content.scalar if content.kind == "string" else "\n\n".join(
-                        scalar(b.members(), "text", "string", default="") for b in content.children
-                        if scalar(b.members(), "type", "string") == "text")
-                    if record.kind == "assistant" or (pure and unwrap_paste(full) == text):
-                        prose.append({"uuid": record.uuid, "hash": record.hash, "offset": record.offset,
-                                      "position": position, "kind": record.kind, "text": text,
-                                      "textHash": digest(text.encode()),
-                                      "endTurn": scalar(message, "stop_reason", "string") == "end_turn"})
-                for call in record.calls:
-                    status, result = self._join(index, record, call, selected)
-                    block = message["content"].children[call["block"]].members()
-                    inp = projection(wire, block.get("input"))
-                    # The private checkpoint carries hashes/counts, not arbitrary
-                    # tool bodies. Only the harmless system-ping envelope is used
-                    # by preflight. Opaque duplicate payloads still remain legal
-                    # raw data; ambiguous envelopes cannot qualify the probe.
-                    verb, empty_params = None, False
-                    try:
-                        payload = block["input"].members()
-                        candidate = scalar(payload, "verb", "string")
-                        verb = "ping" if candidate == "ping" and call["name"] == "mcp__workflowy__system" else None
-                        empty_params = (set(payload) == {"verb", "params"} and
-                                        payload["params"].kind == "object" and not payload["params"].children)
-                    except (KeyError, ValueError):
-                        pass
-                    out = None
-                    if result:
-                        result_wire, result_tree = self._read(index, result[0])
-                        result_block = result_tree.members()["message"].members()["content"].children[result[1]["block"]].members()
-                        out = result_projection(result_wire, result_block.get("content"))
-                    calls.append({"name": call["name"], "status": status,
-                                  "uuid": record.uuid, "id": call["id"],
-                                  "resultUuid": result[0].uuid if result else None,
-                                  "verb": verb, "emptyParams": empty_params,
-                                  "inputBytes": len(inp.encode()) if inp is not None else None,
-                                  "outputBytes": len(out.encode()) if out is not None else None,
-                                  "inputHash": digest(inp.encode()) if inp is not None else None,
-                                  "outputHash": digest(out.encode()) if out is not None else None})
-            interrupt = self._rejected_turn_end(index, selected)
-            if index.signature is not None:
-                self._stable(index)
-            return {"session": session, "transcript": str(path), "fileEpoch": index.epoch,
-                    "count": len(chain), "chainHash": digest(json.dumps(chain, separators=(",", ":")).encode()),
-                    "lastActivityPosition": max((n for n, r in enumerate(selected) if r.kind in ("user", "assistant")), default=-1),
-                    "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown",
-                    "prose": prose, "calls": calls, "interrupt": interrupt}
-
-    INTERRUPT_MARKER = "[Request interrupted by user for tool use]"
-
-    def _rejected_turn_end(self, index, selected):
-        """The native end of a turn whose tool call the human rejected, or None.
-
-        Claude Code fires NO Stop hook when the human answers No to a permission
-        dialog: the turn is interrupted. Its only native end-of-turn evidence is
-        the transcript tail, exactly: the assistant tool_use (stop_reason
-        tool_use) -> the user tool_result marked toolDenialKind user-rejected for
-        that call -> the synthetic "[Request interrupted by user for tool use]"
-        user record -> system turn_duration as the LAST chained record. Anything
-        else (a later record, another shape, Esc mid-generation) is not this proof.
-        """
-        # `selected` IS the parent chain, so adjacency here is native linkage. Claude Code may chain
-        # attachment records (reminders, hook context) between the pieces; they carry no turn activity.
-        anchors = [(n, r) for n, r in enumerate(selected) if r.kind != "attachment"][-4:]
-        if len(anchors) < 4 or anchors[-1][0] != len(selected) - 1:
-            return None
-        (call_at, call_rec), (result_at, result_rec), (marker_at, marker_rec), (end_at, end_rec) = anchors
-        if (call_rec.kind, result_rec.kind, marker_rec.kind, end_rec.kind) != ("assistant", "user", "user", "system"):
-            return None
-        if not call_rec.calls or len(result_rec.results) != 1 or marker_rec.calls or marker_rec.results:
-            return None
-        try:
-            end = self._read(index, end_rec)[1].members()
-            if scalar(end, "subtype", "string") != "turn_duration":
-                return None
-            marker = self._read(index, marker_rec)[1].members()
-            if scalar(marker, "isMeta", default=False) or "origin" in marker:
-                return None
-            content = marker["message"].members()["content"]
-            if content.kind == "string":
-                text = content.scalar
-            elif len(content.children) == 1 and scalar(content.children[0].members(), "type", "string") == "text":
-                text = scalar(content.children[0].members(), "text", "string")
-            else:
-                return None
-            if text != self.INTERRUPT_MARKER:
-                return None
-            result = self._read(index, result_rec)[1].members()
-            outcome = result_rec.results[0]
-            if (scalar(result, "toolDenialKind", "string") != "user-rejected" or
-                    outcome["source"] != call_rec.uuid or outcome["id"] not in {c["id"] for c in call_rec.calls}):
-                return None
-            call = self._read(index, call_rec)[1].members()
-            if scalar(call["message"].members(), "stop_reason", "string") != "tool_use":
-                return None
-        except (KeyError, ValueError, TypeError):
-            return None
-        return {"callPosition": call_at, "resultPosition": result_at, "markerPosition": marker_at, "endPosition": end_at,
-                "callId": outcome["id"], "callUuid": call_rec.uuid, "endUuid": end_rec.uuid}
-
-    # @beacon[
-    #   id=opc-pane@native_fixture,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Acquired-probe sanitizer: original source/snapshot hashes and a minimal typed field-layout fixture; no private prose/tool bodies, no claimed giant/branch/offload proof.,
-    # ]
-    def native_fixture(self, transcript, session):
-        """Minimal sanitized FIELD-LAYOUT projection, never original native bytes.
-
-        Private probe output only; a worker must review/commit any acquired fixture
-        separately. Unknown shapes remain refused by native_checkpoint.
-        """
-        with self.lock:
-            cp = self.native_checkpoint(transcript, session)
-            matches = [i for i in self.files.values() if str(i.path) == transcript and i.session == session]
-            if len(matches) != 1:
-                raise ReaderError(409, "ambiguous", "native fixture source unavailable")
-            index = matches[0]
-            selected, _ = self._path(index, "main")
-            if not selected or len(selected) > 50:
-                raise ReaderError(413, "body-limit", "minimal native probe fixture bound")
-            ids = {r.uuid: f"00000000-0000-4000-8000-{n + 100:012d}" for n, r in enumerate(selected)}
-            calls, rows, sizes, providers = {}, [], [], {}
-            fixture_session = "00000000-0000-4000-8000-000000000001"
-            for record in selected:
-                wire, root = self._read(index, record)
-                fields = root.members()
-                if record.kind not in ("user", "assistant", "system", "attachment"):
-                    continue
-                row = {"type": record.kind, "sessionId": fixture_session, "uuid": ids[record.uuid],
-                       "parentUuid": ids.get(record.parent), "cwd": "/sanitized/native", "isSidechain": False,
-                       "version": scalar(fields, "version", "string")}
-                if "origin" in fields:
-                    origin = scalar(fields["origin"].members(), "kind", "string")
-                    if origin is not None:
-                        row["origin"] = {"kind": origin}
-                if "sourceToolAssistantUUID" in fields:
-                    row["sourceToolAssistantUUID"] = ids.get(scalar(fields, "sourceToolAssistantUUID", "string"))
-                if record.kind in ("user", "assistant"):
-                    message = fields["message"].members()
-                    content = message["content"]
-                    if content.kind == "string":
-                        projected = "sanitized native prose" if content.scalar else ""
-                    else:
-                        projected = []
-                        for block in content.children:
-                            b = block.members()
-                            kind = scalar(b, "type", "string")
-                            value = {"type": kind}
-                            if kind == "text":
-                                value["text"] = "sanitized native prose" if scalar(b, "text", "string") else ""
-                            elif kind == "tool_use":
-                                call = scalar(b, "id", "string")
-                                value.update(id=calls.setdefault(call, "native-call-" + str(len(calls))), name=scalar(b, "name", "string"))
-                                if "input" in b:
-                                    inp = b["input"]
-                                    value["input"] = ({"sanitized": True} if inp.kind == "object" else [] if inp.kind == "array" else
-                                                      "sanitized input" if inp.kind == "string" else 0 if inp.kind == "number" else inp.scalar)
-                                    raw = projection(wire, inp)
-                                    sizes.append({"call": value["id"], "inputBytes": len(raw.encode()), "inputHash": digest(raw.encode())})
-                            elif kind == "tool_result":
-                                call = scalar(b, "tool_use_id", "string")
-                                value["tool_use_id"] = calls.setdefault(call, "native-call-" + str(len(calls)))
-                                if "content" in b:
-                                    result = b["content"]
-                                    if result.kind == "array":
-                                        value["content"] = []
-                                        for item in result.children:
-                                            typ = scalar(item.members(), "type", "string")
-                                            value["content"].append({"type": typ, "text": "sanitized result"} if typ == "text" else
-                                                                    {"type": typ, "sanitized": True})
-                                    else:
-                                        value["content"] = "sanitized result" if result.kind == "string" and result.scalar else result.scalar
-                                    raw = result_projection(wire, result)
-                                    sizes.append({"call": value["tool_use_id"], "outputBytes": len(raw.encode()), "outputHash": digest(raw.encode())})
-                                if "is_error" in b:
-                                    value["is_error"] = scalar(b, "is_error")
-                            elif kind in ("thinking", "redacted_thinking"):
-                                # No private reasoning/signatures in the acquired fixture.
-                                value = {"type": "redacted_thinking"}
-                            projected.append(value)
-                    row["message"] = {"role": record.kind, "content": projected}
-                    if "id" in message:
-                        provider = scalar(message, "id", "string")
-                        row["message"]["id"] = providers.setdefault(provider, "sanitized-provider-" + str(len(providers)))
-                    if "stop_reason" in message:
-                        row["message"]["stop_reason"] = scalar(message, "stop_reason")
-                rows.append(row)
-            self._stable(index)
-            return {"origin": "actual native probe; sanitized field-layout projection, NOT original bytes",
-                    "sourceHash": index.prefix_hash.hexdigest(), "fileEpoch": cp["fileEpoch"],
-                    "records": rows, "rawSnapshotEvidence": sizes,
-                    "limitations": "No giant/branch/subagent/offload proof; thinking removed; tool bodies sanitized"}
-
     def validate_target(self, targetRef):
         with self.lock:
             index, scope, selected, _ = self._target(targetRef)
@@ -1619,11 +1033,6 @@ class ClaudeReader:
             if scope != "main":
                 raise ReaderError(409, "ambiguous", "context requires main path")
             pinned_uid = selected[-1].uuid if selected else None
-            if not selected and (index.store, index.path, index.epoch) in self.managed_sources:
-                # A controller-issued fresh root is a live conversation anchor,
-                # not a historical leaf. Read its ONE unique extension; refuse a
-                # fork rather than guess. The echoed target identity remains root.
-                selected, _ = self._extension(index, scope, selected)
             blocks, users, diagnostics = [], 0, []
             for record in reversed(selected):
                 if record.kind not in ("user", "assistant"):

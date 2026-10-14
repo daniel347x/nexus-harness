@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# claude_manager_interim.sh — an INTERIM native Claude Code Manager, usable until the Claude Manager Cockpit is live.
+# claude_manager_interim.sh — the interim native Claude Code Manager on WSL, usable until the headless Claude Manager host is built.
 #
 # Plain, interactive Claude Code (Dan's Max subscription, the Linux install) in the manager-sessions folder, with
 #   - the Manager prompt appended: agents/agent/manager.md (frontmatter removed) + manager-sessions/claude/claude-runtime-wsl.md
 #   - the Workflowy MCP over HTTP (the same Windows daemon OpenCode uses), and only that MCP (--strict-mcp-config).
-# Dan types or dictates (Wispr Flow) straight into the terminal. No pane, Refine, inspector or controller: that is the
-# cockpit program's job, and this script uses none of its machinery. Nothing global is written: the prompt and the MCP
+# Dan types or dictates (Wispr Flow) straight into the terminal. It uses none of the removed terminal-automation
+# machinery (no input injection, no background terminal processes); the pane's Claude Send/control stays unavailable
+# until that host lands. Nothing global is written: the prompt and the MCP
 # config live in a private temp directory removed on exit, and the Workflowy bearer token stays in this process's
 # environment (Claude Code expands ${WORKFLOWY_MCP_BEARER} in the config), never in a file or on a command line.
 #

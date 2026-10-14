@@ -1,8 +1,8 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Isolated U3 voice/context fixture — inert providers, no native input</title>
+<title>Isolated history/context fixture — inert providers, no terminal input</title>
 <style>body{margin:0}iframe{width:420px;height:880px;border:0}pre{white-space:pre-wrap}</style>
-<iframe id="pane" title="Offline U3 pane"></iframe><pre id="results">running…</pre>
+<iframe id="pane" title="Offline history/Refine pane"></iframe><pre id="results">running…</pre>
 <script>
 (async()=>{
   const rows=[], frame=document.getElementById('pane'), sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -15,14 +15,11 @@
       window.fixture={providers:[],contextReads:0,targetReads:0,copied:[],errors:[],failContext:false,replaceSource:false,defer:false,release:null};
       addEventListener('error',e=>fixture.errors.push(e.message));
       const store=new Map([['refine_provider','anthropic'],['refine_anthropic_api_key','INERT-NOT-A-KEY']]);
-      fixture.store=store;fixture.nativePosts=[];fixture.nativeOutcome=null;fixture.nativeSendWait=false;fixture.releaseSend=null;
+      fixture.store=store;
       Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>fixture.copied.push(t)},configurable:true});
       const ref=c=>c.repeat(32);
       fixture.target={schemaVersion:1,backend:'claude',targetRef:ref('A'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),scope:'main',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:'22222222-2222-4222-8222-222222222222',title:'Synthetic main history',source:'windows-history',bindingRef:null};
-      fixture.binding={schemaVersion:1,backend:'claude',binding:'valid',bindingRef:'generation-fixture',identity:{session:fixture.target.uuid},ownership:'released',activity:'idle-candidate',arm:'none',delivery:'none',control:'none',activityRevision:7,controlRevision:2,evidenceSequence:5,evidenceRevision:2,capabilities:{nativeInput:false,productionQualified:false},unresolved:null};
-      fixture.controlResult=(body,status='pending',effective=null)=>({schemaVersion:1,backend:'claude',requestId:body.requestId,operationHash:body.operationHash,generation:body.bindingRef,status,reason:'synthetic '+status,identity:{storeRef:fixture.target.storeRef,sessionRef:fixture.target.sessionRef,targetRef:fixture.target.targetRef,fileEpoch:fixture.target.fileEpoch,session:fixture.target.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},requested:{[body.kind]:body.value},effective,supported:true,persistence:'synthetic disclosed default effect',evidenceRevision:effective?4:null,evidence:effective?{generation:body.bindingRef,sequence:9}:null});
-      fixture.outcome=(body,state='pending')=>({schemaVersion:1,backend:'claude',deliveryId:body.deliveryId,operationHash:body.operationHash,generation:body.bindingRef,state,reason:'synthetic '+state,identity:{storeRef:fixture.target.storeRef,sessionRef:fixture.target.sessionRef,targetRef:fixture.target.targetRef,fileEpoch:fixture.target.fileEpoch,session:fixture.target.uuid,scope:'main',bindingRef:body.bindingRef,targetRevision:body.targetRevision},evidence:state==='confirmed'?{recordRef:'record-new',uuid:'uuid-new',offset:30,hash:'a'.repeat(64),textHash:body.operationHash,fileEpoch:fixture.target.fileEpoch,generation:body.bindingRef,promptSequence:8}:null});
       fixture.context='[USER]\\nload_rows [ap:ABC123]\\n\\n---\\n\\n[ASSISTANT]\\nGenuine prose 😀';
       fixture.result='cleaned words 😀';
       fixture.stream=()=>new Response([
@@ -33,17 +30,6 @@
         {type:'message_stop'}
       ].map(e=>'event: '+e.type+'\\ndata: '+JSON.stringify(e)+'\\n\\n').join(''),{headers:{'Content-Type':'text/event-stream'}});
       window.fetch=async(url,opts)=>{
-        if(url==='/api/claude/binding')return new Response(JSON.stringify(fixture.binding));
-        if(url.startsWith('/api/claude/delivery?'))return new Response(JSON.stringify(fixture.nativeOutcome));
-        if(['/api/claude/arm','/api/claude/send','/api/claude/release','/api/claude/control'].includes(url)){
-          const body=JSON.parse(opts.body);fixture.nativePosts.push({url,body});
-          if(url.endsWith('/release'))return new Response(JSON.stringify({...fixture.binding,ownership:'released'}));
-          if(url.endsWith('/arm'))return new Response(JSON.stringify({schemaVersion:1,backend:'claude',...body,armId:'arm-one',activityRevision:8,state:{...fixture.binding,activityRevision:8}}));
-          if(url.endsWith('/control')){fixture.binding.controlState=fixture.controlResult(body);fixture.binding.unresolved=fixture.binding.controlState;return new Response(JSON.stringify(fixture.binding.controlState));}
-          fixture.nativeOutcome=fixture.outcome(body);fixture.binding.unresolved=fixture.nativeOutcome;
-          if(fixture.nativeSendWait)await new Promise(r=>fixture.releaseSend=r);
-          return new Response(JSON.stringify(fixture.nativeOutcome));
-        }
         if(url==='/api/tool-selection')return new Response(JSON.stringify({epoch:'inert-mailbox',revision:0,selection:null}));
         if(url.startsWith('/api/claude/context?')){
           fixture.contextReads++;
@@ -61,18 +47,18 @@
           if(fixture.defer)return await new Promise(resolve=>fixture.release=()=>resolve(fixture.stream()));
           return fixture.stream();
         }
-        throw new Error('No native/OpenCode/live/provider network allowed: '+url);
+        throw new Error('No OpenCode/live/provider network allowed: '+url);
       };
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,controlNative,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext,pollNativeDelivery,initializeNativeDelivery}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
     check('real pane/inspector initialize without errors',f.errors.length===0);
-    check('visible native checkbox explicitly defaults OFF with accessible label',!el('native-context-choice').hidden&&!el('native-no-context').checked&&el('native-no-context').labels.length===1);
-    check('history Refine enabled while native Send/control stays unqualified',!el('refine-btn').disabled&&el('send-btn').disabled&&/BLOCKED/.test(el('backend-status').textContent));
+    check('visible Claude no-context checkbox defaults OFF with accessible label',!el('native-context-choice').hidden&&!el('native-no-context').checked&&el('native-no-context').labels.length===1);
+    check('history Refine enabled while Claude Send stays unavailable',!el('refine-btn').disabled&&el('send-btn').disabled&&/unavailable/.test(el('backend-status').textContent));
     box.value='  full before\n\nselected words\nafter  ';box.setSelectionRange(15,29);const full=box.value;
     await f.api.refine();
     check('selection replaced without losing surrounding untrimmed text',box.value===full.slice(0,15)+f.result+full.slice(29));
@@ -102,55 +88,12 @@
     f.replaceSource=true;f.release();await sourcePending;f.defer=false;f.release=null;f.replaceSource=false;
     check('source replacement during inference cannot replace the draft',box.value==='FileEpoch original'&&/failed/.test(el('status').textContent));
     box.value='hotkey prose';const before=f.providers.length;box.focus();box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));await sleep(80);
-    check('real Alt+R wiring refines native context with inert provider',f.providers.length===before+1&&box.value===f.result);
+    check('real Alt+R wiring refines history context with inert provider',f.providers.length===before+1&&box.value===f.result);
     const beforeSend=f.providers.length;box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));await sleep(20);
-    check('native Send shortcut refuses with text retained/no inference',f.providers.length===beforeSend&&box.value===f.result&&/unavailable/.test(el('status').textContent));
+    check('Ctrl+Enter Claude Send shortcut refuses explicitly with text retained, no inference, no transport',f.providers.length===beforeSend&&box.value===f.result&&/unavailable/.test(el('status').textContent));
     check('narrow controls stay inside page and dictation readable',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-context-choice').getBoundingClientRect().right<=frame.clientWidth);
     check('held inspection remains independent and not opened by Refine',el('tool-inspector').hidden);
-    check('no actual native/live network or runtime qualification was exercised',f.errors.length===0&&el('send-btn').disabled);
-    check('real native ownership/receipt controls are labeled separately, no permanent green ready',el('native-arm-send').disabled&&/ownership/.test(el('native-state').textContent)&&/atomic/.test(el('native-input').textContent));
-    // Qualified transport STATE doubles are isolated to THIS fixture; no controller/native grant.
-    f.target.source='native';f.api.state.claudeTarget={...f.target};f.binding.capabilities={nativeInput:true,productionQualified:true};
-    f.api.state.nativeBinding=f.binding;w.confirm=()=>true;f.api.renderTarget();box.value='  native original 😀\n\ntail  ';box.dispatchEvent(new w.Event('input',{bubbles:true}));
-    box.focus();el('native-arm-send').click();await sleep(80);
-    check('real Arm&Send button uses exact one-shot identity/hash and ONE native POST',f.nativePosts.filter(p=>p.url.endsWith('/send')).length===1&&f.nativePosts[0].body.attendedEmptyPrompt===true&&f.nativePosts[1].body.text==='native original 😀\n\ntail');
-    check('HTTP200 pending retains full draft and verified original/receipt',box.value==='  native original 😀\n\ntail  '&&f.api.readOriginals()[0].text===box.value&&JSON.parse(f.store.get('pane_claude_receipt_v1')).state==='pending');
-    check('pending Send releases short transport lock, independent Refine/browsing not held forever',f.api.state.sending===false&&!el('refine-btn').disabled&&el('send-btn').disabled);
-    const submitted=f.nativePosts.find(p=>p.url.endsWith('/send')).body;
-    box.value='edited after pending';box.dispatchEvent(new w.Event('input',{bubbles:true}));box.focus();
-    f.nativeOutcome=f.outcome(submitted,'confirmed');f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
-    check('late confirmed exact record preserves edited current draft/focus, saves accepted last-sent',box.value==='edited after pending'&&d.activeElement===box&&f.store.get('pane_last_sent')==='native original 😀\n\ntail'&&/current draft retained/.test(el('status').textContent));
-    box.value='  unchanged second 😀  ';box.dispatchEvent(new w.Event('input',{bubbles:true}));await f.api.send();
-    const second=f.nativePosts.filter(p=>p.url.endsWith('/send'))[1].body;f.nativeOutcome=f.outcome(second,'confirmed');f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
-    check('unchanged confirmed clears real textarea and verifies draft storage only after acceptance',box.value===''&&f.store.get('pane_draft')===''&&/unchanged draft cleared/.test(el('status').textContent));
-    // HTML textarea normalizes assigned CR to LF; the unit test covers the raw CR policy.
-    box.value='\x1boriginal';const count=f.nativePosts.length;await f.api.send();
-    check('boundary ESC refused before trim with full text retained and zero native POST',box.value==='\x1boriginal'&&f.nativePosts.length===count);
-    check('native expanded controls wrap at420px without stealing inspector/dictation layout',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-arm-send').getBoundingClientRect().right<=frame.clientWidth);
-    check('all native operations above used only inert mocked responses, no real qualification',f.errors.length===0&&el('tool-inspector').hidden);
-    f.binding.requested={model:'claude-opus-5-5',effort:'xhigh'};f.binding.effective={model:'claude-haiku-4-5',effort:null};await f.api.pollNativeDelivery(true);
-    check('requested/effective are separate labeled observations; absent effort is unknown not Default',/Requested \(not ACK\).*claude-opus/.test(el('native-requested').textContent)&&/claude-haiku.*unknown \(not Default\)/.test(el('native-effective').textContent));
-    check('candidate dropdowns alone cannot enable unsupported controls or imply persistence consent',el('native-model-apply').disabled&&el('native-effort-apply').disabled&&!el('native-control-consent').checked);
-    f.binding.capabilities.nativeControls={model:['claude-sonnet-5'],effort:['high']};await f.api.pollNativeDelivery(true);el('native-model').value='claude-sonnet-5';el('native-control-consent').checked=true;el('native-control-consent').dispatchEvent(new w.Event('change',{bubbles:true}));
-    check('real labeled per-operation consent and USER default disclosure enable only fixture-qualified model',!el('native-model-apply').disabled&&/USER model default/.test(el('native-model-persistence').textContent)&&el('native-control-consent').labels.length===1);
-    const draft=box.value;el('native-model-apply').click();await sleep(80);const control=f.nativePosts.find(p=>p.url.endsWith('/control')).body;
-    check('actual model handler uses closed top-level value/consent Arm and requestId, no draft/provider contamination',control.kind==='model'&&control.value==='claude-sonnet-5'&&control.persistenceConsent===true&&box.value===draft&&!el('native-control-consent').checked);
-    check('pending direct request is NOT effective ACK and disables duplicate Send/control',/pending.*NOT acknowledged/.test(el('native-control-state').textContent)&&el('send-btn').disabled&&el('native-model-apply').disabled&&/claude-haiku/.test(el('native-effective').textContent));
-    f.binding.controlState=f.controlResult(control,'fallback',{model:'claude-haiku-4-5',effort:'high'});f.binding.unresolved=null;await f.api.pollNativeDelivery(true);
-    check('new correlated fallback control receipt shows actual effective mismatch, never request echo success',/fallback.*claude-haiku/.test(el('native-control-state').textContent)&&box.value===draft);
-    f.binding.effective.effort='high';await f.api.pollNativeDelivery(true);el('native-effort').value='high';
-    el('native-control-consent').checked=true;el('native-control-consent').dispatchEvent(new w.Event('change',{bubbles:true}));
-    const noopPosts=f.nativePosts.length;
-    check('already-effective effort Apply is disabled with truthful zero-input/non-receipt label',el('native-effort-apply').disabled&&/already effective.*not an applied receipt/.test(el('native-effort-support').textContent));
-    el('native-effort-apply').click();await f.api.controlNative('effort');
-    check('same-effort button/direct action sends no POST and does not manufacture applied receipt',f.nativePosts.length===noopPosts&&f.api.state.nativeControlReceipt.status==='fallback');
-    el('native-effort').value='max';el('native-effort').dispatchEvent(new w.Event('change',{bubbles:true}));
-    check('max stays unavailable until its actual tested persistence behavior is qualified, not all-effort session-only promise',el('native-effort-apply').disabled&&/NOT QUALIFIED/.test(el('native-effort-persistence').textContent));
-    check('control fieldset wraps safely at420px with original editor and held inspector unchanged',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('tool-inspector').hidden&&f.errors.length===0);
-    f.binding.capabilities.productionQualified=false;f.binding.capabilities.qualificationScope='isolated-N3-attempt';await f.api.pollNativeDelivery(true);
-    check('isolated N3 scope is visibly TEST ONLY, never a production qualification claim',/ISOLATED N3 TEST ONLY/.test(el('native-state').textContent)&&!el('native-arm-send').disabled);
-    f.binding.capabilities.nativeInput=false;await f.api.pollNativeDelivery(true);
-    check('an isolated scope label alone cannot enable real Arm/Send or control buttons',el('native-arm-send').disabled&&el('native-model-apply').disabled&&el('native-effort-apply').disabled);
+    check('no OpenCode/live/provider network was exercised; Claude Send stays unavailable',f.errors.length===0&&el('send-btn').disabled);
   }catch(e){rows.push({name:'fixture error: '+e.message,passed:false});}
   const failed=rows.filter(r=>!r.passed).length;
   window.testResults={passed:rows.length-failed,failed,results:rows};document.body.dataset.testPassed=String(failed===0);

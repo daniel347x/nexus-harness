@@ -37,7 +37,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
-from claude_controller import ClaudeController, ControllerError, OperationError, validate_browser_request, published_production_run  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 
@@ -62,54 +61,7 @@ def configured_claude_reader():
     return ClaudeReader(stores)
 
 
-# @beacon[
-#   id=opc-pane@configured_claude_controller,
-#   slice_labels=opc-pane,
-#   kind=ast,
-#   comment=Explicit private-run override binds the one controller to the configured reader; otherwise status reads follow the published production run only after full build and launch witness verification.,
-# ]
-def configured_claude_controller(reader):
-    # Configuration identifies a private run, never enables it. The controller
-    # revalidates a final live-generation proof into this DISTINCT configured reader.
-    return ClaudeController(os.environ["CLAUDE_CONTROLLER_RUN"], reader=reader) if os.environ.get("CLAUDE_CONTROLLER_RUN") else None
-
-
 _claude_reader = configured_claude_reader()
-_claude_controller = configured_claude_controller(_claude_reader)
-_controller_lock = threading.RLock()
-
-
-# @beacon[
-#   id=opc-pane@production_claude_controller,
-#   slice_labels=opc-pane,
-#   kind=ast,
-#   comment=Status-read-only adoption of a published private production run; verify the same configured reader and exact generation before replacing/disarming the old controller, keep global unresolved journals and explicit overrides.,
-# ]
-def production_claude_controller(reader):
-    global _claude_controller
-    with _controller_lock:
-        if os.environ.get("CLAUDE_CONTROLLER_RUN"):
-            return _claude_controller
-        try:
-            pointer = published_production_run()
-            if not pointer:
-                return _claude_controller
-            if (_claude_controller is not None and str(_claude_controller.directory) == pointer["directory"] and
-                    _claude_controller.meta["generation"] == pointer["generation"]):
-                return _claude_controller
-            candidate = ClaudeController(pointer["directory"], reader=reader)
-            state = candidate.state()
-            if (not state["capabilities"].get("productionQualified") or state.get("bindingRef") != pointer["generation"] or
-                    state.get("identity", {}).get("generation") != pointer["generation"]):
-                return _claude_controller
-            if _claude_controller is not None:
-                _claude_controller.disarm_browser()
-            _claude_controller = candidate
-        except (ControllerError, ReaderError, OSError, ValueError, KeyError, TypeError):
-            # A bad/expired pointer never enables a candidate or drops the old
-            # delivery journal. Existing state remains independently verified.
-            pass
-        return _claude_controller
 
 
 class ToolError(Exception):
@@ -677,7 +629,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector plus contained Claude history read routes; native browser input remains unqualified.,
+#   comment=Pane HTTP funnel: preserved OpenCode Send/inspector and contained Claude history reads; Claude Send explicitly refuses until a separate host exists.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -830,28 +782,12 @@ class Handler(BaseHTTPRequestHandler):
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
-            operations = {"/api/claude/" + name: name for name in ("arm", "release", "send", "delivery", "control")}
-            if path in operations:
-                action = operations[path]
-                if self.command != ("GET" if action == "delivery" else "POST"):
-                    raise ReaderError(405, "method", "wrong native operation method")
-                if action == "delivery":
-                    try:
-                        params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
-                        if set(params) != {"deliveryId"} or len(params["deliveryId"]) != 1:
-                            raise ValueError("one deliveryId required")
-                        data = {"deliveryId": params["deliveryId"][0]}
-                    except ValueError as e:
-                        raise ReaderError(400, "schema", "invalid native delivery query") from e
-                else:
-                    if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
-                        raise ReaderError(403, "origin", "pane same-origin JSON native operation only")
-                    data = self._bounded_json(4 * 1024 * 1024 if action == "send" else TOOL_SELECTION_LIMIT)
-                controller = getattr(self.server, "claude_controller", _claude_controller)
-                if controller is None:
-                    validate_browser_request(action, data)
-                    raise ReaderError(409, "unqualified", "no qualified managed controller; native input disabled")
-                return self._json(200, controller.browser_request(action, data))
+            if path == "/api/claude/send":
+                if self.command != "POST":
+                    raise ReaderError(405, "method", "Claude Send requires POST")
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ReaderError(403, "origin", "pane same-origin JSON Send only")
+                raise ReaderError(409, "unavailable", "Claude Send unavailable until the headless host is installed; history is read-only")
             if path == "/api/claude/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "native Inspect requires POST")
@@ -861,13 +797,12 @@ class Handler(BaseHTTPRequestHandler):
                 reader = getattr(self.server, "claude_reader", _claude_reader)
                 return self._json(200, {**envelope(), "ok": True, **_tools.accept_claude(d, reader)})
             if self.command != "GET":
-                raise ReaderError(405, "method", "read-only U1 route; native input unqualified")
+                raise ReaderError(405, "method", "read-only Claude history route")
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
-                "/api/claude/binding": set(),
             }
             if path not in schemas:
                 raise ReaderError(404, "missing", "unknown Claude route")
@@ -884,60 +819,42 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
-            if path == "/api/claude/binding":
-                controller = (getattr(self.server, "claude_controller", _claude_controller)
-                              if hasattr(self.server, "claude_controller") or getattr(self.server, "nativeQualificationOnly", False)
-                              else production_claude_controller(reader))
-                result = controller.state() if controller else envelope(bindingRef=None, binding="unbound", ownership="released", activity="unknown",
-                                  arm="none", delivery="none", control="none", capabilities={"nativeInput": False},
-                                  diagnostics=[{"status": "unqualified", "gate": "N1/N2/N3"}])
-            else:
-                method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
-                          "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
-                try:
-                    result = method(**args)
-                    if path == "/api/claude/events":
-                        self._claude_summary_updates(reader, args, result)
-                    if path == "/api/claude/events" and result.get("targetRef"):
-                        # Labels are reader-owned metadata, never supplied by the
-                        # history channel. Recheck the target under the reader lock
-                        # after paging; a replaced source must not yield an ACK.
-                        with reader.lock:
-                            index, scope, selected, _ = reader._target(result["targetRef"])
-                            if index.epoch != result["fileEpoch"]:
-                                raise ReaderError(409, "stale-epoch", "target changed during read")
-                            summary = reader.inventory.get((index.store, index.path), {})
-                            result["targetInfo"] = {
-                                "schemaVersion": 1, "backend": "claude", "targetRef": result["targetRef"],
-                                "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
-                                "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
-                                "scope": scope,
-                                "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid if selected else None,
-                                "title": summary.get("title") or reader._session_uuid(index.store, index.path),
-                                "source": "native" if reader.stores[index.store].get("native") else "windows-history",
-                                "status": "read-only · live-unqualified", "bindingRef": None,
-                            }
-                except TypeError as e:
-                    raise ReaderError(400, "schema", "required Claude query fields missing") from e
+            method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
+                      "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
+            try:
+                result = method(**args)
+                if path == "/api/claude/events":
+                    self._claude_summary_updates(reader, args, result)
+                if path == "/api/claude/events" and result.get("targetRef"):
+                    # Labels are reader-owned metadata, never supplied by the
+                    # history channel. Recheck the target under the reader lock
+                    # after paging; a replaced source must not yield an ACK.
+                    with reader.lock:
+                        index, scope, selected, _ = reader._target(result["targetRef"])
+                        if index.epoch != result["fileEpoch"]:
+                            raise ReaderError(409, "stale-epoch", "target changed during read")
+                        summary = reader.inventory.get((index.store, index.path), {})
+                        result["targetInfo"] = {
+                            "schemaVersion": 1, "backend": "claude", "targetRef": result["targetRef"],
+                            "storeRef": reader.stores[index.store]["ref"], "sessionRef": result["sessionRef"],
+                            "scopeRef": result["scopeRef"], "leafRef": result["leafRef"], "fileEpoch": index.epoch,
+                            "scope": scope,
+                            "uuid": reader._session_uuid(index.store, index.path), "leafUuid": selected[-1].uuid if selected else None,
+                            "title": summary.get("title") or reader._session_uuid(index.store, index.path),
+                            "source": "native" if reader.stores[index.store].get("native") else "windows-history",
+                            "status": "read-only · Send unavailable", "bindingRef": None,
+                        }
+            except TypeError as e:
+                raise ReaderError(400, "schema", "required Claude query fields missing") from e
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(body) > TOOL_PART_LIMIT:
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
             return self._send(200, body)
         except ReaderError as e:
-            if path in ("/api/claude/send", "/api/claude/control", "/api/claude/arm"):
-                controller = getattr(self.server, "claude_controller", _claude_controller)
-                if controller:
-                    controller.disarm_browser()
-            return self._json(e.code, envelope(status=e.status, error=str(e)))
-        except OperationError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
         except ToolError as e:
-            if path in ("/api/claude/send", "/api/claude/control", "/api/claude/arm"):
-                controller = getattr(self.server, "claude_controller", _claude_controller)
-                if controller:
-                    controller.disarm_browser()
             return self._json(e.code, envelope(status={400: "schema", 409: "stale", 413: "body-limit"}.get(e.code, "unsupported"), error=str(e)))
-        except (OSError, UnicodeError, ValueError, ControllerError) as e:
+        except (OSError, UnicodeError, ValueError) as e:
             return self._json(502, envelope(status="read-failure", error="transient Claude read failure"))
 
     # ---- OpenCode proxy
@@ -959,9 +876,6 @@ class Handler(BaseHTTPRequestHandler):
     # ---- routes
     def _route(self):
         parsed = urlsplit(self.path)
-        if getattr(getattr(self, "server", None), "nativeQualificationOnly", False) and (parsed.path.startswith("/oc/") or
-                parsed.path in ("/api/send", "/api/active-session")):
-            return self._json(403, {"error": "isolated native qualification never accesses or controls OpenCode"})
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):

@@ -16,22 +16,30 @@
     "observed": [],
     "purpose": "Lexical duplicate/number and structured limited-artifact policy. savedArtifact is NOT an observed native format. Generated variants in tests cover branches, joins, malformed lines and limits."
   },
-  "historicalNativeAtU1InitialProbe": {"fixture": null, "N0": "BLOCKED", "N1": "NOT RUN", "N2": "NOT RUN", "observedCliVersion": "2.1.296", "loggedIn": false},
-  "native": {
-    "fixture": null,
-    "N0": "RESOLVED by Dan; inherited MasterSpec rev2 and U3 dispatch, not rechecked here",
-    "N1": "NOT RUN",
-    "N2": "NOT RUN",
-    "N3": "NOT RUN",
-    "qualification": "Production native Send/control disabled; no attendee or persistent-control consent in U3 invocation"
+  "native-2.1.296.jsonl": {
+    "kind": "sanitized-derived-native-history",
+    "cliVersion": "2.1.296",
+    "fixtureSha256": "1699ae8ac3bb59154be6840975a83518b8f3209302634a75fb6b93a6c646f57d",
+    "sourceSha256": "61f26bd49352fbb2646e62386c358f87a2df73ba1c1dc6de96443d709ac31066",
+    "source": "Native manager-sessions project history b2940507-d2ca-41bc-bdc3-c7dec75b2f24.jsonl; matching cockpit run Manager-20261013-204933-1ae3a4 launch/preflight records independently say 2.1.296",
+    "sourceRecords": 60,
+    "sourceLines": [7, 8, 26, 38, 39, 41, 42, 44],
+    "observed": ["human-origin typed pasted-content wrapper", "attachment ancestry", "repeated provider id", "thinking", "Workflowy tool use/result", "sourceToolAssistantUUID", "end_turn", "turn_duration"],
+    "sanitization": "Minimal structural projection only. UUIDs, IDs, paths, prose, tool inputs/results and thinking replaced; unused private fields removed. Intervening attachments collapsed and parents rewired to the preceding retained record. Actual version/provenance and content container types preserved. NOT original bytes or native input authority."
   },
-  "u3OfflineIncrement": {
-    "status": "DELIVERED_OFFLINE; submitted for Conductor acceptance, not native-qualified or activated",
-    "source": "synthetic policy fixtures, inert provider doubles and real isolated DOM only",
-    "coverage": ["identity-bound main-prose Refine", "required context failure versus deliberate no-context", "source/target/draft/page interleavings", "full-original and provider regression", "single-controller durable operation engine and NEW-record/provenance acceptance (offline doubles)", "browser full-original/receipt/Arm-Send-release and GET-only crash recovery", "confirmed-only full-byte/draft/target/page/active-submission clearing and late error truth table", "requested/effective/persistence/consent native model-effort UI and exact closed commands (isolated qualified state doubles only)"],
-    "notDelivered": ["attended N1-N3 observations and native qualification", "Manager/Dan N4 activation and physical ergonomics"],
-    "finalReconciliation": "RESULT [ap:08LOTY] Continuation6 maps every U3 section5-14 clause/test/DoD/manifest/negative postcondition to actual source and retained evidence. Added real ephemeral Handler input-window versus Inspect/Close and inverse snapshot-window versus native Send/control cases, plus abrupt-death journal/Enter/confirmation-persistence cases. No native observations invented.",
-    "qualificationSeam": "Implemented proof-bound preflight --phase N3 and controller capability/support checks; synthetic source/build/process/attendee doubles exercise real reader/journal/engine and ephemeral same-Handler cockpit. No native evidence or production proof acquired. Prior exact-source/build owned no-shell receipt required; no boolean/config/env/HTTP bypass. Max remains unsupported without actual persistence evidence.",
-    "nativeObservations": []
+  "headless-2.1.299.jsonl": {
+    "kind": "sanitized-derived-headless-native-history",
+    "cliVersion": "2.1.299",
+    "fixtureSha256": "1419d7a8214e2a96af1b06f054631252fb47c7b4dae52ac2ec3a325d870235e0",
+    "sourceSha256": "a40a40607663e943bb8ef02e82c5ca8bcfa960d2a10fc752e867b7ca6f6c600a",
+    "source": "Headless spike 06b-mcp-corrected native transcript 994a5a53-ecc9-4733-a5fd-f83ef9103670.jsonl at the exact project store for its recorded launch cwd; all versioned records say 2.1.299",
+    "launchEvidence": "tmp/headless-spike/06b-mcp-corrected.launch.json",
+    "launchSha256": "728b3cb47d3dde23a65ad27db3d645fe6fc69511b17a04397aaa5fc67120d9f8",
+    "stdinEvidence": "tmp/headless-spike/06b-mcp-corrected.stdin.jsonl",
+    "stdinSha256": "e3b9f4c9aeae2f245b9822425ffa7401b7ad030b0c6e09d7cad387a22d7dd80e",
+    "sourceRecords": 21,
+    "sourceLines": [3, 4, 13, 14, 19],
+    "observed": ["origin absent; promptSource sdk + turnOrigin sdk + entrypoint sdk-cli + external user", "string user input", "attachment ancestry", "Workflowy tool use/result", "sourceToolAssistantUUID", "end_turn"],
+    "sanitization": "Minimal structural projection only. UUIDs, IDs, paths, prose and tool inputs/results replaced; private payload fields removed. Intervening attachments collapsed and parents rewired to preceding retained record. Actual 2.1.299 version, absent origin, SDK provenance and container types preserved; never relabeled 2.1.296. NOT original bytes or native input authority."
   }
 }

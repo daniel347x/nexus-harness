@@ -69,7 +69,7 @@
     check('explicit matching ACK claims applied',el('target-status').textContent.includes('Target applied'));
     frame.style.width='420px';await sleep(50);
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
-    check('native controls unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('unavailable until U3'));
+    check('Claude Send unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('Claude Send is unavailable'));
     check('all transport mocked no source errors',w.fixture.errors.length===0);
     w.fixture.data={...w.fixture.page([w.fixture.event(9)]),status:'index-limit',targetRef:null,
       indexLimit:{message:'Later history not indexed; only the indexed prefix is available.',indexedRecords:229,indexedBytes:3000000,sourceBytes:5933058},hasMore:true,nextCursor:'prefix-later'};

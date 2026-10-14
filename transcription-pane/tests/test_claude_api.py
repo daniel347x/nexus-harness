@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
@@ -14,8 +14,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 from claude_reader import ClaudeReader
 from test_claude_reader import SESSION, record, uid, saturation_records
-from test_claude_controller import browser_body
-import test_claude_controller as controller_test
 
 
 class ApiTests(unittest.TestCase):
@@ -70,223 +68,6 @@ class ApiTests(unittest.TestCase):
                         snap=reader.snapshot(calls[n]['callRef'],page['fileEpoch'])
                         expected=json.dumps(rows[n]['message']['content'][0]['input'])
                         self.assertEqual(snap['input'],expected);self.assertEqual(snap['inputBytes'],len(expected.encode()))
-
-    def test_same_effort_http_refusal_creates_no_operation_and_next_send_arm_is_usable(self):
-        fixture=controller_test.BrowserOperationTests();fixture.setUp()
-        try:
-            c=fixture.controller;self.httpd.claude_controller=c
-            c.observe(fixture.event('statusLine',model='claude-opus-5-5',effort='xhigh'))
-            body=browser_body('arm','effort');body.update(bindingRef=c.meta['generation'],targetRef=fixture.target,
-                activityRevision=c.revision,controlRevision=c.control_revision)
-            code,_,refusal=self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(body))
-            self.assertEqual(code,409,refusal);self.assertEqual(refusal['status'],'no-op')
-            self.assertNotIn('evidence',refusal);self.assertFalse(c._operation_path(body['operation']['operationId']).exists())
-            self.assertIsNone(c._active_operation());self.assertIsNone(c.browser_arm);self.assertFalse(fixture.commands)
-            self.assertIn('armId',c.browser_request('arm',{**browser_body(), 'bindingRef':c.meta['generation'],
-                'targetRef':fixture.target,'activityRevision':c.revision,'controlRevision':c.control_revision}))
-        finally:
-            del self.httpd.claude_controller;fixture.tearDown()
-
-    def test_native_send_and_controls_inside_input_window_leave_inspect_close_independent(self):
-        # Native and held-history targets deliberately differ. The same actual
-        # Handler must route each authority without borrowing the other's lock/ID.
-        path = Path(self.temp.name) / (SESSION + '.jsonl')
-        path.write_text(json.dumps(record(1, kind='assistant', content=[
-            {'type':'tool_use','id':'held','name':'Read','input':{'path':'literal'}}]))+'\n')
-        reader = self.httpd.claude_reader
-        row = reader.sessions()['sessions'][0]
-        page = reader.events(sessionRef=row['sessionRef'], scopeRef=row['scopes'][0]['scopeRef'])
-        call = page['events'][0]['calls'][0]
-        for kind in ('send','model','effort'):
-            with self.subTest(kind=kind):
-                fixture = controller_test.BrowserOperationTests(); fixture.setUp()
-                entered, proceed = threading.Event(), threading.Event()
-                results = []
-                worker = None
-                try:
-                    self.httpd.claude_controller = fixture.controller
-                    click = {'schemaVersion':1,'backend':'claude','callRef':call['callRef'],
-                             'fileEpoch':page['fileEpoch'],'selectorId':'independent-'+kind,
-                             'sequence':1,'observedAt':int(server.time.time()*1000)+1}
-                    code,_,mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
-                    self.assertEqual(code,200)
-                    request = fixture.arm(kind=kind, value='claude-opus-5-5' if kind=='model' else 'high')
-                    self.assertEqual(self.request('/api/tool-selection')[2]['revision'],mail['revision'])
-                    def inside(argv):
-                        if 'load-buffer' in argv:
-                            entered.set()
-                            if not proceed.wait(3): raise AssertionError('Inspect/Close blocked behind native input')
-                    fixture.callback = inside
-                    action = 'send' if kind=='send' else 'control'
-                    def submit():
-                        try: results.append(self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(request)))
-                        except BaseException as error: results.append(error)
-                    worker = threading.Thread(target=submit); worker.start()
-                    self.assertTrue(entered.wait(2),'real load-to-paste window reached')
-                    # Both an existing read and a fresh deliberate Inspect/Close
-                    # complete WHILE the native OS/controller lock is held.
-                    cursor = urlencode({'epoch':mail['epoch'],'revision':mail['revision']})
-                    code,_,held = self.request('/api/tool-record?'+cursor)
-                    self.assertEqual(code,200); self.assertEqual(held['identity']['callRef'],call['callRef'])
-                    click.update(sequence=2,observedAt=int(server.time.time()*1000)+1)
-                    code,_,new_mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
-                    self.assertEqual(code,200)
-                    code,_,closed = self.request('/api/tool-selection/clear','POST',{'Content-Type':'application/json'},json.dumps(
-                        {'epoch':new_mail['epoch'],'revision':new_mail['revision']}))
-                    self.assertEqual(code,200); self.assertIsNone(closed['selection'])
-                    proceed.set(); worker.join(3)
-                    self.assertFalse(worker.is_alive()); self.assertEqual(len(results),1)
-                    self.assertIsInstance(results[0],tuple,results)
-                    code,_,outcome = results[0]
-                    self.assertEqual((code,outcome['state' if kind=='send' else 'status']),(200,'pending'))
-                    self.assertEqual(outcome['identity']['targetRef'],fixture.target)
-                    self.assertEqual(outcome['generation'],fixture.meta['generation'])
-                    self.assertIsNotNone(fixture.controller._active_operation())
-                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
-                    self.assertIsNone(self.request('/api/tool-selection')[2]['selection'])
-                    self.assertEqual(self.request('/api/tool-record?'+cursor)[0],409)
-                finally:
-                    proceed.set()
-                    if worker: worker.join(5)
-                    if hasattr(self.httpd,'claude_controller'): del self.httpd.claude_controller
-                    fixture.tearDown()
-
-    def test_close_inside_snapshot_window_does_not_cancel_pending_native_delivery_or_control(self):
-        path = Path(self.temp.name) / (SESSION + '.jsonl')
-        path.write_text(json.dumps(record(1, kind='assistant', content=[
-            {'type':'tool_use','id':'held','name':'Read','input':{'path':'literal'}}]))+'\n')
-        reader = self.httpd.claude_reader
-        row = reader.sessions()['sessions'][0]
-        page = reader.events(sessionRef=row['sessionRef'],scopeRef=row['scopes'][0]['scopeRef'])
-        call = page['events'][0]['calls'][0]
-        for kind in ('send','effort'):
-            with self.subTest(kind=kind):
-                fixture = controller_test.BrowserOperationTests(); fixture.setUp()
-                entered, proceed = threading.Event(), threading.Event()
-                results = []
-                worker = None
-                try:
-                    self.httpd.claude_controller = fixture.controller
-                    click = {'schemaVersion':1,'backend':'claude','callRef':call['callRef'],
-                             'fileEpoch':page['fileEpoch'],'selectorId':'snapshot-'+kind,
-                             'sequence':1,'observedAt':int(server.time.time()*1000)+1}
-                    code,_,mail = self.request('/api/claude/inspect','POST',{'Content-Type':'application/json'},json.dumps(click))
-                    self.assertEqual(code,200)
-                    cursor = urlencode({'epoch':mail['epoch'],'revision':mail['revision']})
-                    original = reader.snapshot
-                    def delayed(*args,**kwargs):
-                        value = original(*args,**kwargs)
-                        entered.set()
-                        if not proceed.wait(3): raise AssertionError('native operation waited for held snapshot')
-                        return value
-                    with patch.object(reader,'snapshot',side_effect=delayed):
-                        worker = threading.Thread(target=lambda:results.append(self.request('/api/tool-record?'+cursor)))
-                        worker.start(); self.assertTrue(entered.wait(2))
-                        request = fixture.arm(kind=kind)
-                        action = 'send' if kind=='send' else 'control'
-                        code,_,outcome = self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(request))
-                        self.assertEqual((code,outcome['state' if kind=='send' else 'status']),(200,'pending'))
-                        self.assertEqual(self.request('/api/tool-selection/clear','POST',{'Content-Type':'application/json'},json.dumps(
-                            {'epoch':mail['epoch'],'revision':mail['revision']}))[0],200)
-                        proceed.set(); worker.join(3); self.assertFalse(worker.is_alive())
-                    self.assertEqual(results[0][0],409,'Close rejects the real late snapshot')
-                    self.assertIsNone(self.request('/api/tool-selection')[2]['selection'])
-                    self.assertEqual(fixture.controller._active_operation()['operationId'],request.get('deliveryId',request.get('requestId')))
-                    # Late original evidence still resolves; Close never abandons
-                    # the native journal or changes its acceptance/effective target.
-                    if kind=='send':
-                        fixture.append_user(request['text']);fixture.submit_hook(request['text'])
-                        receipt = fixture.status(); self.assertEqual(receipt['state'],'confirmed')
-                    else:
-                        fixture.controller.observe(fixture.event('statusLine',model='claude-opus-5-5',effort='high'))
-                        receipt = fixture.controller.browser_request('control',request)
-                        self.assertEqual(receipt['status'],'applied')
-                    self.assertEqual(receipt['identity']['targetRef'],fixture.target)
-                    self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
-                finally:
-                    proceed.set()
-                    if worker: worker.join(5)
-                    if hasattr(self.httpd,'claude_controller'): del self.httpd.claude_controller
-                    fixture.tearDown()
-
-    def test_actual_native_http_engine_pending_confirmed_replay_and_global_refusal(self):
-        fixture=controller_test.BrowserOperationTests();fixture.setUp()
-        try:
-            self.httpd.claude_reader=fixture.reader;self.httpd.claude_controller=fixture.controller
-            body=browser_body();body.update(bindingRef=fixture.meta['generation'],targetRef=fixture.target,
-                         activityRevision=fixture.controller.revision,controlRevision=fixture.controller.control_revision)
-            body['operation']['operationId']='http-1'
-            code,headers,ack=self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(body))
-            self.assertEqual(code,200);self.assertEqual(headers['Cache-Control'],'no-store')
-            request=browser_body('send');request.update(bindingRef=body['bindingRef'],targetRef=body['targetRef'],
-                    targetRevision=body['targetRevision'],activityRevision=ack['activityRevision'],controlRevision=ack['controlRevision'],
-                    armId=ack['armId'],deliveryId='http-1')
-            code,_,result=self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(request))
-            self.assertEqual((code,result['state']),(200,'pending'));self.assertEqual(result['identity']['targetRevision'],1)
-            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(request))[2]['state'],'pending')
-            changed={**request,'deliveryId':'new-http'}
-            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},json.dumps(changed))[0],409)
-            fixture.append_user(request['text']);fixture.submit_hook(request['text'])
-            code,_,receipt=self.request('/api/claude/delivery?deliveryId=http-1')
-            self.assertEqual((code,receipt['state']),(200,'confirmed'));self.assertEqual(receipt['evidence']['uuid'],uid(3))
-            self.assertEqual(sum('paste-buffer' in argv for argv,_ in fixture.commands),1)
-        finally:
-            del self.httpd.claude_controller;fixture.tearDown()
-
-    def test_actual_http_parser_body_failure_disarms_without_input(self):
-        fixture=controller_test.BrowserOperationTests();fixture.setUp()
-        try:
-            self.httpd.claude_controller=fixture.controller
-            request=fixture.arm()
-            raw=json.dumps(request)[:-1]+',"schemaVersion":1}'
-            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},raw)[0],400)
-            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
-            fixture.arm(operation_id='another')
-            self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json','Content-Length':str(4*1024*1024+1)},'{}')[0],413)
-            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
-            fixture.arm(operation_id='wrong-method')
-            self.assertEqual(self.request('/api/claude/send','GET')[0],405)
-            self.assertIsNone(fixture.controller.browser_arm);self.assertFalse(fixture.commands)
-        finally:
-            del self.httpd.claude_controller;fixture.tearDown()
-
-    def test_closed_native_operation_routes_A_schema_and_unqualified_zero_input(self):
-        for action,kind in (("arm","send"),("arm","model"),("arm","effort"),("send","send"),
-                            ("control","model"),("control","effort"),("release","send")):
-            code, headers, data = self.request('/api/claude/'+action,'POST',{'Content-Type':'application/json'},json.dumps(browser_body(action,kind)))
-            self.assertEqual(code,409);self.assertEqual(data['status'],'unqualified')
-            self.assertEqual(headers['Cache-Control'],'no-store');self.assertNotIn('Access-Control-Allow-Origin',headers)
-            self.assertEqual(self.request('/api/claude/'+action,'GET')[0],405)
-        self.assertEqual(self.request('/api/claude/delivery?deliveryId=operation-1')[0],409)
-        for query in ('','?deliveryId=','?deliveryId=x&deliveryId=y','?deliveryId=x&extra=y','?path=/other'):
-            self.assertEqual(self.request('/api/claude/delivery'+query)[0],400)
-        nested=browser_body('arm','effort')
-        for key in ('value','persistenceConsent'): nested['operation'][key]=nested.pop(key)
-        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},json.dumps(nested))[0],400)
-
-    def test_native_operation_duplicate_body_origin_method_type_and_unknown_fields_refused(self):
-        for action in ('arm','release','send','control'):
-            body=browser_body(action,'effort' if action=='control' else 'send')
-            url='/api/claude/'+action
-            for headers in ({'Origin':'http://127.0.0.1:9899'}, {'Sec-Fetch-Site':'cross-site'},{'Host':'foreign.example'}):
-                self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json',**headers},json.dumps(body))[0],403)
-            self.assertEqual(self.request(url,'POST',{},json.dumps(body))[0],403)
-            duplicate=json.dumps(body)[:-1]+',"schemaVersion":1}'
-            self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json'},duplicate)[0],400)
-            self.assertEqual(self.request(url,'POST',{'Content-Type':'application/json'},json.dumps({**body,'unknown':True}))[0],400)
-            self.assertEqual(self.request(url,'OPTIONS')[0],403)
-
-    def test_native_operation_exact_body_bounds_are_visible_before_unqualified_input(self):
-        import hashlib
-        arm=json.dumps(browser_body(),separators=(',',':')).encode()
-        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json'},arm+b' '*(32768-len(arm)))[0],409)
-        self.assertEqual(self.request('/api/claude/arm','POST',{'Content-Type':'application/json','Content-Length':'32769'},b'{}')[0],413)
-        body=browser_body('send');body['text']='';body['operationHash']='0'*64
-        size=4*1024*1024-len(json.dumps(body,separators=(',',':')).encode())
-        body['text']='x'*size;body['operationHash']=hashlib.sha256(body['text'].encode()).hexdigest()
-        raw=json.dumps(body,separators=(',',':')).encode();self.assertEqual(len(raw),4*1024*1024)
-        self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json'},raw)[0],409)
-        self.assertEqual(self.request('/api/claude/send','POST',{'Content-Type':'application/json','Content-Length':str(len(raw)+1)},b'{}')[0],413)
 
     def test_native_refine_context_full_witness_exact_prose_large_transcription_separate(self):
         path = Path(self.temp.name) / (SESSION + '.jsonl')
@@ -547,13 +328,36 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         self.assertEqual(self.request("/api/claude/sessions", "POST")[0], 405)
         self.assertEqual(self.request("/api/claude/not-real")[0], 404)
 
-    def test_binding_unqualified_mutations_disabled(self):
-        binding = self.request("/api/claude/binding")[2]
-        self.assertEqual(binding["binding"], "unbound")
-        self.assertFalse(binding["capabilities"]["nativeInput"])
-        for route in ("arm", "release", "send", "delivery", "control"):
-            self.assertNotEqual(self.request("/api/claude/" + route, "POST")[0], 200)
-            self.assertNotEqual(self.request("/api/claude/" + route)[0], 200)
+    def test_removed_cockpit_routes_absent_and_send_refuses_until_host(self):
+        # The terminal cockpit is gone: arm/release/control/binding/delivery have
+        # no implementation left, and Claude Send is an explicit refusal that
+        # must never reach OpenCode Send or opencode_json.
+        for route in ("arm", "release", "control", "binding", "delivery"):
+            with self.subTest(route=route):
+                self.assertEqual(self.request("/api/claude/" + route)[0], 404)
+                self.assertEqual(self.request("/api/claude/" + route, "POST")[0], 405)
+                self.assertEqual(self.request("/api/claude/" + route, "POST",
+                                 {"Content-Type": "application/json"}, json.dumps({"schemaVersion": 1}))[0], 405)
+        self.assertEqual(self.request("/api/claude/delivery?deliveryId=operation-1")[0], 404)
+        shaped = json.dumps({"text": "hello", "sessionId": "ses_abc123", "targetMode": "follow", "delivery": "queue"})
+        with patch.object(server, "opencode_json", side_effect=AssertionError("Claude Send reached OpenCode")) as oc, \
+             patch.object(server, "send_prompt", side_effect=AssertionError("Claude Send reached OpenCode Send")) as bridge:
+            code, headers, refusal = self.request("/api/claude/send", "POST", {"Content-Type": "application/json"}, shaped)
+        self.assertEqual(code, 409, refusal)
+        self.assertEqual(refusal["status"], "unavailable")
+        self.assertEqual(refusal["backend"], "claude")
+        self.assertIn("headless host", refusal["error"])
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        self.assertEqual((oc.call_count, bridge.call_count), (0, 0))
+        self.assertEqual(self.request("/api/claude/send")[0], 405)
+        self.assertEqual(self.request("/api/claude/send", "POST", {}, "{}")[0], 403)
+        self.assertEqual(self.request("/api/claude/send", "POST", {"Content-Type": "text/plain"}, "{}")[0], 403)
+        self.assertEqual(self.request("/api/claude/send?extra=1", "POST", {"Content-Type": "application/json"}, "{}")[0], 403)
+        for headers in ({"Content-Type": "application/json", "Origin": "http://127.0.0.1:9899"},
+                        {"Content-Type": "application/json", "Host": "foreign.example"},
+                        {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}):
+            self.assertEqual(self.request("/api/claude/send", "POST", headers, "{}")[0], 403)
 
     def native_click(self):
         path = Path(self.temp.name) / (SESSION + ".jsonl")
@@ -646,18 +450,6 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
             status, _, body = self.request("/api/claude/sessions")
             self.assertEqual(status, 502)
             self.assertEqual(body["status"], "read-failure")
-
-    def test_binding_authority_conflict_is_explicit_http_failure(self):
-        self.httpd.claude_controller = Mock()
-        self.httpd.claude_controller.state.side_effect = server.ControllerError("managed operation owns authority")
-        try:
-            status, headers, body = self.request("/api/claude/binding")
-        except http.client.RemoteDisconnected:
-            self.fail("native authority refusal must not close the HTTP connection without a bounded error")
-        self.assertEqual(status, 502)
-        self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(body["status"], "read-failure")
-        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def test_http_exact_envelope_limit_and_over_no_prefix(self):
         limit = 8 * 1024 * 1024
