@@ -2570,10 +2570,13 @@ class PreflightCoordinator:
                          "that case, so it is fine to skip it."),
                         ("model", "MODEL CONTROL from the browser. In the editor, open `Claude native input`. Under "
                          "Native model / effort, choose " + model + " in Request native model, tick the consent box (this "
-                         "may save your default model in Claude Code), and press `Arm one /model request` just once. You should "
-                         "see Effective observed show " + model + " and the control line say applied. If Claude Code shows a "
-                         "question or dialog instead, press `Release input for terminal approval`, answer it in the "
-                         "terminal yourself, and tell the Manager. Never press Arm a second time."),
+                         "may save your default model in Claude Code), and press `Arm one /model request` just once. Claude "
+                         "Code will then most likely ask, on its own screen, 'This conversation is cached for the current "
+                         "model. Switching to ...' with `1. Yes, switch`. The cockpit cannot see that question: answer it "
+                         "here by typing `1` as your next line, then press Enter on an empty line to refresh the screen. "
+                         "You should then see Effective observed show " + model + " and the control line say applied. For "
+                         "any other question or dialog, press `Release input for terminal approval` and tell the Manager. "
+                         "Never press Arm a second time."),
                         ("effort", "EFFORT CONTROL from the browser. Same section: choose " + effort + " in Request native "
                          "effort, tick the consent box (this may save the default effort for this model), and press `Arm "
                          "one /effort request` just once. You should see Effective observed show " + effort + " and the control "
