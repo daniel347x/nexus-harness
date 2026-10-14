@@ -217,6 +217,13 @@ remain beside results, never algorithmic task failure (negative tests may expect
 `origin.kind:task-notification` synthetic results are separate; first main result is not background
 settlement. Every result has `task_acceptance:unjudged`.
 
+Native Agent child frames (`parent_tool_use_id` non-null or `isSidechain:true`) remain in the
+lossless raw feed, but never update the primary's context/model witness, Send receipts, retry
+state or parent tool snapshots. Child permission requests still receive the same logged broker
+decision. `task_started/task_progress/task_notification` retain background task observations.
+Background tasks do not block ordinary Manager Send after its primary turn completes, but do
+block intentional `close_input` and guarded restart: closing the native conversation could lose them.
+
 `recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
 reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
 Status scheduled → claimed **before launch/write** → accepted → completed/blocked. Explicit
@@ -258,7 +265,7 @@ and strict explicit Workflowy + session-bound context MCP. No shell string, arbi
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.
 
 Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
-coding prompt, explicitly selects nine built-ins (including Grep/Glob and background Bash/TaskStop),
+coding prompt, explicitly selects ten built-ins (including Grep/Glob, background Bash/TaskStop and Agent),
 and disables skills; MCP tools remain strict/eager. `config/claude-headless-settings.json` carries
 the description cap16384, eager tool setting and empty attribution/no-git-instructions policy.
 The single inventory, rationale and rollback switches are in
@@ -266,6 +273,16 @@ The single inventory, rationale and rollback switches are in
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
 as well as immutable prompt/settings/MCP. Python code changes require an idle guarded host restart;
 use `scripts/claude_restart.sh`, not an occupied-host stop. The script never sends a turn.
+
+Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
+`claude_headless.quick_agent.manager_quick_definition`, supplying its file with native `--agents`.
+The private snapshot/source hashes are recorded; no inline doctrine enters argv. This is
+launch-local, never a `~/.claude` or project agent install. The child's `model:inherit`, omitted
+`tools` and `disallowedTools:[Agent]` inherit native model/MCP tools while preventing native
+grandchildren. Inherited child-model override/force environment variables are sanitized. Primary
+prompt/settings/MCP/role policy still remain immutable on resume; refreshed child doctrine does
+not retrofit Agent availability or the primary overlay into an old Manager. Restart composition
+preflight checks the quick doctrine before host contact, and actual launch regenerates it again.
 
 `launch.thinking_display_requested:"summarized"` records the requested display mode, not verified
 settings readback. The hidden native CLI seam is pinned/probed on **2.1.299**; the public Agent SDK

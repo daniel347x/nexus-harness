@@ -111,6 +111,8 @@ _REMOVED_ENV_NAMES = (
     "CLAUDE_CODE_BARE",
     "CLAUDE_CODE_FAST_MODE",
     "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",  # Manager waits rely on background completion notices
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",  # may silently override inherit/per-call model choices
     "CLAUDE_CODE_MAX_BUDGET_USD",
     # base URL and custom routing headers: a wrong route is no longer the Max route
     "ANTHROPIC_BASE_URL",
@@ -371,7 +373,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository-owned role persona and tool set with Max-only environment; resumes preserve original policy and immutable snapshots.,
+#   comment=Builds repository role tools and launch-local Manager quick agent with Max-only environment; resumes preserve primary prompt and policy.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -471,6 +473,13 @@ def build_launch(
     _write_private(settings_path, settings_bytes)
     _write_private(mcp_path, mcp_bytes)
 
+    agents_bytes = None
+    if role == 'Manager':
+        from .quick_agent import manager_quick_definition
+        agents, agents_provenance = manager_quick_definition()
+        agents_bytes = (json.dumps(agents, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        _write_private(run_dir / 'agents.json', agents_bytes)
+
     argv = [
         CLI,
         "-p",
@@ -480,6 +489,7 @@ def build_launch(
         "--replay-user-messages",
         "--include-partial-messages",
         "--thinking-display", "summarized",
+        *(['--forward-subagent-text'] if role == 'Manager' else []),
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",
@@ -493,6 +503,7 @@ def build_launch(
         "--append-system-prompt-file", str(prompt_path),
         "--tools", ','.join(policy['tools']) if isinstance(policy['tools'], list) else policy['tools'],
         *(['--disable-slash-commands'] if policy['disable_skills'] else []),
+        *(['--agents', str(run_dir / 'agents.json')] if agents_bytes is not None else []),
         "--resume" if resume else "--session-id", session_id,
     ]
 
@@ -519,4 +530,8 @@ def build_launch(
         "profile_sha256": _sha256(raw_profile),
         "removed_env_names": removed_env_names,
     }
+    if agents_bytes is not None:
+        safe['paths']['agents'] = str(run_dir / 'agents.json')
+        safe['agents_sha256'] = _sha256(agents_bytes)
+        safe['agents_provenance'] = agents_provenance
     return {"argv": argv, "env": child_env, "safe": safe, "profile": profile}

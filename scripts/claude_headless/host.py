@@ -86,7 +86,7 @@ async def subscription_preflight():
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer with drained raw output and honest turn/control/incident projections.,
+#   comment=Owns one journaled CLI writer and background tasks; forwarded child records stay separate from primary context models receipts and tool snapshots.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -248,6 +248,16 @@ class NativeSession:
 
     def project(self, event, text, cursor):
         typ = event.get('type')
+        # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
+        # the lossless feed, but never let child usage/model/results/echoes mutate the
+        # Manager's own context, receipt, history leaf or applied-model witness.
+        task_lifecycle = typ == 'system' and event.get('subtype') in (
+            'task_started', 'task_progress', 'task_notification', 'background_tasks_changed')
+        if (event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True) and not task_lifecycle:
+            if typ == 'control_request':
+                self.permission(event, text, cursor)
+            self.update(last_subagent_cursor=cursor)
+            return
         if (typ in ('user', 'assistant')
                 or (typ == 'system' and event.get('subtype') == 'compact_boundary')
                 or (typ == 'stream_event' and (event.get('event') or {}).get('type') in
@@ -404,7 +414,7 @@ class NativeSession:
                 **{k: event.get(k) for k in ('attempt', 'max_retries', 'retry_delay_ms', 'error_status', 'error')}})
             self.host.supervisor.incident(self.record, 'native_retry', source_cursor=cursor,
                                           detail=self.record['last_retry'])
-        if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'background_tasks_changed'):
+        if typ == 'system' and event.get('subtype') in ('task_started', 'task_progress', 'task_notification', 'background_tasks_changed'):
             tasks = dict(self.record.get('background_tasks') or {})
             sub = event['subtype']
             task_id = event.get('task_id')
@@ -412,6 +422,8 @@ class NativeSession:
                 tasks = {t['task_id']: {**t, 'cursor': cursor} for t in event.get('tasks', []) if isinstance(t, dict) and t.get('task_id')}
             elif sub == 'task_started' and task_id and event.get('is_backgrounded'):
                 tasks[task_id] = {**event, 'cursor': cursor}
+            elif sub == 'task_progress' and task_id and task_id in tasks:
+                tasks[task_id] = {**tasks[task_id], **event, 'cursor': cursor}
             elif sub == 'task_notification' and task_id:
                 if event.get('status') in ('completed', 'failed', 'stopped'):
                     tasks.pop(task_id, None)
@@ -931,6 +943,8 @@ class Host:
                 f.seek(row['offset'])
                 text = f.read(row['length']).decode('utf-8')
             event = json.loads(text)
+            if event.get('parent_tool_use_id') is not None or event.get('isSidechain') is True:
+                continue
             blocks = event.get('message', {}).get('content', [])
             if not isinstance(blocks, list) or not blocks:
                 continue
@@ -1058,6 +1072,8 @@ class Host:
             session = self.session(params['execution_id'], params['generation'])
             if session.pending:
                 raise RuntimeError('cannot intentionally close input with unsettled send')
+            if session.record.get('background_unsettled'):
+                raise RuntimeError('cannot close input while background work is unsettled; wait or explicitly stop it')
             session.event('input_close_authorized')
             session.update(state='input_closing')
             session.writes.put_nowait('close_input')

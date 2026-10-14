@@ -46,6 +46,7 @@ def unwrap_paste(text):
     match = PASTE_WRAPPER.fullmatch(text) if isinstance(text, str) else None
     return match.group(2) if match else text
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+AGENT_FILE = re.compile(r"agent-([A-Za-z0-9_-]{1,256})\.jsonl\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
 
 
@@ -376,7 +377,7 @@ class FileIndex:
 #   id=opc-pane@ClaudeReader,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Contained history with bounded display-only thinking, lexical tool snapshots and independently filtered genuine prose context.,
+#   comment=Contained main and parent-labelled native subagent transcripts; isolated scopes, display-only thinking and lexical tool snapshots never confer child Send/context authority.,
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
@@ -397,7 +398,38 @@ class ClaudeReader:
         self.inventory_generation = secrets.token_urlsafe(24)
         self.inventory_revision = 0
         self.context_cache = OrderedDict()
+        self.subagent_scans = OrderedDict()
         self.lock = threading.RLock()
+
+    def _agent(self, sid, path):
+        parts = path.relative_to(self.stores[sid]["root"]).parts
+        match = AGENT_FILE.fullmatch(path.name)
+        if len(parts) in (4, 5) and parts[2] == "subagents" and UUID.fullmatch(parts[1]) and match:
+            return parts[1], match.group(1)
+        return None
+
+    def _agent_labels(self, sid, path, parent_title=None):
+        agent = self._agent(sid, path)
+        if not agent:
+            return {}
+        parent, identity = agent
+        metadata = {}
+        try:
+            with open_contained(self.stores[sid]["root"], path.with_suffix(".meta.json")) as source:
+                raw = source.read(16 * 1024 + 1)
+            if len(raw) <= 16 * 1024:
+                value = json.loads(raw)
+                if isinstance(value, dict):
+                    metadata = {k: value[k][:512] for k in ("agentType", "description")
+                                if isinstance(value.get(k), str)}
+        except (ReaderError, ValueError, UnicodeError):
+            pass  # Optional native sidecar labels are never routing or acceptance evidence.
+        label = metadata.get("agentType") or ("agent-" + identity)
+        title = (parent_title[:4096] if isinstance(parent_title, str) and parent_title else parent) + " ▸ " + label
+        if metadata.get("description"):
+            title += " · " + metadata["description"]
+        return {"parentUuid": parent, "agentId": identity, "agentType": metadata.get("agentType"),
+                "description": metadata.get("description"), "title": title, "role": "subagent"}
 
     def _ref(self, kind, identity):
         key = (kind, identity)
@@ -477,12 +509,11 @@ class ClaudeReader:
                 session = path.stem
                 if "subagents" in path.relative_to(self.stores[sid]["root"]).parts:
                     # Native layout: <UUID>/subagents/agent-<ID>.jsonl. No project-name decoding.
-                    parts = path.relative_to(self.stores[sid]["root"]).parts
-                    at = parts.index("subagents")
-                    session = parts[at - 1] if at else ""
-                    if not UUID.fullmatch(session):
+                    agent = self._agent(sid, path)
+                    if not agent:
                         diagnostics.append({"status": "unsupported-trace", "label": path.name})
                         continue
+                    session = agent[0]
                 self.inventory[value] = {"session": session, "status": "indexing", "cwd": "unknown", "title": session}
                 self.inventory_revision += 1
                 self.inventory[value]["sequence"] = self.inventory_revision
@@ -617,6 +648,9 @@ class ClaudeReader:
 
     def _summarize(self, index, raw, offset):
         record = Record(offset, len(raw), digest(raw))
+        trace = self._agent(index.store, index.path)
+        if trace:
+            record.scope = "agent:" + trace[1]
         try:
             text, root = parse_record(raw)
             fields = root.members()
@@ -644,13 +678,19 @@ class ClaudeReader:
             agent = scalar(fields, "agentId", "string")
             if agent is not None and (not agent or len(agent) > 256):
                 raise ValueError("invalid agent identity")
+            if trace and agent is not None and agent != trace[1]:
+                raise ValueError("agent identity mismatch")
             side = scalar(fields, "isSidechain", default=False)
             if type(side) is not bool:
                 raise ValueError("invalid sidechain flag")
-            trace = "subagents" in index.path.relative_to(index.root).parts
-            record.scope = ("agent:" + (agent or index.path.stem)) if trace or agent else "sidechain" if side else "main"
+            record.scope = ("agent:" + (trace[1] if trace else agent)) if trace or agent else "sidechain" if side else "main"
             version = scalar(fields, "version", "string")
             record.version = version
+            if trace and version == "2.1.299" and kind == "progress" and "message" not in fields:
+                # Native F3 excludes progress from conversational parent linkage. It is
+                # telemetry, not a second leaf or a child/parent prose/context message.
+                record.kind, record.uuid, record.parent = "metadata", None, None
+                return record
             if version not in (None, *SUPPORTED_VERSIONS):
                 record.reason = "unsupported-version:" + version
             if uuid:
@@ -758,7 +798,11 @@ class ClaudeReader:
                          scalar(fields, "entrypoint", "string") == "sdk-cli" and
                          scalar(fields, "userType", "string") == "external" and
                          "sourceToolAssistantUUID" not in fields)
-            if not sdk_input and (origin is None or scalar(origin.members(), "kind", "string") != "human"):
+            child_prompt = (not main_only and record.scope.startswith("agent:") and
+                            record.version == "2.1.299" and content.kind == "string" and
+                            scalar(fields, "isSidechain", default=False) is True and
+                            scalar(fields, "agentId", "string") == record.scope[6:])
+            if not sdk_input and not child_prompt and (origin is None or scalar(origin.members(), "kind", "string") != "human"):
                 return ""
         def permitted(value):
             if not isinstance(value, str):
@@ -810,10 +854,9 @@ class ClaudeReader:
         return self._index(sid, path)
 
     def _session_uuid(self, sid, path):
-        relative = path.relative_to(self.stores[sid]["root"])
-        if "subagents" in relative.parts:
-            at = relative.parts.index("subagents")
-            return relative.parts[at - 1]
+        agent = self._agent(sid, path)
+        if agent:
+            return agent[0]
         return path.stem
 
     @staticmethod
@@ -1025,12 +1068,82 @@ class ClaudeReader:
                              "uuid": summary["session"], "title": summary["title"], "cwd": summary["cwd"],
                              "status": summary["status"], "fileEpoch": epoch,
                              "scopes": [{"label": s, "scopeRef": self._scope_ref(index, s)} for s in scopes],
-                             "capabilities": {"history": True, "nativeInput": False},
-                             "source": "native" if config.get("native") else "windows-history"})
+                              "capabilities": {"history": True, "nativeInput": False, "subagents": True},
+                             "source": "native" if config.get("native") else "windows-history",
+                             **self._agent_labels(sid, path)})
             more = any(s.get("sequence", 0) > end for s in self.inventory.values()) or not discovery_done
             return envelope(sessions=rows, diagnostics=diagnostics, hasMore=more,
                             nextCursor=self._ref("inventory-cursor", (self.inventory_generation, end, storeRef, workspace)) if more else None,
-                            inventoryRevision=self.inventory_revision, status="complete" if discovery_done else "discovering")
+                             inventoryRevision=self.inventory_revision, status="complete" if discovery_done else "discovering")
+
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.subagents,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Bounded parent-scoped native child discovery for the live flat session list; opaque replay-checked paging and contained sidecar labels only, never process or Send authority.,
+    # ]
+    def subagents(self, sessionRef, cursor=None, *, parent_title=None):
+        with self.lock:
+            sid, path = self._get(sessionRef, "session")
+            agent = self._agent(sid, path)
+            if agent:
+                path = self.stores[sid]["root"] / path.relative_to(self.stores[sid]["root"]).parts[0] / (agent[0] + ".jsonl")
+            parent = path.stem
+            if not UUID.fullmatch(parent):
+                raise ReaderError(409, "ambiguous", "subagent discovery requires a primary session")
+            if cursor:
+                token, position, owner = self._get(cursor, "subagent-cursor")
+                scan = self.subagent_scans.get(token)
+                if scan is None or scan[1] != position or owner != (sid, path):
+                    raise ReaderError(409, "stale", "subagent inventory changed; refresh")
+            else:
+                token = secrets.token_urlsafe(24)
+                directory = path.with_suffix("") / "subagents"
+                try:
+                    if directory.is_symlink():
+                        raise ReaderError(403, "containment", "subagent directory symlink refused")
+                    iterator = os.scandir(directory)
+                except FileNotFoundError:
+                    return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status="complete")
+                scan = [iterator, 0]
+                self.subagent_scans[token] = scan
+                while len(self.subagent_scans) > 8:
+                    _, old = self.subagent_scans.popitem(last=False)
+                    old[0].close()
+            rows, done = [], False
+            try:
+                for _ in range(DISCOVERY_STEPS):
+                    try:
+                        entry = next(scan[0])
+                    except StopIteration:
+                        done = True
+                        break
+                    scan[1] += 1
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False) or not AGENT_FILE.fullmatch(entry.name):
+                        continue
+                    child = Path(entry.path)
+                    self.inventory.setdefault((sid, child), {"session": parent, "sequence": 0})
+                    index = self._index(sid, child)
+                    scope = "agent:" + self._agent(sid, child)[1]
+                    rows.append({"storeRef": self.stores[sid]["ref"],
+                        "sessionRef": self._ref("session", (sid, child)), "uuid": parent,
+                        "cwd": next(iter(index.cwds)) if len(index.cwds) == 1 else "unknown",
+                        "status": index.status, "fileEpoch": index.epoch,
+                        "scopes": [{"label": scope, "scopeRef": self._scope_ref(index, scope)}],
+                        "source": "native", "state": "transcript-observed",
+                        "capabilities": {"history": True, "live": True, "inspect": True,
+                                         "nativeInput": False, "controls": False, "context": False, "subagents": True},
+                        **self._agent_labels(sid, child, parent_title)})
+                    if len(rows) >= SUMMARY_FILES_PER_PAGE:
+                        break
+            except OSError as error:
+                raise ReaderError(502, "read-failure", "subagent discovery unavailable") from error
+            if done:
+                self.subagent_scans.pop(token, None)
+                scan[0].close()
+            return envelope(sessions=rows, diagnostics=[], hasMore=not done,
+                nextCursor=self._ref("subagent-cursor", (token, scan[1], (sid, path))) if not done else None,
+                status="complete" if done else "discovering")
 
     def _path(self, index, scope, leafRef=None):
         records = {r.uuid: r for r in index.records if r.scope == scope and r.uuid and r.kind != "replay"}
@@ -1084,6 +1197,8 @@ class ClaudeReader:
 
     def _target(self, targetRef):
         sid, path, scope, uid, epoch = self._get(targetRef, "target")
+        if self._agent(sid, path) or scope != "main":
+            raise ReaderError(409, "ambiguous", "subagents never authorize a main target")
         index = self._index(sid, path)
         if index.epoch != epoch:
             raise ReaderError(409, "stale-epoch", "target epoch changed; reselect")
@@ -1173,7 +1288,7 @@ class ClaudeReader:
             # The context line is auxiliary: its bounded tail read must never break
             # history paging, so any failure is an honest unknown, not a failed page.
             try:
-                context_readout = self.transcript_context(
+                context_readout = self._context_unavailable({}, "subagent-transcript", "subagent context is separate from the parent") if self._agent(index.store, index.path) else self.transcript_context(
                     index.root, index.path, uuid=index.session,
                     record={"role": "history", "execution_id": None, "generation": None,
                             "native_uuid": index.session},

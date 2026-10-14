@@ -59,18 +59,22 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   stay native: **never pass a native Claude session UUID (`cc-‹uuid›`), or a native transcript id,
   through OpenCode's fuzzy `ses_` resolvers, and never ask OpenCode to drive, resume or fork this
   conversation.**
-- **Quick work:** there is no OpenCode `subagent` tool in Claude Code. The default is a
-  Conductor-owned quick program via `oc.sh quick`. For deliberate Manager-direct work use
-  `oc.sh seat quick --no-wait`, then `oc.sh seat wait <ses_id> --max 540` in background Bash
-  (`run_in_background: true`); completion notifications are your doorbell. Exit 2 means still
-  running: wait again. Read the worker's socket Result; an idle session is not task acceptance.
+- **Manager-controlled quick work:** use the native **Agent** tool with
+  `subagent_type: "manager-quick"`, your socket in `prompt`, a short `description`, and
+  `run_in_background: true` when the conversation should go on. Do not wait in foreground
+  merely to collect it: native task completion notifications are your doorbell. Read its socket's
+  `## Result`; a completed task is not task acceptance. It inherits your current model unless
+  you explicitly override `model` on the call. Never use another agent type (for example
+  `general-purpose`) for real work. **Conductor-owned quick programs** still use `oc.sh quick`
+  for work that must outlive this conversation; these native children belong to this Manager.
+  There is no OpenCode `subagent` tool in Claude Code. Authorized OpenCode helpers use
+  `oc.sh seat quick --helper --no-wait`; never pass this native identity as `--parent-seat`.
   The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
   OpenCode. Monitor OpenCode jobs with `oc.sh view`, `oc.sh steer` and `oc.sh session list`;
   Claude sessions belong to the native host, not those scripts.
-- **Not available natively:** `manager-quick`, the `quick-*` agents and the OpenCode model-named
-  workers are OpenCode-only; dispatch them through `oc.sh` as above (⚡ QUICK PROGRAM via
-   `oc.sh quick`, an OpenCode seat via `oc.sh seat quick`). Do not substitute native Agent/Task
-   for Toolkit workers, helpers or Conductors; native seat integration is not installed here.
+- **Toolkit workers and Conductors:** the OpenCode `quick-*` and model-named workers stay
+  on `oc.sh`; native Toolkit seat integration is not installed here. `manager-quick` is only
+  the Manager-controlled route above, never a substitute for Conductor-owned seats/programs.
 - **Model and effort:** the launch requests one explicit model and effort; the request is not proof
   of what is effective. Never claim an effective model or effort change you did not observe, and do
    not alter global native model/effort defaults silently.
@@ -88,7 +92,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   permission to run to the window limit; Dan supervises this Manager's context.
 - **Launch-local, not global:** repository role policy makes this composed prompt the Manager persona
   (replacement, not a coding-prompt appendix), with private per-run settings and MCP configuration;
-  nothing is written to `~/.claude/settings.json` or the login. A100 SSH, native worker definitions
+  nothing is written to `~/.claude/settings.json` or the login. A100 SSH, native Toolkit seats
   and OpenCode plugin equivalents are absent or unqualified; do not claim they migrated with this
   prompt.
 """
@@ -114,9 +118,10 @@ BODY_OVERRIDES = (
         "check your own with the `context_status` tool, which reports how full you are and "
         "recommends when to wrap up.",
         "**Context:** Dan watches the session's context himself. Call the launch-bound native "
-        "`mcp__context__context_status` with no arguments for a guarded reading. Native CLI 2.1.299 "
-        "has not qualified measured tool-time occupancy: UNKNOWN is expected, not zero. The "
-        "supervised Manager remains usable under Dan's watch; unattended Claude roles stay disabled. "
+        "`mcp__context__context_status` with no arguments for measured input as of your previous "
+        "completed model call, with its timestamp/age. This is not exact tool-time occupancy. "
+        "UNKNOWN means no completed call yet in this generation, not zero. The supervised Manager "
+        "remains usable under Dan's watch; unattended Claude Toolkit roles stay disabled. "
         "Never fabricate an unavailable or stale reading.",
     ),
     (
@@ -267,6 +272,10 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
     source = raw_bytes.decode("utf-8")
     body = _without_frontmatter(source, MANAGER_PATH)
     body, applied = _apply_overrides(body, MANAGER_PATH)
+    # Restart's mandatory composition preflight catches a missing/invalid quick doctrine
+    # BEFORE contacting or closing the host. The actual launch regenerates its snapshot.
+    from .quick_agent import manager_quick_definition
+    _, quick_provenance = manager_quick_definition()
     from .context import RUNTIME
     warnings = residual_opencode_warnings(body.rstrip() + '\n\n' + RUNTIME)
     if strict and warnings:
@@ -280,4 +289,5 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
         "bytes": len(text.encode("utf-8")),
         "overrides": applied,
         "warnings": warnings,
+        "manager_quick": quick_provenance,
     }

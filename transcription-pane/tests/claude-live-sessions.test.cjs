@@ -45,6 +45,24 @@ test('explicit host Manager/Conductor/worker/history filters are page-local and 
   await f.api.browse(host);assert.match(f.el('history-capabilities').textContent,/view-only|View-only/);assert.match(f.el('history-capabilities').textContent,/Native input capability: unavailable/);assert.match(f.el('history-source').textContent,/cc-native-uuid.*generation 2/);
   assert.equal(f.messages.length,0);assert.equal(f.api.state.accepted,null);
 });
+test('native children appear live under their parent; child clicks/polls/Inspect never send, target or mix the main view',async()=>{
+  const parent={...host,capabilities:{nativeInput:true,subagents:true}},child={...host,source:'native',role:'subagent',parentUuid:host.uuid,
+    sessionRef:'child',title:'Manager-Session-181 ▸ manager-quick · fixture task',agentId:'a1',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a1',scopeRef:'child-scope'}]};
+  let ready=false,childReads=0;
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/subagents'))return env({sessions:ready?[child]:[],hasMore:false,status:'complete'});
+    if(url.startsWith('/api/claude/events?sessionRef=child'))return page([{...tool(9,'pending-or-missing'),scope:'agent:a1',text:++childReads===1?'child working':'child done',thinking:[{blockIndex:1,text:'child thinking',availability:'stored',streaming:false}]}],{sessionRef:'child',scopeRef:'child-scope',targetRef:null});
+  });
+  await f.api.browse(parent);await f.api.poll();assert.equal(f.api.state.children.length,0);
+  ready=true;f.api.state.childNextPoll=0;await f.api.poll();assert.match(f.el('subagents-list').textContent,/Manager-Session-181 ▸ manager-quick/);
+  assert.equal(f.api.state.session,parent);assert.equal(f.api.state.target,'target');
+  await f.el('subagents-list').children[0].onclick();await f.flush();
+  assert.equal(f.api.state.session.sessionRef,'child');assert.equal(f.api.state.target,null);assert.equal(f.el('history-target').disabled,true);
+  assert.equal(f.api.pollDelay(),600);assert.match(f.el('history-events').textContent,/child working.*child thinking|child thinking.*child working/s);
+  f.api.state.nextPoll=0;await f.api.poll();assert.match(f.el('history-events').textContent,/child done/);
+  assert.equal(f.messages.length,0);assert.ok(f.requests.every(([url])=>!url.includes('/send')&&!url.includes('/control')&&!url.includes('/context')));
+  f.doc.hidden=true;const reads=f.requests.length;await f.api.poll();assert.equal(f.requests.length,reads);
+});
 test('forty dense bars consume only event summaries; long Unicode preview tails use the shared core',async()=>{
   const value='🌈'.repeat(100001)+'TAIL\nnext';const f=fixture(()=>page(Array.from({length:40},(_,i)=>tool(i,'streaming',value))));await f.api.browse(host);
   assert.equal(f.api.state.rows.size,40);assert.equal(f.requests.length,1);assert.match(f.api.state.rows.get('r0').calls[0].node.children[1].textContent,/TAIL\\nnext/);assert.doesNotMatch(f.requests.map(x=>x[0]).join(' '),/tool-record|inspect|artifact/);

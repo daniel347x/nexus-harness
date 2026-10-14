@@ -73,6 +73,33 @@ Workers, Conductors and unmanaged history remain view-only, including direct hot
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
+Native Claude subagents also appear in this same session list. Select a primary
+session: its **Native subagents** section discovers new children every three seconds
+(paused while hidden), labelled `Manager-Session-181 ▸ manager-quick · description`.
+Click one to follow its recorded messages, thinking summaries and tool calls at
+600ms cadence. This is the contained JSONL reader, not another process or viewer;
+native transcripts record completed message blocks, not every streaming token.
+More subagents pages through every discovered child; a later page stays put until
+Refresh subagents rather than being replaced by the automatic first-page watch.
+Child browsing cannot change the editor's existing Manager target, grant Send or
+controls, or supply Refine context. Parent history/leaf/context and child tool
+snapshots remain file-and-scope isolated, even when native tool IDs are reused.
+The Manager view retains its Agent call and keyed native task-start/progress/
+completion observations; progress summaries are display-only, not parent prose or
+context, and completion is not task acceptance.
+
+The pinned 2.1.299 CLI's native serializer places children at
+`<projects>/<project>/<parentUUID>/subagents/agent-<agentID>.jsonl`, carrying the
+parent `sessionId`, child `agentId` and `isSidechain:true`. Optional adjacent
+`agent-<agentID>.meta.json` supplies only `agentType`/`description` labels (bounded
+16 KiB, contained/no symlinks); missing metadata falls back to the agent ID.
+This layout and metadata contract were checked read-only in the installed pinned
+CLI, not by submitting a live job. Offline Python/Node/actual-markup browser fixtures
+cover discovery, append, paging, labels, messages/thinking/tools and authority
+isolation; next fresh Manager launch remains the production proof. Activate with
+an idle pane-server stop/start and page reload; do not restart a running Claude
+host for the viewer change, and save unsaved dictation before reloading.
+
 The terminal cockpit remains removed—controller, tmux launch, Arm/Send/control,
 qualification and generation-specific hooks. The headless host is separate;
 Manager launch/resume remains an explicit operator action. Refine keeps its existing
@@ -130,6 +157,11 @@ handling; no cross-origin OPTIONS grant; no-store):
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`; whole inventory
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff.
+- `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
+  `cursor`; parent-scoped discovery independent of the main inventory's cursors.
+  Eight child summaries/index refreshes and 1000 directory entries per page, up to
+  eight resident directory continuations; stale/replayed cursors require Refresh.
+  Browser paths, roots, titles and process control are never accepted.
 - `GET /api/claude/events` — `sessionRef`+`scopeRef` plus optional `leafRef`,
   `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit

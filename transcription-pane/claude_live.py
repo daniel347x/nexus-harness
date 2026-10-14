@@ -147,7 +147,7 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable block-scoped text/thinking/tool streaming, honest activity and exact-generation Manager authority beside independent contained history.,
+#   comment=Durable block-scoped streaming and native task progress beside independent parent-labelled child transcripts; only exact-generation registered Managers retain Send and main-context authority.,
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
@@ -208,7 +208,7 @@ class ClaudeFacade:
                        and record.get('owner') in ('host', 'owned')
                        and record.get('state') == 'ready')
         return {'history': True, 'live': True, 'context': True, 'inspect': True,
-                'nativeInput': manager, 'controls': manager}
+                'nativeInput': manager, 'controls': manager, 'subagents': True}
 
     def _live_state(self, record):
         # Observations, not a guessed busy/idle flag. Never requested settings as applied.
@@ -442,7 +442,7 @@ class ClaudeFacade:
                     except ReaderError as error:
                         native = self.history.sessions(storeRef=storeRef, workspace=workspace)
                         for row in native['sessions']:
-                            row.update(role='history', executionId=None, generation=None,
+                            row.update(role=row.get('role', 'history'), executionId=None, generation=None,
                                        state='unmanaged-history')
                         native['diagnostics'].append({'source': 'host', 'status': error.status,
                                                       'message': str(error)})
@@ -483,8 +483,15 @@ class ClaudeFacade:
             visible = []
             for row in native['sessions']:
                 owner = next((r for r in records if r.get('native_uuid') == row['uuid']), None)
-                row.update(role='history', executionId=None, generation=None,
+                row.update(role=row.get('role', 'history'), executionId=None, generation=None,
                            state='unmanaged-history', capabilities={**row['capabilities'], 'controls': False})
+                if row.get('parentUuid'):
+                    if owner:
+                        _, child_path = self.history._get(row['sessionRef'], 'session')
+                        row.update(self.history._agent_labels(self.history._get(row['sessionRef'], 'session')[0],
+                            child_path, owner.get('title') or row['parentUuid']))
+                    visible.append(row)
+                    continue  # A child is neither its parent's native mirror nor its Send target.
                 if owner:
                     idx = self.indexes.get(owner['execution_id'])
                     with self.history.lock:
@@ -521,6 +528,19 @@ class ClaudeFacade:
                 native['nextCursor'] = self._ref('inventory', ('native', native['nextCursor'], 0,
                     tuple_records(records), (storeRef, workspace)))
             return native
+
+    @reader_operation
+    def subagents(self, sessionRef, cursor=None):
+        with self.lock:
+            if sessionRef not in self.handles:
+                return self.history.subagents(sessionRef, cursor)
+            execution, generation = self._get_live(sessionRef, 'session')
+            record = self._state(execution, generation)
+            sid, path = self.history.transcript_path(record.get('native_uuid'), record.get('cwd'))
+            if sid is None:
+                return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='no-transcript-yet')
+            parent = self.history._ref('session', (sid, path))
+            return self.history.subagents(parent, cursor, parent_title=record.get('title') or record.get('native_uuid'))
 
     def _index_live(self, execution, epoch=None):
         idx = self.indexes.get(execution)
@@ -647,7 +667,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._project,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Block-witnessed stream and per-block native final reconciliation keeps one stable message/tool identity and separate display-only thinking.,
+    #   comment=Block-witnessed streams/finals and keyed native task-progress rows; progress is display-only, separate from main prose/context and exact tool snapshots.,
     # ]
     def _project(self, idx, event, cache):
         kind = event['kind']
@@ -667,7 +687,7 @@ class ClaudeFacade:
         if kind != 'native_frame' or event.get('stream') != 'stdout':
             return
         typ = event['detail'].get('type')
-        if typ not in ('user', 'assistant', 'stream_event', 'result', 'system',
+        if typ not in ('user', 'assistant', 'stream_event', 'result', 'system', 'tool_progress',
                        'command_lifecycle', 'control_request', 'control_response'):
             return
         text, root = self._raw(event['cursor'], cache)
@@ -676,6 +696,22 @@ class ClaudeFacade:
         session = scalar(fields, 'session_id', 'string')
         if session is not None and session != idx.execution[3:]:
             raise ValueError('foreign native session in host feed')
+        subtype = scalar(fields, 'subtype', 'string')
+        if typ == 'tool_progress' or (typ == 'system' and subtype in ('task_started', 'task_progress', 'task_notification')):
+            scope, gen = self._scope(fields), event['generation']
+            if scalar(fields, 'owned_by_subagent', default=False) is True:
+                return  # Never attribute a child's own nested task to the primary session.
+            task = scalar(fields, 'task_id', 'string') or scalar(fields, 'tool_use_id', 'string')
+            if not task or len(task) > 256:
+                raise ValueError('invalid native task progress identity')
+            key = (gen, scope, 'native-task', task)
+            prior = idx.identities.get(key)
+            row = prior[1] if prior else self._new_row(idx, event, 'task', scope, 'task:'+task)
+            row.update(frame=event['cursor'], frame_hash=digest(text.encode()),
+                       status=subtype or 'tool_progress', origin_hash=row.get('origin_hash') or digest(text.encode()))
+            idx.identities[key] = (None, row)
+            self._touch(idx, row)
+            return
         if typ not in ('user', 'assistant', 'result'):
             self._observe_activity(idx, event, fields, text)
         if typ not in ('user', 'assistant', 'stream_event', 'result'):
@@ -1144,7 +1180,17 @@ class ClaudeFacade:
 
     def _event(self, idx, row, cache):
         receipt = None
-        if row['kind'] == 'result':
+        if row['kind'] == 'task':
+            text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
+            fields = root.members()
+            parts = ['Native task observation (not task acceptance or parent context)']
+            for key in ('task_id', 'description', 'subagent_type', 'status', 'last_tool_name', 'summary', 'tool_name'):
+                value = scalar(fields, key, 'string')
+                if value:
+                    parts.append(key+': '+(value if len(value) <= 4096 else value[:4096]+' [display label shortened]'))
+            prose = '\n'.join(parts)
+            size, status = len(prose.encode()), row['status']
+        elif row['kind'] == 'result':
             text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
             fields = root.members()
             receipt = {k: json.loads(text[v.start:v.end]) for k, v in fields.items() if k in (

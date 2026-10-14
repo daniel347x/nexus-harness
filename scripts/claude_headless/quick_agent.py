@@ -1,0 +1,57 @@
+"""Launch-local native manager-quick, generated from the ONE quick-worker doctrine."""
+import hashlib
+from pathlib import Path
+
+SOURCE = Path('/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker/AGENTS.md')
+
+PREAMBLE = """# You were started by the Manager in native Claude Code
+
+You are a **QUICK WORKER** started directly with the Manager's **Agent** tool, not a
+Conductor or an OpenCode session. The following differences override the doctrine below:
+
+1. **Your task is the prompt the Manager gives you.** Normally it names your socket:
+   read that note in full first; it is your prompt. Write `## Result` there, then return
+   a short completion to the Manager. With no socket, your final reply is your result.
+2. **Your working directory (`manager-sessions`) is NOT your project.** Never write
+   there. Give every command and file an absolute path in the repository your task names.
+3. **You have no OpenCode `ses_…` id.** Claude Code subagents cannot start subagents.
+   If helpers are authorized, use OpenCode quick helpers only:
+   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --helper --agent quick-ds41-flash --socket "[ap:HELPER]" --no-wait`.
+   Copy the printed `ses_…` and collect with `oc.sh seat wait SES --max 540` (2 means
+   still running; wait again). Never pass `cc-…`, a native agent id or UUID to OpenCode
+   resolvers or `--parent-seat`. You may simply do the bounded task without helpers.
+4. **Tools are inherited.** Use native Bash/Read/Edit/Write/Grep/Glob and the inherited
+   Workflowy MCP tools, named `mcp__workflowy__node`, `mcp__workflowy__anchor`, etc.,
+   with the same `{verb, params}` grammar. Missing Workflowy tools: report and stop.
+   Native Read pages with offsets; saved/truncated output is not proof of whole delivery.
+5. **Context belongs to you, not the Manager.** The inherited `mcp__context__context_status`
+   callback is bound to the PRIMARY session: do NOT call it or claim its reading is yours.
+   Your own tool-time occupancy is unavailable. Keep work bounded, land a PARTIAL early
+   if needed, and return to the Manager instead of running to a guessed window limit.
+   This supervised Manager-local route does not qualify unattended Claude Toolkit seats.
+---
+
+"""
+
+
+# @beacon[
+#   id=claude-headless@manager_quick_definition,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Generates launch-local native manager-quick from the one quick-worker doctrine with inherited model and MCP tools.,
+# ]
+def manager_quick_definition() -> tuple[dict, dict]:
+    raw = SOURCE.read_bytes()
+    body = raw.decode('utf-8')
+    if not body.strip():
+        raise ValueError('quick-worker doctrine is empty; Manager launch refused')
+    # Omit tools deliberately: a built-in-only list would cut off Workflowy MCP.
+    definition = {'manager-quick': {
+        'description': 'Manager-controlled quick work on a socket; read its prompt and write ## Result. Use this agent, never general-purpose, for real quick work.',
+        'prompt': PREAMBLE + body,
+        'model': 'inherit',
+        'disallowedTools': ['Agent'],  # No native grandchildren; MCP inheritance remains intact.
+    }}
+    return definition, {'source_path': str(SOURCE),
+        'source_sha256': hashlib.sha256(raw).hexdigest(), 'model': 'inherit',
+        'tools': 'inherited shell/file and MCP; only Agent excluded'}

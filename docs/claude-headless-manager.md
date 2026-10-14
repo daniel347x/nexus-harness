@@ -63,12 +63,13 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | Customization | Why / repository authority | Switch back for a future fresh launch |
 |---|---|---|
 | Manager `system_prompt_mode:"replace"` → `--system-prompt-file` | `config/claude-headless-roles.json`, read by `launch.role_policy/build_launch`. The composed Manager is the persona, not an appendix after Claude's coding/automatic-compaction instructions. Billing tag + SDK identity remain. Other roles default to append. | Set **Manager** mode to `"append"`; no other role changes. |
-| Manager `tools:[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` → `--tools` | Same role file. Explicitly restores WSL Grep/Glob, retains background Bash/TaskStop + all strict MCP tools, excludes Agent, AskUserQuestion, plan/cron/wakeup/worktree/Workflow/NotebookEdit/Skill. Incidental agent/resource tools are absent too. This controls availability, **not** permission preapproval; no `--allowedTools`. | Edit that list; `"default"` restores the native set but WSL can omit Grep/Glob. Do not substitute an allow-list. |
+| Manager `tools:[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop,Agent]` → `--tools` | Same role file. Explicitly restores WSL Grep/Glob, retains background Bash/TaskStop + all strict MCP tools and the native Manager quick agent. Excludes AskUserQuestion, plan/cron/wakeup/worktree/Workflow/NotebookEdit/Skill. This controls availability, **not** permission preapproval; no `--allowedTools`. | Edit that list; `"default"` restores the native set but WSL can omit Grep/Glob. Do not substitute an allow-list. |
 | Manager `disable_skills:true` → `--disable-slash-commands` | Same role file. Drops Skill and the skills catalog cleanly; does not disable background completion notifications or file expansion globally. | Set false and add Skill to the tools list if intentionally restoring calls. |
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |
 | `ENABLE_TOOL_SEARCH="false"` | Same profile env; eager first-request schemas on Max, so the Manager's opening Workflowy availability check is meaningful. | Remove/set true only with a ToolSearch-aware runtime and a tool-set review; current opening check assumes eager tools. |
 | `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
-| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. No OpenCode subagent in Claude: default `oc.sh quick`, or `oc.sh seat quick --no-wait` then background `oc.sh seat wait`; no native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; Conductor-owned work that must outlive the conversation uses `oc.sh quick`. No native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| Launch-local `manager-quick` definition → `--agents` file | `scripts/claude_headless/quick_agent.py` reads the ONE `quick-worker/AGENTS.md` and prepends native mechanics. `build_launch` regenerates private `agents.json` on every Manager launch/resume; source and generated hashes recorded. `model:inherit`, **tools omitted** to inherit shell/file and Workflowy MCP tools; `disallowedTools:[Agent]` prevents native grandchildren. No project/global agent installation. | Change the one doctrine or native preamble, then launch a fresh process; never edit a per-run snapshot. Remove Agent from role tools to disable new calls. |
 | Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift; residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact, preserving exact composer errors. | Edit the short watchlist after review; omit strict to warn only. Preflight stays mandatory. |
 | Fixed readable latest prompt | `manager.publish_manager_prompt`, called by prepare, launch/resume and Host.launch for Managers. Atomic owner-only UTF-8 preview at `~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md`. Isolated host overrides write under their own state root. | Preview is diagnostic, not configuration: never edit it to change the persona. Source files remain authority. |
 | `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
@@ -131,6 +132,63 @@ retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/
 
 ## Commands
 
+### The Manager's own quick workers
+
+Capture a socket containing the complete bounded task as usual, then use **Agent**:
+`subagent_type:"manager-quick", prompt:"Your socket is [ap:JOB]; read it in full and follow it.",
+description:"Short job description", run_in_background:true`. The background option is
+`run_in_background`, **not** OpenCode's `background`. Omit `model` to inherit this Manager's
+current model; override only deliberately. Never use `general-purpose` or another agent type
+for real work. Native subagents cannot start subagents. Authorized OpenCode helpers remain
+`oc.sh seat quick --helper …`; never supply the native identity as `--parent-seat`.
+
+Native task completion is the doorbell; then read the socket's `## Result` and judge actual
+postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
+to collect it. After the Manager's launching turn ends, background work does **not** block pane
+Send. Active primary turns/settings/recovery/unknown effects still retain their real safety gates.
+Background work **does** block intentional stdin close and guarded host restart, which could lose
+it. Use Conductor-owned `oc.sh quick` for work that must outlive the Manager conversation.
+
+Pinned **2.1.299** was exercised with its real CLI against a fully isolated synthetic loopback
+provider/MCP (no subscription inference). It accepted the generated definition from a file,
+inherited the selected model and MCP ping, removed Agent only from child tools, emitted
+`system/task_started` (`task_type:local_agent,is_backgrounded:true`), `task_progress` and
+`task_notification`, and automatically invoked the primary completion turn. A second parent
+Send was replay-acknowledged/replied while the child call was held for six seconds. Native
+`background_tasks_changed` replaces the running set. Completion turns have task-notification
+origin and no human message UUID: never attribute them to another human Send. Committed selected
+fixture: `scripts/fixtures/claude-agent-2.1.299.json`; private scratch receipt directory
+`tmp/hc-manager-quick/research/probe-774d607a`. This is protocol proof, **not a real Max socket
+job or production pane activation**; those are the next fresh-launch acceptance.
+
+Child transcripts are `<native-project>/<parent-uuid>/subagents/agent-<agent-id>.jsonl` with
+`.meta.json` type/description/call linkage. Child records use the **parent** sessionId plus
+agentId/isSidechain, not a separate Claude UUID. The pane shows parent-labelled view-only rows
+and follows transcript appends, while the Manager view shows its Agent call and native task
+progress. `--forward-subagent-text` also preserves completed child frames in the host's raw feed;
+the host isolates them from primary context/receipts/model. No child stream deltas were observed
+in the pinned probe: live child visibility means appended messages/thinking/tool calls, not a
+promise of token-by-token child output.
+
+The child uses the same native CLI/account/inference path, not OpenCode or an API proxy. Launch
+sanitization removes API-key/token/provider/base-URL overrides; the host requires native
+`claude.ai/firstParty/max` authentication and initialization. Native list-price cost fields are
+not paid API spend; Max quota is shared. Helpers explicitly dispatched into OpenCode are separate
+and retain that runtime's billing. Refine's independent API billing is unchanged.
+
+The inherited context callback is bound to the **primary** session, not the child. The native
+preamble forbids treating it as the child's context; keep child work bounded and return a PARTIAL
+early when needed. Manager-local native children do not qualify unattended Toolkit seats.
+
+Activation: at Dan's settled boundary, `bash "$C/scripts/claude_restart.sh" --close-idle
+--launch-manager --model <chosen-native-model> --effort <chosen-effort>` loads the new host and a
+**fresh** Manager prompt/tool policy. Old-UUID resume preserves its old primary policy and cannot
+enable missing Agent retroactively, though generated child doctrine is refreshed. Restart the
+pane server at a Send/Refine-idle boundary and reload the **same** origin for child discovery/UI.
+No worker performs these production actions. Small acceptance prompt after fresh launch:
+**“Use Agent with manager-quick, run_in_background:true, on socket [ap:JOB]; return immediately
+so we can keep talking, then read its Result when the completion notification arrives.”**
+
 From WSL (stdlib Python only; the host socket is a POSIX Unix socket; from a Windows shell, prefix
 with `wsl bash -lc "…"`):
 
@@ -184,14 +242,12 @@ success payload says `"sent": false`.
 * **Controls are host operations, not launcher flags:** `interrupt`, `set_model`, `apply_effort`,
   `apply_flag_settings` and `get_settings` have durable correlated receipts. Requested choices
   are never substituted for native `get_settings.applied` proof; a mismatch/pending operation blocks Send.
-* **Native context (blocked for unattended roles):** new launches explicitly load the local context
-  MCP beside Workflowy, `mcp__context__context_status` with no arguments. Installed2.1.299 mixes local
-  estimates into `totalTokens` and may withhold final API usage until the tool returns; real tool-time
-  reads therefore returned UNKNOWN/null, never guessed zero. The guarded operator API can measure
-  a verified completed API boundary; that is not a substitute unattended tool-time guard. The shared
-  profile authority/launch target is used only on qualified readings. The supervised Manager remains
-  usable under Dan's own context watch. See host contract for the exact blocker; U08+ rollout stays
-  disabled. Old sessions keep their original prompt/MCP snapshot; do not retrofit them.
+* **Native context:** the supervised Manager's `mcp__context__context_status` with no arguments
+  reports measured input **as of its previous completed model call**, with timestamp/age, native
+  window and shared role/launch target. UNKNOWN means no completed call yet in this generation;
+  output/cumulative/local estimates are not occupancy. This does not qualify exact tool-time
+  occupancy or unattended Toolkit seats. The child inherits the primary-bound callback but must
+  not call it as its own measurement. Old sessions keep their original prompt/MCP snapshot.
 * **No seats:** the pane's Manager path is implemented; no Claude program/seat/registry wiring is added.
 * **Nothing global:** the host writes only its private per-run state; the Max login, global Claude
   settings and OpenCode stay untouched. `map.refresh`, restarts and global settings are never this

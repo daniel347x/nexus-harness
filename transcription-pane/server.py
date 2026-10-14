@@ -807,6 +807,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(405, "method", "read-only Claude history route")
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace"},
+                "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
@@ -827,6 +828,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, "schema", "invalid Claude query schema") from e
             reader = getattr(self.server, "claude_reader", _claude_reader)
             method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
+                      "/api/claude/subagents": reader.subagents,
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
             try:
                 result = method(**args)

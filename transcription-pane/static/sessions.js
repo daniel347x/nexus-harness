@@ -16,7 +16,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Read-only host/history browser with bounded keyed updates and automatic tail replay continuations; deliberate Refine target ACK and Inspect reuse the existing editor/mailbox without body fetch storms.,
+  //   comment=Read-only host/history and parent-labelled native subagents with bounded live discovery and keyed updates; child browsing never targets Send or context and Inspect remains file/scope isolated.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -28,7 +28,8 @@
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
-      contextReadout:null, sourceProgress:null, warnings:new Set() };
+      contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
+      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -59,7 +60,7 @@
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
     function envelope(data) { if(!data || data.schemaVersion!==1 || data.backend!=='claude')throw new Error('wrong history schema/backend'); }
-    function role(row) { return row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
+    function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
     // The context figure rides the same page responses as the conversation; it is the
@@ -96,7 +97,8 @@
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       let label='Choose a session · activity unknown';
-      if(row && row.source!=='host')label='Stored history · live activity unknown';
+      if(row && role(row)==='subagent')label='Native subagent transcript · following recorded messages · completion/activity unknown';
+      else if(row && row.source!=='host')label='Stored history · live activity unknown';
       else if(row) {
         const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
         if(offline)label='Offline / observation unavailable · activity unknown';
@@ -204,9 +206,16 @@
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     async function browse(session, scope=null, leaf=null) {
+      if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
+        state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        renderChildren();
+      } else if(role(session)==='subagent' && state.childParent?.uuid!==session.parentUuid) {
+        state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        renderChildren();
+      }
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       $('history-title').textContent=session.title || session.uuid;
-      disclosure();inventory();
+      disclosure();inventory();renderChildren();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
@@ -546,7 +555,43 @@
       parentEditor.postMessage(hello,origin);
       try{state.channel?.postMessage(hello);}catch(_){/* optional duplicate discovery only */}
     }
-    function pollDelay() {return state.session?.source==='host'?600:3000;}
+    function renderChildren() {
+      const list=$('subagents-list');if(!list)return;
+      const signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title]));
+      if(signature===state.childSignature) {
+        for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(state.session?.sessionRef===state.children[i].sessionRef));
+        if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
+        return;
+      }
+      state.childSignature=signature;
+      const fragment=doc.createDocumentFragment();
+      for(const row of state.children) {
+        const button=element('button',row.title+' · native subagent · view-only');button.type='button';
+        button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
+        button.onclick=()=>void browse(row);fragment.append(button);
+      }
+      list.replaceChildren(fragment);if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
+    }
+    // @beacon[
+    //   id=opc-pane@pollClaudeSubagents,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Parent-scoped child inventory at three-second cadence with independent explicit paging, hidden-view pause and no target/selection changes.,
+    // ]
+    async function children(cursor=null) {
+      if(!state.childParent || state.childBusy)return;
+      const parent=state.childParent,generation=state.childGeneration;state.childBusy=true;
+      try {
+        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));
+        if(generation!==state.childGeneration)return;envelope(data);
+        if(!Array.isArray(data.sessions) || data.sessions.length>8 || data.sessions.some(row=>!ref(row.sessionRef)||!row.parentUuid||row.role!=='subagent'||!Array.isArray(row.scopes)) || (data.hasMore&&!ref(data.nextCursor)))throw new Error('invalid subagent inventory schema');
+        state.children=data.sessions;state.childNext=data.hasMore?data.nextCursor:null;state.childPaged=!!cursor;
+        renderChildren();message('subagents-status',`${parent.title || parent.uuid} · ${data.sessions.length} subagents on this page${data.hasMore?' · More subagents available':''} · view-only; transcript growth is not task acceptance`);
+        state.childNextPoll=Date.now()+3000;
+      } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);}}
+      finally {state.childBusy=false;if($('subagents-more'))$('subagents-more').disabled=!state.childNext;}
+    }
+    function pollDelay() {return state.session?.source==='host'||role(state.session || {})==='subagent'?600:3000;}
     // @beacon[
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
@@ -557,12 +602,14 @@
       flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
+        if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
           // Only the server's tail-only scan witness may auto-continue. Ordinary
           // unloaded conversation pages remain an explicit More/Jump action.
           const generation=state.generation;
           if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
+          else if(role(state.session || {})==='subagent' && !state.delta && !state.next && !state.loading)await page(null,'initial');
           while(state.indexingContinuation && generation===state.generation && !state.loading && !state.blocked &&
             Date.now()>=state.nextPoll && !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')) {
             const cursor=state.indexingContinuation;await page(cursor,'forward');
@@ -574,6 +621,8 @@
       } finally {state.pollBusy=false;}
     }
     function wire() {
+      if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
+      if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>void list();$('sessions-more').onclick=()=>void list(state.listNext);
       $('sessions-prev').onclick=()=>void list(state.listBack.pop() ?? null,true);
       $('sessions-role').onchange=inventory;
@@ -594,7 +643,7 @@
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

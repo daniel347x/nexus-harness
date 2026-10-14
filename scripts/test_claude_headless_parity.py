@@ -15,7 +15,7 @@ def test_manager_persona_tools_and_settings(tmp_path):
     argv = result['argv']
     assert '--system-prompt-file' in argv and '--append-system-prompt-file' not in argv
     assert pair(argv, '--tools').split(',') == [
-        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop']
+        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent']
     assert '--disable-slash-commands' in argv
     assert '--allowedTools' not in argv
     assert result['env']['ENABLE_TOOL_SEARCH'] == 'false'
@@ -69,8 +69,10 @@ def test_invalid_policy_refuses_before_snapshots(tmp_path, monkeypatch, policy):
 
 def test_runtime_no_missing_subagent_or_fork_route():
     text = manager.compose_manager_prompt()['text']
-    assert 'there is no OpenCode `subagent` tool in Claude Code' in text
-    assert 'oc.sh seat quick --no-wait' in text
+    assert 'There is no OpenCode `subagent` tool in Claude Code' in text
+    assert 'oc.sh seat quick --helper --no-wait' in text
+    assert 'subagent_type: "manager-quick"' in text
+    assert 'Never use another agent type' in text
     assert 'run_in_background: true' in text
     assert '`--fork-from` route is unavailable' in text
     assert 'automatic and idle compaction are disabled' in text

@@ -8,10 +8,10 @@ aside,section { min-width:0; } aside { max-height:80vh; overflow:auto; }
 button,select { font:inherit; background:#252b36; color:inherit; border:1px solid #627083; border-radius:4px; padding:5px 8px; }
 button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focus-visible { outline:2px solid #a9c9ff; outline-offset:2px; }
 .controls { display:flex; flex-wrap:wrap; align-items:center; gap:7px; }
-#sessions-list button { display:block; width:100%; text-align:left; margin:5px 0; overflow-wrap:anywhere; }
+#sessions-list button,#subagents-list button { display:block; width:100%; text-align:left; margin:5px 0; overflow-wrap:anywhere; }
 #sessions-list h3 { font-size:15px; overflow-wrap:anywhere; }
 #history-source,#history-window,#history-capabilities,#sessions-filter-status { color:#b8bfcb; overflow-wrap:anywhere; }
-#sessions-list button[aria-pressed=true] { border-color:#a9c9ff; background:#303a4a; }
+#sessions-list button[aria-pressed=true],#subagents-list button[aria-pressed=true] { border-color:#a9c9ff; background:#303a4a; }
 #history-evidence { margin:6px 0; color:#b8bfcb; } #history-live { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; font:13px/1.4 ui-monospace,monospace; }
 #history-viewport { height:60vh; min-height:260px; overflow:auto; overflow-anchor:none; border:1px solid #627083; border-radius:5px; }
 .history-event { margin:6px; padding:6px; background:#202630; border-left:3px solid #627083; overflow-wrap:anywhere; }
