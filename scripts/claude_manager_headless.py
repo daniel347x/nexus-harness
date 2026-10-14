@@ -14,9 +14,9 @@ move.
   resume   --uuid U
            resumes the host-owned UUID with the host's exact stored prompt, choices and provenance
            read from host state; nothing is recomposed and nothing is sent
-  prepare  [--out FILE]
-           composes the prompt alone and prints the source and prompt hashes; no host call, no
-           process, no inference
+  prepare  [--out FILE] [--strict]
+           composes/checks the prompt, publishes the stable readable preview and prints hashes and
+           residual warnings; no host call, no process, no inference
 
 Start the host first (``bash …/scripts/claude_host.sh start``); the full contract, hashes and
 limitations are in ``docs/claude-headless-manager.md``.
@@ -31,7 +31,7 @@ from pathlib import Path
 import sys
 import uuid as uuid_module
 
-from claude_headless.manager import compose_manager_prompt
+from claude_headless.manager import compose_manager_prompt, publish_manager_prompt
 
 MANAGER_CWD = "/mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions"
 """The Manager sessions folder — the working directory the interim WSL Manager already uses."""
@@ -59,7 +59,16 @@ def _prompt_facts(prompt: dict) -> dict:
         "source_sha256": prompt["source_sha256"],
         "prompt_sha256": prompt["prompt_sha256"],
         "bytes": prompt["bytes"],
+        "warnings": prompt["warnings"],
     }
+
+
+def prepared_prompt(args: argparse.Namespace) -> tuple[dict, str]:
+    """Compose/check/publish before any launch or restart touches the host."""
+    prompt = compose_manager_prompt(strict=getattr(args, 'strict', False))
+    for warning in prompt['warnings']:
+        print(f'WARNING: {warning}', file=sys.stderr)
+    return prompt, publish_manager_prompt(prompt['text'])
 
 
 def build_launch_params(prompt_text: str, *, native_uuid: str, cwd: str, model: str, effort: str,
@@ -148,26 +157,28 @@ def host_client(args: argparse.Namespace):
 
 
 def run_launch(client, args: argparse.Namespace) -> dict:
-    prompt = compose_manager_prompt()
+    prompt, latest = prepared_prompt(args)
     native_uuid = exact_uuid(args.uuid) if args.uuid else str(uuid_module.uuid4())
     record = client.call("launch", **build_launch_params(
         prompt["text"], native_uuid=native_uuid, cwd=args.cwd or MANAGER_CWD, model=args.model,
         effort=args.effort, agent=args.agent, program=args.program,
         socket_handle=args.socket_handle, parent=args.parent, workflowy_url=args.workflowy_url))
-    return {"status": "launch_requested", "sent": False, **_prompt_facts(prompt), "record": record}
+    return {"status": "launch_requested", "sent": False, **_prompt_facts(prompt),
+            "latest_prompt_path": latest, "record": record}
 
 
 def run_resume(client, args: argparse.Namespace) -> dict:
     native_uuid = exact_uuid(args.uuid)
     record = client.call("state", execution_id="cc-" + native_uuid)
     prompt_text = stored_prompt(record)
+    latest = publish_manager_prompt(prompt_text)
     resumed = client.call("launch", **build_resume_params(record, prompt_text))
     return {"status": "resume_requested", "sent": False,
-            "prompt_sha256": record["prompt_sha256"], "record": resumed}
+            "prompt_sha256": record["prompt_sha256"], "latest_prompt_path": latest, "record": resumed}
 
 
 def run_prepare(args: argparse.Namespace) -> dict:
-    prompt = compose_manager_prompt()
+    prompt, latest = prepared_prompt(args)
     data = prompt["text"].encode("utf-8")
     out = args.out
     if out is not None:
@@ -175,7 +186,8 @@ def run_prepare(args: argparse.Namespace) -> dict:
         out.write_bytes(data)
         if os.name == "posix":
             out.chmod(0o600)
-    return {"status": "prepared", **_prompt_facts(prompt), "out": str(out) if out else None}
+    return {"status": "prepared", **_prompt_facts(prompt), "out": str(out) if out else None,
+            "latest_prompt_path": latest}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -190,6 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--model", required=True,
                         help="explicit native model (requested, not proof of what is effective)")
     launch.add_argument("--effort", required=True, help="explicit native effort level")
+    launch.add_argument('--strict', action='store_true', help='refuse residual OpenCode-only text')
     launch.add_argument("--uuid", default=None,
                         help="exact canonical session UUID (or cc-UUID); default allocates a fresh one")
     launch.add_argument("--cwd", default=None,
@@ -208,9 +221,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the host-owned exact canonical UUID (or cc-UUID)")
 
     prepare = commands.add_parser(
-        "prepare", help="compose the prompt and print its hashes only; no host call")
+        "prepare", help="compose/check/publish the prompt and print hashes/warnings; no host call")
     prepare.add_argument("--out", type=Path, default=None,
                          help="optional path to write the composed prompt")
+    prepare.add_argument('--strict', action='store_true', help='refuse residual OpenCode-only text')
     return parser
 
 

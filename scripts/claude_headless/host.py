@@ -753,6 +753,9 @@ class Host:
                         if prior.read_bytes() != current.read_bytes():
                             raise ValueError('resume configuration differs; explicit U04 correction required')
                 private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
+                if role == 'Manager':
+                    from .manager import publish_manager_prompt
+                    publish_manager_prompt(system_prompt, self.root / 'manager-prompt-latest.md')
                 record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,

@@ -38,6 +38,14 @@ bytes), `prompt_sha256` (the composed text's bytes), `bytes`, and the applied ov
 Composition is deterministic and fail-closed: doctrine drift (a missing override anchor or missing
 frontmatter) refuses loudly instead of silently composing a stale prompt.
 
+After those replacements the composer also checks a short residual watchlist: `OpenCode's own`,
+`OpenCode gotcha`, the `subagent` tool, `manager-quick`, and `--fork-from`. New unsupported mechanics
+can appear outside the five exact anchors. Results include `warnings`; prepare/launch/restart print
+them plainly. The intentional closing native runtime is excluded, so today's composition is clean.
+`compose_manager_prompt(strict=True)` or CLI `prepare --strict`, `launch --strict`,
+`claude_restart.sh --strict` turns residual warnings into a refusal. This is a review watchlist,
+not proof that arbitrary future OpenCode-only prose can always be recognized.
+
 ## Repository-owned Claude Code customizations (U06c)
 
 **This repository is the whole launch configuration.** `--setting-sources ""` excludes user,
@@ -61,6 +69,8 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | `ENABLE_TOOL_SEARCH="false"` | Same profile env; eager first-request schemas on Max, so the Manager's opening Workflowy availability check is meaningful. | Remove/set true only with a ToolSearch-aware runtime and a tool-set review; current opening check assumes eager tools. |
 | `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
 | Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. No OpenCode subagent in Claude: default `oc.sh quick`, or `oc.sh seat quick --no-wait` then background `oc.sh seat wait`; no native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
+| Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift; residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact, preserving exact composer errors. | Edit the short watchlist after review; omit strict to warn only. Preflight stays mandatory. |
+| Fixed readable latest prompt | `manager.publish_manager_prompt`, called by prepare, launch/resume and Host.launch for Managers. Atomic owner-only UTF-8 preview at `~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md`. Isolated host overrides write under their own state root. | Preview is diagnostic, not configuration: never edit it to change the persona. Source files remain authority. |
 | `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
 | `--setting-sources ""`, strict `--mcp-config`, Workflowy HTTP + bound context stdio, timeout3600000 | `launch.py`; dynamic WSL gateway/operator endpoint and environment-only broker token, no secret in argv/files. Context binding rotates per generation. | Code change + restart; widening settings/MCP sources is a new policy decision, not home-file setup. |
 | Pinned Linux CLI; stream-json/verbose/replay/partial; host/manual stdio permissions; explicit model/effort/UUID | `launch.py`, host/controls. Logged allow-by-default original input, no persisted permissions; verified applied settings gate Send; exact same-UUID ownership on resume. | Review code + restart; never replace with bypass/dontAsk/bare or silent model/provider fallback. |
@@ -133,12 +143,14 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ma
   --uuid 3ae84e1e-0d58-47d4-97a9-6111eba2a11d
 ```
 
-* **`prepare [--out FILE]`** — compose and print `source_sha256`, `prompt_sha256` and `bytes`;
-  optionally write the prompt privately (0600 on POSIX). No host call, no process, no inference.
+* **`prepare [--out FILE] [--strict]`** — compose/check and print `source_sha256`, `prompt_sha256`,
+  `bytes`, `warnings` and `latest_prompt_path`; always atomically write the fixed owner-readable
+  prompt at `~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md` (0600),
+  and optionally write `--out` too. No host call, process or inference.
   Use it to pin or review a prompt revision before launching, and as the prompt-hash evidence for
   later units (e.g. native context qualification).
 * **`launch --model M --effort E [--uuid U] [--cwd DIR] [--agent A] [--program P]
-  [--socket-handle S] [--parent P] [--workflowy-url URL]`** — compose, then exactly one host
+  [--socket-handle S] [--parent P] [--workflowy-url URL] [--strict]`** — compose/check/publish, then exactly one host
   `launch` with `role: Manager` and `resume: false`. Model and effort are required and explicit; a
   fresh canonical UUID is allocated unless `--uuid` gives an exact one (canonical or `cc-…`;
   prefixes, short forms and other spellings are refused). `--cwd` defaults to the manager-sessions
@@ -150,7 +162,18 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_ma
   `prompt_sha256`) and the stored `cwd`/model/effort/role/provenance are used; nothing is
   recomposed, `--model`/`--effort` are not accepted and the endpoint is not overridden — the stored
   configuration governs, and the host itself refuses a resume whose regenerated snapshots no longer
-  match the stored ones.
+  match the stored ones. The stable preview is updated with that exact stored prompt, not today's
+  newly composed prompt. All host Manager launches publish the exact launched text at the host's
+  state root, including direct host API launches.
+
+**Read the final text:** open
+`~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md` in WSL (e.g. `less` or
+an editor). It is the latest prepared/launched prompt, not an effective-settings receipt or proof
+that launch succeeded; any later Manager prepare/launch can replace it. Per-run immutable prompt
+snapshots remain the record of what each session launched with. Every restart composes/checks and
+publishes **before** listing, closing or signalling the host; doctrine/frontmatter errors stop it
+with the exact composer message, and residual warnings are shown before host contact. A plain
+restart/resume does this preflight too, even though resume then preserves the old prompt.
 
 **Nothing is sent.** A turn is a separate explicit host action (`send`) with an exact message UUID
 and generation. The launcher never sends, never re-sends and never answers for Dan, and every

@@ -104,6 +104,23 @@ def test_two_turns_idempotent_exact_original_and_lifecycle(tmp_path):
     asyncio.run(scenario())
 
 
+def test_manager_host_launch_publishes_at_its_own_state_root_not_worker_launch(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        path = host.root / 'manager-prompt-latest.md'
+        try:
+            assert not path.exists()  # initial worker must not overwrite the Manager preview
+            manager_row = await client.acall('launch', native_uuid=str(uuid.uuid4()), cwd=str(tmp_path),
+                               model='haiku', effort='low', system_prompt='fixture', role='Manager')
+            manager_session = host.sessions[manager_row['native_uuid']]
+            await until(lambda: manager_session.record['state'] == 'ready' and
+                        not manager_session.record.get('setting_control_pending'))
+            assert path.read_bytes() == b'fixture'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 def test_permission_six_shapes_automatic_no_persistent_rules(tmp_path):
     async def scenario():
         host, serving, client, row, session = await setup(tmp_path)

@@ -30,6 +30,11 @@ CANONICAL = "3ae84e1e-0d58-47d4-97a9-6111eba2a11d"
 STORED = "STORED MANAGER PROMPT — the host's exact per-run snapshot\n"
 
 
+@pytest.fixture(autouse=True)
+def private_latest_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, 'latest_prompt_path', lambda: tmp_path / 'latest.md')
+
+
 def strip_frontmatter(text: str) -> str:
     return re.sub(r"\A---\r?\n.*?\r?\n---\r?\n", "", text, count=1, flags=re.S)
 
@@ -104,6 +109,70 @@ def test_composition_is_body_only_with_frontmatter_stripped():
         assert token not in text
     assert text.startswith("# CONVERSATION CONTINUITY AGENT")
     assert text.rstrip().endswith("Auto-compaction stays off; silence never kills.")
+
+
+def test_current_prompt_residual_scan_is_clean_and_runtime_is_excluded():
+    result = manager.compose_manager_prompt(strict=True)
+    assert result['warnings'] == []
+    assert '`subagent`' in manager.NATIVE_RUNTIME
+    assert '--fork-from' in manager.NATIVE_RUNTIME
+
+
+@pytest.mark.parametrize('added', [
+    "Use OpenCode's own tools.", 'This is an OpenCode gotcha.',
+    'Call the `subagent` tool.', 'Start manager-quick.', 'Use --fork-from to launch.',
+])
+def test_new_opencode_only_doctrine_warns_and_strict_refuses(tmp_path, monkeypatch, added):
+    source = tmp_path / 'manager.md'
+    source.write_text(SOURCE.read_text(encoding='utf-8') + '\n' + added, encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    result = manager.compose_manager_prompt()
+    assert len(result['warnings']) == 1
+    assert 'Residual OpenCode-only text:' in result['warnings'][0]
+    assert added in result['text']
+    with pytest.raises(ValueError, match='Residual OpenCode-only text'):
+        manager.compose_manager_prompt(strict=True)
+
+
+def test_prepare_prints_warnings_and_writes_stable_exact_prompt(tmp_path, monkeypatch, capsys):
+    source = tmp_path / 'manager.md'
+    source.write_text(SOURCE.read_text(encoding='utf-8') + '\nCall `subagent`.\n', encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    assert launcher.main(['prepare']) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert 'WARNING: Residual OpenCode-only text' in captured.err
+    assert payload['warnings']
+    assert Path(payload['latest_prompt_path']).read_bytes() == composed()['text'].encode('utf-8')
+    # Strict refusal happens before publishing a new file.
+    previous = Path(payload['latest_prompt_path']).read_bytes()
+    assert launcher.main(['prepare', '--strict']) == 1
+    assert Path(payload['latest_prompt_path']).read_bytes() == previous
+
+
+def test_latest_prompt_is_private_atomic_and_does_not_follow_target_symlink(tmp_path):
+    target, unrelated = tmp_path / 'latest.md', tmp_path / 'unrelated.md'
+    unrelated.write_text('leave intact')
+    if os.name == 'posix':
+        target.symlink_to(unrelated)
+    manager.publish_manager_prompt('Exact Unicode — final\n', target)
+    assert target.read_bytes() == 'Exact Unicode — final\n'.encode('utf-8')
+    assert unrelated.read_text() == 'leave intact'
+    assert not target.is_symlink()
+    if os.name == 'posix':
+        assert target.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob('.manager-prompt-*'))
+
+
+def test_fresh_launch_publishes_exact_prompt_before_host_write(tmp_path, fake_host, capsys):
+    def launching(params):
+        assert manager.latest_prompt_path().read_text(encoding='utf-8') == params['system_prompt']
+        return {'state': 'launching'}
+    fake_host({'launch': launching})
+    assert launcher.main(['launch', '--model', 'sonnet', '--effort', 'low']) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['latest_prompt_path'] == str(manager.latest_prompt_path())
+    assert payload['warnings'] == []
 
 
 def test_composition_is_the_source_body_with_only_the_declared_overrides():
@@ -319,6 +388,7 @@ def test_resume_uses_the_host_stored_prompt_and_every_stored_choice(fake_host, c
     assert "workflowy_url" not in params                  # the stored config governs the resume
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "resume_requested" and payload["sent"] is False
+    assert Path(payload['latest_prompt_path']).read_text(encoding='utf-8') == STORED
     assert payload["prompt_sha256"] == record["prompt_sha256"]
 
 
@@ -362,12 +432,13 @@ def test_prepare_writes_the_prompt_without_any_host_call(monkeypatch, capsys, tm
     assert payload["bytes"] == out.stat().st_size
 
 
-def test_prepare_without_out_writes_nothing(monkeypatch, capsys, tmp_path):
+def test_prepare_without_out_writes_only_the_stable_prompt(monkeypatch, capsys, tmp_path):
     monkeypatch.chdir(tmp_path)
     assert launcher.main(["prepare"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["out"] is None and payload["bytes"] > 0
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [manager.latest_prompt_path()]
+    assert Path(payload['latest_prompt_path']).read_bytes() == composed()['text'].encode('utf-8')
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits only")

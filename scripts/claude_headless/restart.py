@@ -395,7 +395,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="operator-only test override for the state root; must match the inspected host")
     parser.add_argument("--close-idle", action="store_true",
                         help="close settled, ready sessions through close_input before stopping the host; "
-                             "without it any native owner refuses the restart")
+                              "without it any native owner refuses the restart")
+    parser.add_argument('--strict', action='store_true',
+                        help='reject residual OpenCode warnings in the composition preflight')
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help=f"bounded observation seconds per wait (default {DEFAULT_TIMEOUT:g}); the host "
                              "itself gets no execution deadline")
@@ -444,10 +446,19 @@ def main(argv=None) -> int:
         except ValueError as error:
             parser.error(str(error))
 
+    # Every restart, even without a launch follow-up, must pass composition BEFORE host contact.
+    try:
+        import claude_manager_headless as launcher
+        prepared = launcher.run_prepare(argparse.Namespace(out=None, strict=args.strict))
+    except Exception as error:
+        print(str(error), file=sys.stderr)  # preserve the composer's exact drift/frontmatter error
+        return REFUSED_EXIT
+
     try:
         client = open_client(args)
         report = guarded_restart(client, close_idle=args.close_idle, timeout=args.timeout,
                                  state_root=args.state_root)
+        report['prompt_preflight'] = prepared
     except RestartRefused as error:
         print(f"REFUSED - nothing was signalled: {error}", file=sys.stderr)
         return REFUSED_EXIT

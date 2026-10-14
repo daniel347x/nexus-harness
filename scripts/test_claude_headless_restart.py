@@ -22,6 +22,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 from claude_headless import restart  # noqa: E402  (path set above)
 
 
+@pytest.fixture(autouse=True)
+def private_latest_prompt(tmp_path, monkeypatch):
+    from claude_headless import manager
+    monkeypatch.setattr(manager, 'latest_prompt_path', lambda: tmp_path / 'latest.md')
+
+
 CANONICAL = "3ae84e1e-0d58-47d4-97a9-6111eba2a11d"
 HOST_PID = 4242
 NEW_PID = 5252
@@ -538,6 +544,69 @@ def test_final_guard_rechecks_late_unsettled_work():
     with pytest.raises(restart.RestartRefused, match='became unsettled'):
         h.restart()
     assert h.kills == [] and h.starts == 0
+
+
+@pytest.mark.parametrize('source_change,expected', [
+    ('no-frontmatter', 'the Manager source has no YAML frontmatter to strip'),
+    ('anchor-drift', 'Manager doctrine drift:'),
+])
+def test_restart_composition_error_is_exact_and_precedes_all_host_contact(
+        tmp_path, monkeypatch, capsys, source_change, expected):
+    from claude_headless import manager
+    source = tmp_path / 'manager.md'
+    body = manager.MANAGER_PATH.read_text(encoding='utf-8')
+    if source_change == 'no-frontmatter':
+        body = '# No frontmatter\n'
+    else:
+        body = body.replace(manager.BODY_OVERRIDES[0][1], 'drifted tool paragraph', 1)
+    source.write_text(body, encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    try:
+        manager.compose_manager_prompt()
+    except ValueError as error:
+        exact = str(error)
+    def forbidden(args):
+        raise AssertionError('must not contact host')
+    monkeypatch.setattr(restart, 'open_client', forbidden)
+    assert restart.main(['--close-idle']) == restart.REFUSED_EXIT
+    captured = capsys.readouterr()
+    assert expected in exact
+    assert captured.err == exact + '\n'
+    assert captured.out == ''
+
+
+def test_restart_publishes_and_prints_residual_warning_before_host_contact(
+        tmp_path, monkeypatch, capsys):
+    from claude_headless import manager
+    source = tmp_path / 'manager.md'
+    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8') + '\nUse --fork-from.\n',
+                      encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    h = Harness([])
+    install(monkeypatch, h)
+    def contacted(args):
+        assert manager.latest_prompt_path().exists()
+        assert 'WARNING: Residual OpenCode-only text' in capsys.readouterr().err
+        return h.client
+    monkeypatch.setattr(restart, 'open_client', contacted)
+    assert restart.main([]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['prompt_preflight']['warnings']
+    assert h.kills == [HOST_PID]
+
+
+def test_strict_restart_residual_warning_refuses_without_host_contact(tmp_path, monkeypatch, capsys):
+    from claude_headless import manager
+    source = tmp_path / 'manager.md'
+    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8') + '\nCall manager-quick.\n',
+                      encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    def forbidden(args):
+        raise AssertionError('must not contact host')
+    monkeypatch.setattr(restart, 'open_client', forbidden)
+    assert restart.main(['--strict']) == restart.REFUSED_EXIT
+    assert 'Residual OpenCode-only text' in capsys.readouterr().err
+    assert not manager.latest_prompt_path().exists()
 
 
 @pytest.mark.parametrize('argv', [

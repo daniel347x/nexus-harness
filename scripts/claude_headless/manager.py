@@ -17,13 +17,16 @@ terminal-only guidance dropped, and the doctrine itself otherwise untouched:
 
 Composition is deterministic and fail-closed: every override anchor must appear exactly once in the
 source, so doctrine drift stops the launch instead of silently composing a stale prompt. This module
-performs no inference, writes no file and never talks to the host.
+performs no inference and never talks to the host. The composer is read-only; the separate
+publication helper atomically writes an owner-readable latest-prompt preview.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import re
+import tempfile
 
 MANAGER_PATH = Path(__file__).resolve().parents[2] / "agents" / "agent" / "manager.md"
 """The Manager doctrine source; its frontmatter-stripped body is the whole system prompt."""
@@ -192,29 +195,82 @@ def _apply_overrides(body: str, path: Path) -> tuple[str, list[str]]:
     return body, applied
 
 
+RESIDUAL_OPENCODE_MARKERS = (
+    ('OpenCode-owned tool guidance', re.compile(r"OpenCode['’]s own", re.IGNORECASE)),
+    ('OpenCode connection gotcha', re.compile(r'OpenCode gotcha', re.IGNORECASE)),
+    ('OpenCode subagent tool', re.compile(r'`subagent`|\bsubagent tool\b', re.IGNORECASE)),
+    ('OpenCode Manager quick agent', re.compile(r'\bmanager-quick\b', re.IGNORECASE)),
+    ('OpenCode fork-from route', re.compile(r'--fork-from\b')),
+)
+"""Deliberately short watchlist, not a ban on legitimate OpenCode bridge documentation."""
+
+
+def residual_opencode_warnings(body: str) -> list[str]:
+    """Scan adapted doctrine/context only; native runtime mentions these markers on purpose."""
+    warnings = []
+    for label, pattern in RESIDUAL_OPENCODE_MARKERS:
+        for match in pattern.finditer(body):
+            line = body.count('\n', 0, match.start()) + 1
+            warnings.append(f'Residual OpenCode-only text: {label} at adapted line {line}: '
+                            f'{match.group(0)!r}; review the native replacement')
+    return warnings
+
+
+def latest_prompt_path() -> Path:
+    return Path.home() / '.local/state/opencode-companion/claude-headless/manager-prompt-latest.md'
+
+
+# @beacon[
+#   id=opc@publish_manager_prompt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Atomically publishes the exact prepared or launched Manager prompt at a stable owner-readable state path; never edits Claude settings.,
+# ]
+def publish_manager_prompt(text: str, path: Path | None = None) -> str:
+    """Publish a complete UTF-8 prompt atomically, without following an existing target symlink."""
+    path = latest_prompt_path() if path is None else Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.manager-prompt-', delete=False) as out:
+            temporary = Path(out.name)
+            out.write(text.encode('utf-8'))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return str(path)
+
+
 # @beacon[
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Composes the body-only native Manager prompt from the source doctrine; five exact anchors are replaced and any drift refuses loudly.,
+#   comment=Composes native Manager doctrine with exact-anchor drift refusal and residual OpenCode warnings; strict mode rejects new unsupported mechanics.,
 # ]
-def compose_manager_prompt() -> dict:
+def compose_manager_prompt(*, strict: bool = False) -> dict:
     """Compose the body-only native Manager prompt; fail loudly on any doctrine drift.
 
     Reads :data:`MANAGER_PATH`, strips its frontmatter, applies every :data:`BODY_OVERRIDES`
      replacement (all or nothing), :data:`NATIVE_RUNTIME`, and the shared native context overlay.
 
-    Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides"}``:
+    Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides", "warnings"}``:
     the composed system prompt as text, the doctrine file's path and byte SHA-256, the composed
     text's byte SHA-256 and size, and the names of the overrides that were applied. Raises
-    ``ValueError`` for a missing frontmatter or a drifted anchor; it never writes, launches or
-    infers anything.
+    ``ValueError`` for a missing frontmatter, a drifted anchor, or residual warnings in strict mode;
+    it never writes, launches or infers anything. The intentional NATIVE_RUNTIME is excluded from
+    the residual scan; adapted doctrine and the context overlay are checked.
     """
     raw_bytes = MANAGER_PATH.read_bytes()
     source = raw_bytes.decode("utf-8")
     body = _without_frontmatter(source, MANAGER_PATH)
     body, applied = _apply_overrides(body, MANAGER_PATH)
     from .context import RUNTIME
+    warnings = residual_opencode_warnings(body.rstrip() + '\n\n' + RUNTIME)
+    if strict and warnings:
+        raise ValueError('\n'.join(warnings))
     text = body.rstrip() + "\n\n" + NATIVE_RUNTIME.strip() + "\n\n" + RUNTIME
     return {
         "text": text,
@@ -223,4 +279,5 @@ def compose_manager_prompt() -> dict:
         "prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "bytes": len(text.encode("utf-8")),
         "overrides": applied,
+        "warnings": warnings,
     }
