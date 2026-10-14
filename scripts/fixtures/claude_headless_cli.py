@@ -12,7 +12,12 @@ def emit(value):
 
 
 pending = None
+held_mid = None
 permission_count = 0
+model, effort = os.environ.get('FIXTURE_MODEL', 'claude-haiku-5-5'), 'low'
+if os.environ.get('FIXTURE_STARTUP_FAILURE'):
+    os.write(2, b"error: unknown option '--fixture-invalid-flag'\n")
+    sys.exit(1)
 for line in sys.stdin.buffer:
     event = json.loads(line)
     if event['type'] == 'control_request':
@@ -21,6 +26,23 @@ for line in sys.stdin.buffer:
                 continue
             emit({'type': 'control_response', 'response': {'subtype': 'success',
                   'request_id': event['request_id'], 'response': {'account': {'subscriptionType': 'Claude Max'}}}})
+        elif event['request']['subtype'] == 'get_settings':
+            emit({'type': 'control_response', 'response': {'subtype': 'success',
+                'request_id': event['request_id'], 'response': {'applied': {'model': model, 'effort': effort},
+                'effective': {'effortLevel': effort}}}})
+        elif event['request']['subtype'] in ('set_model', 'apply_flag_settings', 'interrupt'):
+            request = event['request']
+            if request['subtype'] == 'set_model':
+                model = {'haiku': 'claude-haiku-5-5', 'sonnet': 'claude-sonnet-5-5'}.get(request['model'], request['model'])
+            elif request['subtype'] == 'apply_flag_settings':
+                effort = request['settings']['effortLevel']
+            emit({'type': 'control_response', 'response': {'subtype': 'success',
+                  'request_id': event['request_id'], 'response': {'still_queued': [], 'cancelled': []}}})
+            if request['subtype'] == 'interrupt' and held_mid:
+                emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'error_during_execution',
+                    'is_error': True, 'terminal_reason': 'aborted_tools', 'errors': ['interrupted'],
+                    'user_message_uuid': held_mid, 'result_index': 0})
+                held_mid = None
     elif event['type'] == 'control_response':
         if event['response']['response']['behavior'] != 'allow':
             raise RuntimeError('fixture expects allow-default')
@@ -36,6 +58,15 @@ for line in sys.stdin.buffer:
         emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
         emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
         if text == 'hold':
+            held_mid = mid
+            continue
+        if text == 'partial_eof_live':
+            emit({'type':'stream_event','event':{'type':'content_block_delta','delta':{'type':'text_delta','text':'partial'}}})
+            os.close(1)
+            continue
+        if text.startswith('continue\n') and os.environ.get('FIXTURE_RECOVERY_ERROR'):
+            emit({'type':'result','uuid':str(uuid.uuid4()),'subtype':'success','is_error':True,
+                'result':'API Error: 529 INERT RECOVERY FAILURE','user_message_uuid':mid,'result_index':0})
             continue
         if text == 'crash':
             sys.exit(0)

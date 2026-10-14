@@ -59,6 +59,10 @@ class Store:
           body TEXT NOT NULL, PRIMARY KEY(sid,generation,rid));
         CREATE TABLE IF NOT EXISTS controls(sid TEXT, rid TEXT, body TEXT NOT NULL,
           PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS incidents(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
+        CREATE TABLE IF NOT EXISTS recoveries(sid TEXT, rid TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid,rid));
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           sid TEXT, generation INTEGER, time REAL, kind TEXT, detail TEXT,
           stream TEXT, offset INTEGER, length INTEGER);
@@ -89,6 +93,26 @@ class Store:
 
     def receipts(self, sid):
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
+
+    def records(self, table, sid=None):
+        if table not in ('incidents', 'recoveries', 'controls'):
+            raise ValueError('unsupported projection table')
+        sql, args = f'SELECT body FROM {table}', ()
+        if sid is not None:
+            sql, args = sql + ' WHERE sid=?', (sid,)
+        return [json.loads(row[0]) for row in self.db.execute(sql, args)]
+
+    def incidents(self, cursor=None, sid=None, limit=100):
+        # The ONE feed uses ordinary durable cursors and therefore composes with replay/raw.
+        seq = self.parse_cursor(cursor)
+        limit = min(max(int(limit), 1), 500)
+        sql, args = "SELECT * FROM events WHERE seq>? AND kind='incident'", [seq]
+        if sid is not None:
+            sql, args = sql + ' AND sid=?', args + [sid]
+        rows = self.db.execute(sql + ' ORDER BY seq LIMIT ?', (*args, limit + 1)).fetchall()
+        items = [{**json.loads(row['detail']), 'cursor': self.cursor(row['seq'])} for row in rows[:limit]]
+        return {'incidents': items, 'cursor': items[-1]['cursor'] if items else self.cursor(seq),
+                'has_more': len(rows) > limit, 'gap': False}
 
     def permission(self, sid, generation, rid, body=None):
         if body is not None:

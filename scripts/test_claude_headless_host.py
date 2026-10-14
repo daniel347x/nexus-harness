@@ -45,7 +45,7 @@ async def setup(tmp_path):
     row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku',
                              effort='low', system_prompt='fixture', role='worker')
     session = host.sessions[sid]
-    await until(lambda: session.record['state'] == 'ready')
+    await until(lambda: session.record['state'] == 'ready' and not session.record.get('setting_control_pending'))
     return host, serving, client, row, session
 
 
@@ -256,6 +256,9 @@ def test_replay_reconnect_slow_subscriber_and_foreign_cursor(tmp_path):
             await asyncio.sleep(.03)
             subscriber.cancel()
             await asyncio.gather(subscriber, return_exceptions=True)
+            for incident_id in list(session.record.get('pending_escalations', [])):
+                await client.acall('resolve_incident', execution_id=row['execution_id'],
+                    incident_id=incident_id, disposition='Fixture operator inspected unknown dialog; next turn authorized')
             second, _ = await send(client, row, 'after disconnect')
             await until(lambda: host.store.get('receipts', session.sid, second)['completed'])
             assert session.process.returncode is None

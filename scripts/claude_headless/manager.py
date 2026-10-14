@@ -1,0 +1,210 @@
+"""Body-only native Manager prompt composition.
+
+The Manager's doctrine is the body of ``agents/agent/manager.md`` — the OpenCode primary agent whose
+body is the whole Manager system prompt. The persistent headless host needs the same doctrine as a
+plain prompt body for Claude Code, with OpenCode-only mechanics replaced by the native harness's,
+terminal-only guidance dropped, and the doctrine itself otherwise untouched:
+
+- the YAML frontmatter is removed, so no ``mode``/``model``/``permissions`` lines reach a native
+  prompt;
+- the exact doctrine passages that describe OpenCode-only mechanics are replaced (see
+  :data:`BODY_OVERRIDES`) with native equivalents: the native Workflowy tool names and connection
+  reporting, no fabricated context tool, Claude Code's own oversight of oversized results, and its
+  own Grep/Glob tools;
+- an adapted native runtime section (:data:`NATIVE_RUNTIME`) closes the prompt. It is derived from
+  the generic WSL manager guidance but with its terminal-only directions removed — no ``/context``
+  command, no Remote Control, no pane history — and it claims nothing about native context.
+
+Composition is deterministic and fail-closed: every override anchor must appear exactly once in the
+source, so doctrine drift stops the launch instead of silently composing a stale prompt. This module
+performs no inference, writes no file and never talks to the host.
+"""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import re
+
+MANAGER_PATH = Path(__file__).resolve().parents[2] / "agents" / "agent" / "manager.md"
+"""The Manager doctrine source; its frontmatter-stripped body is the whole system prompt."""
+
+_FRONTMATTER = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n", re.DOTALL)
+
+NATIVE_RUNTIME = """\
+---
+
+# RUNTIME: NATIVE HEADLESS CLAUDE CODE (overrides the OpenCode and pane assumptions above)
+
+You are the Manager in the official Claude Code CLI on **WSL/Linux**, launched by the persistent
+local headless host under Dan's own Max subscription and driven with no terminal and no browser pane
+in the loop. Everything above about the Manager role, Workflowy, the Manager Sessions Dock, the
+Toolkit and initiative applies unchanged; this section adapts the harness.
+
+- **Shell and file tools** are Claude Code's Bash, Read, Write, Edit, Grep and Glob. Windows drive
+  paths translate to `/mnt/e/…`; use WSL paths for Bash. Never search `__repos` or a repository root
+  recursively — the rule above applies to these tools exactly as written.
+- **Native Workflowy names** under the MCP server key `workflowy` are `mcp__workflowy__node`,
+  `mcp__workflowy__anchor`, `mcp__workflowy__beacon`, `mcp__workflowy__glimpse`,
+  `mcp__workflowy__lightning_rod`, `mcp__workflowy__slice_group`, `mcp__workflowy__tag` and
+  `mcp__workflowy__system` (each with the same prefix), not doubled `workflowy_*` names. Calls keep
+  the `{verb, params}` form; use each family's `describe` before guessing nested payloads. Report
+  missing native discovery/connection in one line; never substitute an OpenCode MCP receipt.
+- **OpenCode programs still run through the bridge**:
+  `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ‹name› [args…]` —
+   use `fresh` / `scouted` dispatch from this native Manager. The existing OpenCode `fork` route
+   still requires a real OpenCode source session; this native conversation is never its source. Native sessions
+  stay native: **never pass a native Claude session UUID (`cc-‹uuid›`), or a native transcript id,
+  through OpenCode's fuzzy `ses_` resolvers, and never ask OpenCode to drive, resume or fork this
+  conversation.**
+- **Not available natively:** `manager-quick`, the `quick-*` agents and the OpenCode model-named
+  workers are OpenCode-only; dispatch them through `oc.sh` as above (⚡ QUICK PROGRAM via
+   `oc.sh quick`, an OpenCode seat via `oc.sh seat quick`). Do not substitute native Agent/Task
+   for Toolkit workers, helpers or Conductors; native seat integration is not installed here.
+- **Model and effort:** the launch requests one explicit model and effort; the request is not proof
+  of what is effective. Never claim an effective model or effort change you did not observe, and do
+   not alter global native model/effort defaults silently.
+   Native switches are Anthropic models only, through the host's correlated controls and applied
+   readback. Cross-provider identity discussion above does not enable GPT or other-provider live
+   switching in this conversation. A model switch can invalidate cache; no simulated confirmation
+   screen is required.
+- **Oversized output:** read a saved or truncated result from its file rather than re-running its
+  producer — saved artifacts may be limited and an irreversibly lost excerpt cannot be restored.
+  Capture consequential command output in authorized files before formatting, and report actual
+  exits and receipts; a raised output limit or a timeout is not completion proof.
+- **Launch-local, not global:** this is an appended per-run prompt with a private MCP configuration;
+  nothing is written to `~/.claude/settings.json` or the login. A100 SSH, native worker definitions
+  and OpenCode plugin equivalents are absent or unqualified; do not claim they migrated with this
+  prompt.
+"""
+
+BODY_OVERRIDES = (
+    (
+        "native-workflowy-tools",
+        "**The Workflowy tools (`glimpse`, `node`, `anchor`, …) must be in your tool list.**",
+        "**The native Workflowy tools (`mcp__workflowy__glimpse`, `mcp__workflowy__node`, "
+        "`mcp__workflowy__anchor`, …) must be in your tool list.**",
+    ),
+    (
+        "native-mcp-discovery",
+        "(A known OpenCode gotcha: the first turn in a folder OpenCode hasn't used since its last "
+        "restart can arrive without its MCP tools. Say so, and Dan will retry.)",
+        "(A native session can come up without its Workflowy MCP tools or discovery: report the "
+        "missing native connection in one line and stop — never substitute an OpenCode MCP receipt "
+        "or fabricate a tool result.)",
+    ),
+    (
+        "native-context",
+        "**Context:** Dan watches the session's context himself; during a long operation you can "
+        "check your own with the `context_status` tool, which reports how full you are and "
+        "recommends when to wrap up.",
+        "**Context:** Dan watches the session's context himself. `context_status` is OpenCode-only "
+        "and absent here; no native context meter is qualified yet — never claim, invent or "
+        "fabricate a context reading.",
+    ),
+    (
+        "native-oversized-output",
+        "**Oversized tool output.** Workflowy results reach you whole (all but `node scry` / "
+        "`export`). Any other tool's result over about 50 KB arrives as a compact stub: the total "
+        "size, the `outputPath` of the full output on disk, a small sample, and the line to "
+        "continue from. When you need the full data, read that path from the given offset; don't "
+        "re-run the command. OpenCode's `read` tool returns at most 2,000 lines per call and ends a "
+        "longer file with `[Output truncated. Continue reading with offset: N]`.",
+        "**Oversized tool output.** Inspect what was actually delivered; Workflowy whole-result "
+        "delivery requires the deployed catalog metadata and its live qualification. Native "
+        "500K-character/transport caps remain; use honest note windows or saved artifacts beyond "
+        "them. When a result says it was truncated or saved to a file, read the rest from that "
+        "file instead of re-running the producer. Claude Code's Read returns at most 2,000 lines "
+        "per call; continue a longer file with an offset window.",
+    ),
+    (
+        "native-grep-glob",
+        "When searching files, prefer OpenCode's own `grep` and `glob` tools over `rg` / `grep` / "
+        "`find` in the shell:\n"
+        "\n"
+        "- **Searching file contents:** `grep` (parameters: `pattern`, `path`, optional `include` "
+        "glob, `literal`, `caseSensitive`, `limit`). Built on ripgrep: it honours `.gitignore`, is "
+        "case-sensitive by default, returns 100 results by default with a truncation note, and "
+        "times out after 30 seconds; results come grouped by file, with line numbers.\n"
+        "- **Searching file names / paths:** `glob` (parameters: `pattern`, `path`, optional "
+        "`hidden`, `limit`).\n"
+        "\n"
+        "The shell's `rg` remains available when specialized flags are needed (context lines with "
+        "`-C`, columns with `--column`, piping), but `grep` and `glob` are the go-to default for "
+        "files the map doesn't cover and for what it can't answer (call sites, string occurrences, "
+        "tests). One known weakness of `grep`: it cuts a very long line at 2,000 characters from "
+        "the start, so a hit far into a long line (a one-line beacon comment or docstring) may not "
+        "show; `rg --column` in the shell finds it.",
+        "When searching files, prefer Claude Code's own **Grep** and **Glob** tools over `rg` / "
+        "`grep` / `find` in the shell:\n"
+        "\n"
+        "- **Searching file contents:** the **Grep** tool (pattern, path, an optional include "
+        "glob, case sensitivity, result limit). Built on ripgrep: it honours `.gitignore` and "
+        "returns results grouped by file, with line numbers.\n"
+        "- **Searching file names / paths:** the **Glob** tool (pattern, path, hidden files, "
+        "result limit).\n"
+        "\n"
+        "The shell's `rg` remains available when specialized flags are needed (context lines with "
+        "`-C`, columns with `--column`, piping), but Grep and Glob are the go-to default for files "
+        "the map doesn't cover and for what it can't answer (call sites, string occurrences, "
+        "tests). A hit far into a very long line (a one-line beacon comment or docstring) can be "
+        "cropped in a preview; `rg --column` in the shell finds it.",
+    ),
+)
+"""The exact OpenCode-only passages replaced for the native harness: (name, anchor, replacement).
+
+Each anchor must match the source body exactly once; :func:`compose_manager_prompt` refuses when an
+anchor is missing (doctrine drift) rather than composing a stale prompt.
+"""
+
+
+def _without_frontmatter(source: str, path: Path) -> str:
+    match = _FRONTMATTER.match(source)
+    if match is None:
+        raise ValueError(f"the Manager source has no YAML frontmatter to strip: {path}")
+    return source[match.end():]
+
+
+def _apply_overrides(body: str, path: Path) -> tuple[str, list[str]]:
+    applied: list[str] = []
+    for name, anchor, replacement in BODY_OVERRIDES:
+        found = body.count(anchor)
+        if found != 1:
+            raise ValueError(
+                f"Manager doctrine drift: the {name} override anchor must match exactly once in "
+                f"{path} (found {found}); refusing to compose a stale prompt")
+        body = body.replace(anchor, replacement, 1)
+        applied.append(name)
+    return body, applied
+
+
+# @beacon[
+#   id=opc@compose_manager_prompt,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Composes the body-only native Manager prompt from the source doctrine; five exact anchors are replaced and any drift refuses loudly.,
+# ]
+def compose_manager_prompt() -> dict:
+    """Compose the body-only native Manager prompt; fail loudly on any doctrine drift.
+
+    Reads :data:`MANAGER_PATH`, strips its frontmatter, applies every :data:`BODY_OVERRIDES`
+    replacement (all or nothing) and closes the text with :data:`NATIVE_RUNTIME`.
+
+    Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides"}``:
+    the composed system prompt as text, the doctrine file's path and byte SHA-256, the composed
+    text's byte SHA-256 and size, and the names of the overrides that were applied. Raises
+    ``ValueError`` for a missing frontmatter or a drifted anchor; it never writes, launches or
+    infers anything.
+    """
+    raw_bytes = MANAGER_PATH.read_bytes()
+    source = raw_bytes.decode("utf-8")
+    body = _without_frontmatter(source, MANAGER_PATH)
+    body, applied = _apply_overrides(body, MANAGER_PATH)
+    text = body.rstrip() + "\n\n" + NATIVE_RUNTIME.strip() + "\n"
+    return {
+        "text": text,
+        "source_path": str(MANAGER_PATH),
+        "source_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "bytes": len(text.encode("utf-8")),
+        "overrides": applied,
+    }

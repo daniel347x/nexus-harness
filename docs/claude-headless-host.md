@@ -1,10 +1,11 @@
-# Persistent Claude host — U03 transport foundation
+# Persistent Claude host — transport, supervision and native controls
 
 This is a private local owner of the **official Linux Claude Code CLI**, not an inference proxy,
 terminal driver, pane server or replacement OpenCode client. Claude handles subscription login,
 inference, native tools/retries and transcripts. The host adds **no execution/control/initialize
-deadline**. It neither purchases usage nor logs in, upgrades, retries a turn or silently sends
-`continue`. Manager controls/supervision belong to U04, viewer/Send to U05/U06, seats to later units.
+deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
+`continue` only after an explicit terminal capacity/quota error or proved missing-result process
+exit, never during native retries or because of silence. Viewer/Send belong to U05/U06, seats to later units.
 
 ## Start explicitly, independently of the pane
 
@@ -30,8 +31,9 @@ Defaults:
   `prompt.md`, `settings.json`, `mcp.json` are private immutable-per-run snapshots.
 * `host.lock` plus `<uuid>/owner.lock`: exclusive `flock`; the native child inherits its UUID lock.
   Records include PID + Linux start ticks + boot ID. Restart reconciles witnesses/locks, exposes
-  lost owners as `ownership_unknown`, and indexes retained but previously unindexed trailing bytes
-  as `raw_reconciliation_gap`. It never automatically spawns another writer or replays an intent.
+  lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed bytes
+  as `raw_reconciliation_gap`. Neither permits a second writer or semantic replay. A proved gone
+  initialized owner with a missing result can resume the same UUID after its durable recovery claim.
 
 Operator-only test overrides: `--socket-path /short/private/host.sock --state-root /private/state`
 go **before** `start`, `serve` or `call`. Use one canonical state root in normal operation. These
@@ -62,21 +64,104 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 |---|---|
 | `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities. |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`. Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record. Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
-| `launch` with `resume:true` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same CWD/model/effort/role, exact prompt and config snapshots required; provenance retained. Explicit resume, not automatic crash recovery. Unsettled old receipts remain pending/uncertain and block fresh ordinary Send. |
+| `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/config snapshots; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
-| `state`, `list` | `state`: `execution_id`; `list`: `{}`. Launch/current owner, role/provenance, requested and actual choices, auth evidence, PID/start witness, generation, pending IDs, MCP/native-init pointers and infrastructure/protocol flags. `ready` means **transport initialized/Max confirmed**, not proven idle descendants or task success. Actual effort is unknown until U04 verifies controls. |
-| `control_receipt` | `execution_id`, `request_id` → pending/native initialize (or internal control) receipt; it stays pending without a reply. |
+| `state`, `list` | `state`: `execution_id`; `list`: `{}`. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
+| `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `permission_receipt` | `execution_id`, `generation`, `request_id` → full original lexical request/input, all reason fields, allow decision and exact response. |
 | `replay`, `subscribe` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. `subscribe` waits for a nonempty page; client `async for page in client.subscribe(...)` pulls pages. Foreign/ahead cursors refuse visibly. Disconnect cancels only that reader. |
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
 | `close_input` | `execution_id`, `generation`; explicit operator action, only without unsettled input. Queues close behind the single writer, records intent/EOF/exit. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
 
-`interrupt`, `set_model`, `apply_effort`, `get_settings` currently return explicit
-`status:"unsupported", unit:"U04"`. U04 adds correlated control/effective-readback policy, incident
-classification, background settlement, silence observation and crash recovery. No unsupported method
-is advertised as applied. No native context/seat/pane integration is claimed in U03.
+### U04 controls (exact `execution_id` + current integer `generation` required)
+
+`set_model(model)` and `apply_flag_settings(settings:{effortLevel:LEVEL})` / `apply_effort(effort)`
+are Manager-only, settled-turn-boundary operations serialized with Send. Native workers' choices
+stay fixed. Unique native request IDs, authority/intents/replies/readback are durable. A success
+response is only `replied`, not applied; subsequent `get_settings.applied` must match both model
+and effort. Same-value requests are verified `no_op_applied`. Missing reply stays pending forever;
+refused/unsupported/mismatched/uncertain settings keep Send blocked. Initial launch also requires
+applied readback before Send. Model switching may invalidate cache; no simulated confirmation dialog
+or global-default change. `get_settings()` is read-only and allowed busy, and can reconcile a lost
+caller without inventing missing applied evidence.
+
+`interrupt(authority:TEXT,cancel_queued:true,reason?:TEXT)` requires explicit operator/script authority,
+is allowed busy, and uses native control, not signals. Native `still_queued`/`cancelled` receipt is
+not settlement. Query `control_receipt` again for result/task evidence. Partial effects are not
+rolled back; explicit interrupt never schedules a continue. Control receipts preserve native `status`
+separately from operation `state`, `authority_cursor`, requested/readback/effective values,
+applied/blocks_send/disclosure, verified generation and interrupt settlement. A lost response means
+query receipt/state, not another semantic setter. No context/seat/pane integration is claimed in U04.
+
+### One incident feed and journaled recovery
+
+`incidents(execution_id?:ID,cursor?:CURSOR,limit?:100)` returns `incidents`, durable next `cursor`,
+`has_more`, `gap:false`; page until complete. Same cursor vocabulary as replay/raw. Each record:
+
+```json
+{"incident_id":"stable-key","execution_id":"cc-UUID","native_uuid":"UUID","generation":1,
+ "time":0,"category":"unknown","handler":"escalate","source_cursor":"store:seq",
+ "message_uuids":["input-UUID"],"detail":{},"task_acceptance":"unjudged",
+ "escalation":{"status":"pending","target":"Dan|owning_conductor","owning_conductor":"explicit-handle-or-null",
+ "parent":"parent-execution-or-null","owning_conductor_binding":"explicit|unbound; adapter must resolve program owner",
+ "program":"program-handle","socket":"socket-handle","delivery":"local_incident_feed; adapter_delivery_pending"}}
+```
+
+`incident(execution_id,incident_id)` reads current projection/disposition. Unknown Manager errors route
+to Dan; seats carry explicit `owning_conductor` launch metadata, parent, program/socket and
+pending adapter delivery. Auth/financial problems always alert Dan. This is a **durable local alert**,
+not a delivered Workflowy/browser notification; U05/U09 consume it. Operator
+`resolve_incident(execution_id,incident_id,disposition:TEXT)` acknowledges, never accepts the task,
+and appends a disposition event. Pending escalations block ordinary Send. Every permission request
+(full lexical request/reasons), denial, tool error, native retry, terminal error, crash, silence,
+recovery and infrastructure failure joins this feed. If the store itself fails, live
+`incident_unpersisted` says so honestly; new input is withheld.
+
+Registry (`supervision.classify_result`), applied only to terminal result error envelopes:
+
+| Match | Handler |
+|---|---|
+| authorized interruption + interrupted/aborted native reason | record; no continue |
+| not-logged-in/auth/401/OAuth | alert Dan; no auth changes/respawn |
+| entitlement/credits/billing/402/403/spend | alert Dan; no purchase/overage/fallback |
+| context/prompt too long; max turns; budget; invalid config/flag | continuation/configuration needed; escalate, never auto-compact |
+| exhausted 429/529/overload/quota/session limit | wait, one new UUID `continue` |
+| observed 500/timeout/malformed response, or unknown terminal error | durable escalation |
+
+Both `result` text and `errors[]` matter; `subtype:success` may have `is_error:true`. Denials/tool errors
+remain beside results, never algorithmic task failure (negative tests may expect them).
+`origin.kind:task-notification` synthetic results are separate; first main result is not background
+settlement. Every result has `task_acceptance:unjudged`.
+
+`recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
+reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
+Status scheduled → claimed **before launch/write** → accepted → completed/blocked. Explicit
+numeric/ISO reset/retry metadata governs waiting when available; otherwise conservative fallback
+**one hour** (human reset prose is not guessed). `system/api_retry` never causes a host Send and
+blocks a scheduled continuation. Recovery text starts `continue`, instructs inspection of native
+interrupted-tool/history receipts/postconditions, and contains no original input. Uncertain source
+receipts keep `effects:uncertain` and `superseded_by_recovery`, not completed. One automatic action per
+lineage; repeated failure or restart finding an uncertain claimed action escalates, never storms.
+`resolve_recovery(execution_id,recovery_id,disposition:TEXT)` explicitly cancels a still-scheduled
+action or dispositions a blocked/completed one after inspection. Claimed/accepted actions and
+unsettled native work refuse; acknowledgement never blindly cancels/replays an uncertain send.
+
+Launch/control models are `haiku`, `sonnet`, `opus` or explicit `claude-{haiku,sonnet,opus}-VERSION`
+names. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
+separately qualified; this is no automatic billing/fallback promise. Native context remains U07.
+
+Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
+judging; keep lock until both pipes EOF, reacquire and resume **same UUID** with stored snapshots and
+current verified choices. EOF while possibly live, unknown owner, unindexed raw gaps, deterministic
+startup failure or unresolved setting/interrupt effects never authorize replacement. Intentional
+idle exit is not task failure.
+
+Default silence observation threshold **600 seconds**, configurable via host `--silence-threshold`
+before `start`/`serve`. Active turn/initialize/control/native-retry/background silence records
+onset/duration/recovery. **Zero kill, signal, interrupt, close-stdin, abort, resend or relaunch effects**.
+One-second observer cadence and control polling cadence are not deadlines.
 
 ## Launch and permission policy
 
@@ -138,8 +223,8 @@ there is no bounded raw-record eviction. On disk/index failure, state reports `i
 withholds new input/durable-acceptance claims and keeps draining where possible; lost bytes are
 not called silence or retried. Raw records contain **full private tool inputs**; do not publish them.
 
-U04 extends `NativeSession.project/control`, `Host.dispatch/launch` and persistent Store projections;
-use the existing indexed raw/result/control evidence and same-UUID locks, not another supervisor.
+U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
+`Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.
 Results retain input UUID(s), origin, result_index, text/errors/denials, generation and raw cursor.
 Background-origin results do not complete the human input. Exit0 without a matching result becomes
 `uncertain`; unknown ownership never authorizes a second writer. **A receipt is not task acceptance.**
@@ -168,4 +253,4 @@ U04. Both native generations exited0 with owners gone; no production service was
 
 Workflowy ping does **not** activate/prove U02's 500K-character catalog metadata. Dan's separate idle
 daemon/catalog deployment and model-facing large-read gate remain pending per [ap:51LMDW] U02.
-This transport alone does not make the pane Manager usable; U04–U06 still have assigned work.
+This transport/control backend alone does not make the pane Manager usable; U05/U06 still have assigned work.

@@ -294,6 +294,8 @@ _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+\-\[\]]{0,127}")
 def _validated_model(model: str) -> str:
     if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
         raise ValueError(f"model must be a plain model name or alias: {model!r}")
+    if model not in ('haiku', 'sonnet', 'opus') and not re.fullmatch(r'claude-(?:haiku|sonnet|opus)-[0-9][0-9.-]*', model):
+        raise ValueError('native Max host requires haiku/sonnet/opus or an explicit matching Claude model; provider/paid-context routes are unqualified')
     return model
 
 
@@ -348,6 +350,7 @@ def build_launch(
     resume: bool = False,
     environ: dict | None = None,
     workflowy_url: str | None = None,
+    snapshot_source: str | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -389,19 +392,26 @@ def build_launch(
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
 
-    raw_profile = _profile_bytes()
+    source = Path(snapshot_source) if snapshot_source is not None else None
+    if source is not None and not resume:
+        raise ValueError('snapshot_source is resume-only')
+    raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
     profile = _load_profile(raw_profile)
     for name, value in profile["env"].items():
         child_env[name] = value
 
-    endpoint = _resolve_endpoint(workflowy_url, base_environ)
+    saved_mcp = (source / 'mcp.json').read_bytes() if source else None
+    endpoint = (_validate_endpoint(json.loads(saved_mcp)['mcpServers']['workflowy']['url'])
+                if source else _resolve_endpoint(workflowy_url, base_environ))
     child_env[BEARER_ENV] = _resolve_bearer(base_environ)
 
     prompt_path = run_dir / "prompt.md"
     settings_path = run_dir / "settings.json"
     mcp_path = run_dir / "mcp.json"
     prompt_bytes = system_prompt.encode("utf-8")
-    settings_bytes = (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if source and prompt_bytes != (source / 'prompt.md').read_bytes():
+        raise ValueError('resume prompt differs from snapshot')
+    settings_bytes = raw_profile if source else (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     mcp_config = {
         "mcpServers": {
             "workflowy": {
@@ -412,7 +422,7 @@ def build_launch(
             },
         },
     }
-    mcp_bytes = (json.dumps(mcp_config, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    mcp_bytes = saved_mcp if source else (json.dumps(mcp_config, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _write_private(prompt_path, prompt_bytes)
     _write_private(settings_path, settings_bytes)
     _write_private(mcp_path, mcp_bytes)

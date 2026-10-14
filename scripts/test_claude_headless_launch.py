@@ -128,7 +128,7 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
-        "resume", "environ", "workflowy_url",
+        "resume", "environ", "workflowy_url", "snapshot_source",
     ]
     assert parameters["run_dir"].default is inspect.Parameter.empty
     for name, parameter in parameters.items():
@@ -497,8 +497,11 @@ def test_a_braced_or_upper_case_uuid_is_canonicalized(tmp_path):
 def test_valid_models_and_efforts_are_accepted(tmp_path):
     for effort in launch.EFFORT_LEVELS:
         assert pair(build(tmp_path, effort=effort)["argv"], "--effort") == effort
-    for model in ("haiku", "sonnet", "claude-sonnet-5-5", "claude-opus-5-5[1m]"):
+    for model in ("haiku", "sonnet", "opus", "claude-sonnet-5-5", "claude-opus-5-5"):
         assert pair(build(tmp_path, model=model)["argv"], "--model") == model
+    for model in ('gpt-6', 'fable', 'claude-opus-5-5[1m]', 'default'):
+        with pytest.raises(ValueError, match='unqualified'):
+            build(tmp_path, model=model)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits only")
