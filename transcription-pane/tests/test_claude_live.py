@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
+import claude_live
 from claude_reader import ClaudeReader, ReaderError, BODY_LIMIT, SOURCE_LIMIT
 from claude_live import ClaudeFacade, PaneHostClient
 
@@ -82,6 +83,31 @@ class InertHost:
             data = raw[start:start+length]
             return {'base64': base64.b64encode(data).decode(), 'start': start,
                     'next_start': start+len(data), 'total': len(raw), 'has_more': start+len(data)<len(raw)}
+
+
+class DrainClock:
+    """Deterministic monotonic clock: drain-budget tests never sleep in real time."""
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+
+def charge_replay_time(host, clock, seconds):
+    """Charge fake elapsed time per replay continuation, like a busy durable feed."""
+    original = InertHost.call.__get__(host, InertHost)
+
+    def call(method, **params):
+        value = original(method, **params)
+        if method == 'replay':
+            clock.now += seconds
+        return value
+
+    host.call = call
 
 
 class LiveTests(unittest.TestCase):
@@ -489,6 +515,87 @@ class LiveTests(unittest.TestCase):
             self.reader.snapshot(call['callRef'], page['fileEpoch'])
         with self.assertRaises(ReaderError):
             self.reader.witness(call['callRef'], page['fileEpoch'])
+
+    def test_cold_open_drains_replay_continuations_before_the_first_page(self):
+        for n in range(600):
+            self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], 'a' + str(n))
+        address = self.address()
+        first = self.page(address)
+        # One cold request drains 500-event replay continuations itself; the indexed
+        # tail is already scanned when the first page is served.
+        self.assertEqual(first['status'], 'complete')
+        self.assertEqual(len(self.reader.indexes[EX].rows), 600)
+        self.assertEqual([p['limit'] for m, p in self.host.calls if m == 'replay'], [500, 500])
+        rows, page = list(first['events']), first
+        while page['hasMore']:
+            page = self.page({**address, 'cursor': page['nextCursor']})
+            rows.extend(page['events'])
+        self.assertFalse(page['hasMore'])
+        self.assertEqual([r['text'] for r in rows], [str(n) for n in range(600)])
+
+    def test_drain_stops_at_default_budget_and_the_target_path_continues(self):
+        for n in range(2000):
+            self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], 'a' + str(n))
+        clock = DrainClock()
+        charge_replay_time(self.host, clock, 0.6)
+        with patch.object(claude_live, 'time', clock):
+            first = self.page(self.address())
+            # The default budget keeps one request bounded and honest: the scanned
+            # prefix is retained, no event is lost, the status is not faked complete.
+            self.assertEqual(first['status'], 'indexing')
+            self.assertTrue(first['hasMore'])
+            self.assertTrue(first['targetRef'])
+            self.assertEqual(len(self.reader.indexes[EX].rows), 1500)
+            replay_limits = [p['limit'] for m, p in self.host.calls if m == 'replay']
+            self.assertGreaterEqual(len(replay_limits), 3)
+            self.assertEqual(set(replay_limits), {500})
+            # A stored target is still session authority, and the target path drains
+            # the remaining continuations to the tail.
+            second = self.page({'targetRef': first['targetRef']})
+            self.assertEqual(second['status'], 'complete')
+            self.assertEqual(len(self.reader.indexes[EX].rows), 2000)
+
+    def test_explicit_until_deadline_replaces_the_default_drain_budget(self):
+        for n in range(2000):
+            self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], 'a' + str(n))
+        clock = DrainClock()
+        charge_replay_time(self.host, clock, 0.6)
+        with patch.object(claude_live, 'time', clock):
+            idx = self.reader._index_live(EX)
+            self.reader._refresh(idx, until=clock.now + 5)
+            # An explicit observer deadline is honoured even past the 2s default budget.
+            self.assertEqual(idx.status, 'complete')
+            self.assertEqual(len(idx.rows), 2000)
+            self.assertGreater(clock.now - 1000.0, claude_live.DRAIN_BUDGET_SECONDS)
+        # A shorter explicit deadline stops the drain earlier than the default would.
+        self.reader.indexes.clear()
+        short = DrainClock(clock.now)
+        charge_replay_time(self.host, short, 0.6)
+        with patch.object(claude_live, 'time', short):
+            fresh = self.reader._index_live(EX)
+            self.reader._refresh(fresh, until=short.now + 0.9)
+            self.assertEqual(fresh.status, 'indexing')
+            self.assertEqual(len(fresh.rows), 500)
+            calls = len(self.host.calls)
+            self.reader._refresh(fresh, until=short.now)
+            self.assertEqual(len(self.host.calls), calls)  # no IPC after an expired explicit deadline
+
+    def test_drain_respects_retained_index_and_summary_limits(self):
+        self.reader.index_records = 700
+        for n in range(2000):
+            self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], 'a' + str(n))
+        page = self.page(self.address())
+        self.assertEqual(page['status'], 'index-limit')
+        self.assertEqual(len(self.reader.indexes[EX].rows), 700)
+        self.assertIn('Later history', page['indexLimit']['message'])
+        # The summary bound stops the drain the same way.
+        self.reader = ClaudeFacade(self.reader.history, self.host)
+        self.httpd.claude_reader = self.reader
+        self.reader.summary_limit = 3000
+        page = self.page(self.address())
+        self.assertEqual(page['status'], 'index-limit')
+        self.assertLess(len(self.reader.indexes[EX].rows), 50)
+        self.assertEqual(page['indexLimit']['summaryLimitBytes'], 3000)
 
 
 if __name__ == '__main__':

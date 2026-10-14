@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_live as cl
 import claude_reader as cr
 import server
-from test_claude_live import InertHost, EX, UUID
+from test_claude_live import InertHost, DrainClock, EX, UUID
 from test_claude_reader import record, SESSION
 
 
@@ -90,6 +90,14 @@ class StreamingTests(unittest.TestCase):
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         mounted, pages, args = {}, [], dict(self.address)
+        # Force real time-budget continuations, not the removed 100-raw-event cap.
+        clock, project = DrainClock(), self.reader._project
+        def slow_project(*args):
+            project(*args)
+            clock.now += 0.019
+        timing = patch.object(cl, 'time', clock)
+        projection = patch.object(self.reader, '_project', side_effect=slow_project)
+        timing.start(); projection.start()
         try:
             for _ in range(4):
                 connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=12)
@@ -118,6 +126,7 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(self.page(pages[-1])['eventUpdates'], [])
             self.assertEqual(self.reader.context(pages[-1]['targetRef'], 1)['text'], '[ASSISTANT]\n' + reply)
         finally:
+            projection.stop(); timing.stop()
             httpd.shutdown(); httpd.server_close(); thread.join()
 
     def test_native_stream_larger_than_one_delta_replay_keeps_full_last_reply(self):
@@ -125,18 +134,15 @@ class StreamingTests(unittest.TestCase):
         # A first observation during text streaming, then >100 queued native frames.
         for f in frames[:130]: self.add(f)
         first = self.page()
-        first = self.reader.events(**self.address, cursor=first['nextCursor'])
         self.assertEqual(first['status'], 'complete')
-        partial = first['eventUpdates'][0]
+        partial = first['events'][0]
         self.assertTrue(partial['partial'])
         self.assertGreater(len(partial['text']), 0)
         for f in frames[130:]: self.add(f)
-        middle = self.page(first)
-        self.assertEqual(middle['status'], 'indexing')
-        self.assertEqual(middle['indexingContinuation'], middle['nextCursor'])
-        growing = middle['eventUpdates'][0]
-        self.assertGreater(len(growing['text']), len(partial['text']))
-        last = self.reader.events(**self.address, cursor=middle['indexingContinuation'])
+        last = self.page(first)
+        self.assertEqual(last['status'], 'complete')
+        self.assertIsNone(last['indexingContinuation'])
+        self.assertGreater(len(last['eventUpdates'][0]['text']), len(partial['text']))
         self.assertEqual(last['eventUpdates'][0]['text'], reply)
         self.assertEqual(last['eventUpdates'][0]['recordRef'], partial['recordRef'])
         self.assertFalse(last['eventUpdates'][0]['partial'])
@@ -146,7 +152,9 @@ class StreamingTests(unittest.TestCase):
         for n in range(101): self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], str(n))
         first = self.page()
         self.assertTrue(first['hasMore'])
-        self.assertEqual(first['indexingContinuation'], first['nextCursor'])  # exactly at the indexed tail
+        self.assertEqual(first['status'], 'complete')
+        self.assertEqual(len(first['events']), 100)
+        self.assertIsNone(first['indexingContinuation'])  # ordinary unloaded history, not raw replay backlog
         self.reader._refresh(self.reader.indexes[EX])
         with patch.object(cl, 'PAGE_EVENTS', 10): page = self.page()
         self.assertTrue(page['hasMore'])

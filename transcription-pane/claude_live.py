@@ -25,6 +25,11 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            preview_data, scalar, utf8_tail, unwrap_paste, open_contained,
                            thinking_projection)
 
+# One viewer request drains durable replay continuations for at most this long before
+# handing the honest partial index back; _settle passes its own absolute observer
+# deadline instead. The envelope's continuation cursor resumes the rest.
+DRAIN_BUDGET_SECONDS = 2.0
+
 
 def canonical_uuid(value):
     try:
@@ -953,42 +958,67 @@ class ClaudeFacade:
         idx.content_witnesses.add((typ, scope, uuid, fingerprint))
         self._touch(idx, row)
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._refresh,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Bounded durable-replay drain: 500-event continuations until the indexed tail is scanned, the budget is spent or the retained index bounds stop it, keeping an honest partial index and cursor.,
+    # ]
     def _refresh(self, idx, until=None):
+        """Bounded durable-replay drain: consume replay continuations (500-event pages)
+        until the indexed tail is reached ('complete'), the time budget is spent
+        ('indexing', resumable from the retained cursor), or the retained index/summary
+        bounds stop it ('index-limit'). `until` is _settle's absolute observer deadline;
+        without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
         if idx.status == 'index-limit':
             return
-        page = self._call('replay', execution_id=idx.execution, cursor=idx.cursor, limit=100)
-        if page.get('gap'):
-            raise ReaderError(409, 'gap', 'durable replay gap; reselect')
-        work, cache, deadline = 0, {}, until or (time.monotonic() + 12)
-        for event in page['events']:
+        deadline = until if until is not None else time.monotonic() + DRAIN_BUDGET_SECONDS
+        while True:
             if (len(idx.rows) >= self.index_records or idx.revision >= self.index_records or idx.summary_bytes >= self.summary_limit):
                 idx.status = 'index-limit'
                 return
-            if work >= 1024 * 1024 or time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 idx.status = 'indexing'
                 return
-            idx.revision += 1
-            idx.dirty.clear()
-            try:
-                self._project(idx, event, cache)
-            except ReaderError as error:
-                if error.code in (409, 502):
-                    idx.revision -= 1
-                    raise
-                self._diagnostic(idx, event, error.status)
-            except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
-                self._diagnostic(idx, event, 'unsupported:' + str(error)[:160])
-            # Charge retained row deltas, not every rewritten copy of a live row.
-            # The event allowance covers other cursor/identity/diagnostic metadata.
-            idx.summary_bytes += 256
-            for row in idx.dirty.values():
-                retained = len(repr({k: v for k, v in row.items() if k != '_summary_size'}).encode())
-                idx.summary_bytes += retained - row.get('_summary_size', 0)
-                row['_summary_size'] = retained
-            idx.cursor = event['cursor']
-            work += event.get('length') or 0
-            idx.indexed_bytes += event.get('length') or 0
-        idx.status = 'indexing' if page['has_more'] else 'complete'
+            page = self._call('replay', execution_id=idx.execution, cursor=idx.cursor, limit=500)
+            if page.get('gap'):
+                raise ReaderError(409, 'gap', 'durable replay gap; reselect')
+            cache = {}
+            for event in page['events']:
+                if (len(idx.rows) >= self.index_records or idx.revision >= self.index_records or idx.summary_bytes >= self.summary_limit):
+                    idx.status = 'index-limit'
+                    return
+                if time.monotonic() > deadline:
+                    idx.status = 'indexing'
+                    return
+                idx.revision += 1
+                idx.dirty.clear()
+                try:
+                    self._project(idx, event, cache)
+                except ReaderError as error:
+                    if error.code in (409, 502):
+                        idx.revision -= 1
+                        raise
+                    self._diagnostic(idx, event, error.status)
+                except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
+                    self._diagnostic(idx, event, 'unsupported:' + str(error)[:160])
+                # Charge retained row deltas, not every rewritten copy of a live row.
+                # The event allowance covers other cursor/identity/diagnostic metadata.
+                idx.summary_bytes += 256
+                for row in idx.dirty.values():
+                    retained = len(repr({k: v for k, v in row.items() if k != '_summary_size'}).encode())
+                    idx.summary_bytes += retained - row.get('_summary_size', 0)
+                    row['_summary_size'] = retained
+                idx.cursor = event['cursor']
+                idx.indexed_bytes += event.get('length') or 0
+            if not page['has_more']:
+                idx.status = 'complete'
+                break
+            if time.monotonic() > deadline or not page['events']:
+                # Budget spent, or a continuation made no progress: keep the honest
+                # partial status; the envelope's continuation cursor resumes it.
+                idx.status = 'indexing'
+                return
         while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
             old = next(iter(self.indexes))
             if old == idx.execution:
@@ -1180,9 +1210,8 @@ class ClaudeFacade:
                 scope = 'main'
                 state = self._target_state(execution, generation)
                 idx = self._index_live(execution)
-                # One bounded refresh only: a stored Send target is session authority, so a
-                # cold/bursty/saturated index must never invalidate it or force the viewer's
-                # whole-log drain here. The envelope reports the honest index status.
+                # Drain within the normal refresh budget; a still-cold or saturated
+                # index is honest metadata, never a loss of session Send authority.
                 if leafRef:
                     # A context pin is different: unprocessed final replacements can
                     # change its old prefix. Catch up before claiming it unchanged.

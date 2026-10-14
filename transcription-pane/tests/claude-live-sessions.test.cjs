@@ -69,6 +69,44 @@ test('summary-only and full-event summaryUpdates reconcile selected tools, input
   await f.api.browse(host);const row=f.api.state.rows.get('r1'),button=row.calls[0].node;f.select(button.children[1]);delta=true;await f.api.page('delta','delta');assert.doesNotMatch(button.textContent,/new preview/);assert.match(f.api.state.rows.get('r2').node.textContent,/full event/);
   f.select(null);assert.match(button.textContent,/new preview/);assert.match(button.textContent,/87.9 KiB/);assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.requests.length,2);
 });
+test('every server call status, including not-final-fragment, survives summary updates; future cosmetic metadata is unknown',async()=>{
+  for(const status of ['not-final-fragment','streaming','stored','error','pending-or-missing','ambiguous','future-status']) {
+    let delta=false;const f=fixture(()=>delta?page([event(2)],{summaryUpdates:[{recordRef:'r1',block:0,id:'tool1',status,outputBytes:status==='future-status'?'unknown':null,inputBytes:'cosmetic'}],incidents:'future',traces:{},diagnostics:'future',branches:{}}):page([tool(1)]));
+    await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');
+    assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.failures,0);assert.equal(f.el('history-status').dataset.error,'false');assert.equal(f.api.state.rows.size,2);
+    assert.equal(f.api.state.rows.get('r1'),row);
+    assert.match(row.calls[0].node.textContent,new RegExp(status==='not-final-fragment'?'streaming.*not-final fragment':status==='future-status'?'unknown':status));
+  }
+});
+test('same uuid+scope is mounted once even when a page or resident update re-keys its recordRef',async()=>{
+  let delta=false;const f=fixture(()=>delta?page([{...event(1,'re-keyed'),recordRef:'replacement'}],{eventUpdates:[{...event(1,'final'),recordRef:'replacement'}]}):page([event(1),event(2),event(3)]));
+  await f.api.browse(host);const row=f.api.state.rows.get('r1');f.el('history-viewport').scrollTop=25;const scroll=f.el('history-viewport').scrollTop;
+  delta=true;await f.api.page('delta','delta');assert.equal(f.api.state.rows.size,3);assert.equal(f.el('history-events').children.length,3);assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose.textContent,'final');assert.equal(f.el('history-viewport').scrollTop,scroll);
+  f.api.reconcile([{...event(1),recordRef:'other-scope',scope:'worker'}],'forward','epoch');assert.equal(f.api.state.rows.size,4); // no text-only/uuid-only dedup
+  assert.throws(()=>f.api.reconcile([{...event(2),recordRef:'r1'}],'delta','epoch'),/conflicting event identity/);
+});
+test('a host final native uuid replaces its synthetic streaming uuid under the same record witness',async()=>{
+  const f=fixture(()=>page([{...event(1,'partial'),uuid:'synthetic',partial:true}]));await f.api.browse(host);const row=f.api.state.rows.get('r1');
+  f.api.reconcile([{...event(1,'final'),uuid:'native',partial:false}],'summary','epoch');
+  f.api.reconcile([{...event(1,'final'),uuid:'native',recordRef:'rekeyed'}],'summary','epoch');
+  assert.equal(f.api.state.rows.size,1);assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose.textContent,'final');assert.equal(f.api.state.identities.size,1);
+});
+test('malformed call identity refuses before deferring a selected event, but cosmetic metadata keeps its prose',async()=>{
+  let delta=false;const f=fixture(()=>delta?page([{...event(1,'retained prose'),status:'future-status',thinking:'future'},{...tool(2,'future-status'),calls:[{...tool(2).calls[0],outputBytes:'future'}]}]):page([tool(1)]));
+  await f.api.browse(host);const row=f.api.state.rows.get('r1');f.select(row.prose);const signature=row.signature,used=f.api.state.used;
+  assert.throws(()=>f.api.reconcile([{...tool(1),calls:[{...tool(1).calls[0],callRef:'bad/ref'}]}],'delta','epoch'),/call witness identity schema/);
+  assert.equal(row.signature,signature);assert.equal(f.api.state.used,used);assert.equal(row.deferred,null);
+  delta=true;await f.api.page('delta','delta');f.select(null);assert.equal(row.prose.textContent,'retained prose');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.rows.size,2);assert.equal(f.el('history-status').dataset.error,'false');
+});
+test('transient indexing failures stay neutral and capped at three seconds, then resume with the same cursor',async()=>{
+  let fail=false,stage=0;const f=fixture(url=>{
+    if(!url.startsWith('/api/claude/events'))return;
+    if(fail)throw new Error('offline');
+    return stage++===0?page([event(1)],{status:'indexing',hasMore:true,nextCursor:'scan',indexingContinuation:'scan'}):page([event(2)]);
+  });f.setNow(100000);await f.api.browse(host);fail=true;
+  for(let n=0;n<6;n++){const now=100000+n*3000;f.setNow(now);await f.api.poll();assert.equal(f.api.state.nextPoll,now+3000);assert.equal(f.el('history-status').dataset.error,'false');assert.match(f.el('history-status').textContent,/Loading history.*Retry in 3 s/);}
+  fail=false;f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(f.api.state.failures,0);assert.equal(f.api.state.rows.size,2);assert.equal(f.api.state.indexingContinuation,null);
+});
 test('selected and focused rows survive bounded eviction while held inspector identity remains independent',async()=>{
   const f=fixture();await f.api.browse(host);const row=f.api.state.rows.get('r1');f.select(row.prose);f.doc.activeElement=row.calls[0].node;f.api.state.accepted={key:row.calls[0].key,callRef:'call1',epoch:'mail',revision:1};
   f.api.reconcile(Array.from({length:240},(_,i)=>event(10+i)),'delta','epoch');assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,200);assert.equal(f.api.state.accepted.callRef,'call1');
@@ -109,8 +147,9 @@ test('cold host tail scans continue automatically and forward pages replace the 
   ][stage++]:undefined);
   await f.api.browse(host);const row=f.api.state.rows.get('r1'),prose=row.prose;
   assert.equal(prose.textContent,prefix);assert.equal(f.api.state.next,'scan1');
-  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(prose.textContent,reply.slice(0,900));
-  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(prose.textContent,reply);
+  assert.match(f.el('history-status').textContent,/Loading history … 1 events/);assert.equal(f.el('history-status').dataset.error,'false');
+  // No clock advance / 600 ms interval per page: one poll drains both continuations.
+  await f.api.poll();assert.equal(prose.textContent,reply);
   assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose,prose);assert.equal(f.api.state.rows.size,2);
   assert.equal(f.api.state.indexingContinuation,null);assert.equal(f.api.state.next,null);
   assert.deepEqual(f.requests.map(([u])=>new URLSearchParams(u.split('?')[1]).get('cursor')),[null,'scan1','scan2']);
@@ -124,8 +163,7 @@ test('a live delta replay backlog continues after hasMore instead of stranding t
     page([{...event(2,reply),kind:'result'}],{eventUpdates:[{...event(1,reply),partial:false}]})
   ][stage++]:undefined);
   await f.api.browse(host);const row=f.api.state.rows.get('r1');
-  f.setNow(f.api.state.nextPoll);await f.api.poll();assert.ok(f.api.state.next);assert.equal(row.prose.textContent,reply.slice(0,30));
-  f.select(row.prose);f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(row.prose.textContent,reply.slice(0,30));assert.ok(row.deferred);
+  f.select(row.prose);f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(row.prose.textContent,'Line one');assert.ok(row.deferred);
   f.select(null);assert.equal(row.prose.textContent,reply);assert.equal(row.deferred,null);assert.equal(f.api.state.order.filter(k=>k==='r1').length,1);
   assert.match(f.requests[1][0],/cursor=delta/);assert.match(f.requests[2][0],/cursor=live-scan/);
 });
@@ -186,13 +224,15 @@ test('thinking selection and focused disclosure removal defer repaint; accountin
   f.doc.activeElement=block.summary;f.api.reconcile([event(1)],'delta','epoch');f.api.flushRepaints();assert.equal(block.node.parentNode,row.node);assert.ok(row.deferred);
   f.doc.activeElement=null;f.api.flushRepaints();assert.equal(block.node.parentNode,null);assert.equal(row.thinking.length,0);
 });
-test('omitted/redacted/body-limit summaries never render opaque text and invalid schemas refuse',async()=>{
+test('omitted/redacted/body-limit/unknown summaries never render opaque text; identity schemas still refuse',async()=>{
   const f=fixture(()=>page([event(1)]));await f.api.browse(host);
   for(const [i,availability]of ['omitted','redacted','body-limit'].entries()){
     f.api.reconcile([{...event(i+2),thinking:[thinking('OPAQUE_SIGNATURE_OR_REDACTED_DATA',false,availability)]}],'forward','epoch');const row=f.api.state.rows.get('r'+(i+2));assert.doesNotMatch(row.node.textContent,/OPAQUE/);assert.match(row.thinking[0].summary.textContent,new RegExp(availability));
   }
+  f.api.reconcile([{...event(1),thinking:[thinking('OPAQUE',true,'invented')]}],'delta','epoch');
   const row=f.api.state.rows.get('r1'),signature=row.signature,used=f.api.state.used;
-  assert.throws(()=>f.api.reconcile([{...event(1),thinking:[thinking('bad',true,'invented')]}],'delta','epoch'),/invalid thinking/);assert.equal(row.signature,signature);assert.equal(f.api.state.used,used);
+  assert.match(row.thinking[0].body.textContent,/availability unknown/);assert.doesNotMatch(row.node.textContent,/OPAQUE/);
+  assert.throws(()=>f.api.reconcile([{...event(1),thinking:[thinking('bad',true,'stored',-1)]}],'delta','epoch'),/invalid thinking/);assert.equal(row.signature,signature);assert.equal(f.api.state.used,used);
 });
 test('large thinking bodies obey window budget and cannot silently crop selected text',async()=>{
   const f=fixture(()=>page([{...event(1),thinking:[thinking('a'.repeat(5*1024*1024))]}]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),used=f.api.state.used;f.select(row.thinking[0].body);

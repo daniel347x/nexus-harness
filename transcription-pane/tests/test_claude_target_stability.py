@@ -8,10 +8,12 @@ import tempfile
 import unittest
 import uuid as uuidlib
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from claude_reader import ClaudeReader, ReaderError
 from claude_live import ClaudeFacade
+import claude_live as cl
 from test_claude_live import EX, UUID
 from test_claude_manager import ManagerHost
 from test_claude_reader import SESSION, record
@@ -80,12 +82,13 @@ class TargetStabilityTests(unittest.TestCase):
         page = self.reader.events(**self.address())
         target = page['targetRef']
         before = {k: page['targetInfo'][k] for k in ('executionId', 'generation', 'role', 'capabilities')}
-        # A burst far beyond one replay page leaves the index behind ...
+        # An exhausted observer budget can leave a burst behind ...
         for n in range(250):
             self.host.frame('assistant', [{'type': 'text', 'text': 'burst ' + str(n)}], uid(100 + n))
-        again = self.reader.events(targetRef=target)
+        with patch.object(cl, 'DRAIN_BUDGET_SECONDS', 0):
+            again = self.reader.events(targetRef=target)
         self.assertEqual(again['targetRef'], target)
-        self.assertEqual(again['status'], 'indexing')  # one bounded refresh; no whole-log drain
+        self.assertEqual(again['status'], 'indexing')  # budget spent, session authority retained
         self.assertEqual(again['targetInfo']['status'], 'indexing')
         for key, value in before.items():
             self.assertEqual(again['targetInfo'][key], value, key)
@@ -117,7 +120,8 @@ class TargetStabilityTests(unittest.TestCase):
     def test_fresh_ready_manager_reselect_needs_no_whole_log_drain(self):
         for n in range(250):
             self.host.frame('assistant', [{'type': 'text', 'text': 'stored ' + str(n)}], uid(100+n))
-        page = self.reader.events(**self.address())
+        with patch.object(cl, 'DRAIN_BUDGET_SECONDS', 0):
+            page = self.reader.events(**self.address())
         self.assertEqual(page['status'], 'indexing')
         self.assertTrue(page['targetRef'])
         self.assertTrue(page['targetInfo']['capabilities']['nativeInput'])

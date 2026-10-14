@@ -21,7 +21,9 @@ The selected-session banner stays visible above the viewer: Idle, Thinking (obse
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
 last-event age. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
-rows until their final replacements. Bounded host replay continuations automatically
+rows until their final replacements. Host replay drains 500 raw events per host
+page within a two-second refresh budget; tail-only indexing continuations follow
+back to back with UI yields and a neutral loading/event-count label. They automatically
 finish scanning the indexed tail, including an already-completed last reply on
 first opening; later pages carry replacements for earlier streaming rows too.
 Unloaded conversation history still requires More/Jump to latest. Thinking summaries are separate safe-text
@@ -33,7 +35,12 @@ Native result receipts are small end-of-turn markers (outcome, available token
 usage/permission denials and **list-price estimated cost, not billed Max/API
 spend**), never a second copy of the final reply. Selected host views observe at
 600ms cadence; stored history retains 3s, hidden views pause, and failures retain
-the existing 3–15s backoff and no-overlap/read limits.
+the existing 3–15s backoff and no-overlap/read limits; indexing retries remain
+neutral and capped at three seconds. A streaming `not-final-fragment` call is
+labeled streaming; unknown cosmetic statuses/counts/disclosures are labeled
+unknown rather than rejecting a whole page. Identity/epoch/schema and resource
+boundaries still refuse. Resident events deduplicate by UUID plus scope even if
+a later page changes their opaque record handle; no text-only deduplication.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
 from the editor, after **Use-for-target**; the server checks role, exact UUID and current generation.
 Workers, Conductors and unmanaged history remain view-only, including direct hotkeys/API calls,

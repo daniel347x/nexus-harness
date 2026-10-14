@@ -5,6 +5,9 @@
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  // Wire vocabulary used by both the native reader and the host call join. New
+  // display statuses are not identity failures: retain the event, label unknown.
+  const CALL_STATUS = Object.freeze({'not-final-fragment':'streaming (not-final fragment)',streaming:'streaming',stored:'stored',error:'error','pending-or-missing':'pending-or-missing',ambiguous:'ambiguous'});
   // @beacon[
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
@@ -17,11 +20,17 @@
     const origin = view?.origin || view?.location?.origin;
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listCursor:null, listBack:[], listNext:null, listAbort:null, abort:null, loading:false,
-      pages:[], pageAt:-1, rows:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
+      pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null };
+      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null, warnings:new Set() };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
+    function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
+    function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
+    function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
+    function callStatus(value) {if(Object.hasOwn(CALL_STATUS,value))return CALL_STATUS[value];warn('call status');return 'unknown';}
+    function eventIdentity(event) {return typeof event.uuid==='string'&&event.uuid?JSON.stringify([event.scope ?? state.scope.scopeRef,event.uuid]):null;}
+    function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
     async function json(url, options = {}) {
       const ctrl = new AbortController(), abort = () => ctrl.abort();
@@ -96,10 +105,11 @@
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
       if(Object.hasOwn(data,'liveState'))state.liveState=data.liveState;
       if(Object.hasOwn(data,'incidents')){
-        if(!Array.isArray(data.incidents) || data.incidents.length>100)throw new Error('invalid incident page schema');
+        const incidents=listField(data.incidents,'incidents').filter(i=>i&&typeof i==='object').slice(-100);
+        if(incidents.length!==data.incidents?.length)warn('incidents');
         const incidentKey=i=>JSON.stringify([i.execution_id,i.generation,i.incident_id || i.cursor || JSON.stringify(i)]);
         const seen=new Map(state.incidents.map(i=>[incidentKey(i),i]));
-        for(const i of data.incidents)seen.set(incidentKey(i),i);
+        for(const i of incidents)seen.set(incidentKey(i),i);
         state.incidentOverflow ||= seen.size>100;state.incidents=[...seen.values()].slice(-100);state.incidentsKnown=true;
       }
       const row=state.session || {},info=state.targetInfo || row,host=row.source==='host';
@@ -143,7 +153,8 @@
     function reset() {
       state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
       state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
-      state.rows.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
+      state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -178,7 +189,7 @@
     }
     function protectedRow(row) {return selected(row.node)||contains(row.node,doc.activeElement);}
     function removesFocusedTool(row,event) {return row.calls.some(call=>contains(call.node,doc.activeElement)&&!(event.calls || []).some(c=>c.id===call.id&&c.block===call.block)) ||
-      row.thinking.some(block=>contains(block.node,doc.activeElement)&&!(event.thinking || []).some(b=>b.blockIndex===block.blockIndex));}
+      row.thinking.some(block=>contains(block.node,doc.activeElement)&&!listField(event.thinking,'thinking').some(b=>b?.blockIndex===block.blockIndex));}
     function text(node,value) {if(node.textContent!==value)node.textContent=value;}
     function mark() {
       for(const row of state.rows.values())for(const call of row.calls){
@@ -188,9 +199,11 @@
       }
     }
     function validateThinking(event) {
-      if(!Array.isArray(event.thinking || []) || (event.thinking || []).some((b,i,all)=>!b || !Number.isSafeInteger(b.blockIndex) || b.blockIndex<0 ||
-        !['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
-        (b.availability==='stored'&&typeof b.text!=='string') || all.findIndex(x=>x.blockIndex===b.blockIndex)!==i))throw new Error('invalid thinking summary schema');
+      const blocks=listField(event.thinking,'thinking');
+      if(blocks.some((b,i,all)=>!b || !Number.isSafeInteger(b.blockIndex) || b.blockIndex<0 ||
+        all.findIndex(x=>x.blockIndex===b.blockIndex)!==i))throw new Error('invalid thinking summary identity schema');
+      for(const b of blocks)if(!['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
+        (b.availability==='stored'&&typeof b.text!=='string'))warn('thinking display metadata');
     }
     function resultMarker(event) {
       const receipt=event.receipt || {},parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
@@ -226,15 +239,15 @@
         text(row.prose,typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`);
       }
       const thinking=[];
-      for(const b of result?[]:event.thinking || []) {
+      for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
         if(!block) {
           const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
-          details.open=b.streaming;details.append(summary,body);block={node:details,summary,body,blockIndex:b.blockIndex};
+          details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,body,blockIndex:b.blockIndex};
         }
         text(block.summary,'Thinking summary'+(b.streaming?' · streaming':'')+(b.availability==='stored'?'':' · '+b.availability));
         const unavailable={omitted:'Summary not recorded.',redacted:'Thinking summary redacted.', 'body-limit':'Summary unavailable: body limit (not cropped).'};
-        text(block.body,b.availability==='stored'?b.text:unavailable[b.availability]);
+        text(block.body,b.availability==='stored'&&typeof b.text==='string'?b.text:unavailable[b.availability] || 'Summary availability unknown.');
         thinking.push(block);
       }
       for(const block of row.thinking)if(!thinking.includes(block))block.node.remove();
@@ -258,13 +271,14 @@
           call={node:button};
         }
         const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name});
-        button.setAttribute('aria-label','Inspect '+c.name+' · '+c.status);
-        text(button.children[0],`${c.name} · ${c.status}`);
+        const status=callStatus(c.status);
+        button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
+        text(button.children[0],`${c.name} · ${status}`);
         const previewSignature=JSON.stringify([c.name,c.previewData]);
         if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
         for(const [i,name,value] of [[0,'In',c.inputBytes],[1,'Out',c.outputBytes]]) {
-          const caption=button.children[2].children[i];text(caption,name+' stored: '+opcToolText.size(value));
-          caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,value);
+          const caption=button.children[2].children[i],known=count(value,name+' bytes');text(caption,name+' stored: '+opcToolText.size(known));
+          caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
         }
         button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});calls.push(call);
       }
@@ -276,7 +290,7 @@
         if(node.insertBefore)node.insertBefore(calls[i].node,next);else node.append(calls[i].node);
       }
       row.calls=calls;node.classList.toggle('has-tools',!!calls.length);
-      const orphan=event.orphanResults?.length?'Orphan tool results: '+event.orphanResults.join(', '):'';
+      const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
@@ -292,6 +306,7 @@
         if(key===undefined)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
         if(key===state.order.at(-1))state.tailEvicted=true;
         const row=state.rows.get(key);state.order.splice(state.order.indexOf(key),1);state.used-=row.size;row.node.remove();state.rows.delete(key);
+        if(row.identity)state.identities.delete(row.identity);
       }
     }
     // @beacon[
@@ -311,20 +326,29 @@
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile stable record and thinking-block keys in place, defer selected text through partial-final updates and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
+    //   comment=Reconcile record and UUID-scope keys without duplicate mounts, defer selected partial-final text and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
     // ]
     function reconcile(events, mode, epoch) {
       const saved=anchor(), follow=atLatest(), added=[];
       for(const event of events) {
+        if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
+        const calls=event.calls || [];
+        if(calls.some((c,i)=>!c || !ref(c.callRef) || !Number.isSafeInteger(c.block) || c.block<0 || typeof c.id!=='string' ||
+          calls.findIndex(x=>x?.id===c.id&&x?.block===c.block)!==i))throw new Error('invalid call witness identity schema');
         validateThinking(event); // refuse before accounting or deferring a new body
-        const key=event.recordRef, signature=JSON.stringify(event), old=state.rows.get(key);
+        const old=resident(event), identity=eventIdentity(event) || old?.identity || null, key=old?.key || event.recordRef, signature=JSON.stringify(event);
+        if(identity && state.identities.has(identity) && state.identities.get(identity)!==key)throw Object.assign(new Error('conflicting event identity; reload/reselect'),{code:409});
         if(old?.signature===signature)continue; // unchanged mounted prose/selection never repainted
         const held=old && (selected(old.node)||removesFocusedTool(old,event)),size=2*bytes(signature)+(held?2*bytes(old.renderedSignature):0);
         const protectedBytes=held?[...state.rows.values()].reduce((sum,r)=>sum+(r!==old&&protectedRow(r)?r.size:0),0):0;
         if(size+protectedBytes>WINDOW_BYTES)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
         const row=old || makeRow(event,epoch);
         if(old){state.used-=old.size;if(held)old.deferred={event,epoch};else updateRow(old,event,epoch);}else added.push(key);
-        row.signature=signature;row.size=size;
+        // A host final can supply a native UUID where its streaming row previously
+        // carried a synthetic one. The unchanged record witness owns that swap.
+        if(old?.identity && old.identity!==identity)state.identities.delete(old.identity);
+        row.signature=signature;row.size=size;row.key=key;row.identity=identity;
+        if(identity)state.identities.set(identity,key);
         state.rows.set(key,row);state.used+=row.size;
       }
       if(mode==='older')state.order=[...added,...state.order];else state.order.push(...added);
@@ -337,15 +361,15 @@
     }
     function summaryUpdates(updates) {
       const events=[];
-      for(const update of updates || []) {
-        const row=state.rows.get(update.recordRef);
+      for(const update of listField(updates,'summaryUpdates')) {
+        if(!update || typeof update!=='object'){warn('summary update');continue;}
+        const row=resident(update);
         if(Array.isArray(update.calls)){if(row)events.push(update);continue;} // host full-event projection
         const call=row?.calls.find(c=>c.id===update.id&&c.block===update.block);
         if(!call)continue; // no off-viewport body/row cache
-        if(!['streaming','stored','error','pending-or-missing','ambiguous'].includes(update.status) ||
-           (update.outputBytes!==null && (!Number.isSafeInteger(update.outputBytes)||update.outputBytes<0)))throw new Error('invalid call summary update');
+        callStatus(update.status);
         const event=events.find(x=>x.recordRef===update.recordRef) || JSON.parse(row.signature),entry=event.calls.find(c=>c.id===update.id&&c.block===update.block);
-        entry.status=update.status;entry.outputBytes=update.outputBytes;
+        entry.status=update.status;entry.outputBytes=count(update.outputBytes,'outputBytes');
         for(const name of ['previewData','inputBytes'])if(Object.hasOwn(update,name))entry[name]=update[name];
         if(!events.includes(event))events.push(event);
       }
@@ -361,13 +385,14 @@
         state.epoch=data.fileEpoch;state.leaf=data.leafRef;state.target=state.scope.label==='main'?data.targetRef:null;
         state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
-        for(const b of data.branches || []) {const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
+        for(const b of listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=data.status==='ambiguous'?'':data.leafRef;
         $('history-leaf').disabled=state.scope.label!=='main';
         reconcile(data.events,mode,data.fileEpoch);
         if(data.eventUpdates!==undefined) {
-          if(!Array.isArray(data.eventUpdates)||data.eventUpdates.length>100)throw new Error('invalid live event update schema');
-          reconcile(data.eventUpdates.filter(event=>state.rows.has(event.recordRef)),'summary',data.fileEpoch);
+          const updates=listField(data.eventUpdates,'eventUpdates');
+          if(updates.length>100)throw new Error('invalid live event update schema; page limit');
+          reconcile(updates.filter(event=>event&&resident(event)),'summary',data.fileEpoch);
         }
         summaryUpdates(data.summaryUpdates);
         const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
@@ -378,15 +403,18 @@
         if(data.indexingContinuation!=null && (state.session.source!=='host' || !ref(data.indexingContinuation) ||
           data.status!=='indexing' || !data.hasMore || data.indexingContinuation!==data.nextCursor))throw new Error('invalid indexing continuation schema');
         state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
-        state.failures=0;state.nextPoll=readStartedAt+pollDelay();
+        state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         const limit=data.indexLimit;
-        message('history-status',`${data.status} · ${data.change} · ${state.newCount} new events${data.hasMore?' · Later pages available':''}\n`+
+        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore?' · Later pages available':''}\n`+
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
-          `Traces: ${(data.traces||[]).join(', ') || 'none'}\n`+(data.diagnostics||[]).map(d=>`${d.offset}: ${d.status}`).join('\n'),data.status==='ambiguous'||!!limit);
+          `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
+          (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
       } catch(e) {if(generation===state.generation){
         state.observationError=e.message;activity();
         if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message))state.blocked=true;
-        state.nextPoll=Date.now()+Math.min(15000,3000*++state.failures);message('history-status','History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',true);
+        const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
+        state.nextPoll=Date.now()+Math.min(indexing?3000:15000,3000*++state.failures);
+        message('history-status',indexing?`Loading history … ${state.order.length} events · Retry in 3 s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!indexing);
       }} finally {if(generation===state.generation){state.loading=false;controls();}}
     }
     async function latest() {
@@ -470,7 +498,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Observe one bounded tail replay continuation or live delta per cadence; pause hidden views and preserve explicit older-history paging, backoff and no-overlap guards.,
+    //   comment=Drain tail-only indexing continuations back to back with UI yields; pause hidden views and preserve explicit older-history paging, backoff, viewport and no-overlap guards.,
     // ]
     async function poll() {
       flushRepaints();
@@ -480,8 +508,15 @@
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
           // Only the server's tail-only scan witness may auto-continue. Ordinary
           // unloaded conversation pages remain an explicit More/Jump action.
-          if(state.indexingContinuation)await page(state.indexingContinuation,'forward');
-          else if(state.delta && !state.next)await page(state.delta,'delta');
+          const generation=state.generation;
+          if(!state.indexingContinuation && state.delta && !state.next)await page(state.delta,'delta');
+          while(state.indexingContinuation && generation===state.generation && !state.loading && !state.blocked &&
+            Date.now()>=state.nextPoll && !doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')) {
+            const cursor=state.indexingContinuation;await page(cursor,'forward');
+            if(generation!==state.generation || state.failures)break;
+            if(state.indexingContinuation===cursor){warn('indexing cursor did not advance');state.nextPoll=Date.now()+3000;break;}
+            await new Promise(resolve=>setTimeout(resolve,0));
+          }
         }
       } finally {state.pollBusy=false;}
     }
