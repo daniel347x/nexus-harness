@@ -1611,6 +1611,23 @@ class ControllerTests(unittest.TestCase):
         cc.emit_telemetry(self.directory, "Stop", b"x" * (cc.HOOK_INPUT + 1))
         self.assertIn(b'"status": "unknown"', (self.directory / "telemetry.jsonl").read_bytes())
 
+    def test_notification_type_recorded_and_idle_reminder_never_blocks(self):
+        base = {"session_id": SESSION, "cwd": self.meta["cwd"], "transcript_path": str(Path(self.meta["root"]) / (SESSION + ".jsonl"))}
+        for note, kept in (("idle_prompt", "idle_prompt"), ("permission_prompt", "permission_prompt"), ("Bad Type", None), (None, None)):
+            cc.emit_telemetry(self.directory, "Notification", json.dumps({**base, "notification_type": note}).encode())
+            event = json.loads((self.directory / "telemetry.jsonl").read_bytes().splitlines()[-1])
+            self.assertEqual(event.get("notificationType"), kept)
+            self.assertNotIn("status", event)
+        self.assertEqual(self.controller.activity, "idle-candidate")
+        self.controller.observe(self.event(3, "Notification", notificationType="idle_prompt"))
+        self.assertEqual(self.controller.activity, "idle-candidate")
+        self.assertIsNone(self.controller.blocked_position)
+        for sequence, extra in ((4, {"notificationType": "permission_prompt"}), (5, {})):
+            self.controller.activity, self.controller.blocked_position = "idle-candidate", None
+            self.controller.observe(self.event(sequence, "Notification", **extra))
+            self.assertEqual(self.controller.activity, "unknown")
+            self.assertIsNotNone(self.controller.blocked_position)
+
     def test_hook_exact_input_boundary_and_duplicate_metadata_fail_closed(self):
         value = {"session_id": SESSION, "cwd": self.meta["cwd"],
                  "transcript_path": str(Path(self.meta["root"]) / (SESSION + ".jsonl")), "prompt": ""}

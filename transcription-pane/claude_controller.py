@@ -748,6 +748,10 @@ class ClaudeController:
                                           (key == "effort" and value not in EFFORTS)):
                     self._invalidate("invalid observed effective settings")
                     return False
+            if kind == "Notification" and event.get("notificationType") == "idle_prompt":
+                # Claude Code's "waiting for your input" reminder after a minute at its prompt. It is
+                # no dialog and no turn: activity, the Stop witness and the dialog floor stay as they were.
+                return True
             if kind in ("PermissionRequest", "Notification", "StopFailure"):
                 try:
                     self.blocked_position = self.checkpoint()["count"]
@@ -1980,6 +1984,12 @@ def emit_telemetry(directory, kind, raw, *, entry_at=None):
             if not isinstance(message, str):
                 raise ValueError("Stop lacks native turn witness")
             event["lastAssistantHash"] = hashlib.sha256(message.encode()).hexdigest()
+        if kind == "Notification":
+            # Which notification it is (permission_prompt, idle_prompt, ...). Absent or unfamiliar
+            # stays absent, and the controller then treats it as possibly blocking, as before.
+            note = value.get("notification_type")
+            if isinstance(note, str) and re.fullmatch(r"[a-z_]{1,64}", note):
+                event["notificationType"] = note
         model, effort = value.get("to_model") if kind == "PostModelSwitch" else value.get("model"), value.get("effort")
         if kind == "PostModelSwitch" and (not isinstance(model, str) or not model or len(model) > 256):
             raise ValueError("PostModelSwitch lacks effective model")
@@ -2529,15 +2539,36 @@ class PreflightCoordinator:
                                   "status": "isolated-test-only; no live deployment", "costBound": "two <=2KiB browser prompts; <=128-token requested replies"}), flush=True)
                 records = []
                 for kind, instruction in (
-                        ("send", "Select the exact UUID in this isolated history and Use for target. Inspect the REAL Workflowy pair. "
-                         "Dictate/refine a small multiline Unicode prompt ending with 'Reply in at most 128 tokens.' "
-                         "Arm&Send; leave it unchanged and observe confirmed-only clear/last-sent."),
-                        ("send", "Send a second SMALL prompt requesting at most 128 tokens. Before confirmation edit/restore/retarget; "
-                         "observe acceptance in original target with current draft/focus retained; keep a large OFFLINE stored call held independently."),
-                        ("model", "Use the browser DIRECT model control " + model + "; explicitly consent, Arm once, "
-                         "observe NEW PostModelSwitch/effective ACK. Cache/modal requires Release/official handling; NEVER repeat."),
-                        ("effort", "Use the browser DIRECT effort control " + effort + "; explicitly consent, Arm once, "
-                         "observe NEW effective ACK and disclosed default effect. No picker substitution/repeat.")):
+                        ("send", "FIRST BROWSER SEND. Scroll up to the line that starts {\"isolatedN3\": it gives this "
+                         "test's private pane address (http://127.0.0.1: and a port). Open that address in Chrome FIRST: it "
+                         "is the editor, and the history page can only hand things to an open editor. Then open the same "
+                         "address with /sessions on the end in a second tab: the history. In the history, click this test's "
+                         "session, then `Use for Refine / Send target`. Still in the history, click the Workflowy ping "
+                         "(mcp__workflowy__system): its full input and output appear in the editor's Tool inspector; look at "
+                         "them and leave it open. In the editor, type or dictate a short prompt of two or three lines with at "
+                         "least one non-ASCII character (an accent or an emoji), ending with exactly `Reply in at most 128 "
+                         "tokens.` Refine is optional. Press the ordinary Send ONCE: with a Claude target it is the protected "
+                         "Claude Send, the same as `Arm & Send this one draft`. Answer OK to its question. Do not touch the "
+                         "box while it is in flight. You should see Claude Code answer, the box clear only once the delivery "
+                         "shows confirmed, and `↩ last sent` bring your text back. Type the line below once you have seen that."),
+                        ("send", "SECOND BROWSER SEND. Keep the tool call open in the editor's Tool inspector (a large one "
+                         "if the history has one; the ping is fine): it must stay open, untouched by the Send. Type a new "
+                         "short prompt ending with exactly `Reply in at most 128 tokens.` and press Send ONCE. Right away, "
+                         "before the delivery shows confirmed, change the text in the box a little (add a word). You should "
+                         "see Claude Code receive the ORIGINAL text in this same session, the delivery show confirmed, and "
+                         "your edited text STAY in the box (it no longer matches what was sent, so it is not cleared). If "
+                         "it confirms too fast to edit, tell the Manager afterwards; still type the line below."),
+                        ("model", "MODEL CONTROL from the browser. In the editor, open `Claude native input`. Under "
+                         "Native model / effort, choose " + model + " in Request native model, tick the consent box (this "
+                         "may save your default model in Claude Code), and press `Arm one /model request` just once. You should "
+                         "see Effective observed show " + model + " and the control line say applied. If Claude Code shows a "
+                         "question or dialog instead, press `Release input for terminal approval`, answer it in the "
+                         "terminal yourself, and tell the Manager. Never press Arm a second time."),
+                        ("effort", "EFFORT CONTROL from the browser. Same section: choose " + effort + " in Request native "
+                         "effort, tick the consent box (this may save the default effort for this model), and press `Arm "
+                         "one /effort request` just once. You should see Effective observed show " + effort + " and the control "
+                         "line say applied, with the default effect stated. Do not use the terminal's /model picker instead, "
+                         "and never press Arm a second time.")):
                     if not self.ask(instruction, "OBSERVE " + kind.upper() + " " + c.meta["session"]):
                         raise ControllerError("integrated native/browser observation incomplete")
                     receipt = self.wait(lambda: self.n3_receipt(kind, started, {r["operationId"] for r in records}))
@@ -2547,9 +2578,12 @@ class PreflightCoordinator:
                     self.evidence["defaultEffects"] = [r["persistence"] for r in records if r["kind"] != "send"]
                     self.save()  # partial accepted/default effects survive a later blocked step
                     self.wait_idle()
-                if not self.ask("Verify actual context view equals submitted prose, successful independent Refine, history/held raw Copy/size, "
-                                "unchanged clear versus edited/retargeted retention, pending/release/rearm and requested/effective separation. "
-                                "This is your observed isolated cockpit, not Wispr/physical N4 or mock native PASS.",
+                if not self.ask("LAST CHECK, by eye, in the editor. The context `view` shows exactly the text you sent. "
+                                "Refine works on its own (try it on any text; it never sends). The history works, and the "
+                                "Tool inspector's Copy and size work for the call you kept open. After the unchanged first "
+                                "Send the box cleared; after the edited second Send your edit stayed. Release and Arm "
+                                "behaved as described. Requested and Effective model and effort are shown separately. "
+                                "This checks the isolated test cockpit only, not daily use with dictation.",
                                 "COCKPIT " + c.meta["session"]):
                     raise ControllerError("integrated cockpit outcomes unobserved")
             # Close the isolated listener BEFORE changing its bounded attempt to
@@ -2665,6 +2699,11 @@ def preflight(args):
     if phase == "N3" and (not getattr(args, "persistence_consent", False) or model not in MODEL_IDS or
                           effort not in EFFORTS - {"max"}):
         raise ControllerError("N3 requires explicit direct-control persistence consent and small model/non-max effort choices")
+    if phase == "N3" and (model == args.model or effort == args.effort):
+        # Claude Code 2.1.296 reports nothing (no PostModelSwitch, no effort change) for a switch
+        # to the value already in effect, so the control could never be observed as applied.
+        raise ControllerError("--control-model and --control-effort must differ from --model and --effort: "
+                              "an unchanged value produces no native evidence of the switch")
     source, build = qualification_source(), qualification_build()
     exit_witness = qualification_exit(getattr(args, "exit_proof", ""), source, build) if phase == "N3" else None
     return launch_managed(args, coordinator=lambda c: PreflightCoordinator(c).run(
@@ -2677,6 +2716,9 @@ def qualify_build(args):
     from argparse import Namespace
     if args.resume or args.exit_proof or args.continue_production:
         raise ControllerError("--qualify-build owns two fresh bounded runs; no resume/exit-proof/continuation override")
+    if args.control_model == args.model or args.control_effort == args.effort:
+        raise ControllerError("--control-model and --control-effort must differ from --model and --effort: "
+                              "an unchanged value produces no native evidence of the switch")
     first = Namespace(**vars(args))
     first.phase, first.continue_production = "N1-N2", False
     first.run_name = args.run_name + "-exit"
