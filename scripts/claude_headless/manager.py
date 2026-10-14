@@ -9,11 +9,11 @@ terminal-only guidance dropped, and the doctrine itself otherwise untouched:
   prompt;
 - the exact doctrine passages that describe OpenCode-only mechanics are replaced (see
   :data:`BODY_OVERRIDES`) with native equivalents: the native Workflowy tool names and connection
-  reporting, no fabricated context tool, Claude Code's own oversight of oversized results, and its
+  reporting, launch-bound measured context, Claude Code's own oversight of oversized results, and its
   own Grep/Glob tools;
 - an adapted native runtime section (:data:`NATIVE_RUNTIME`) closes the prompt. It is derived from
   the generic WSL manager guidance but with its terminal-only directions removed — no ``/context``
-  command, no Remote Control, no pane history — and it claims nothing about native context.
+  command, no Remote Control, no pane history. The shared native context overlay follows it.
 
 Composition is deterministic and fail-closed: every override anchor must appear exactly once in the
 source, so doctrine drift stops the launch instead of silently composing a stale prompt. This module
@@ -97,9 +97,11 @@ BODY_OVERRIDES = (
         "**Context:** Dan watches the session's context himself; during a long operation you can "
         "check your own with the `context_status` tool, which reports how full you are and "
         "recommends when to wrap up.",
-        "**Context:** Dan watches the session's context himself. `context_status` is OpenCode-only "
-        "and absent here; no native context meter is qualified yet — never claim, invent or "
-        "fabricate a context reading.",
+        "**Context:** Dan watches the session's context himself. Call the launch-bound native "
+        "`mcp__context__context_status` with no arguments for a guarded reading. Native CLI 2.1.299 "
+        "has not qualified measured tool-time occupancy: UNKNOWN is expected, not zero. The "
+        "supervised Manager remains usable under Dan's watch; unattended Claude roles stay disabled. "
+        "Never fabricate an unavailable or stale reading.",
     ),
     (
         "native-oversized-output",
@@ -187,7 +189,7 @@ def compose_manager_prompt() -> dict:
     """Compose the body-only native Manager prompt; fail loudly on any doctrine drift.
 
     Reads :data:`MANAGER_PATH`, strips its frontmatter, applies every :data:`BODY_OVERRIDES`
-    replacement (all or nothing) and closes the text with :data:`NATIVE_RUNTIME`.
+     replacement (all or nothing), :data:`NATIVE_RUNTIME`, and the shared native context overlay.
 
     Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides"}``:
     the composed system prompt as text, the doctrine file's path and byte SHA-256, the composed
@@ -199,7 +201,8 @@ def compose_manager_prompt() -> dict:
     source = raw_bytes.decode("utf-8")
     body = _without_frontmatter(source, MANAGER_PATH)
     body, applied = _apply_overrides(body, MANAGER_PATH)
-    text = body.rstrip() + "\n\n" + NATIVE_RUNTIME.strip() + "\n"
+    from .context import RUNTIME
+    text = body.rstrip() + "\n\n" + NATIVE_RUNTIME.strip() + "\n\n" + RUNTIME
     return {
         "text": text,
         "source_path": str(MANAGER_PATH),

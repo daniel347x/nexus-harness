@@ -64,12 +64,14 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | Method | Exact params / result |
 |---|---|
 | `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities. |
-| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`. Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record. Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
+| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record. Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/config snapshots; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `state`, `list` | `state`: `execution_id`; `list`: `{}`. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
+| `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
+| `context_status` | Private MCP callback: exact launch `execution_id` + generation capability `binding`, injected by the host, never model-supplied. No other params. Same measurement as `get_context_usage`; invalid/foreign/old-generation capability refuses. |
 | `begin_control` | U06 Manager-only nonblocking caller-ID form: `execution_id`, current integer `generation`, canonical caller `request_id`, `operation` (`set_model`, `apply_effort`, `interrupt`) plus the operation's existing params/authority. Durably binds the exact operation/params to that native request UUID; returns pending without awaiting native reply. Same ID/same request returns its receipt, changed request refuses. Detached native reply/readback reconciliation survives observer disconnect; query `control_receipt`, never repeat a lost operation. |
 | `permission_receipt` | `execution_id`, `generation`, `request_id` → full original lexical request/input, all reason fields, allow decision and exact response. |
 | `replay`, `subscribe` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. `subscribe` waits for a nonempty page; client `async for page in client.subscribe(...)` pulls pages. Foreign/ahead cursors refuse visibly. Disconnect cancels only that reader. |
@@ -97,7 +99,83 @@ Partial effects are not
 rolled back; explicit interrupt never schedules a continue. Control receipts preserve native `status`
 separately from operation `state`, `authority_cursor`, requested/readback/effective values,
 applied/blocks_send/disclosure, verified generation and interrupt settlement. A lost response means
-query receipt/state, not another semantic setter. Context/seats remain separate later capabilities.
+query receipt/state, not another semantic setter. Seat construction remains separate later work.
+
+### Native measured context (U07)
+
+The installed **2.1.299** supports the captured SDK's exact control request:
+`{"type":"control_request","request_id":"<unique UUID>","request":{"subtype":"get_context_usage","detail":"summary"}}`.
+Its correlated success payload supplies `totalTokens`, `rawMaxTokens`, `maxTokens`, `model`,
+`isAutoCompactEnabled`, categories and optional `apiUsage`. **Do not use `totalTokens` as measured
+occupancy:** installed CLI `XPn` combines the latest API input count with `ajt`'s locally estimated
+tail; before an API it uses per-category counts with an unobservable local-estimate fallback
+(`_Zo`/`kZo`/`Zsn`). Full detail does not certify that no fallback happened. The native rounded
+percentage and diagnostic categories are likewise not our measurement.
+
+Instead the guard qualifies a **clean completed API boundary**: native `apiUsage` must exactly
+match this generation's final `stream_event/message_delta.usage`, followed by `message_stop`,
+with no subsequent observed semantic message/partial change. Multi-iteration usage refuses.
+Native `totalTokens` must equal that response's measured input+cache-creation+cache-read count;
+any difference is an unmeasured tail/category drift and refuses. Occupancy is then the **one
+response's measured input + cache creation + cache read + output**, never a sum across turns,
+messages, copied history or result.usage/modelUsage aggregates. Output is counted once, not
+reserved/subtracted. The pending tool result and future output are not yet included. `summary`
+avoids per-category count-API calls; its estimates are diagnostic only, never occupancy.
+
+Window is native `rawMaxTokens`, with `maxTokens` separately disclosed, only when
+`autocompactSource:"auto"` proves no configured compaction-window override. Model must match native
+applied readback and auto-compaction must explicitly be off. There is no catalog/1M fallback.
+Initial/operator reads before any API and same-UUID resume before a new generation API are
+**unverified/null**, not fresh copies of old usage. Fresh native inference is never secretly sent
+to make a reading available. U09 must refuse an unverified pre-follow-up resume check, not bypass it.
+
+**U07 qualification BLOCKER (2.1.299):** real native MCP execution can publish the tool result
+**before** the final `message_delta.usage`/`message_stop`. The provisional assistant block had
+output_tokens23, final usage32 only after the context tool returned. Awaiting that final usage
+inside the callback would make a dependency cycle; returning a provisional count or `totalTokens`
+would violate measured-current-context policy. Three real MCP calls across two UUIDs and a same-UUID
+resume therefore correctly returned UNKNOWN/null; one later idle operator boundary measured21635/1M.
+Summary category drift also produced unverified idle reads. The stdio/IPC/native-control plumbing
+is qualified, **the mandatory no-argument measured tool-time guard is NOT**. Host health explicitly
+reports `native_tool_time_context_qualified:false` and `unattended_roles_enabled:false`.
+Do not roll out U08+ unattended roles on this receipt. Required upstream mechanism: a native,
+tool-call-safe current token count with declared measurement/fallback provenance (and an entitled
+window), not a hybrid estimate or a final-usage event withheld until the tool returns. A relaxed
+estimate/last-API policy would require an explicit different decision; none is implemented here.
+The supervised U06 Manager remains usable under Dan's watch; this blocker does not roll it back.
+
+Strict per-run `mcp.json` explicitly contains **both** `workflowy` and `context` (stdio,
+the host's Python + `scripts/claude_context_mcp.py`). The model-facing tool is
+**`mcp__context__context_status`**, schema `{"type":"object","properties":{},"additionalProperties":false}`.
+The shared native runtime overlay binds every doctrine reference to bare `context_status` to this
+name, called with **no arguments**. No caller session/model/window/threshold lookup is exposed.
+The adapter snapshots `CC_CONTEXT_EXECUTION_ID`, `CC_CONTEXT_BINDING`, `CC_CONTEXT_HOST_SOCKET` at
+startup. Host-injected random capability is private environment-only; records keep its SHA-256,
+not the value. Literal env references keep MCP snapshots immutable on resume, while the capability
+rotates each generation: an old adapter cannot read a newly resumed generation, even with the same
+UUID. Never log environment values. This is same-UID local binding, not a sandbox against malicious
+code already running as Dan.
+
+Every call issues a new native control, without a control deadline. The independent stdio process
+awaits IPC while the host event loop keeps draining CLI stdout/stderr and approving permissions.
+No callback is awaited from `NativeSession.project/stdout`. Reports carry request/response cursors,
+generation, revision, request/response-arrival time, age and CLI version. Native measurement time
+is explicitly null (the CLI supplies none); host arrival is not mislabeled as a provider timestamp.
+A semantic message/model change
+while awaiting reply, replaced generation/owner, aged reply (>30s), unavailable channel, missing
+native fields, unverified API boundary/model/window or auto-compaction not confirmed off returns `ok:false`,
+`fresh:false`, **null occupancy/window/target** and UNKNOWN advice; never reuse a prior measurement
+as fresh. The 30s validity rule is observation-only, not an execution timer or cancellation.
+
+Targets use **`oc_common.context_profile/profile_target`**, reading the one JSON authority in
+`plugins/context-status.ts`. Native explicit model names feed that loader unchanged. Opus5.5 maps
+to its own row; Haiku/Sonnet currently honestly report the authority's fallback. Manager/conductor
+use handoff; worker/helper/base use land_by; an explicit host launch `context_target` wins and is
+preserved on same-UUID resume. No copied target table or OpenCode behavior change. `LAND`/`HANDOFF`
+means finish the current thing then output/PARTIAL or baton, not kill/compact. Unknown/stale means
+no unattended continuation based on that reading. **Unattended seats remain uninstalled/disabled
+until U08+ construction/lifecycle qualification; supervised Manager remains usable.** Existing
+pre-U07 sessions retain their original prompt/MCP snapshots; do not retrofit or restart them.
 
 ### One incident feed and journaled recovery
 
@@ -154,7 +232,7 @@ unsettled native work refuse; acknowledgement never blindly cancels/replays an u
 
 Launch/control models are `haiku`, `sonnet`, `opus` or explicit `claude-{haiku,sonnet,opus}-VERSION`
 names. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
-separately qualified; this is no automatic billing/fallback promise. Native context remains U07.
+separately qualified; this is no automatic billing/fallback promise. Context uses the live native window.
 
 Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
 judging; keep lock until both pipes EOF, reacquire and resume **same UUID** with stored snapshots and
@@ -173,7 +251,7 @@ One-second observer cadence and control polling cadence are not deadlines.
 secret-free `safe` record and maintained `profile`. It pins `/home/daniel347x/.local/bin/claude`;
 stream-json both directions, verbose/replay/partial output, stdio permission host, **host/manual**,
 `--setting-sources ""`, explicit model/effort/UUID or same-UUID resume, private settings/prompt files,
-and strict explicit Workflowy MCP. No shell string, arbitrary extra flags, allow-list, bypass,
+and strict explicit Workflowy + session-bound context MCP. No shell string, arbitrary extra flags, allow-list, bypass,
 `dontAsk`, API fallback, turn/dollar/global wall-clock cap. Login is unchanged and must be native
 `claude.ai` / `firstParty` / `max`; initialize must corroborate Claude Max before Send. Version is
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.

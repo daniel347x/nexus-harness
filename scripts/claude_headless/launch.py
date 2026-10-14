@@ -16,8 +16,8 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   is validated on every launch — it must keep ``autoCompactEnabled``, ``idleCompaction``,
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
   must never re-introduce a sanitized variable or an allow-list;
-- the Workflowy MCP is explicit and strict: one HTTP server, a one-hour per-server timeout, the
-  bearer named as ``${WORKFLOWY_MCP_BEARER}`` and injected into the child environment only.
+- MCP is explicit and strict: Workflowy HTTP and the local launch-bound context stdio adapter,
+  with one-hour per-server timeouts. Credentials/callback capabilities live only in child env.
 
 This module sets no timeouts of its own (the CLI's deadlines come from the maintained profile) and
 it never logs: the bearer token is never an argv, file or launch-record value.
@@ -34,6 +34,7 @@ from pathlib import Path
 import re
 import socket
 import struct
+import sys
 import uuid as uuid_module
 from urllib.parse import urlsplit
 
@@ -69,6 +70,7 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultracode")
 # ---------------------------------------------------------------------------------------------
 
 _REMOVED_ENV_NAMES = (
+    'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -414,6 +416,14 @@ def build_launch(
     settings_bytes = raw_profile if source else (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     mcp_config = {
         "mcpServers": {
+            "context": {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": [str(Path(__file__).resolve().parents[1] / 'claude_context_mcp.py')],
+                "env": {name: '${' + name + '}' for name in
+                        ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET')},
+                "timeout": MCP_SERVER_TIMEOUT_MS,
+            },
             "workflowy": {
                 "type": "http",
                 "url": endpoint,

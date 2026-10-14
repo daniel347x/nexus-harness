@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import sqlite3
 import struct
@@ -99,6 +100,7 @@ class NativeSession:
         self.pending = set(record.get('pending_message_uuids', []))
         self.infrastructure_error = None
         self.control_tasks = set()
+        self.context_revision = 0
 
     def update(self, **values):
         self.record.update(values)
@@ -245,6 +247,22 @@ class NativeSession:
 
     def project(self, event, text, cursor):
         typ = event.get('type')
+        if (typ in ('user', 'assistant')
+                or (typ == 'system' and event.get('subtype') == 'compact_boundary')
+                or (typ == 'stream_event' and (event.get('event') or {}).get('type') in
+                    ('message_start', 'content_block_start', 'content_block_delta',
+                     'content_block_stop', 'message_delta', 'message_stop'))):
+            self.context_revision += 1
+        if typ == 'stream_event':
+            stream = event.get('event') or {}
+            if stream.get('type') == 'message_start':
+                self.update(native_api_usage_complete=False, native_api_usage=None,
+                    native_api_message_id=(stream.get('message') or {}).get('id'))
+            elif stream.get('type') == 'message_delta':
+                self.update(native_api_usage=stream.get('usage'), native_api_usage_complete=False)
+            elif stream.get('type') == 'message_stop':
+                self.update(native_api_usage_complete=True, native_api_usage_generation=self.generation,
+                    native_api_usage_revision=self.context_revision, native_api_usage_cursor=cursor)
         if typ == 'control_request':
             self.permission(event, text, cursor)
         elif typ == 'control_response':
@@ -253,7 +271,7 @@ class NativeSession:
             control = self.store.get('controls', self.sid, rid)
             if control:
                 control.update(status=response.get('subtype', 'unknown'), response=response,
-                               response_cursor=cursor)
+                               response_cursor=cursor, response_at=time.time())
                 self.store.put('controls', self.sid, control, rid)
                 if control['subtype'] == 'initialize':
                     account = response.get('response', {}).get('account', {})
@@ -550,6 +568,7 @@ class NativeSession:
             if self.store.get('receipts', self.sid, mid) != receipt:
                 raise OSError('exact original receipt readback failed')
             self.pending.add(mid)
+            self.context_revision += 1
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
                         last_retry=None, last_rate_limit_info=None)
             payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
@@ -560,6 +579,8 @@ class NativeSession:
             return receipt
 
     def control(self, subtype, request=None, request_id=None):
+        if subtype in ('set_model', 'apply_flag_settings'):
+            self.context_revision += 1
         rid = native_id(request_id) if request_id is not None else str(uuid.uuid4())
         if self.store.get('controls', self.sid, rid) is not None:
             raise ValueError('control request UUID already bound')
@@ -666,8 +687,10 @@ class Host:
 
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
-                     workflowy_url=None, owning_conductor=None):
+                     workflowy_url=None, owning_conductor=None, context_target=None):
         from .launch import build_launch
+        from .context import validate_target
+        validate_target(context_target)
         sid = native_id(native_uuid)
         if role not in ('Manager', 'conductor', 'worker', 'helper', 'base'):
             raise ValueError('explicit supported role required')
@@ -707,6 +730,9 @@ class Host:
                     agent, program = old.get('agent'), old.get('program')
                     socket_handle, parent = old.get('socket'), old.get('parent')
                     owning_conductor = old.get('owning_conductor')
+                    if context_target is not None and context_target != old.get('context_target'):
+                        raise ValueError('resume cannot change context target')
+                    context_target = old.get('context_target')
                 auth = await (self.auth_check or subscription_preflight)()
                 generation = old['generation'] + 1 if old else 1
                 run_dir = private_dir(directory / f'g{generation:06d}')
@@ -714,6 +740,11 @@ class Host:
                     model=model, effort=effort, system_prompt=system_prompt, resume=resume,
                     workflowy_url=workflowy_url,
                     **({'snapshot_source': old['run_dir']} if old and not self.launch_builder else {}))
+                # Config carries literal env references so it stays byte-identical on resume;
+                # the callback capability rotates each generation and never enters raw launch logs.
+                context_binding = secrets.token_urlsafe(32)
+                spec['env'].update(CC_CONTEXT_EXECUTION_ID='cc-' + sid,
+                    CC_CONTEXT_BINDING=context_binding, CC_CONTEXT_HOST_SOCKET=str(self.socket_path))
                 if old:
                     for name in ('settings.json', 'mcp.json', 'prompt.md'):
                         prior = Path(old['run_dir']) / name
@@ -724,6 +755,8 @@ class Host:
                 record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
+                    'context_target': context_target,
+                    'context_binding_sha256': hashlib.sha256(context_binding.encode()).hexdigest(),
                     'owning_conductor': owning_conductor,
                     'requested_model': model, 'requested_effort': effort, 'actual_model': None,
                     'actual_effort': None, 'auth': auth, 'run_dir': str(run_dir),
@@ -903,11 +936,14 @@ class Host:
                      'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
                          'resume', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
+                         'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'supervision_error': getattr(self, 'supervision_error', None),
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
-                    'pending_unit': {'context': 'U07', 'seats': 'U08+'}}
+                    'unattended_roles_enabled': False,
+                    'native_tool_time_context_qualified': False,
+                    'pending_unit': {'seats': 'U08+; construction/lifecycle qualification not installed'}}
         if method == 'launch':
             return await self.launch(**params)
         if method == 'resume':
@@ -927,6 +963,27 @@ class Host:
                 raise
         if method == 'begin_control':
             return await self.begin_control(**params)
+        if method in ('get_context_usage', 'context_status'):
+            from .context import binding_matches, read_native_context, unavailable
+            values = dict(params)
+            execution_id = values.pop('execution_id')
+            if method == 'context_status':
+                binding = values.pop('binding', None)
+                record = self.state(execution_id)
+                if not binding_matches(record, binding):
+                    raise ValueError('context callback binding invalid for this launch generation')
+                generation = record['generation']
+            else:
+                generation = values.pop('generation')
+            if values:
+                raise ValueError('unexpected context parameters; no caller model/target lookup')
+            record = self.state(execution_id)
+            session = self.sessions.get(native_id(execution_id))
+            if type(generation) is not int or generation != record['generation']:
+                return unavailable(record, 'stale', 'requested generation is not current')
+            if session is None:
+                return unavailable(record, 'unavailable', 'no owned native writer; stored measurements are not fresh')
+            return await read_native_context(session)
         if method == 'receipt':
             return self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))
         if method == 'control_receipt':

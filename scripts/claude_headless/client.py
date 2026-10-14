@@ -28,6 +28,10 @@ class Client:
     def __init__(self, socket_path=SOCKET_PATH):
         self.socket_path = str(socket_path)
 
+    async def context(self, execution_id, generation):
+        """Operator read; MCP uses its launch capability instead, never caller-selected identity."""
+        return await self.acall('get_context_usage', execution_id=execution_id, generation=generation)
+
     def call(self, method, **params):
         data = json.dumps({'method': method, 'params': params}, ensure_ascii=False).encode('utf-8')
         if len(data) > IPC_LIMIT:

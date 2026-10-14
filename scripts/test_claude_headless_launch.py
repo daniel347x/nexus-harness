@@ -441,7 +441,7 @@ def test_an_unsafe_environment_endpoint_is_refused_too(tmp_path):
 def test_mcp_config_is_one_strict_http_server_with_an_hour_timeout(tmp_path):
     result = build(tmp_path)
     mcp = json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8"))
-    assert list(mcp["mcpServers"]) == ["workflowy"]
+    assert set(mcp["mcpServers"]) == {"workflowy", "context"}
     server = mcp["mcpServers"]["workflowy"]
     assert server["type"] == "http"
     assert server["url"] == ENDPOINT

@@ -17,8 +17,8 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
   OpenCode agent metadata reaches a native prompt.
 * **Native mechanics.** Five exact doctrine passages that described OpenCode-only mechanics are
   replaced (each anchor must match exactly once, or composition refuses): the native Workflowy tool
-  names and native connection reporting; the `context_status` claim (no native context meter is
-  qualified yet, and nothing may be fabricated); OpenCode's oversized-output stub and `read` limits
+  names and native connection reporting; `context_status` bound explicitly to native
+  `mcp__context__context_status` with no arguments; OpenCode's oversized-output stub and `read` limits
   (Claude Code's own Read limit and saved-result handling instead); and OpenCode's `grep`/`glob`
   tool descriptions (Claude Code's own Grep and Glob).
 * **Native runtime section.** An adapted closing section derived from the generic WSL manager
@@ -27,6 +27,8 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
    `fresh` / `scouted` routes from this Manager; OpenCode `fork` still needs an OpenCode source) and states explicitly that a native Claude
   session UUID (`cc-…`) or native transcript id never goes through OpenCode's fuzzy `ses_`
   resolvers, and that OpenCode never drives, resumes or forks the native conversation.
+* **Context overlay.** `claude_headless.context.RUNTIME` follows the runtime section, preserving
+  the no-argument role-tool duty with the explicit native name, native provenance and unknown/stale rule.
 * **Everything else is the source doctrine, unchanged** — the Manager role, the Workflowy doctrine,
   the Toolkit and initiative, the guardrails — verified by tests that recompose the source body with
   only the declared overrides and by a doctrine-line survival check.
@@ -78,8 +80,14 @@ success payload says `"sent": false`.
 * **Controls are host operations, not launcher flags:** `interrupt`, `set_model`, `apply_effort`,
   `apply_flag_settings` and `get_settings` have durable correlated receipts. Requested choices
   are never substituted for native `get_settings.applied` proof; a mismatch/pending operation blocks Send.
-* **No context:** native context measurement is not qualified; the composed prompt neither claims a
-  context tool nor carries a `/context` terminal direction.
+* **Native context (blocked for unattended roles):** new launches explicitly load the local context
+  MCP beside Workflowy, `mcp__context__context_status` with no arguments. Installed2.1.299 mixes local
+  estimates into `totalTokens` and may withhold final API usage until the tool returns; real tool-time
+  reads therefore returned UNKNOWN/null, never guessed zero. The guarded operator API can measure
+  a verified completed API boundary; that is not a substitute unattended tool-time guard. The shared
+  profile authority/launch target is used only on qualified readings. The supervised Manager remains
+  usable under Dan's own context watch. See host contract for the exact blocker; U08+ rollout stays
+  disabled. Old sessions keep their original prompt/MCP snapshot; do not retrofit them.
 * **No seats:** the pane's Manager path is implemented; no Claude program/seat/registry wiring is added.
 * **Nothing global:** the host writes only its private per-run state; the Max login, global Claude
   settings and OpenCode stay untouched. `map.refresh`, restarts and global settings are never this
@@ -204,7 +212,8 @@ PYTHONDONTWRITEBYTECODE=1 /mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus
 The tests read the real doctrine file, exercise the launcher only through a recording fake client
 and its pure builders, and start no process. They assert: no frontmatter; the composed body is the
 source body with only the declared overrides; key doctrine lines survive; no terminal/Cockpit tokens
-(`tmux`, `TUI`, `Arm`, `Release`, `Remote Control`, `/context`); no fabricated `context_status`; the
+(`tmux`, `TUI`, `Arm`, `Release`, `Remote Control`, `/context`); explicitly bound native context with
+unknown/stale refusal rather than a fabricated reading; the
 native names and the intact `oc.sh` bridge with the no-native-UUID-fork rule; both hashes and the
 override manifest; drift refusal; that `launch` requires model/effort and calls only `launch`;
 that `resume` uses the stored snapshot (and refuses a changed one or a non-Manager record) and never

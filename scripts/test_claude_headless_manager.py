@@ -103,7 +103,7 @@ def test_composition_is_body_only_with_frontmatter_stripped():
     for token in ("mode: primary", "model: openai/", "permissions:"):
         assert token not in text
     assert text.startswith("# CONVERSATION CONTINUITY AGENT")
-    assert text.rstrip().endswith("prompt.")
+    assert text.rstrip().endswith("Auto-compaction stays off; silence never kills.")
 
 
 def test_composition_is_the_source_body_with_only_the_declared_overrides():
@@ -112,7 +112,8 @@ def test_composition_is_the_source_body_with_only_the_declared_overrides():
     for name, anchor, replacement in manager.BODY_OVERRIDES:
         assert expected.count(anchor) == 1, name
         expected = expected.replace(anchor, replacement, 1)
-    assert composed()["text"] == expected.rstrip() + "\n\n" + manager.NATIVE_RUNTIME.strip() + "\n"
+    from claude_headless.context import RUNTIME
+    assert composed()["text"] == expected.rstrip() + "\n\n" + manager.NATIVE_RUNTIME.strip() + "\n\n" + RUNTIME
 
 
 def test_composed_body_preserves_key_doctrine_lines():
@@ -159,11 +160,13 @@ def test_open_code_only_mechanics_are_replaced_and_native_ones_present():
         assert native in text
 
 
-def test_context_is_neither_claimed_nor_fabricated():
+def test_context_is_explicitly_bound_and_unknown_is_not_fabricated():
     text = composed()["text"]
     assert "you can check your own with the `context_status`" not in text
-    assert "no native context meter is qualified yet" in text
-    assert "never claim, invent or fabricate a context reading" in text
+    assert "mcp__context__context_status" in text
+    assert "with no arguments" in text
+    assert "stale reading is NOT zero" in text
+    assert "Never fabricate an unavailable or stale reading" in text
 
 
 def test_open_code_dispatch_bridge_is_kept_with_no_native_uuid_fork():

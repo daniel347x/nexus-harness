@@ -14,6 +14,7 @@ def emit(value):
 pending = None
 held_mid = None
 permission_count = 0
+pending_context = None
 model, effort = os.environ.get('FIXTURE_MODEL', 'claude-haiku-5-5'), 'low'
 if os.environ.get('FIXTURE_STARTUP_FAILURE'):
     os.write(2, b"error: unknown option '--fixture-invalid-flag'\n")
@@ -30,6 +31,16 @@ for line in sys.stdin.buffer:
             emit({'type': 'control_response', 'response': {'subtype': 'success',
                 'request_id': event['request_id'], 'response': {'applied': {'model': model, 'effort': effort},
                 'effective': {'effortLevel': effort}}}})
+        elif event['request']['subtype'] == 'get_context_usage':
+            body = json.loads(os.environ.get('FIXTURE_CONTEXT_BODY', '{}'))
+            response = {'type': 'control_response', 'response': {'subtype': 'success',
+                'request_id': event['request_id'], 'response': body}}
+            if os.environ.get('FIXTURE_CONTEXT_PERMISSION'):
+                pending_context = response
+                emit({'type': 'control_request', 'request_id': 'context-drain-permission',
+                      'request': {'subtype': 'can_use_tool', 'tool_name': 'inert', 'input': {}}})
+            else:
+                emit(response)
         elif event['request']['subtype'] in ('set_model', 'apply_flag_settings', 'interrupt'):
             request = event['request']
             if request['subtype'] == 'set_model':
@@ -46,6 +57,10 @@ for line in sys.stdin.buffer:
     elif event['type'] == 'control_response':
         if event['response']['response']['behavior'] != 'allow':
             raise RuntimeError('fixture expects allow-default')
+        if event['response']['request_id'] == 'context-drain-permission':
+            emit(pending_context)
+            pending_context = None
+            continue
         permission_count += 1
         if pending and permission_count == 6:
             emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
@@ -59,6 +74,11 @@ for line in sys.stdin.buffer:
         emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
         if text == 'hold':
             held_mid = mid
+            if 'FIXTURE_CONTEXT_BODY' in os.environ:
+                usage = json.loads(os.environ['FIXTURE_CONTEXT_BODY']).get('apiUsage')
+                emit({'type': 'assistant', 'message': {'model': model, 'usage': usage, 'content': []}})
+                emit({'type': 'stream_event', 'event': {'type': 'message_delta', 'usage': usage}})
+                emit({'type': 'stream_event', 'event': {'type': 'message_stop'}})
             continue
         if text == 'partial_eof_live':
             emit({'type':'stream_event','event':{'type':'content_block_delta','delta':{'type':'text_delta','text':'partial'}}})
@@ -109,6 +129,11 @@ for line in sys.stdin.buffer:
             sys.stdout.buffer.flush()
             emit({'type': 'control_request', 'request_id': 'after-large',
                   'request': {'subtype': 'can_use_tool', 'tool_name': 'NewTool', 'input': {}}})
+        if 'FIXTURE_CONTEXT_BODY' in os.environ:
+            usage = json.loads(os.environ['FIXTURE_CONTEXT_BODY']).get('apiUsage')
+            emit({'type': 'assistant', 'message': {'model': model, 'usage': usage, 'content': []}})
+            emit({'type': 'stream_event', 'event': {'type': 'message_delta', 'usage': usage}})
+            emit({'type': 'stream_event', 'event': {'type': 'message_stop'}})
         emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
               'terminal_reason': 'completed', 'result': text, 'user_message_uuid': mid,
               'user_message_uuids': [mid], 'result_index': 0})
