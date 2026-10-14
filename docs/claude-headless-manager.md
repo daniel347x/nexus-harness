@@ -137,6 +137,65 @@ not close them. The supervised Manager does not depend on native seats or a fabr
    partial effects and needs result/task settlement evidence. Reload/restart the pane at idle:
    CLI stdin/lifetime belongs to the independent host, not the browser.
 
+### Activate live thinking and activity (U06b)
+
+At an idle pane Send/Refine boundary, save dictation externally, stop/start the pane using step 2
+above, and reload the **same** `http://127.0.0.1:9911`. The selected host session now shows streamed
+text, an expanded live thinking-summary disclosure above the reply (collapsible after), early tool
+bars, and a ticking activity/last-event indicator. Stored summaries use the same disclosure.
+The Thinking token count is the native display estimate, not measured context or billing.
+Signatures, omitted and redacted bodies never become readable thinking. Result records are small
+end-of-turn receipts, not another copy of the assistant reply. The left model/thinking badge says
+**applied** only from native verified readback; otherwise **pending**. No OpenCode restart is needed.
+
+Viewer changes work with the existing host feed, but an already running native process cannot gain
+the new launch flag. If the production host predates U06b, it must load the changed launcher before
+it can launch/resume with summaries. **Do not restart an occupied host.** At Dan's deliberate idle
+boundary, inspect `list`, settle all sends/controls/background tasks/recoveries, and explicitly
+`close_input` each owned session with its exact execution ID/current generation (recipe below).
+Wait for each state to show native exit and `owner:"gone"`; compare every recorded PID/start witness
+against `/proc`. Retain exact UUIDs and receipts. Only once **all** native owners are proved gone,
+read `health` and compare the host PID/start witness before an explicit operator SIGTERM. Start the
+host using step 3; confirm its new health. Never close/kill/restart because of silence or a pane outage.
+
+After the explicit session-close review, this final operator guard refuses to signal a host if any
+owner remains or its PID/start witness changed (run from the companion repository):
+
+```sh
+PYTHONPATH="$C/scripts" python3 - <<'PY'
+import os, signal, time
+from claude_headless.client import Client
+from claude_headless.host import witness
+c = Client()
+rows = c.call('list')
+assert all(r.get('owner') == 'gone' and r.get('state') == 'exited' for r in rows), 'native owner remains'
+assert all(not any(r.get(k) for k in ('pending_message_uuids', 'setting_control_pending', 'background_unsettled', 'pending_recovery', 'pending_escalations')) for r in rows), 'unsettled work; review first'
+assert all(not r.get('process_witness') or witness(r['pid']) != r['process_witness'] for r in rows), 'native PID witness remains'
+h = c.call('health')
+assert witness(h['host_pid']) == h['process_witness'], 'host witness changed'
+os.kill(h['host_pid'], signal.SIGTERM)  # Dan's explicit idle deployment, never a watchdog
+while witness(h['host_pid']) == h['process_witness']:
+    time.sleep(.1)  # observe explicit host exit before starting its replacement
+PY
+bash "$C/scripts/claude_host.sh" start
+printf '{}' | bash "$C/scripts/claude_host.sh" call health
+```
+
+Then preserve this Manager's conversation with an explicit resume:
+
+```sh
+bash "$C/scripts/claude_manager_headless.sh" resume --uuid "$UUID"
+# Or deliberately start a new conversation instead:
+bash "$C/scripts/claude_manager_headless.sh" launch --model claude-sonnet-5-5 --effort medium
+```
+
+Use the exact stopped host-owned UUID, not a transcript title or prefix. Resume keeps its stored
+prompt/settings/MCP and current verified model/effort; the new native process adds
+`--thinking-display summarized`. Check the new generation's `launch.thinking_display_requested`,
+ready state and applied readback, reselect its Manager row, and **Use for target**. Prior empty
+thinking blocks stay unavailable; new nonempty summaries stream on subsequent turns. This switch
+does not retrofit prompts/MCP, grant unattended seats, change Refine billing or enable paid overage.
+
 ### Receipt, incident, resume and stop commands
 
 Use private file-first JSON rather than prompt text/credentials in shell argv. Substitute only

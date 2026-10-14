@@ -11,7 +11,7 @@ const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
 function fixture(transport) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map();let selection=null;
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map();let selection=null,clock=null;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -27,14 +27,14 @@ function fixture(transport) {
   const el=id=>{if(!nodes.has(id)){const node=new Node();node.id=id;nodes.set(id,node);}return nodes.get(id);};
   const doc={hidden:false,activeElement:null,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
   let mail=env({epoch:'mail',revision:1,selection:null});
-  const context={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
+  const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     requests.push([url,opts]);let data=await transport?.(url,opts);
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return new Response(JSON.stringify(data));
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,messages,select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('explicit host Manager/Conductor/worker/history filters are page-local and browsing never grants input',async()=>{
   const rows=[host,{...host,sessionRef:'conductor',role:'Conductor'},{...host,sessionRef:'worker',role:'worker'},{...host,sessionRef:'history',source:'linux-history',role:'manager'},{...host,sessionRef:'other',role:'mystery'}];
@@ -118,4 +118,70 @@ test('a newly projected earlier tool block inserts ahead of existing tools witho
 });
 test('markup defaults compact tools-only with full messages/3-or-5 lines, roles, evidence and no mutation controls',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');assert.match(html,/id="history-tools">/);assert.doesNotMatch(html,/id="history-tools" checked/);assert.match(html,/value="3".*value="5"/);assert.match(html,/id="sessions-role"/);assert.match(html,/id="history-live"/);assert.doesNotMatch(html,/id=".*(?:send|interrupt|model|effort).*"|textarea/);
+});
+const thinking=(text,streaming=true,availability='stored',blockIndex=0)=>({blockIndex,text,streaming,availability});
+test('keyed streaming thinking is safe separate text, expanded live/collapsed history, and final replaces without duplicates',async()=>{
+  const initial={...event(1,'Partial reply'),partial:true,thinking:[thinking('<img src=x onerror=bad()> 🌈')]};
+  const f=fixture(()=>page([initial]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),block=row.thinking[0];
+  assert.equal(block.node.open,true);assert.equal(block.body.textContent,initial.thinking[0].text);assert.equal(row.prose.textContent,'Partial reply');assert.equal(row.node.children[1],block.node);assert.equal(row.node.children[2],row.prose);
+  block.node.open=false;const final={...initial,text:'Final reply',partial:false,thinking:[thinking('Final summary',false)]};f.api.reconcile([final],'delta','epoch');
+  assert.equal(row.thinking[0],block);assert.equal(block.node.open,false);assert.equal(block.body.textContent,'Final summary');assert.equal(row.prose.textContent,'Final reply');assert.equal(f.api.state.order.length,1);assert.equal(row.thinking.length,1);
+  f.api.reconcile([{...event(2),thinking:[thinking('Stored history',false)]}],'forward','epoch');assert.equal(f.api.state.rows.get('r2').thinking[0].node.open,false);
+  assert.equal(f.requests.length,1);assert.equal(f.messages.length,0);
+});
+test('thinking selection and focused disclosure removal defer repaint; accounting includes held/new summary bodies',async()=>{
+  const original={...event(1),thinking:[thinking('old summary')]},f=fixture(()=>page([original]));await f.api.browse(host);
+  const row=f.api.state.rows.get('r1'),block=row.thinking[0],before=f.api.state.used;f.select(block.body);
+  const final={...original,thinking:[thinking('new summary 🌈',false)]};f.api.reconcile([final],'delta','epoch');assert.equal(block.body.textContent,'old summary');assert.ok(row.deferred);assert.ok(f.api.state.used>before);
+  f.select(null);assert.equal(block.body.textContent,'new summary 🌈');assert.equal(row.thinking[0],block);assert.equal(f.api.state.used,2*Buffer.byteLength(JSON.stringify(final)));
+  f.doc.activeElement=block.summary;f.api.reconcile([event(1)],'delta','epoch');f.api.flushRepaints();assert.equal(block.node.parentNode,row.node);assert.ok(row.deferred);
+  f.doc.activeElement=null;f.api.flushRepaints();assert.equal(block.node.parentNode,null);assert.equal(row.thinking.length,0);
+});
+test('omitted/redacted/body-limit summaries never render opaque text and invalid schemas refuse',async()=>{
+  const f=fixture(()=>page([event(1)]));await f.api.browse(host);
+  for(const [i,availability]of ['omitted','redacted','body-limit'].entries()){
+    f.api.reconcile([{...event(i+2),thinking:[thinking('OPAQUE_SIGNATURE_OR_REDACTED_DATA',false,availability)]}],'forward','epoch');const row=f.api.state.rows.get('r'+(i+2));assert.doesNotMatch(row.node.textContent,/OPAQUE/);assert.match(row.thinking[0].summary.textContent,new RegExp(availability));
+  }
+  const row=f.api.state.rows.get('r1'),signature=row.signature,used=f.api.state.used;
+  assert.throws(()=>f.api.reconcile([{...event(1),thinking:[thinking('bad',true,'invented')]}],'delta','epoch'),/invalid thinking/);assert.equal(row.signature,signature);assert.equal(f.api.state.used,used);
+});
+test('large thinking bodies obey window budget and cannot silently crop selected text',async()=>{
+  const f=fixture(()=>page([{...event(1),thinking:[thinking('a'.repeat(5*1024*1024))]}]));await f.api.browse(host);const row=f.api.state.rows.get('r1'),used=f.api.state.used;f.select(row.thinking[0].body);
+  assert.throws(()=>f.api.reconcile([{...event(1),thinking:[thinking('b'.repeat(5*1024*1024))]}],'delta','epoch'),/view limit/);assert.equal(row.thinking[0].body.textContent[0],'a');assert.equal(f.api.state.used,used);
+});
+test('activity labels are explicit and event age ticks; silence does not infer idle or cause actions',async()=>{
+  const liveState={state:'ready',owner:'owned',activity:{state:'thinking',thinkingTokens:1234,tool:null,attempt:null,lastEventAt:100},silence_observation:{duration:601}};
+  const f=fixture(()=>page([event(1)],{liveState}));await f.api.browse(host);
+  for(const [state,label,extra]of [['idle','Idle'],['thinking','Thinking (1,234 tokens)'],['writing','Writing'],['tool','Running tool workflowy',{tool:'workflowy'}],['retrying','Retrying (attempt 3)',{attempt:3}],['permission','Waiting for permission'],['unknown','Activity unknown']]){
+    Object.assign(f.api.state.liveState.activity,{state,...extra});f.api.activity(105000);assert.ok(f.el('history-activity').textContent.startsWith(label));assert.match(f.el('history-activity').textContent,/last event 5 s ago/);
+  }
+  f.api.activity(112000);assert.match(f.el('history-activity').textContent,/12 s ago/);assert.equal(f.requests.length,1);assert.equal(f.messages.length,0);
+  f.api.activity(99950);assert.match(f.el('history-activity').textContent,/last event 0 s ago/);
+  f.api.activity(94000);assert.match(f.el('history-activity').textContent,/last event time unknown/);
+  f.api.state.observationError='lost connection';f.api.state.liveState.activity.state='idle';f.api.activity(112000);assert.match(f.el('history-activity').textContent,/Offline.*activity unknown/);assert.doesNotMatch(f.el('history-activity').textContent,/^Idle/);
+  f.api.state.observationError=null;f.api.state.liveState.activity.lastEventAt=null;f.api.activity(112000);assert.match(f.el('history-activity').textContent,/last event time unknown/);
+  await f.api.browse({...host,source:'linux-history'});assert.match(f.el('history-activity').textContent,/Stored history.*unknown/);
+});
+test('native result is a small keyed end-of-turn marker, never repeated assistant prose or untrusted receipt bodies',async()=>{
+  const reply='U06B-STREAM-OK unique final reply',result={...event(2,reply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0,cache_creation_input_tokens:20},permission_denials:[{tool_name:'secret detail'}],result:reply,errors:['<img src=x> private body']}};
+  const f=fixture(()=>page([event(1,reply),result]));await f.api.browse(host);const row=f.api.state.rows.get('r2'),marker=row.result;
+  assert.equal(row.prose.parentNode,null);assert.equal(row.prose.textContent,'');assert.equal(f.el('history-events').textContent.split(reply).length-1,1);
+  assert.match(marker.textContent,/End of turn · success.*list-price estimate \$0\.0123 \(not billed spend\).*input 100, output 40, cache read 0, cache write 20.*permission denials 1/);
+  assert.doesNotMatch(marker.textContent,/secret detail|private body|<img|U06B/);
+  f.api.reconcile([{...result,receipt:{...result.receipt,subtype:'error_during_execution',is_error:true}}],'delta','epoch');assert.equal(row.result,marker);assert.match(marker.textContent,/error_during_execution/);assert.equal(row.prose.parentNode,null);assert.equal(f.api.state.order.length,2);
+  f.api.reconcile([{...event(3,reply),kind:'result',receipt:{total_cost_usd:null,usage:{input_tokens:null,output_tokens:-1},permission_denials_count:2}}],'forward','epoch');assert.equal(f.api.state.rows.get('r3').result.textContent,'End of turn · outcome unknown · permission denials 2');
+  f.api.reconcile([{...result,receipt:{subtype:'success',is_error:true,origin:{kind:'task-notification'}}}],'delta','epoch');
+  assert.equal(marker.textContent,'Background result · success · error receipt');assert.equal(row.prose.parentNode,null);
+});
+test('host observes at 600ms while history retains 3s; hidden/no-overlap/backoff gates remain authoritative',async()=>{
+  let offline=false,hold=false,release;const f=fixture(async url=>{
+    if(url.startsWith('/api/claude/events')){if(offline)throw new Error('fixture offline');if(hold)await new Promise(r=>release=r);return page([event(1)]);}
+  });f.setNow(100000);await f.api.browse(host);assert.equal(f.api.pollDelay(),600);assert.equal(f.api.state.nextPoll,100600);
+  f.setNow(100599);await f.api.poll();assert.equal(f.requests.length,1);f.setNow(100600);await f.api.poll();assert.equal(f.requests.length,2);
+  f.setNow(101200);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,2);f.doc.hidden=false;
+  f.doc.defaultView={frameElement:{closest:()=>({hidden:true})}};await f.api.poll();assert.equal(f.requests.length,2);f.doc.defaultView=null;
+  hold=true;const pending=f.api.poll();await f.flush();await f.api.poll();assert.equal(f.requests.length,3);release();await pending;hold=false;
+  f.setNow(101800);offline=true;await f.api.poll();assert.equal(f.requests.length,4);assert.equal(f.api.state.nextPoll,104800);f.setNow(102400);await f.api.poll();assert.equal(f.requests.length,4);
+  offline=false;f.setNow(104800);await f.api.poll();assert.equal(f.api.state.failures,0);assert.equal(f.api.state.nextPoll,105400);
+  f.setNow(200000);await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.pollDelay(),3000);assert.equal(f.api.state.nextPoll,203000);f.setNow(202999);await f.api.poll();const before=f.requests.length;f.setNow(203000);await f.api.poll();assert.equal(f.requests.length,before+1);
 });

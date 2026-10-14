@@ -64,8 +64,22 @@
     check('release applies final preview/status/counts without remount',preview.textContent.includes('Final')&&button.textContent.includes('256.0 KiB')&&row.prose===prose&&prose.textContent==='Final prose'&&!row.deferred);
     const proseRange=d.createRange();proseRange.selectNodeContents(prose);w.getSelection().addRange(proseRange);api.reconcile([{...final,text:'Later final prose'}],'delta','epoch');
     check('full prose text selection is also deferred',w.getSelection().toString()==='Final prose'&&prose.textContent==='Final prose');w.getSelection().removeAllRanges();await sleep(30);
-    check('full prose latest repaint on release',prose.textContent==='Later final prose');
-    e('transcript').value='dictation untouched\n🌈';e('transcript').focus();button.click();await sleep(800);
+     check('full prose latest repaint on release',prose.textContent==='Later final prose');
+     const summary='<img src=x onerror=bad()> streamed summary 🌈',thinking={blockIndex:1,text:summary,availability:'stored',streaming:true};
+     api.reconcile([{...final,thinking:[thinking],partial:true}],'delta','epoch');const block=row.thinking[0],details=block.node,body=block.body;
+     check('actual thinking disclosure is open while streaming, above reply, safe text only',details.open&&details.nextElementSibling===prose&&body.textContent===summary&&!details.querySelector('img'));
+     const summaryRange=d.createRange();summaryRange.selectNodeContents(body);w.getSelection().addRange(summaryRange);const summarySelection=w.getSelection().toString();
+     api.reconcile([{...final,thinking:[{...thinking,text:'Completed summary',streaming:false}],partial:false}],'delta','epoch');
+     check('thinking selection defers final replacement without duplicate disclosure',w.getSelection().toString()===summarySelection&&body.textContent===summary&&row.node.querySelectorAll('.event-thinking').length===1&&row.deferred);
+     w.getSelection().removeAllRanges();await sleep(30);details.open=false;api.reconcile([{...final,thinking:[{...thinking,text:'Final summary revised',streaming:false}]}],'delta','epoch');
+     check('completed disclosure retains mounted nodes and user collapse state',row.thinking[0].node===details&&row.thinking[0].body===body&&!details.open&&body.textContent==='Final summary revised'&&row.prose===prose&&prose.textContent==='Final prose');
+     const liveState={state:'ready',owner:'owned',activity:{state:'thinking',thinkingTokens:1234,lastEventAt:Date.now()/1000-2},silence_observation:{duration:601}};
+     w.fixture.data=w.fixture.page([],{liveState});await api.page('delta','delta');const banner=el('history-activity'),age=Number(banner.textContent.match(/last event (\d+) s ago/)[1]);await sleep(2100);
+     check('always-visible activity banner shows thinking tokens and clock ticks without a request ['+banner.textContent+'; prior age '+age+'; hidden '+d.hidden+'; position '+getComputedStyle(banner).position+']',banner.textContent.includes('Thinking (1,234 tokens)')&&Number(banner.textContent.match(/last event (\d+) s ago/)[1])>age&&getComputedStyle(banner).position==='sticky');
+     for(const [state,label,extra]of [['idle','Idle'],['writing','Writing'],['tool','Running tool X',{tool:'X'}],['retrying','Retrying (attempt 2)',{attempt:2}],['permission','Waiting for permission'],['unknown','Activity unknown']]){Object.assign(api.state.liveState.activity,{state,...extra});api.activity();check('actual banner '+label,banner.textContent.startsWith(label));}
+     api.state.observationError='offline';api.activity();check('offline never claims idle or active',banner.textContent.startsWith('Offline / observation unavailable · activity unknown'));api.state.observationError=null;
+     api.reconcile([{...w.fixture.event(98),thinking:[{blockIndex:0,text:'DO NOT DISPLAY OPAQUE',availability:'redacted',streaming:false}]}],'forward','epoch');const stored=api.state.rows.get('r98');check('stored redacted thinking disclosure starts collapsed and never displays opaque data',!stored.thinking[0].node.open&&!stored.node.textContent.includes('OPAQUE')&&stored.node.textContent.includes('redacted'));
+     e('transcript').value='dictation untouched\n🌈';e('transcript').focus();button.click();await sleep(800);
     check('deliberate bar opens existing host inspector once',api.state.accepted?.callRef==='call0'&&liveFixture.requests.filter(([owner,url])=>url.startsWith('/api/tool-record')).length===1&&!e('tool-inspector').hidden);
     check('existing pretty renderer keeps lexical numbers and Unicode',e('inspector-input').textContent.includes('900719925474099312345')&&e('inspector-output').textContent.endsWith('🌈\n'));
     e('inspector-readable-input').checked=true;e('inspector-readable-input').dispatchEvent(new editorFrame.contentWindow.Event('change'));
@@ -78,8 +92,13 @@
     for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px actual markup stays within page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&scroll.clientHeight>=260);}
     w.fixture.data=w.fixture.page([w.fixture.event(400)],{change:'gap',diagnostics:[{offset:0,status:'durable gap; unknown records retained'}]});await api.page('delta','delta');
     check('gap diagnostics visible rather than silently idle',el('history-status').textContent.includes('durable gap'));
-    check('no target/Send/control request or tool fetch storm',w.fixture.messages.length===0&&w.fixture.requests.every(([url])=>!url.includes('send')&&!url.includes('control')&&!url.includes('tool-record')));
-    check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
+     check('no target/Send/control request or tool fetch storm',w.fixture.messages.length===0&&w.fixture.requests.every(([url])=>!url.includes('send')&&!url.includes('control')&&!url.includes('tool-record')));
+     const finalReply='U06B-STREAM-OK one final answer',resultEvent={...w.fixture.event(501,finalReply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0},permission_denials:[{tool_name:'hidden raw detail'}],result:finalReply,errors:['<img src=x> private receipt']}};
+     api.reconcile([w.fixture.event(500,finalReply),resultEvent],'delta','epoch');const resultRow=api.state.rows.get('r501'),marker=resultRow.node.querySelector('.result-marker');
+     check('actual native result is one end-of-turn marker, never a duplicate assistant reply',!resultRow.node.querySelector('.event-prose')&&[...el('history-events').querySelectorAll('.event-prose')].filter(n=>n.textContent.includes(finalReply)).length===1&&marker.textContent.includes('End of turn · success'));
+     check('actual result marker labels estimated cost, numeric usage and denials, no raw receipt body',marker.textContent.includes('list-price estimate $0.0123 (not billed spend)')&&marker.textContent.includes('input 100, output 40, cache read 0')&&marker.textContent.includes('permission denials 1')&&!marker.textContent.includes('U06B')&&!marker.textContent.includes('hidden raw detail')&&!marker.querySelector('img'));
+     check('actual host poll cadence is 600ms, prior history source retains 3000ms',api.pollDelay()===600);api.state.session={...api.state.session,source:'linux-history'};check('history polling retains three seconds',api.pollDelay()===3000);api.state.session={...api.state.session,source:'host'};
+     check('no live transport/error and no private profile used',w.fixture.errors.length===0&&liveFixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);document.body.dataset.testPassed=String(results.every(x=>x.passed));
 })();

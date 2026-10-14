@@ -40,6 +40,16 @@ function setup() {
 const posts=f=>f.server.calls.filter(c=>c.url==='/api/claude/send');
 const controlPosts=f=>f.server.calls.filter(c=>c.url==='/api/claude/control');
 const ack=f=>{f.server.receipts.get(f.api.state.claudeSend.messageUuid).acknowledged=true;};
+test('native model/thinking badge uses verified effective readback, never requested controls as applied',async()=>{
+  const f=setup();f.server.live.setting_control_state='applied';await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-effective').textContent,'claude-sonnet-5-5 · thinking high · applied');
+  f.el('claude-model').value='REQUESTED-OPUS';f.el('claude-effort').value='max';f.api.renderClaudeManager();assert.doesNotMatch(f.el('claude-effective').textContent,/REQUESTED|max/);
+  for(const patch of [{setting_control_state:'pending'},{setting_control_state:undefined},{setting_control_state:'applied',setting_control_pending:true},{setting_control_state:'applied',setting_control_pending:false,settings_mismatch:true}]){
+    Object.assign(f.server.live,patch);await f.api.pollClaudeManager();assert.match(f.el('claude-effective').textContent,/thinking high · pending$/);assert.doesNotMatch(f.el('claude-effective').textContent,/REQUESTED|max|applied/);
+  }
+  f.api.state.claudeManager={targetRef:f.t.targetRef,error:'offline'};f.api.renderClaudeManager();assert.equal(f.el('claude-effective').textContent,'Model unknown · thinking unknown · pending');
+  f.api.state.backend='opencode';f.api.renderClaudeManager();assert.equal(f.el('claude-manager-panel').hidden,true);
+});
 
 test('registered Manager capability is accepted; workers cannot borrow writable flags',()=>{
   const f=setup(),t=f.t,env={...t,status:'complete',targetInfo:t,events:[],diagnostics:[],branches:[]};

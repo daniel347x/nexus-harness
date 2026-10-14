@@ -22,7 +22,8 @@
       deferSend:false,releaseSend:null,result:'Refined Manager prose 😀',context:'[USER]\nGenuine dictated Manager prose\n\n---\n\n[ASSISTANT]\nGenuine final assistant prose 😀',
       effective:{model:'claude-haiku-5-5',effort:'medium'},controlApplied:true,loseControlPost:false,failStore:null,receiptOverride:null,receiptMissing:false};
     const identity=t=>env({targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,capabilities:t.capabilities});
-    const live=()=>({state:'ready',owner:'live',pending_message_uuids:inert.busy?['busy-turn']:[],controls_effective:{...inert.effective},
+     const live=()=>({state:'ready',owner:'live',pending_message_uuids:inert.busy?['busy-turn']:[],controls_effective:{...inert.effective},
+       setting_control_state:inert.controlApplied?'applied':'pending',
       setting_control_pending:false,settings_mismatch:false,background_unsettled:false,native_retry_active:false,pending_escalations:[],pending_recovery:null});
     const response=(data,status=200)=>new Response(JSON.stringify(data),{status});
     inert.transport=async(url,opts={})=>{
@@ -92,7 +93,10 @@
     // Assertions below exercise the production functions and real labeled controls;
     // only host/provider IO and browser-local storage are inert.
     check('actual pane Manager functions and scripts initialize cleanly',inert.errors.length===0);
-    check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
+     check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
+     check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied'&&getComputedStyle(el('claude-effective')).fontSize==='15px');
+     el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
+     inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();
     draft('  dictated Manager words 😀\nsecond paragraph  ');box.focus();
     box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));
     await until(()=>inert.providers.length===1&&!api.state.refineAbort);

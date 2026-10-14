@@ -339,7 +339,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the fixed fail-closed launch: no extra argv, sanitized Max-only environment, private snapshots, secret-free record.,
+#   comment=Builds fixed summarized-thinking launch and resume: sanitized Max-only environment, immutable snapshots, secret-free requested-display provenance.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -445,6 +445,7 @@ def build_launch(
         "--verbose",
         "--replay-user-messages",
         "--include-partial-messages",
+        "--thinking-display", "summarized",
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",
@@ -466,6 +467,7 @@ def build_launch(
         "cwd": cwd_path,
         "model": model,
         "effort": effort,
+        "thinking_display_requested": "summarized",
         "workflowy_url": endpoint,
         "run_dir": str(run_dir),
         "paths": {

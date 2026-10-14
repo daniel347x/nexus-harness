@@ -249,12 +249,21 @@ One-second observer cadence and control polling cadence are not deadlines.
 
 `scripts/claude_headless/launch.py::build_launch` returns fixed `argv`, sanitized private `env`,
 secret-free `safe` record and maintained `profile`. It pins `/home/daniel347x/.local/bin/claude`;
-stream-json both directions, verbose/replay/partial output, stdio permission host, **host/manual**,
+stream-json both directions, verbose/replay/partial output, fixed `--thinking-display summarized`
+immediately after `--include-partial-messages` for **fresh launches and same-UUID resumes**, stdio permission host, **host/manual**,
 `--setting-sources ""`, explicit model/effort/UUID or same-UUID resume, private settings/prompt files,
 and strict explicit Workflowy + session-bound context MCP. No shell string, arbitrary extra flags, allow-list, bypass,
 `dontAsk`, API fallback, turn/dollar/global wall-clock cap. Login is unchanged and must be native
 `claude.ai` / `firstParty` / `max`; initialize must corroborate Claude Max before Send. Version is
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.
+
+`launch.thinking_display_requested:"summarized"` records the requested display mode, not verified
+settings readback. The hidden native CLI seam is pinned/probed on **2.1.299**; the public Agent SDK
+equivalent is `thinking:{type:"adaptive",display:"summarized"}`. `showThinkingSummaries:true` alone
+does **not** request summaries in headless mode on that version. Summaries are display-only,
+not raw reasoning, assistant prose or Refine context. Old omitted blocks cannot be recovered from
+their signatures. Resume leaves old prompt/settings/MCP snapshots byte-identical and requests
+summaries only in the new process; no immutable old launch record is rewritten.
 
 The maintained `config/claude-headless-settings.json` materializes the scratch hour profile with
 compaction/memory/fast-mode off, byte watchdog/body-idle off and parsed-event/API/MCP timers at one

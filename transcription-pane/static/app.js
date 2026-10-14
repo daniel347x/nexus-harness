@@ -1066,24 +1066,37 @@ function currentClaudeOperation(op) {
 function claudeBusy(s) {
   return !!s && (!!s.pending_message_uuids?.length || !!s.background_unsettled || !!s.native_retry_active || !!s.pending_recovery);
 }
+// @beacon[
+//   id=opc-pane@renderClaudeManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Manager model/thinking badge claims applied only from verified effective readback and applied control state; pending/requested choices never masquerade as native settings.,
+// ]
 function renderClaudeManager() {
   const panel = $('claude-manager-panel'); if (!panel) return;
   const manager = state.backend === 'claude' && isClaudeManager();
   panel.hidden = state.backend !== 'claude' || (!manager && !state.claudeSend && !state.claudeControl && !state.claudeJournalError);
   const observed = manager && state.claudeManager?.targetRef === state.claudeTarget.targetRef ? state.claudeManager : null;
   const s = observed?.liveState, applied = s?.controls_effective;
+  const verified = !!applied && typeof applied.model === 'string' && !!applied.model && typeof applied.effort === 'string' && !!applied.effort &&
+    s.setting_control_state === 'applied' && !s.setting_control_pending && !s.settings_mismatch && !observed?.error;
   const choicesFor = manager ? state.claudeTarget.executionId+'/'+state.claudeTarget.generation : null;
-  if (applied && state.claudeChoicesFor !== choicesFor) {
+  if (verified && state.claudeChoicesFor !== choicesFor) {
     const model = $('claude-model');
     if (model.options && ![...model.options].some(o=>o.value === applied.model)) model.add(new Option(applied.model,applied.model));
     model.value = applied.model; $('claude-effort').value = applied.effort;
     state.claudeChoicesFor = choicesFor;
   }
   $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target; any receipt below belongs to its labeled original Manager' :
-    'Effective native settings: '+(applied ? (applied.model || 'unknown')+' / '+(applied.effort || 'unknown') : 'not verified')+
-    ' · '+(s ? 'state '+s.state+' / owner '+s.owner+(claudeBusy(s) ? ' · busy — Wait or explicitly Interrupt; no queue' : '')+
-      (s.setting_control_pending || s.settings_mismatch ? ' · settings pending/unverified; Send blocked' : '')+
-      (s.pending_escalations?.length ? ' · incident disposition required' : '') : 'refresh to observe')+(observed?.error ? ' · '+observed.error : '');
+    (applied?.model || 'Model unknown')+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? 'applied' : 'pending');
+  if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : 'pending';
+  $('claude-effective').title = verified ? 'Native effective model and thinking level verified by applied settings readback.' :
+    'Pending / unverified. Values, if present, are the last effective readback, not the requested selection; Send authority remains host-checked.';
+  const observation = $('claude-manager-observation');
+  if (observation) observation.textContent = !manager ? '' : observed?.error ? 'Observation unavailable: '+observed.error :
+    state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
+    (claudeBusy(s) ? 'Busy · Wait keeps your draft; Interrupt is explicit. ' : '')+
+    (!verified ? 'Settings pending / unverified. ' : '')+(s.pending_escalations?.length ? 'Incident disposition required.' : '');
   const blocked = !manager || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
   const pendingControl = state.claudeControl && !state.claudeControl.settled && !state.claudeControl.refused;
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);

@@ -257,6 +257,22 @@ def result_projection(text, node):
     return "\n\n".join(pieces)
 
 
+# @beacon[
+#   id=opc-pane@thinking_projection,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Display-only indexed thinking summaries with whole-body budgets; signatures and redacted data never enter text or context.,
+# ]
+def thinking_projection(block, number, remaining, *, streaming=False):
+    typ = scalar(block, "type", "string")
+    value = scalar(block, "thinking", "string", default="") if typ == "thinking" else ""
+    size = len(value.encode("utf-8"))
+    availability = ("redacted" if typ == "redacted_thinking" else
+                    "body-limit" if size > remaining else "stored" if value else "omitted")
+    return {"blockIndex": number, "text": value if availability == "stored" else "",
+            "textBytes": size, "availability": availability, "streaming": streaming}, (size if availability == "stored" else 0)
+
+
 def open_contained(root, path):
     """No symlink components, no FIFO blocking, canonical containment at every open.
 
@@ -301,6 +317,7 @@ class Record:
     calls: list = field(default_factory=list)
     results: list = field(default_factory=list)
     prose_bytes: int = 0
+    thinking: list = field(default_factory=list)
     replay: int = 0
     content_hash: str | None = None  # exact lexical content witness for conservative host/history overlap
 
@@ -330,7 +347,7 @@ class FileIndex:
 #   id=opc-pane@ClaudeReader,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only configured-root Claude history: incremental offset index, type-valid structural paths/epochs, lexical opaque snapshots and independently classified prose context.,
+#   comment=Contained history with bounded display-only thinking, lexical tool snapshots and independently filtered genuine prose context.,
 # ]
 class ClaudeReader:
     def __init__(self, stores=None, *, scan_bytes=SCAN_BYTES, index_files=INDEX_FILES,
@@ -671,7 +688,10 @@ class ClaudeReader:
                         record.results.append({"block": number, "id": callid, "error": error,
                                                "source": scalar(fields, "sourceToolAssistantUUID", "string"),
                                                "outputBytes": None if out is None else len(out.encode("utf-8"))})
-                    elif typ not in ("text", "thinking", "redacted_thinking"):
+                    elif typ in ("thinking", "redacted_thinking"):
+                        summary, _ = thinking_projection(b, number, 0)
+                        record.thinking.append({k: v for k, v in summary.items() if k != "text"})
+                    elif typ != "text":
                         record.reason = "unsupported-block:" + str(typ)
             elif kind not in ("attachment", "system", "ai-title", "custom-title", "last-prompt", "mode",
                               "permission-mode", "bridge-session", "queue-operation", "file-history-snapshot") and (
@@ -952,7 +972,9 @@ class ClaudeReader:
                 size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
                 if size > PAGE_LIMIT - 32 * 1024:
                     row = {"recordRef": row["recordRef"], "kind": record.kind, "status": "response-limit",
-                           "bodyBytes": size, "text": None, "limitBytes": PAGE_LIMIT}
+                           "bodyBytes": size, "text": None, "limitBytes": PAGE_LIMIT,
+                           "thinking": [], "thinkingStatus": "response-limit",
+                           "thinkingBlocks": len(row.get("thinking", [])), "partial": False}
                     size = len(json.dumps(row).encode())
                 if rows and (len(rows) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 32 * 1024):
                     break
@@ -1001,11 +1023,19 @@ class ClaudeReader:
             return {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
                     "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
                     "status": record.reason or "metadata", "text": "", "textBytes": 0,
-                    "calls": [], "orphanResults": [], "replays": record.replay}
+                    "calls": [], "thinking": [], "partial": False,
+                    "orphanResults": [], "replays": record.replay}
         text, root = self._read(index, record)
         fields = root.members()
         prose = self._prose(fields, fields["message"].members(), record, main_only=False) if record.kind in ("user", "assistant") else ""
         size = len(prose.encode("utf-8"))
+        thinking, remaining = [], max(0, BODY_LIMIT - size)
+        content = fields["message"].members()["content"]
+        for summary in record.thinking:
+            item, charged = thinking_projection(content.children[summary["blockIndex"]].members(),
+                                                summary["blockIndex"], remaining)
+            thinking.append(item)
+            remaining -= charged
         calls = []
         for call in record.calls:
             status, result = self._join(index, record, call, selected)
@@ -1017,7 +1047,8 @@ class ClaudeReader:
                 "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
-                "calls": calls, "orphanResults": orphans, "replays": record.replay}
+                "calls": calls, "thinking": thinking, "partial": False,
+                "orphanResults": orphans, "replays": record.replay}
 
     def validate_target(self, targetRef):
         with self.lock:

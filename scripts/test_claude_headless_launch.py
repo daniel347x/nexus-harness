@@ -84,6 +84,7 @@ def expected_argv(settings, mcp, prompt, session_flag="--session-id"):
         "--verbose",
         "--replay-user-messages",
         "--include-partial-messages",
+        "--thinking-display", "summarized",
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",
@@ -144,12 +145,39 @@ def test_resume_switches_the_session_flag_and_keeps_the_uuid(tmp_path):
     assert safe["resume"] is True and safe["session_id"] == SESSION_ID
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_summarized_thinking_is_pinned_for_fresh_and_resume(tmp_path, resume):
+    result = build(tmp_path, resume=resume)
+    argv = result["argv"]
+    index = argv.index("--include-partial-messages")
+    assert argv[index + 1:index + 3] == ["--thinking-display", "summarized"]
+    assert argv.count("--thinking-display") == 1
+    assert result["safe"]["thinking_display_requested"] == "summarized"
+    # Requested display is launch provenance, not a fabricated native readback.
+    assert "thinking_display_effective" not in result["safe"]
+
+
 def test_host_manual_permission_policy_is_explicit(tmp_path):
     argv = build(tmp_path)["argv"]
     assert pair(argv, "--permission-prompt-tool") == "stdio"
     assert pair(argv, "--permission-prompts") == "host"
     assert pair(argv, "--permission-mode") == "manual"
     assert pair(argv, "--setting-sources") == ""
+
+
+def test_summarized_resume_keeps_immutable_configuration_snapshots(tmp_path):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    before = {name: (old / name).read_bytes() for name in ("prompt.md", "settings.json", "mcp.json")}
+    resumed = build(new, resume=True, snapshot_source=str(old))
+    assert pair(resumed["argv"], "--thinking-display") == "summarized"
+    assert resumed["safe"]["thinking_display_requested"] == "summarized"
+    for name, data in before.items():
+        assert (old / name).read_bytes() == data
+        assert (new / name).read_bytes() == data
+    for key in ("prompt_sha256", "settings_sha256", "mcp_sha256"):
+        assert resumed["safe"][key] == first["safe"][key]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -178,6 +206,7 @@ def test_safe_record_is_json_serializable_and_free_of_prompt_secret_and_env_valu
         "cli", "argv", "session_id", "resume", "cwd", "model", "effort", "workflowy_url",
         "run_dir", "paths", "prompt_sha256", "settings_sha256", "mcp_sha256", "profile_sha256",
         "removed_env_names",
+        "thinking_display_requested",
     }
     assert safe["cli"] == launch.CLI
     assert safe["paths"] == {

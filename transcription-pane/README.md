@@ -17,6 +17,20 @@ still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process.
+The selected-session banner stays visible above the viewer: Idle, Thinking (observed
+tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
+last-event age. Missing evidence/history/offline is explicitly unknown; silence
+never triggers an action. Host assistant text and tool starts update the same keyed
+rows until their final replacements. Thinking summaries are separate safe-text
+disclosures above the reply, initially expanded while streaming and collapsed for
+stored history; updates retain your disclosure state, selection and viewport.
+Omitted/redacted/body-limit summaries are labeled, not reconstructed. Summaries are
+display-only and never enter assistant prose, Refine or conversation context.
+Native result receipts are small end-of-turn markers (outcome, available token
+usage/permission denials and **list-price estimated cost, not billed Max/API
+spend**), never a second copy of the final reply. Selected host views observe at
+600ms cadence; stored history retains 3s, hidden views pause, and failures retain
+the existing 3–15s backoff and no-overlap/read limits.
 Only an explicitly **host-registered Manager** can Send or change native model/thinking/interrupt
 from the editor, after **Use-for-target**; the server checks role, exact UUID and current generation.
 Workers, Conductors and unmanaged history remain view-only, including direct hotkeys/API calls,
@@ -186,8 +200,11 @@ stays uncertain, not permission to Send again; use the host receipt/incident/raw
 Native model/thinking controls are separate from Refine provider/model/settings. They affect
 subsequent turns of this Manager only, with caller-allocated durable control IDs and native
 `get_settings.applied` readback. Requested/replied is not applied. Pending/unverified/mismatched
-settings block host Send; effective values and the correlated control receipt are shown. Model
-switches can invalidate cache; no simulated TUI dialog/global default writes. Polls only observe
+settings block host Send; effective values and the correlated control receipt are shown.
+The model/thinking badge says **applied** only when `controls_effective` and
+`setting_control_state: applied` agree with a verified observation; otherwise it
+says **pending**, never treating the dropdown's requested selection as applied.
+Model switches can invalidate cache; no simulated TUI dialog/global default writes. Polls only observe
 host state/receipts; their 12 s observer budget never cancels host work or native control waits.
 Native measured context and unattended seats remain later work, not Manager prerequisites.
 

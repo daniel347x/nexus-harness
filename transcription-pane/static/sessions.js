@@ -18,7 +18,7 @@
       pages:[], pageAt:-1, rows:new Map(), order:[], used:0, delta:null, next:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false };
+      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
     async function json(url, options = {}) {
@@ -46,6 +46,37 @@
     function role(row) { return row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
+    // @beacon[
+    //   id=opc-pane@renderClaudeActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Selected-session activity and ticking event age from explicit host observations only; history/offline stay unknown and silence never drives controls.,
+    // ]
+    function activity(now=Date.now()) {
+      const banner=$('history-activity');if(!banner)return;
+      const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
+      let label='Choose a session · activity unknown';
+      if(row && row.source!=='host')label='Stored history · live activity unknown';
+      else if(row) {
+        const offline=!!state.observationError || ['offline','disconnected','exited','stopped','failed'].includes(live?.state);
+        if(offline)label='Offline / observation unavailable · activity unknown';
+        else switch(observed?.state) {
+          case 'idle':label='Idle';break;
+          case 'thinking':label='Thinking'+(Number.isSafeInteger(observed.thinkingTokens)&&observed.thinkingTokens>=0?' ('+observed.thinkingTokens.toLocaleString('en-US')+' tokens)':' (tokens unknown)');break;
+          case 'writing':label='Writing';break;
+          case 'tool':label='Running tool '+(typeof observed.tool==='string'&&observed.tool?observed.tool:'(name unknown)');break;
+          case 'retrying':label='Retrying'+(Number.isSafeInteger(observed.attempt)&&observed.attempt>=0?' (attempt '+observed.attempt+')':' (attempt unknown)');break;
+          case 'permission':label='Waiting for permission';break;
+          default:label='Activity unknown';
+        }
+        const at=observed?.lastEventAt;
+        // WSL host and Windows browser wall clocks can differ by milliseconds.
+        // Small forward skew displays zero; a genuinely future timestamp is unknown.
+        label+=' · '+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
+        if(offline && observed?.state)label+=' · last observed: '+observed.state;
+      }
+      text(banner,label);banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
+    }
     function inventory() {
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
       for(const row of state.inventory) {
@@ -78,6 +109,7 @@
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};
       $('history-observation').textContent=host ? `Host transport: ${evidence(live.state ?? row.state)} · owner: ${evidence(live.owner)} · native retry: ${evidence(live.native_retry_active)} · background unsettled: ${evidence(live.background_unsettled)} · silence: ${evidence(live.silence_observation ?? live.silence)} · incidents shown: ${state.incidentsKnown ? state.incidents.length : 'unknown'}${state.incidentsKnown && state.incidents.length ? ' · '+state.incidents.slice(-3).map(i=>i.category || 'unknown').join(', ') : ''} · task acceptance: unjudged` : 'Stored transcript · live activity and ownership unknown; browsing grants no input authority.';
+      activity();
     }
     function controls() {
       $('history-target').disabled=!state.target || state.blocked;
@@ -110,7 +142,7 @@
       state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
       state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;
       state.rows.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
-      state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;
+      state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     async function browse(session, scope=null, leaf=null) {
@@ -143,7 +175,8 @@
       return false;
     }
     function protectedRow(row) {return selected(row.node)||contains(row.node,doc.activeElement);}
-    function removesFocusedTool(row,event) {return row.calls.some(call=>contains(call.node,doc.activeElement)&&!(event.calls || []).some(c=>c.id===call.id&&c.block===call.block));}
+    function removesFocusedTool(row,event) {return row.calls.some(call=>contains(call.node,doc.activeElement)&&!(event.calls || []).some(c=>c.id===call.id&&c.block===call.block)) ||
+      row.thinking.some(block=>contains(block.node,doc.activeElement)&&!(event.thinking || []).some(b=>b.blockIndex===block.blockIndex));}
     function text(node,value) {if(node.textContent!==value)node.textContent=value;}
     function mark() {
       for(const row of state.rows.values())for(const call of row.calls){
@@ -152,11 +185,64 @@
         node.setAttribute('aria-pressed',String(state.accepted?.key===key));
       }
     }
+    function validateThinking(event) {
+      if(!Array.isArray(event.thinking || []) || (event.thinking || []).some((b,i,all)=>!b || !Number.isSafeInteger(b.blockIndex) || b.blockIndex<0 ||
+        !['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
+        (b.availability==='stored'&&typeof b.text!=='string') || all.findIndex(x=>x.blockIndex===b.blockIndex)!==i))throw new Error('invalid thinking summary schema');
+    }
+    function resultMarker(event) {
+      const receipt=event.receipt || {},parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
+      const outcome=typeof receipt.subtype==='string'&&receipt.subtype?receipt.subtype:receipt.is_error===true?'error':receipt.is_error===false?'completed':'outcome unknown';
+      parts.push(outcome);
+      if(receipt.is_error===true && outcome!=='error')parts.push('error receipt');
+      if(typeof receipt.total_cost_usd==='number'&&Number.isFinite(receipt.total_cost_usd)&&receipt.total_cost_usd>=0)
+        parts.push('list-price estimate $'+receipt.total_cost_usd.toFixed(4)+' (not billed spend)');
+      const usage=[];
+      for(const [key,label]of [['input_tokens','input'],['output_tokens','output'],['cache_read_input_tokens','cache read'],['cache_creation_input_tokens','cache write']]) {
+        const n=receipt.usage?.[key];if(Number.isSafeInteger(n)&&n>=0)usage.push(label+' '+n.toLocaleString('en-US'));
+      }
+      if(usage.length)parts.push('tokens: '+usage.join(', '));
+      if(Array.isArray(receipt.permission_denials))parts.push('permission denials '+receipt.permission_denials.length);
+      else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
+      return parts.join(' · ');
+    }
     function updateRow(row,event,epoch) {
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
+      validateThinking(event);
       const node=row.node;
       text(row.label,`${event.kind} · ${event.uuid || event.recordRef} · ${event.status}`);
-      text(row.prose,typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`);
+      const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
+      if(result) {
+        // Native result.result repeats the final answer. Keep its raw receipt in
+        // the backend, but never mount it as a second reply in the conversation.
+        text(row.prose,'');row.prose.remove();
+        if(!row.result){row.result=element('div',undefined,'result-marker');node.append(row.result);}
+        text(row.result,resultMarker(event));
+      } else {
+        if(row.result){row.result.remove();row.result=null;}
+        if(row.prose.parentNode!==node)node.append(row.prose);
+        text(row.prose,typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`);
+      }
+      const thinking=[];
+      for(const b of result?[]:event.thinking || []) {
+        let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
+        if(!block) {
+          const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
+          details.open=b.streaming;details.append(summary,body);block={node:details,summary,body,blockIndex:b.blockIndex};
+        }
+        text(block.summary,'Thinking summary'+(b.streaming?' · streaming':'')+(b.availability==='stored'?'':' · '+b.availability));
+        const unavailable={omitted:'Summary not recorded.',redacted:'Thinking summary redacted.', 'body-limit':'Summary unavailable: body limit (not cropped).'};
+        text(block.body,b.availability==='stored'?b.text:unavailable[b.availability]);
+        thinking.push(block);
+      }
+      for(const block of row.thinking)if(!thinking.includes(block))block.node.remove();
+      // Insert only new blocks. Mounted disclosures, including their open state and
+      // selected text, survive streamed and final replacements under the same key.
+      for(let i=0;i<thinking.length;i++)if(thinking[i].node.parentNode!==node) {
+        const next=thinking.slice(i+1).find(b=>b.node.parentNode===node)?.node || row.prose;
+        if(node.insertBefore)node.insertBefore(thinking[i].node,next);else node.append(thinking[i].node);
+      }
+      row.thinking=thinking;
       const calls=[];
       for(const c of event.calls || []) {
         if(!ref(c.callRef) || !Number.isSafeInteger(c.block))throw new Error('invalid call witness');
@@ -194,7 +280,7 @@
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
     function makeRow(event,epoch) {
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('pre',undefined,'event-prose'),calls:[],size:0};
+      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('pre',undefined,'event-prose'),thinking:[],calls:[],size:0};
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     function trim(saved,mode) {
@@ -210,7 +296,7 @@
     //   id=opc-pane@flushHistoryRepaints,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Release deferred live row text only after browser selection ends; preserve mounted prose/tool nodes, focus and viewport while keeping inspector snapshots independent.,
+    //   comment=Release deferred live row text only after browser selection ends; preserve mounted prose/thinking/tool nodes, focus and viewport while keeping inspector snapshots independent.,
     // ]
     function flushRepaints() {
       const saved=anchor();let changed=false;
@@ -223,11 +309,12 @@
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile stable record keys in place, defer selected prose/tools through partial-final updates and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
+    //   comment=Reconcile stable record and thinking-block keys in place, defer selected text through partial-final updates and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
     // ]
     function reconcile(events, mode, epoch) {
       const saved=anchor(), follow=atLatest(), added=[];
       for(const event of events) {
+        validateThinking(event); // refuse before accounting or deferring a new body
         const key=event.recordRef, signature=JSON.stringify(event), old=state.rows.get(key);
         if(old?.signature===signature)continue; // unchanged mounted prose/selection never repainted
         const held=old && (selected(old.node)||removesFocusedTool(old,event)),size=2*bytes(signature)+(held?2*bytes(old.renderedSignature):0);
@@ -264,13 +351,13 @@
     }
     async function page(cursor=null,mode='forward',bookmark=null) {
       if(state.loading || !state.session || !state.scope || state.blocked)return;
-      const generation=state.generation;state.loading=true;state.abort=new AbortController();controls();
+      const generation=state.generation,readStartedAt=Date.now();state.loading=true;state.abort=new AbortController();controls();
       try {
         const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return;envelope(data);
         if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) ||
           (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409});
         state.epoch=data.fileEpoch;state.leaf=data.leafRef;state.target=state.scope.label==='main'?data.targetRef:null;
-        disclosure(data);
+        state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
         for(const b of data.branches || []) {const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=data.status==='ambiguous'?'':data.leafRef;
@@ -286,12 +373,13 @@
           if(bookmark!==null)state.pageAt=bookmark;else {state.pages.splice(state.pageAt+1);state.pages.push(checkpoint);state.pageAt=state.pages.length-1;}
           if(state.pages.length>BOOKMARKS){state.pages.shift();state.pageAt--;}
         }
-        state.next=checkpoint.next;state.delta=data.deltaCursor;state.failures=0;state.nextPoll=Date.now()+3000;
+        state.next=checkpoint.next;state.delta=data.deltaCursor;state.failures=0;state.nextPoll=readStartedAt+pollDelay();
         const limit=data.indexLimit;
         message('history-status',`${data.status} · ${data.change} · ${state.newCount} new events${data.hasMore?' · Later pages available':''}\n`+
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
           `Traces: ${(data.traces||[]).join(', ') || 'none'}\n`+(data.diagnostics||[]).map(d=>`${d.offset}: ${d.status}`).join('\n'),data.status==='ambiguous'||!!limit);
       } catch(e) {if(generation===state.generation){
+        state.observationError=e.message;activity();
         if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message))state.blocked=true;
         state.nextPoll=Date.now()+Math.min(15000,3000*++state.failures);message('history-status','History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',true);
       }} finally {if(generation===state.generation){state.loading=false;controls();}}
@@ -355,6 +443,7 @@
       action.timer=setTimeout(()=>finishTarget('Target not applied: no editor answered. Open one editor on this same origin, then click again.',true),1500);
       message('target-status','Waiting for editor presence; target not yet applied');state.channel.postMessage({schemaVersion:1,type:'hello',clientId,requestId:action.id});
     }
+    function pollDelay() {return state.session?.source==='host'?600:3000;}
     async function poll() {
       flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
@@ -379,13 +468,15 @@
       doc.addEventListener?.('selectionchange',flushRepaints);
       doc.addEventListener?.('focusout',()=>setTimeout(flushRepaints,0));
       try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
-      controls();
+      controls();activity();
+      // Clock-only; polling remains independently throttled and pauses when hidden.
+      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,useTarget,targetMessage,state,controls,reconcile,flushRepaints};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
-    const history=createClaudeHistory();void history.list();setInterval(()=>void history.poll(),3000);
+    const history=createClaudeHistory();void history.list();setInterval(()=>void history.poll(),600);
   }
 })();

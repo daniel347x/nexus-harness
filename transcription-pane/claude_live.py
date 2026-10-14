@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import secrets
 import socket
 import struct
@@ -21,7 +22,8 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
                            parse_record, projection, result_projection,
-                           preview_data, scalar, utf8_tail, unwrap_paste, open_contained)
+                           preview_data, scalar, utf8_tail, unwrap_paste, open_contained,
+                           thinking_projection)
 
 
 def canonical_uuid(value):
@@ -106,6 +108,8 @@ class LiveIndex:
     summary_bytes: int = 0
     indexed_bytes: int = 0
     status: str = 'indexing'
+    activity: dict = field(default_factory=dict)
+    permission_requests: dict = field(default_factory=dict)
 
 
 def reader_operation(fn):
@@ -130,7 +134,7 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Scoped durable host viewer and registered exact-generation Manager Send/control authority beside unchanged contained native history.,
+#   comment=Durable block-scoped text/thinking/tool streaming, honest activity and exact-generation Manager authority beside independent contained history.,
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
@@ -192,8 +196,7 @@ class ClaudeFacade:
         return {'history': True, 'live': True, 'context': True, 'inspect': True,
                 'nativeInput': manager, 'controls': manager}
 
-    @staticmethod
-    def _live_state(record):
+    def _live_state(self, record):
         # Observations, not a guessed busy/idle flag. Never requested settings as applied.
         keys = ('state', 'owner', 'initialized', 'pending_message_uuids', 'native_retry_active',
                 'last_retry', 'background_tasks', 'background_unsettled', 'pending_recovery',
@@ -214,7 +217,184 @@ class ClaudeFacade:
             else:
                 result[key] = value
                 used += size
+        idx = self.indexes.get(record.get('execution_id'))
+        result['activity'] = self._activity(record, idx)
         return result
+
+    @staticmethod
+    def _activity(record, idx=None):
+        states = ('idle', 'thinking', 'writing', 'tool', 'retrying', 'permission', 'unknown')
+        activity = {'state': 'unknown', 'thinkingTokens': None, 'tool': None,
+                    'attempt': None, 'lastEventAt': None}
+        observed = record.get('activity')
+        if not isinstance(observed, dict) and idx and idx.status == 'complete':
+            observed = idx.activity.get(record.get('generation'))
+        if isinstance(observed, dict):
+            activity.update({k: observed.get(k) for k in activity})
+        if activity['state'] not in states:
+            activity['state'] = 'unknown'
+        for key in ('thinkingTokens', 'attempt'):
+            if type(activity[key]) is not int or not 0 <= activity[key] <= 2**53 - 1:
+                activity[key] = None
+        if not isinstance(activity['tool'], str) or len(activity['tool'].encode()) > 256:
+            activity['tool'] = None
+        stamp = activity['lastEventAt']
+        if type(stamp) not in (float, int) or not math.isfinite(stamp) or stamp < 0:
+            activity['lastEventAt'] = None
+        if record.get('native_retry_active'):
+            activity.update(state='retrying', tool=None)
+            retry = record.get('last_retry') or {}
+            retry = retry if isinstance(retry, dict) else {}
+            attempt = retry.get('attempt')
+            activity['attempt'] = attempt if type(attempt) is int and 0 <= attempt <= 2**53 - 1 else None
+        # A fresh initialized, verified and explicitly settled host is idle even
+        # before its first assistant stream. Missing fields never mean settled.
+        if (not isinstance(record.get('activity'), dict) and activity['state'] == 'unknown' and
+                (idx is None or idx.status == 'complete') and
+                record.get('state') == 'ready' and record.get('initialized') is True and
+                record.get('owner') in ('host', 'owned') and record.get('pending_message_uuids') == [] and
+                record.get('setting_control_state') == 'applied' and
+                not any(record.get(k) for k in ('setting_control_pending', 'settings_mismatch',
+                    'native_retry_active', 'background_unsettled', 'pending_recovery',
+                    'pending_escalations', 'protocol_attention', 'infrastructure_error', 'incident_unpersisted')) and
+                not (idx and any(g == record.get('generation') for g, _ in idx.permission_requests))):
+            activity['state'] = 'idle'
+        if activity['lastEventAt'] is None:
+            stamp = record.get('last_activity_at')
+            if type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0:
+                activity['lastEventAt'] = stamp
+        if (record.get('owner') in ('unknown', 'gone', 'draining') or
+                record.get('state') in ('ownership_unknown', 'infrastructure_error', 'exited', 'exited_draining') or
+                record.get('infrastructure_error') or record.get('incident_unpersisted')):
+            activity.update(state='unknown', tool=None, attempt=None)
+        elif activity['state'] == 'idle' and (record.get('background_unsettled') or
+                record.get('pending_recovery') or record.get('pending_message_uuids')):
+            activity['state'] = 'unknown'  # main result is not background settlement
+        if activity['state'] != 'tool':
+            activity['tool'] = None
+        if activity['state'] != 'retrying':
+            activity['attempt'] = None
+        return activity
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._observe_activity,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Current-generation durable arrival-order activity; thinking counts are native telemetry and silence never drives execution.,
+    # ]
+    def _observe_activity(self, idx, event, fields=None, text=None):
+        """Arrival-order observations only; neither silence nor this viewer drives work."""
+        gen = event['generation']
+        a = idx.activity.setdefault(gen, {'state': 'unknown', 'thinkingTokens': None,
+            'tool': None, 'attempt': None, 'lastEventAt': None})
+        detail = event.get('detail') or {}
+        quiet = event['kind'] == 'incident' and detail.get('category') in (
+            'silence', 'long_silence', 'silence_recovered')
+        stamp = event.get('time')
+        if not quiet and type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0:
+            a['lastEventAt'] = stamp
+        if fields is None:
+            if quiet:
+                return  # observer's silence report is not a new native event
+            if event['kind'] == 'stdin_written' and detail.get('intent_kind') == 'permission':
+                key = (gen, detail.get('request_id'))
+                if key in idx.permission_requests:
+                    tool = idx.permission_requests.pop(key)
+                    waiting = any(g == gen for g, _ in idx.permission_requests)
+                    a.update(state='permission' if waiting else 'tool' if tool else 'unknown',
+                             tool=tool if not waiting else None, attempt=None)
+            elif event['kind'] in ('process_exit', 'raw_reconciliation_gap', 'unsupported_frame',
+                                  'malformed_frame', 'unknown_frame', 'infrastructure_error'):
+                a.update(state='unknown', tool=None, attempt=None)
+            elif event['kind'] == 'incident':
+                category = event.get('detail', {}).get('category')
+                if category == 'native_retry':
+                    a.update(state='retrying', tool=None)
+                elif category not in ('silence', 'silence_recovered', 'permission_request', 'permission_allow'):
+                    a.update(state='unknown', tool=None)
+            return
+        if self._scope(fields) != 'main':
+            return
+        def value(key):
+            return json.loads(text[fields[key].start:fields[key].end]) if key in fields else None
+        typ = scalar(fields, 'type', 'string')
+        state, tool = None, None
+        if typ == 'system':
+            sub = scalar(fields, 'subtype', 'string')
+            if sub == 'thinking_tokens':
+                count = value('estimated_tokens')
+                a['thinkingTokens'] = count if type(count) is int and 0 <= count <= 2**53 - 1 else None
+                state = 'thinking'
+            elif sub == 'status':
+                status = value('status')
+                state = {'thinking': 'thinking', 'writing': 'writing', 'idle': 'idle',
+                    'requesting': 'unknown', 'compacting': 'unknown', 'retrying': 'retrying',
+                    'waiting_for_permission': 'permission'}.get(status, 'unknown') if isinstance(status, str) else 'unknown'
+            elif sub == 'api_retry':
+                state = 'retrying'
+                attempt = value('attempt')
+                a['attempt'] = attempt if type(attempt) is int and 0 <= attempt <= 2**53 - 1 else None
+        elif typ == 'command_lifecycle':
+            state = {'queued': 'unknown', 'started': 'unknown', 'completed': 'idle',
+                     'failed': 'unknown', 'cancelled': 'unknown'}.get(value('state'))
+            if value('state') in ('queued', 'started'):
+                a['thinkingTokens'] = None
+        elif typ == 'control_request':
+            request = fields.get('request')
+            if request and scalar(request.members(), 'subtype', 'string') in ('can_use_tool', 'elicitation'):
+                req = request.members()
+                rid = scalar(fields, 'request_id', 'string')
+                tool_id = scalar(req, 'tool_use_id', 'string')
+                name = scalar(req, 'tool_name', 'string')
+                # Restore only a tool whose native start preceded this exact
+                # permission request. An allow decision alone is not execution.
+                prior = a.get('tool') if (a['state'] == 'tool' and
+                    ((tool_id and tool_id == a.get('toolUseId')) or
+                     (not tool_id and name and name == a.get('tool')))) else None
+                if isinstance(rid, str) and len(rid) <= 256:
+                    idx.permission_requests[(gen, rid)] = prior
+                state = 'permission'
+        elif typ == 'control_response':
+            response = fields.get('response')
+            if response:
+                rid = scalar(response.members(), 'request_id', 'string')
+                if (gen, rid) in idx.permission_requests:
+                    idx.permission_requests.pop((gen, rid), None)
+                    state = 'unknown'  # approval is not tool execution evidence
+        elif typ == 'stream_event':
+            stream = fields['event'].members()
+            sub = scalar(stream, 'type', 'string')
+            if sub == 'message_start':
+                state = 'unknown'
+                a['thinkingTokens'] = None
+                a['toolUseId'] = None
+            elif sub in ('content_block_start', 'content_block_delta'):
+                block = stream['content_block' if sub == 'content_block_start' else 'delta'].members()
+                btyp = scalar(block, 'type', 'string')
+                state = {'thinking': 'thinking', 'redacted_thinking': 'thinking', 'thinking_delta': 'thinking',
+                         'text': 'writing', 'text_delta': 'writing', 'tool_use': 'tool',
+                         'input_json_delta': 'tool'}.get(btyp)
+                tool = scalar(block, 'name', 'string') if btyp == 'tool_use' else a.get('tool')
+                if btyp == 'tool_use':
+                    a['toolUseId'] = scalar(block, 'id', 'string')
+        elif typ == 'assistant':
+            content = fields['message'].members().get('content')
+            if content and content.kind == 'array' and content.children:
+                b = content.children[-1].members()
+                state = {'thinking': 'thinking', 'redacted_thinking': 'thinking', 'text': 'writing',
+                         'tool_use': 'tool'}.get(scalar(b, 'type', 'string'))
+                tool = scalar(b, 'name', 'string')
+                if scalar(b, 'type', 'string') == 'tool_use':
+                    a['toolUseId'] = scalar(b, 'id', 'string')
+        elif typ == 'result':
+            origin = fields.get('origin')
+            if not origin or scalar(origin.members(), 'kind', 'string') != 'task-notification':
+                state = 'idle'  # terminal receipt, never task acceptance
+                for key in [key for key in idx.permission_requests if key[0] == gen]:
+                    idx.permission_requests.pop(key)
+        if state:
+            a.update(state=state, tool=tool if state == 'tool' else None,
+                     attempt=a.get('attempt') if state == 'retrying' else None)
 
     def _inventory_record(self, record):
         summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'title') if k in record}
@@ -395,7 +575,8 @@ class ClaudeFacade:
         row = {'origin': event['cursor'], 'generation': event['generation'], 'scope': scope,
                'kind': kind, 'uuid': uuid, 'frame': None, 'calls': [], 'text_parts': [],
                'changed': idx.revision, 'body_changed': idx.revision, 'prose_bytes': 0,
-               'origin_uuid': uuid, 'status': 'partial', 'genuine': False}
+               'origin_uuid': uuid, 'status': 'partial', 'genuine': False,
+               'stream_types': {}, 'final_blocks': {}, 'thinking': {}, 'text_bytes': {}}
         idx.rows.append(row)
         idx.by_origin[row['origin']] = row
         idx.dirty[row['origin']] = row
@@ -411,8 +592,15 @@ class ClaudeFacade:
         idx.diagnostics.append({'cursor': event['cursor'], 'status': status,
                                 'generation': event['generation'], 'revision': idx.revision})
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._project,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Block-witnessed stream and per-block native final reconciliation keeps one stable message/tool identity and separate display-only thinking.,
+    # ]
     def _project(self, idx, event, cache):
         kind = event['kind']
+        self._observe_activity(idx, event)
         if kind == 'incident':
             # Full permission requests remain private host receipts/raw, never a bar-page payload.
             item = {k: event['detail'][k] for k in ('incident_id', 'execution_id', 'generation', 'time',
@@ -428,7 +616,8 @@ class ClaudeFacade:
         if kind != 'native_frame' or event.get('stream') != 'stdout':
             return
         typ = event['detail'].get('type')
-        if typ not in ('user', 'assistant', 'stream_event', 'result'):
+        if typ not in ('user', 'assistant', 'stream_event', 'result', 'system',
+                       'command_lifecycle', 'control_request', 'control_response'):
             return
         text, root = self._raw(event['cursor'], cache)
         fields = root.members()
@@ -436,6 +625,10 @@ class ClaudeFacade:
         session = scalar(fields, 'session_id', 'string')
         if session is not None and session != idx.execution[3:]:
             raise ValueError('foreign native session in host feed')
+        if typ not in ('user', 'assistant', 'result'):
+            self._observe_activity(idx, event, fields, text)
+        if typ not in ('user', 'assistant', 'stream_event', 'result'):
+            return
         scope, gen = self._scope(fields), event['generation']
         stream_key = (gen, scope)
         if typ == 'stream_event':
@@ -443,6 +636,8 @@ class ClaudeFacade:
             sub = scalar(stream, 'type', 'string')
             if sub == 'message_start':
                 message = stream['message'].members()
+                if stream_key in idx.active:
+                    self._diagnostic(idx, event, 'overlapping-message-stream')
                 row = self._new_row(idx, event, 'assistant', scope)
                 row['message_id'] = scalar(message, 'id', 'string')
                 row['start_hash'] = digest(text.encode())
@@ -456,28 +651,60 @@ class ClaudeFacade:
                 number = scalar(stream, 'index')
                 # Numeric lexical spans have no coerced scalar in the shared parser.
                 if 'index' in stream:
-                    number = int(projection(text, stream['index']))
+                    number = json.loads(projection(text, stream['index']))
+                    if type(number) is not int or not 0 <= number < INDEX_RECORDS:
+                        raise ValueError('invalid stream block index')
                 if sub == 'content_block_start':
                     block = stream['content_block'].members()
-                    if scalar(block, 'type', 'string') == 'tool_use':
+                    btyp = scalar(block, 'type', 'string')
+                    if number is None or number in row['stream_types']:
+                        raise ValueError('conflicting partial content block')
+                    if btyp not in ('text', 'thinking', 'redacted_thinking', 'tool_use'):
+                        raise ValueError('unsupported partial content block')
+                    row['stream_types'][number] = btyp
+                    row['current_block'] = number
+                    row['status'] = 'partial'
+                    if btyp == 'tool_use':
                         callid, name = scalar(block, 'id', 'string'), scalar(block, 'name', 'string')
-                        if not callid or not name or any(c['block'] == number for c in row['calls']):
+                        if not callid or not name or len(callid) > 256 or len(name) > 256:
                             raise ValueError('conflicting partial tool block')
                         row['calls'].append({'block': number, 'id': callid, 'name': name,
                             'frame': event['cursor'], 'partial': [], 'partial_hashes': {}, 'inputBytes': None,
                             'previewData': {'schemaVersion': 1, 'status': 'unavailable', 'reason': 'input streaming'},
                             'status': 'not-final-fragment', 'input_path': 'stream'})
                         idx.calls_by_id.setdefault((gen, scope, callid), []).append((row, row['calls'][-1]))
-                    elif scalar(block, 'type', 'string') == 'text' and scalar(block, 'text', 'string'):
-                        row['text_parts'].append((event['cursor'], 'start', digest(text.encode())))
-                        row['prose_bytes'] += len(scalar(block, 'text', 'string').encode())
+                    elif btyp == 'text':
+                        value = scalar(block, 'text', 'string', default='')
+                        row['text_bytes'][number] = len(value.encode())
+                        if value:
+                            row['text_parts'].append((event['cursor'], 'start', digest(text.encode()), number))
+                            row['prose_bytes'] += len(value.encode())
+                    else:
+                        summary, _ = thinking_projection(block, number, BODY_LIMIT, streaming=True)
+                        row['thinking'][number] = {'type': btyp, 'bytes': summary['textBytes'],
+                            'parts': [(event['cursor'], 'start', digest(text.encode()))], 'stopped': False}
                 elif sub == 'content_block_delta':
                     delta = stream['delta'].members()
-                    if scalar(delta, 'type', 'string') == 'text_delta':
-                        scalar(delta, 'text', 'string')
-                        row['text_parts'].append((event['cursor'], 'delta', digest(text.encode())))
-                        row['prose_bytes'] += len(scalar(delta, 'text', 'string').encode())
-                    elif scalar(delta, 'type', 'string') == 'input_json_delta':
+                    dtyp = scalar(delta, 'type', 'string')
+                    expected = {'text_delta': 'text', 'thinking_delta': 'thinking',
+                                'signature_delta': 'thinking', 'input_json_delta': 'tool_use'}.get(dtyp)
+                    if expected is None or row['stream_types'].get(number) != expected or number in row['final_blocks']:
+                        raise ValueError('unpaired content delta')
+                    if dtyp == 'text_delta':
+                        value = scalar(delta, 'text', 'string')
+                        if value is None:
+                            raise ValueError('missing text delta')
+                        row['text_parts'].append((event['cursor'], 'delta', digest(text.encode()), number))
+                        row['prose_bytes'] += len(value.encode())
+                        row['text_bytes'][number] += len(value.encode())
+                    elif dtyp == 'thinking_delta':
+                        value = scalar(delta, 'thinking', 'string')
+                        if value is None:
+                            raise ValueError('missing thinking delta')
+                        summary = row['thinking'][number]
+                        summary['parts'].append((event['cursor'], 'delta', digest(text.encode())))
+                        summary['bytes'] += len(value.encode())
+                    elif dtyp == 'input_json_delta':
                         fragment = scalar(delta, 'partial_json', 'string')
                         calls = [c for c in row['calls'] if c['block'] == number]
                         if len(calls) != 1 or fragment is None:
@@ -500,8 +727,15 @@ class ClaudeFacade:
                             call.pop('preview_fragment', None)
                             call['previewData'] = {'schemaVersion': 1, 'status': 'unavailable',
                                                    'reason': 'partial preview limit; raw fragment available on Inspect'}
+                elif sub == 'content_block_stop':
+                    if number not in row['stream_types']:
+                        raise ValueError('unpaired block stop')
+                    if number in row['thinking']:
+                        row['thinking'][number]['stopped'] = True
                 elif sub == 'message_stop':
                     row['stream_stopped'] = True
+                    if all(n in row['final_blocks'] for n in row['stream_types']):
+                        idx.active.pop(stream_key, None)
                 self._touch(idx, row)
             return
         if typ == 'result':
@@ -513,6 +747,7 @@ class ClaudeFacade:
                 if previous[0] != fingerprint:
                     self._diagnostic(idx, event, 'conflicting-result-identity')
                 return
+            self._observe_activity(idx, event, fields, text)
             row = self._new_row(idx, event, 'result', scope, uuid)
             row.update(frame=event['cursor'], frame_hash=fingerprint, origin_hash=fingerprint,
                        status='result-receipt; task acceptance unjudged')
@@ -534,6 +769,7 @@ class ClaudeFacade:
                 return
             self._diagnostic(idx, event, 'conflicting-event-identity')
             return
+        self._observe_activity(idx, event, fields, text)
         genuine = False
         if typ == 'user' and scope == 'main' and scalar(fields, 'isReplay', default=False) and uuid:
             # Read proof before mutating summaries: an interrupted receipt read must
@@ -558,16 +794,57 @@ class ClaudeFacade:
                 return
         row = idx.active.get(stream_key) if typ == 'assistant' else None
         blocks = content.children if content.kind == 'array' else []
+        # Native 2.1.299 emits a final assistant frame for EACH block before its
+        # block_stop, not one full final message. Only the active scoped lifecycle
+        # and observed block type/tool identity authorize that join.
+        mapping = list(range(len(blocks)))
+        conflict = bool(row and (not message_id or row.get('message_id') != message_id))
+        if row and not conflict:
+            if len(blocks) == 1:
+                btyp = scalar(blocks[0].members(), 'type', 'string')
+                candidates = [n for n, t in row['stream_types'].items()
+                              if t == btyp and n not in row['final_blocks']]
+                current = row.get('current_block')
+                if current in candidates:
+                    mapping = [current]
+                elif len(candidates) == 1:
+                    mapping = candidates
+                else:
+                    conflict = True
+            elif any(row['stream_types'].get(n) != scalar(b.members(), 'type', 'string')
+                     for n, b in enumerate(blocks)):
+                conflict = True
+            if not conflict:
+                for source_block, block in enumerate(blocks):
+                    b = block.members()
+                    if scalar(b, 'type', 'string') == 'tool_use' and not any(
+                            (c['block'], c['id'], c['name']) == (mapping[source_block],
+                                scalar(b, 'id', 'string'), scalar(b, 'name', 'string')) for c in row['calls']):
+                        conflict = True
+                        break
+        if conflict:
+            self._diagnostic(idx, event, 'partial-final-identity-conflict')
+            row = None
+            mapping = list(range(len(blocks)))
         final_calls = []
-        for number, block in enumerate(blocks):
+        final_thinking = {}
+        finals = {}
+        for source_block, block in enumerate(blocks):
+            number = mapping[source_block]
             b = block.members()
+            btyp = scalar(b, 'type', 'string')
+            finals[number] = {'type': btyp, 'frame': event['cursor'],
+                'frame_hash': digest(text.encode()), 'source_block': source_block,
+                'genuine': typ == 'assistant' and scope == 'main' and not fields.get('origin')
+                           and not scalar(fields, 'isMeta', default=False)}
             if scalar(b, 'type', 'string') == 'tool_use':
                 callid, name = scalar(b, 'id', 'string'), scalar(b, 'name', 'string')
-                if typ != 'assistant' or not callid or not name:
+                if typ != 'assistant' or not callid or not name or len(callid) > 256 or len(name) > 256:
                     raise ValueError('invalid final tool use')
                 inp = projection(text, b.get('input'))
                 final_calls.append({'block': number, 'id': callid, 'name': name,
                     'frame': event['cursor'], 'partial': [], 'input_path': 'final',
+                    'frame_hash': digest(text.encode()), 'source_block': source_block,
                     'inputBytes': len(inp.encode()) if inp is not None else None,
                     'previewData': preview_data(text, b.get('input')),
                     'status': 'pending-or-missing'})
@@ -576,43 +853,64 @@ class ClaudeFacade:
                 if typ != 'user' or not callid:
                     raise ValueError('invalid model-facing result')
                 out = result_projection(text, b.get('content'))
-                result = {'frame': event['cursor'], 'block': number, 'uuid': uuid,
+                result = {'frame': event['cursor'], 'block': source_block, 'uuid': uuid,
                     'frame_hash': digest(text.encode()),
                     'outputBytes': len(out.encode()) if out is not None else None,
                     'error': scalar(b, 'is_error', default=False)}
                 idx.results.setdefault((gen, scope, callid), []).append(result)
                 for old, _ in idx.calls_by_id.get((gen, scope, callid), []):
                     self._touch(idx, old, body=False)
-            elif scalar(b, 'type', 'string') not in ('text', 'thinking', 'redacted_thinking'):
+            elif btyp in ('thinking', 'redacted_thinking'):
+                summary, _ = thinking_projection(b, number, BODY_LIMIT)
+                final_thinking[number] = {'type': btyp, 'bytes': summary['textBytes'], 'stopped': True}
+            elif btyp == 'text':
+                value = scalar(b, 'text', 'string')
+                if value is None:
+                    raise ValueError('missing final text')
+                finals[number]['bytes'] = len(value.encode())
+            else:
                 raise ValueError('unsupported-native-block:' + str(scalar(b, 'type', 'string')))
         # Stream->final joins need current stream lifecycle + generation/scope/message
         # and all observed block/tool IDs. Provider message.id alone never deduplicates.
-        if row and (not message_id or row.get('message_id') != message_id or
-                    any(not any((c['block'], c['id'], c['name']) == (f['block'], f['id'], f['name'])
-                                for f in final_calls) for c in row['calls'])):
+        if row and any(c['block'] in finals and not any(
+                (c['block'], c['id'], c['name']) == (f['block'], f['id'], f['name'])
+                for f in final_calls) for c in row['calls']):
             self._diagnostic(idx, event, 'partial-final-identity-conflict')
             row = None
         if row is None:
             row = self._new_row(idx, event, typ, scope, uuid)
-        for oldcall in row['calls']:
+        for oldcall in [c for c in row['calls'] if c['block'] in finals]:
             k = (gen, scope, oldcall['id'])
             idx.calls_by_id[k] = [(r, c) for r, c in idx.calls_by_id.get(k, []) if r is not row]
         row.update(frame=event['cursor'], uuid=uuid, message_id=message_id,
-                   frame_hash=digest(text.encode()), status='stored', calls=final_calls,
-                   text_parts=[], content_hash=fingerprint)
+                   frame_hash=digest(text.encode()), status='stored',
+                   calls=[c for c in row['calls'] if c['block'] not in finals] + final_calls,
+                   text_parts=[p for p in row['text_parts'] if p[3] not in finals], content_hash=fingerprint)
+        row['final_blocks'].update(finals)
+        row['thinking'].update(final_thinking)
+        if row['stream_types'] and any(n not in row['final_blocks'] for n in row['stream_types']):
+            row['status'] = 'partial'
+        elif row.get('stream_stopped'):
+            idx.active.pop(stream_key, None)
         if row['origin'] == event['cursor']:
             row['origin_hash'] = row['frame_hash']
         for call in final_calls:
             idx.calls_by_id.setdefault((gen, scope, call['id']), []).append((row, call))
         if typ == 'assistant':
-            row['genuine'] = scope == 'main' and not fields.get('origin') and not scalar(fields, 'isMeta', default=False)
-            idx.active.pop(stream_key, None)
+            row['genuine'] = (scope == 'main' and not fields.get('origin') and
+                not scalar(fields, 'isMeta', default=False) and all(b['genuine'] for b in row['final_blocks'].values()))
         else:
             row['genuine'] = genuine
         # Summaries retain byte counts, not prose bodies. Tool-only bars never reread
         # their full frame on paging; deliberately selected input/output is separate.
-        prose = self._frame_prose(fields, content, row)
-        row['prose_bytes'] = len(prose.encode())
+        if row['stream_types']:
+            for n, b in finals.items():
+                if b['type'] == 'text':
+                    row['text_bytes'][n] = b['bytes']
+            row['prose_bytes'] = sum(row['text_bytes'].values()) + max(0, len(row['text_bytes']) - 1) * 2
+        else:
+            prose = self._frame_prose(fields, content, row)
+            row['prose_bytes'] = len(prose.encode())
         idx.identities[key] = (fingerprint, row)
         idx.content_witnesses.add((typ, scope, uuid, fingerprint))
         self._touch(idx, row)
@@ -681,20 +979,66 @@ class ClaudeFacade:
     def _prose(self, row, cache):
         if row['prose_bytes'] == 0:
             return ''
-        if row['frame']:
+        if row['prose_bytes'] > BODY_LIMIT:
+            raise ReaderError(413, 'body-limit', 'prose exceeds 8 MiB')
+        if row['frame'] and not row['stream_types']:
             _, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
             fields = root.members()
             return self._frame_prose(fields, fields['message'].members()['content'], row)
-        pieces = []
-        for cursor, kind, expected_hash in row['text_parts']:
+        pieces, used = {}, 0
+        for number, block in row['final_blocks'].items():
+            if block['type'] != 'text':
+                continue
+            _, root = self._validated_raw(block['frame'], block['frame_hash'], cache)
+            fields = root.members()
+            if scalar(fields, 'isMeta', default=False):
+                continue
+            content = fields['message'].members()['content']
+            value = scalar(content.children[block['source_block']].members(), 'text', 'string')
+            if self._permitted(value):
+                pieces[number] = [value]
+                used += len(value.encode())
+        for cursor, kind, expected_hash, number in row['text_parts']:
             _, root = self._validated_raw(cursor, expected_hash, cache)
             event = root.members()['event'].members()
             part = event['delta' if kind == 'delta' else 'content_block'].members()
-            pieces.append(scalar(part, 'text', 'string'))
-            if sum(len(v.encode()) for v in pieces) > BODY_LIMIT:
+            value = scalar(part, 'text', 'string')
+            pieces.setdefault(number, []).append(value)
+            used += len(value.encode())
+            if used > BODY_LIMIT:
                 raise ReaderError(413, 'body-limit', 'partial prose exceeds 8 MiB')
-        value = ''.join(pieces)
+        value = '\n\n'.join(v for n in sorted(pieces) if self._permitted(v := ''.join(pieces[n])))
+        if len(value.encode()) > BODY_LIMIT:
+            raise ReaderError(413, 'body-limit', 'combined prose exceeds 8 MiB')
         return value if self._permitted(value) else ''
+
+    def _thinking(self, row, cache, remaining):
+        items = []
+        for number, summary in sorted(row['thinking'].items()):
+            streaming = not summary['stopped'] and number not in row['final_blocks'] and not row.get('stream_stopped')
+            base = {'blockIndex': number, 'text': '', 'textBytes': summary['bytes'],
+                    'availability': 'omitted', 'streaming': streaming}
+            if summary['type'] == 'redacted_thinking':
+                base['availability'] = 'redacted'
+            elif summary['bytes'] > remaining:
+                base['availability'] = 'body-limit'
+            elif summary['bytes']:
+                final = row['final_blocks'].get(number)
+                if final:
+                    _, root = self._validated_raw(final['frame'], final['frame_hash'], cache)
+                    block = root.members()['message'].members()['content'].children[final['source_block']].members()
+                    base, _ = thinking_projection(block, number, remaining, streaming=streaming)
+                else:
+                    pieces = []
+                    for cursor, kind, expected_hash in summary['parts']:
+                        _, root = self._validated_raw(cursor, expected_hash, cache)
+                        event = root.members()['event'].members()
+                        block = event['delta' if kind == 'delta' else 'content_block'].members()
+                        pieces.append(scalar(block, 'thinking', 'string', default=''))
+                    base.update(text=''.join(pieces), availability='stored')
+                remaining -= summary['bytes']
+            items.append(base)
+        return items
 
     def _record_ref(self, idx, row):
         return self._ref('record', (idx.execution, idx.epoch, row['origin']))
@@ -731,21 +1075,41 @@ class ClaudeFacade:
                 'subtype', 'is_error', 'terminal_reason', 'errors', 'permission_denials',
                 'origin', 'result_index', 'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
             receipt['task_acceptance'] = 'unjudged'
+            # Fixed numeric telemetry only; never transport arbitrary new receipt
+            # objects or double the assistant's prose to render a compact marker.
+            cost_span = fields.get('total_cost_usd')
+            if cost_span and cost_span.kind == 'number' and cost_span.end - cost_span.start <= 128:
+                cost = json.loads(projection(text, cost_span))
+                if type(cost) in (int, float) and math.isfinite(cost) and cost >= 0:
+                    receipt['total_cost_usd'] = cost
+            usage = fields.get('usage')
+            if usage and usage.kind == 'object':
+                counters = {}
+                for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
+                    value = usage.members().get(key)
+                    if value and value.kind == 'number' and value.end - value.start <= 32:
+                        n = json.loads(projection(text, value))
+                        if type(n) is int and 0 <= n <= 2**53 - 1:
+                            counters[key] = n
+                if counters:
+                    receipt['usage'] = counters
             prose = scalar(fields, 'result', 'string', default='')
             size, status = len(prose.encode()), row['status']
         else:
           try:
             prose = self._prose(row, cache)
-            size = row['prose_bytes']
+            size = len(prose.encode())
             status = 'body-limit' if size > BODY_LIMIT else row['status']
           except ReaderError as error:
             if error.code != 413:
                 raise
             prose, size, status = None, None, error.status
+        thinking = self._thinking(row, cache, max(0, BODY_LIMIT - (size or 0)))
         return {'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
                 'kind': row['kind'], 'scope': row['scope'], 'status': status,
                 'text': prose if size is None or size <= BODY_LIMIT else None,
                 'textBytes': size, 'calls': self._calls(idx, row), 'orphanResults': [],
+                'thinking': thinking, 'partial': row['status'] == 'partial',
                 'replays': row.get('replays', 0), 'source': 'host',
                 'generation': row['generation'], 'provenance': 'host-durable-feed',
                 'replayGenerations': row.get('replay_generations', []),
@@ -797,7 +1161,7 @@ class ClaudeFacade:
                 row = self._event(idx, rows[number], cache)
                 size = len(json.dumps(row, ensure_ascii=False).encode())
                 if size > PAGE_LIMIT - 64 * 1024:
-                    row = {**row, 'text': None, 'calls': [], 'status': 'response-limit', 'bodyBytes': size}
+                    row = self._limit_event(row, size)
                     size = len(json.dumps(row).encode())
                 if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
                     break
@@ -810,6 +1174,10 @@ class ClaudeFacade:
                     if row['changed'] <= old_revision:
                         continue
                     value = self._event(idx, row, cache) if row['body_changed'] > old_revision else None
+                    if value is not None:
+                        body_size = len(json.dumps(value, ensure_ascii=False).encode())
+                        if body_size > PAGE_LIMIT - 64 * 1024:
+                            value = self._limit_event(value, body_size)
                     summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row)]
                     size = len(json.dumps([value, summary], ensure_ascii=False).encode())
                     if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:
@@ -846,6 +1214,19 @@ class ClaudeFacade:
             if target:
                 result['targetInfo'] = self.target_info(result)
             return result
+
+    @staticmethod
+    def _limit_event(row, size):
+        result = {**row, 'text': None, 'calls': [], 'status': 'response-limit', 'bodyBytes': size,
+                'thinking': [{**b, 'text': '', 'availability': 'body-limit' if b['availability'] == 'stored'
+                              else b['availability']} for b in row.get('thinking', [])]}
+        if len(json.dumps(result, ensure_ascii=False).encode()) > PAGE_LIMIT - 64 * 1024:
+            result = {'recordRef': row['recordRef'], 'kind': row['kind'], 'status': 'response-limit',
+                      'text': None, 'textBytes': row.get('textBytes'), 'bodyBytes': size,
+                      'calls': [], 'thinking': [], 'thinkingStatus': 'response-limit',
+                      'thinkingBlocks': len(row.get('thinking', [])), 'partial': row['partial'],
+                      'source': 'host', 'generation': row['generation']}
+        return result
 
     def summary_updates(self, args, result):
         # Host summaries are projected atomically with the page. Native server seam remains.
@@ -1001,6 +1382,9 @@ class ClaudeFacade:
                 if not row['genuine'] or row['status'] != 'stored':
                     exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
                     continue
+                if row['prose_bytes'] > BODY_LIMIT:
+                    exclusions.append({'uuid': row['uuid'], 'reason': 'body-limit'})
+                    continue
                 prose = self._prose(row, cache)
                 if not prose or len(prose.encode()) > BODY_LIMIT:
                     continue
@@ -1074,8 +1458,8 @@ class ClaudeFacade:
                         raise ReaderError(413, 'body-limit', 'stream input exceeds 8 MiB; not cropped')
                 inp = ''.join(pieces) if pieces else None
             else:
-                text, root = self._validated_raw(call['frame'], row['frame_hash'], cache)
-                block = root.members()['message'].members()['content'].children[call['block']].members()
+                text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
+                block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
                 inp = projection(text, block.get('input'))
             status, output = self._join(idx, row, call)
             out = None
