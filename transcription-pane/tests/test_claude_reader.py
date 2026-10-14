@@ -2,8 +2,10 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 import uuid
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -879,6 +881,156 @@ class ReaderTests(unittest.TestCase):
         self.assertIsNone(snap["artifactRef"])
         self.assertEqual(snap["output"], "cat /etc/passwd")
         self.assertIn("unsupported-artifact-reference", str(self.events()["diagnostics"]))
+
+
+MEASURED = {"input_tokens": 2, "cache_read_input_tokens": 293869,
+            "cache_creation_input_tokens": 375, "output_tokens": 1293}
+MEASURED_AT = "2026-10-14T19:13:03.797Z"
+
+
+def measured_epoch():
+    return datetime.fromisoformat("2026-10-14T19:13:03.797+00:00").timestamp()
+
+
+class ContextReadoutTests(unittest.TestCase):
+    """The pane's bounded last-call context readout: the shared witness scan and report."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.path = self.root / "project" / (SESSION + ".jsonl")
+        self.path.parent.mkdir()
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root), "native": True}])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, rows):
+        self.path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+
+    def assistant(self, n, usage, timestamp, **extra):
+        return record(n, kind="assistant", content="reply", timestamp=timestamp,
+                      message={"role": "assistant", "model": "claude-opus-5-5",
+                               "stop_reason": "end_turn", "usage": usage}, **extra)
+
+    def address(self):
+        rows = self.reader.sessions()["sessions"]
+        main = next(s for s in rows[0]["scopes"] if s["label"] == "main")
+        return {"sessionRef": rows[0]["sessionRef"], "scopeRef": main["scopeRef"]}
+
+    def test_the_shared_witness_scan_supplies_the_last_completed_call(self):
+        older = self.assistant(1, {"input_tokens": 5, "cache_read_input_tokens": 100,
+                                   "cache_creation_input_tokens": 0, "output_tokens": 9},
+                               "2026-10-14T18:00:00.000Z")
+        sidechain = self.assistant(4, {"input_tokens": 9, "cache_read_input_tokens": 9,
+                                       "cache_creation_input_tokens": 9, "output_tokens": 9},
+                                   "2026-10-14T19:20:00.000Z", isSidechain=True)
+        self.write([older, record(2), self.assistant(3, MEASURED, MEASURED_AT), sidechain])
+        report = self.reader.transcript_context(self.root, self.path, uuid=SESSION, record={"role": "Manager"})
+        self.assertEqual(report["state"], "measured")
+        self.assertEqual(report["occupancy_tokens"], 294246)  # output 1293 is never occupancy
+        self.assertIsNone(report["window_tokens"])            # no window observed: tokens still shown
+        self.assertIsNone(report["fraction_used"])
+        self.assertEqual(report["timestamp"], MEASURED_AT)
+        self.assertAlmostEqual(report["measured_at"], measured_epoch(), places=3)
+        self.assertIn("as of the previous model call", report["label"])
+        self.assertEqual(report["report_source"], "shared")
+        self.assertEqual(report["source"], "native-transcript")
+        self.assertEqual(report["model"], "claude-opus-5-5")
+        self.assertEqual(report["identity"], {"execution_id": None, "generation": None,
+                                              "uuid": SESSION, "role": "Manager"})
+        # A sidechain or subagent-lineage record is never the session's context, and another
+        # session's records never answer this readout.
+        self.write([self.assistant(1, MEASURED, MEASURED_AT, isSidechain=True),
+                    self.assistant(2, MEASURED, MEASURED_AT, parent_tool_use_id="toolu_fixture")])
+        self.assertEqual(self.reader.transcript_context(self.root, self.path, uuid=SESSION)["state"], "unavailable")
+        self.write([self.assistant(1, MEASURED, MEASURED_AT)])
+        self.assertEqual(self.reader.transcript_context(self.root, self.path, uuid=uid(7))["state"], "unavailable")
+
+    def test_no_completed_call_or_missing_shared_module_is_an_honest_unknown(self):
+        self.write([record(1)])
+        report = self.reader.transcript_context(self.root, self.path, uuid=SESSION, record={"role": "Manager"})
+        self.assertEqual((report["state"], report["reason"]),
+                         ("unavailable", "no completed model call in the transcript tail yet"))
+        self.assertIsNone(report["occupancy_tokens"])
+        # A certifying stop_reason and all three nonnegative usage keys are required.
+        self.write([record(1, kind="assistant", content="reply",
+                           message={"role": "assistant", "model": "claude-opus-5-5", "stop_reason": None,
+                                    "usage": MEASURED}, timestamp=MEASURED_AT)])
+        self.assertEqual(self.reader.transcript_context(self.root, self.path, uuid=SESSION)["state"], "unavailable")
+        self.write([record(1, kind="assistant", content="reply",
+                           message={"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                                    "usage": {"input_tokens": 2, "output_tokens": 5}}, timestamp=MEASURED_AT)])
+        self.assertEqual(self.reader.transcript_context(self.root, self.path, uuid=SESSION)["state"], "unavailable")
+        # The shared module is required; a missing one is an explicit unknown, never arithmetic.
+        self.write([self.assistant(1, MEASURED, MEASURED_AT)])
+        with patch.dict(sys.modules, {"claude_headless": None, "claude_headless.context": None}):
+            report = self.reader.transcript_context(self.root, self.path, uuid=SESSION)
+        self.assertEqual((report["state"], report["reason"]),
+                         ("unavailable", "shared context report unavailable"))
+
+    def test_generation_cutoff_refuses_a_previous_generations_call(self):
+        self.write([self.assistant(1, MEASURED, MEASURED_AT)])
+        self.assertEqual(self.reader.transcript_context(self.root, self.path, uuid=SESSION,
+                                                        not_before="2026-10-14T19:00:00Z")["state"], "measured")
+        report = self.reader.transcript_context(self.root, self.path, uuid=SESSION,
+                                                not_before=measured_epoch() + 1)
+        self.assertEqual((report["state"], report["reason"]),
+                         ("unavailable", "no completed model call yet in this generation"))
+
+    def test_the_witness_is_cached_but_the_report_is_recomposed_every_read(self):
+        self.write([self.assistant(1, MEASURED, MEASURED_AT)])
+        module = cr._shared_context()
+        self.assertIsNotNone(module)
+        reads, real = [], module.latest_transcript_call
+        def counted(*args, **kwargs):
+            reads.append(1)
+            return real(*args, **kwargs)
+        reader = cr.ClaudeReader([{"id": "fresh", "root": str(self.root), "native": True}])
+        with patch.object(module, "latest_transcript_call", counted):
+            first = reader.transcript_context(self.root, self.path, uuid=SESSION, record={"role": "Manager"},
+                                              windows={"claude-opus-5-5": 1000000}, now=measured_epoch() + 10)
+            second = reader.transcript_context(self.root, self.path, uuid=SESSION, record={"role": "worker"},
+                                               windows={"claude-opus-5-5": 500000}, now=measured_epoch() + 610)
+            self.assertEqual(len(reads), 1)  # unchanged file: the raw witness is read once
+            self.path.write_text(self.path.read_text() + json.dumps(self.assistant(2, {
+                "input_tokens": 2, "cache_read_input_tokens": 296879, "cache_creation_input_tokens": 1994,
+                "output_tokens": 5}, "2026-10-14T19:16:04.917Z")) + "\n")
+            third = reader.transcript_context(self.root, self.path, uuid=SESSION, now=measured_epoch() + 700)
+            self.assertEqual(len(reads), 2)  # a changed file is reread
+        # The report is recomposed every read: window, role target and age are never stale.
+        self.assertEqual((first["window_tokens"], first["fraction_used"]), (1000000, 0.294246))
+        self.assertEqual(second["window_tokens"], 500000)
+        self.assertEqual(first["occupancy_tokens"], second["occupancy_tokens"])
+        self.assertNotEqual(first["label"], second["label"])  # 10s vs 610s old
+        self.assertNotEqual(first["target"]["fraction"], second["target"]["fraction"])
+        self.assertEqual(third["occupancy_tokens"], 298875)
+        self.assertAlmostEqual(third["measured_at"],
+                               datetime.fromisoformat("2026-10-14T19:16:04.917+00:00").timestamp(), places=3)
+
+    def test_transcript_path_scans_configured_roots_and_never_trusts_cwd_alone(self):
+        self.write([record(1)])
+        self.assertEqual(self.reader.transcript_path(SESSION), ("test", self.path))
+        self.assertEqual(self.reader.transcript_path(SESSION, cwd="/fixture"), ("test", self.path))
+        self.assertEqual(self.reader.transcript_path("not-a-uuid"), (None, None))
+        self.assertEqual(self.reader.context_readout_for_uuid(uid(3))["reason"],
+                         "no native transcript found for this session yet")
+
+    def test_events_carry_the_measured_readout_and_the_source_progress(self):
+        self.write([record(1), self.assistant(2, MEASURED, MEASURED_AT)])
+        page = self.reader.events(**self.address())
+        readout = page["contextReadout"]
+        self.assertEqual(readout["occupancy_tokens"], 294246)
+        self.assertIsNone(readout["window_tokens"])  # a stored transcript has no raw stream window
+        self.assertIsNone(readout["fraction_used"])
+        self.assertEqual(readout["timestamp"], MEASURED_AT)
+        self.assertAlmostEqual(readout["measured_at"], measured_epoch(), places=3)
+        self.assertEqual(readout["identity"]["uuid"], SESSION)
+        self.assertEqual(readout["identity"]["role"], "history")
+        self.assertEqual(readout["occupancy_basis"], "input + cache_read + cache_creation (no output)")
+        size = self.path.stat().st_size
+        self.assertEqual(page["sourceProgress"], {"indexedBytes": size, "indexedRecords": 2,
+                                                  "sourceBytes": size, "status": "complete",
+                                                  "kind": "native-transcript"})
 
 
 if __name__ == "__main__":

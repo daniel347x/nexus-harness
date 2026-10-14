@@ -234,7 +234,8 @@ def test_context_is_explicitly_bound_and_unknown_is_not_fabricated():
     assert "you can check your own with the `context_status`" not in text
     assert "mcp__context__context_status" in text
     assert "with no arguments" in text
-    assert "stale reading is NOT zero" in text
+    assert "UNKNOWN means no completed model call" in text
+    assert "as of the previous completed model call" in text
     assert "Never fabricate an unavailable or stale reading" in text
 
 

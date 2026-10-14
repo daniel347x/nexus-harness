@@ -31,6 +31,24 @@ disclosures above the reply, initially expanded while streaming and collapsed fo
 stored history; updates retain your disclosure state, selection and viewport.
 Omitted/redacted/body-limit summaries are labeled, not reconstructed. Summaries are
 display-only and never enter assistant prose, Refine or conversation context.
+The same banner carries the session's context figure as of the **last completed model
+call** — its input only (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`;
+output is never occupancy) with an honest time, e.g. `context 348K / 1M (35%) · as of 15:29`.
+It rides the first events page (read-only; no separate request), from the host-recorded
+completed call when this generation has one and otherwise from a bounded tail scan of the
+session's native transcript — never after the whole viewer index. A resumed generation
+never borrows the call before its start: the exact cutoff is the record's launch stamp or
+`launch.json`'s mtime (never the run directory's st_ctime), and an unknown cutoff says why.
+The window is the CLI's own `modelUsage[contextWindow]` (a host-recorded `context_windows`
+entry first); without one the measured tokens still show, without a fraction. Absent,
+foreign-UUID, sidechain, unterminated and no-stop_reason records never answer, and only
+the shared `scripts/claude_headless/context.py` report is used — no local arithmetic.
+The window line also reports the viewer's source progress (`indexed X MB / Y MB`, decimal MB)
+so a slow first load explains itself, and the footer's resident-row accounting is relabeled
+**viewer memory** — bytes of mounted rows, explicitly not context.
+Activating the readout needs a pane server stop/start (server-side Python) and a pane page
+reload; the live Claude host needs no fresh launch, because a record without the new fields
+falls back to the native transcript and the raw stream's result tail.
 Native result receipts are small end-of-turn markers (outcome, available token
 usage/permission denials and **list-price estimated cost, not billed Max/API
 spend**), never a second copy of the final reply. Selected host views observe at
@@ -235,7 +253,7 @@ The model/thinking badge says **applied** only when `controls_effective` and
 says **pending**, never treating the dropdown's requested selection as applied.
 Model switches can invalidate cache; no simulated TUI dialog/global default writes. Polls only observe
 host state/receipts; their 12 s observer budget never cancels host work or native control waits.
-Native measured context and unattended seats remain later work, not Manager prerequisites.
+Measured previous-call context is available under supervision; unattended seats remain later work.
 
 Fixed same-origin JSON mutations: `POST /api/claude/send` requires schemaVersion:1, backend:'claude',
 targetRef, executionId, generation, messageUuid, original, submitted; `POST /api/claude/control`

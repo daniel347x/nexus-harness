@@ -69,6 +69,14 @@
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     check('Claude Send unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('Claude Send is unavailable'));
     check('all transport mocked no source errors',w.fixture.errors.length===0);
+    w.fixture.data={...w.fixture.page([w.fixture.event(1)]),
+      contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:null,measured_at:1792005183.797},
+      sourceProgress:{indexedBytes:1888752,sourceBytes:1888752,status:'complete',kind:'native-transcript'}};
+    await api.browse(w.fixture.session);
+    check('actual history markup shows measured tokens, as-of time and transcript source progress',
+      el('history-activity').textContent.endsWith(' · context 294K · as of '+new Date(1792005183.797*1000).toTimeString().slice(0,5))&&
+      el('history-window').textContent.includes('viewer memory')&&!el('history-window').textContent.includes('stored view bytes')&&
+      /viewer source 1\.9 MB \/ 1\.9 MB indexed \(transcript\)/.test(el('history-window').textContent));
     w.fixture.data={...w.fixture.page([w.fixture.event(9)]),status:'index-limit',targetRef:null,
       indexLimit:{message:'Later history not indexed; only the indexed prefix is available.',indexedRecords:229,indexedBytes:3000000,sourceBytes:5933058},hasMore:true,nextCursor:'prefix-later'};
     await api.browse(w.fixture.session);

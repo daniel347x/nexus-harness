@@ -200,3 +200,39 @@ test('Jump-to-latest clears the displayed new-event counter as well as viewport 
   f.api.reconcile([event(3),event(4)],'forward','epoch');f.el('history-viewport').scrollTop=0;delta=true;
   await f.api.page('delta','delta');assert.match(f.el('history-status').textContent,/1 new events/);await f.api.latest();assert.match(f.el('history-status').textContent,/0 new events/);
 });
+test('history pages show the measured context, the transcript source progress and a relabeled viewer memory',async()=>{
+  const readout={state:'measured',occupancy_tokens:294246,window_tokens:1000000,fraction_used:0.294246,
+    measured_at:1792005183.797,as_of:'2026-10-14T19:13:03Z',label:'measured: as of the previous model call (2026-10-14T19:13:03Z, 12s old)'};
+  const progress={indexedBytes:1888752,indexedRecords:380,sourceBytes:1888752,status:'complete',kind:'native-transcript'};
+  const f=fixture(()=>page([event(1)],{contextReadout:readout,sourceProgress:progress}));
+  await f.api.browse(session);
+  assert.match(f.el('history-activity').textContent,/ · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
+  assert.equal(f.el('history-activity').dataset.context,'measured');
+  assert.equal(f.el('history-activity').title,readout.label);
+  assert.match(f.el('history-window').textContent,/viewer memory \d+ bytes \(resident rows, not context\)/);
+  assert.match(f.el('history-window').textContent,/viewer source 1\.9 MB \/ 1\.9 MB indexed \(transcript\)/);
+  assert.doesNotMatch(f.el('history-window').textContent,/stored view bytes/);
+});
+test('an unknown context readout says why, an absent one invents nothing, and later pages replace the figure',async()=>{
+  const unknown={state:'unavailable',reason:'no completed model call yet in this generation',occupancy_tokens:null};
+  const g=fixture(()=>page([event(1)],{contextReadout:unknown}));await g.api.browse(session);
+  assert.match(g.el('history-activity').textContent,/ · context unknown: no completed model call yet in this generation$/);
+  assert.equal(g.el('history-activity').dataset.context,'unavailable');
+  const bare=fixture();await bare.api.browse(session);
+  assert.equal(bare.api.state.contextReadout,null);assert.equal(bare.el('history-activity').dataset.context,'none');
+  assert.doesNotMatch(bare.el('history-activity').textContent,/context (unknown|\d)/);
+  let pageReadout={state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:1792005183.797};
+  const f=fixture(()=>page([event(1)],pageReadout?{contextReadout:pageReadout}:{}));
+  await f.api.browse(session);assert.match(f.el('history-activity').textContent,/context 294K/);
+  pageReadout={state:'measured',occupancy_tokens:298875,window_tokens:1000000,measured_at:1792005364.917};
+  await f.api.page('delta','delta');assert.match(f.el('history-activity').textContent,/context 299K/);
+  pageReadout=null;
+  await f.api.page('delta','delta');assert.match(f.el('history-activity').textContent,/context 299K/); // omission keeps the last figure
+});
+test('a measured readout without a native window still shows its tokens and as-of time',async()=>{
+  const readout={state:'measured',occupancy_tokens:294246,window_tokens:null,fraction_used:null,
+    measured_at:1792005183.797,as_of:'2026-10-14T19:13:03Z'};
+  const f=fixture(()=>page([event(1)],{contextReadout:readout}));await f.api.browse(session);
+  assert.match(f.el('history-activity').textContent,/ · context 294K · as of \d{2}:\d{2}$/);
+  assert.doesNotMatch(f.el('history-activity').textContent,/context unknown/);
+});

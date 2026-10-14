@@ -294,6 +294,29 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         self.assertEqual(context["backend"], "claude")
         self.assertEqual(context["schemaVersion"], 1)
 
+    def test_events_http_page_carries_the_history_context_readout_and_source_progress(self):
+        path = Path(self.temp.name) / (SESSION + ".jsonl")
+        path.write_text(json.dumps(record(1)) + "\n" + json.dumps(record(2, kind="assistant", content="reply",
+            timestamp="2026-10-14T19:13:03.797Z",
+            message={"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "end_turn", "usage": {
+                "input_tokens": 2, "cache_read_input_tokens": 293869,
+                "cache_creation_input_tokens": 375, "output_tokens": 1293}})) + "\n")
+        row = self.request("/api/claude/sessions")[2]["sessions"][0]
+        status, _, page = self.request("/api/claude/events?" + urlencode(
+            {"sessionRef": row["sessionRef"], "scopeRef": row["scopes"][0]["scopeRef"]}))
+        self.assertEqual(status, 200)
+        readout = page["contextReadout"]
+        self.assertEqual(readout["state"], "measured")
+        self.assertEqual(readout["occupancy_tokens"], 294246)
+        self.assertIsNone(readout["window_tokens"])  # tokens are shown even without a window
+        self.assertIsNone(readout["fraction_used"])
+        self.assertEqual(readout["source"], "windows-history")  # the fixture store is not native
+        self.assertEqual(readout["identity"]["uuid"], SESSION)
+        size = path.stat().st_size
+        self.assertEqual(page["sourceProgress"]["indexedBytes"], size)
+        self.assertEqual(page["sourceProgress"]["sourceBytes"], size)
+        self.assertEqual(page["sourceProgress"]["kind"], "native-transcript")
+
     def test_target_revalidation_echoes_reader_owned_full_identity_and_labels_without_binding(self):
         row = self.request('/api/claude/sessions')[2]['sessions'][0]
         scope = next(s for s in row['scopes'] if s['label'] == 'main')

@@ -101,6 +101,7 @@ class NativeSession:
         self.infrastructure_error = None
         self.control_tasks = set()
         self.context_revision = 0
+        self.context_stream = None
 
     def update(self, **values):
         self.record.update(values)
@@ -253,14 +254,28 @@ class NativeSession:
                     ('message_start', 'content_block_start', 'content_block_delta',
                      'content_block_stop', 'message_delta', 'message_stop'))):
             self.context_revision += 1
-        if typ == 'stream_event':
+        if typ == 'stream_event' and not event.get('parent_tool_use_id'):
             stream = event.get('event') or {}
             if stream.get('type') == 'message_start':
+                message = stream.get('message') or {}
+                self.context_stream = {'usage': dict(message.get('usage') or {}),
+                    'model': message.get('model'), 'message_id': message.get('id')}
                 self.update(native_api_usage_complete=False, native_api_usage=None,
                     native_api_message_id=(stream.get('message') or {}).get('id'))
             elif stream.get('type') == 'message_delta':
+                if self.context_stream is None:
+                    self.context_stream = {'usage': {}, 'model': self.record.get('last_assistant_model')
+                        or (self.record.get('controls_effective') or {}).get('model')}
+                self.context_stream['usage'].update(stream.get('usage') or {})
                 self.update(native_api_usage=stream.get('usage'), native_api_usage_complete=False)
             elif stream.get('type') == 'message_stop':
+                from .context import input_tokens
+                call = self.context_stream or {}
+                if not event.get('parent_tool_use_id') and input_tokens(call.get('usage')) is not None:
+                    self.update(last_completed_model_call={**call, 'generation': self.generation,
+                        'measured_at': time.time(), 'cursor': cursor,
+                        'source': 'host stream message_stop completed model-call usage'})
+                self.context_stream = None
                 self.update(native_api_usage_complete=True, native_api_usage_generation=self.generation,
                     native_api_usage_revision=self.context_revision, native_api_usage_cursor=cursor)
         if typ == 'control_request':
@@ -316,6 +331,11 @@ class NativeSession:
                     receipt.update(started=True, status='started')
                 self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'result':
+            windows = dict(self.record.get('context_windows') or {})
+            for model, usage in (event.get('modelUsage') or {}).items():
+                if isinstance(usage, dict) and type(usage.get('contextWindow')) is int and usage['contextWindow'] > 0:
+                    windows[model] = usage['contextWindow']
+            self.update(context_windows=windows)
             mids = event.get('user_message_uuids') or [event.get('user_message_uuid')]
             origin = event.get('origin')
             background = not user_origin(origin)
@@ -357,6 +377,17 @@ class NativeSession:
                         tools=event.get('tools'), native_init_cursor=cursor)
             self.verify_model_witness(event.get('model'), cursor)
         elif typ == 'assistant':
+            from .context import input_tokens
+            message = event.get('message') or {}
+            if (message.get('stop_reason') and not event.get('parent_tool_use_id') and not event.get('isSidechain')
+                    and input_tokens(message.get('usage')) is not None):
+                prior = self.record.get('last_completed_model_call') or {}
+                same = message.get('id') and prior.get('message_id') == message['id']
+                self.update(last_completed_model_call={'usage': dict(message['usage']),
+                    'model': message.get('model'), 'message_id': message.get('id'),
+                    'generation': self.generation,
+                    'measured_at': prior.get('measured_at') if same else time.time(),
+                    'cursor': cursor, 'source': 'host completed assistant model-call usage'})
             self.update(last_assistant_model=event.get('message', {}).get('model'),
                         last_assistant_cursor=cursor)
             self.verify_model_witness(event.get('message', {}).get('model'), cursor)
@@ -763,6 +794,7 @@ class Host:
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
                     'context_target': context_target,
+                    'context_generation_started_at': time.time(),
                     'context_binding_sha256': hashlib.sha256(context_binding.encode()).hexdigest(),
                     'owning_conductor': owning_conductor,
                     'requested_model': model, 'requested_effort': effort, 'actual_model': None,
@@ -950,6 +982,7 @@ class Host:
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
                     'unattended_roles_enabled': False,
                     'native_tool_time_context_qualified': False,
+                    'supervised_context_basis': 'measured input as of the previous completed model call',
                     'pending_unit': {'seats': 'U08+; construction/lifecycle qualification not installed'}}
         if method == 'launch':
             return await self.launch(**params)
@@ -971,7 +1004,7 @@ class Host:
         if method == 'begin_control':
             return await self.begin_control(**params)
         if method in ('get_context_usage', 'context_status'):
-            from .context import binding_matches, read_native_context, unavailable
+            from .context import binding_matches, read_native_context, previous_call_report, unavailable
             values = dict(params)
             execution_id = values.pop('execution_id')
             if method == 'context_status':
@@ -989,7 +1022,13 @@ class Host:
             if type(generation) is not int or generation != record['generation']:
                 return unavailable(record, 'stale', 'requested generation is not current')
             if session is None:
-                return unavailable(record, 'unavailable', 'no owned native writer; stored measurements are not fresh')
+                call = record.get('last_completed_model_call') or {}
+                if call.get('generation') == generation:
+                    model = call.get('model')
+                    return previous_call_report({**record, 'context_model': model}, call.get('usage'),
+                        call.get('measured_at'), (record.get('context_windows') or {}).get(model),
+                        call.get('source', 'stored completed model call'))
+                return unavailable(record, 'unknown', 'no completed model call yet in this generation')
             return await read_native_context(session)
         if method == 'receipt':
             return self.store.get('receipts', native_id(params['execution_id']), native_id(params['message_uuid']))

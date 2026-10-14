@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 import secrets
 import socket
 import struct
@@ -17,6 +18,7 @@ import uuid
 from functools import wraps
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
@@ -29,6 +31,12 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
 # handing the honest partial index back; _settle passes its own absolute observer
 # deadline instead. The envelope's continuation cursor resumes the rest.
 DRAIN_BUDGET_SECONDS = 2.0
+
+# The pane's native window scan is a bounded reverse read of the generation's raw stream
+# for the last result frame; the reported window is the CLI's own modelUsage value.
+HOST_CONTEXT_TAIL_BYTES = 16 * 1024 * 1024
+HOST_CONTEXT_CHUNK_BYTES = 256 * 1024
+HOST_WINDOW_CACHE_FILES = 8
 
 
 def canonical_uuid(value):
@@ -1183,6 +1191,169 @@ class ClaudeFacade:
                 'replayGenerations': row.get('replay_generations', []),
                 **({'receipt': receipt} if receipt is not None else {})}
 
+    @staticmethod
+    def _host_raw_bytes(state):
+        """The retained raw stream size for one host record: a stat only, never content.
+
+        The durable raw files are the host's own private state; the viewer reports their
+        total so a slow first index explains itself. A generation directory that exists
+        with no bytes yet is a known zero; an uninspectable run_dir is unknown (None).
+        """
+        run_dir = state.get("run_dir") if isinstance(state, dict) else None
+        uuid = state.get("native_uuid") if isinstance(state, dict) else None
+        if not isinstance(run_dir, str) or not run_dir.startswith("/") or not isinstance(uuid, str):
+            return None
+        base = Path(run_dir).parent
+        if base.name != uuid or not base.is_dir():
+            return None
+        total = 0
+        try:
+            for generation in base.glob("g*/"):
+                for name in ("stdout.bin", "stdin.bin", "stderr.bin"):
+                    candidate = generation / name
+                    if candidate.is_file():
+                        total += candidate.stat().st_size
+        except OSError:
+            return None
+        return total
+
+    # Bounded LRU of native window scans: (uuid, run_dir) -> (stdout signature, {model: window}).
+    window_cache = OrderedDict()
+
+    @staticmethod
+    def _host_generation_cutoff(state):
+        """The exact start of a host session's current generation.
+
+        The record's own launch stamp when present; otherwise launch.json's mtime, written
+        just before the process starts and never rewritten. Never the run directory's
+        st_ctime (it moves when a new stream file is created) and never a previous
+        generation's transcript call: a resumed generation must not borrow the call it
+        resumed from. An unknown cutoff returns None and the caller refuses to guess.
+        """
+        stamp = state.get("context_generation_started_at") if isinstance(state, dict) else None
+        if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
+            return float(stamp)
+        run_dir = state.get("run_dir") if isinstance(state, dict) else None
+        if not isinstance(run_dir, str) or not run_dir.startswith("/"):
+            return None
+        try:
+            created = os.stat(Path(run_dir) / "launch.json").st_mtime
+        except OSError:
+            return None
+        return float(created) if created > 0 else None
+
+    @staticmethod
+    def _scan_result_windows(path, size):
+        """Bounded reverse scan of one raw stream for its latest result frame's windows."""
+        floor = max(0, size - HOST_CONTEXT_TAIL_BYTES)
+        base, buffer = size, b""
+        try:
+            with path.open("rb") as stream:
+                while True:
+                    candidates = buffer.split(b"\n")[:-1]
+                    for index in range(len(candidates) - 1, (-1 if base == 0 else 0) - 1, -1):
+                        line = candidates[index]
+                        if b'"modelUsage"' not in line:
+                            continue
+                        try:
+                            frame = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if not isinstance(frame, dict) or frame.get("type") != "result":
+                            continue
+                        usage = frame.get("modelUsage")
+                        if not isinstance(usage, dict):
+                            continue
+                        windows = {}
+                        for model, detail in usage.items():
+                            window = detail.get("contextWindow") if isinstance(detail, dict) else None
+                            if isinstance(model, str) and type(window) is int and window > 0:
+                                windows[model] = window
+                        if windows:
+                            return windows
+                    if base <= floor:
+                        return None
+                    new_base = max(floor, base - HOST_CONTEXT_CHUNK_BYTES)
+                    stream.seek(new_base)
+                    chunk = stream.read(base - new_base)
+                    if not chunk:
+                        return None
+                    buffer = chunk + buffer
+                    base = new_base
+        except OSError:
+            return None
+
+    @classmethod
+    def _host_context_windows(cls, state):
+        """The CLI's own reported context window per model, from the raw stream's result tail.
+
+        `modelUsage[model].contextWindow` is the actual window; a bounded reverse scan of
+        the current generation's stdout is read-only and stat-cached. Unknown (None) beats
+        an assumed 1M — the pane still shows measured tokens without a window.
+        """
+        run_dir = state.get("run_dir") if isinstance(state, dict) else None
+        uuid = state.get("native_uuid") if isinstance(state, dict) else None
+        if not isinstance(run_dir, str) or not run_dir.startswith("/") or not isinstance(uuid, str):
+            return None
+        path = Path(run_dir) / "stdout.bin"
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        signature = (st.st_ino, st.st_size, st.st_mtime_ns)
+        key = (uuid, run_dir)
+        cached = cls.window_cache.get(key)
+        if cached is not None and cached[0] == signature:
+            cls.window_cache.move_to_end(key)
+            return cached[1]
+        windows = cls._scan_result_windows(path, st.st_size)
+        cls.window_cache[key] = (signature, windows)
+        cls.window_cache.move_to_end(key)
+        while len(cls.window_cache) > HOST_WINDOW_CACHE_FILES:
+            cls.window_cache.popitem(last=False)
+        return windows
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.host_context_readout,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Host context for the pane: matching-generation host call first, else a bounded cutoff-checked native transcript read with the CLI's own modelUsage window; rides the first events page.,
+    # ]
+    def _host_context_readout(self, state, generation):
+        """The last completed model call for a host session: matching-generation snapshot first.
+
+        A host-recorded call for THIS generation is exact, so it wins outright. Otherwise the
+        native transcript is read through the shared bounded witness scan, cut off at the
+        exact generation start; a call from a previous generation is never borrowed, and an
+        unknown cutoff refuses rather than guesses. The window prefers the host-recorded
+        `context_windows`, else the CLI's own modelUsage value from the raw stream's result
+        tail. The figure arrives with the first page, independent of the durable-feed index.
+        """
+        record = {key: state.get(key) for key in ("execution_id", "generation", "role", "context_target")}
+        record["native_uuid"] = state.get("native_uuid")
+        windows = state.get("context_windows") if isinstance(state.get("context_windows"), dict) else None
+        try:
+            call = state.get("last_completed_model_call")
+            if not windows or (isinstance(call, dict) and call.get("model") not in windows):
+                observed = self._host_context_windows(state)
+                windows = {**(windows or {}), **(observed or {})} or None
+            if (isinstance(call, dict) and call.get("generation") == generation
+                    and isinstance(call.get("usage"), dict) and call["usage"]):
+                return self.history.context_report(
+                    call["usage"], call.get("measured_at"), record=record,
+                    source=call.get("source") or "host completed model call", windows=windows,
+                    model=call.get("model"), message_id=call.get("message_id"))
+            cutoff = self._host_generation_cutoff(state)
+            if cutoff is None:
+                return self.history._context_unavailable(
+                    record, "native-transcript",
+                    "no matching-generation host call and the generation cutoff is unknown")
+            return self.history.context_readout_for_uuid(
+                state.get("native_uuid"), cwd=state.get("cwd"), record=record,
+                windows=windows, not_before=cutoff)
+        except Exception as error:  # noqa: BLE001 — the context line never breaks the live page
+            return self.history._context_unavailable(record, "native-transcript", "context read failed: " + str(error)[:120])
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
@@ -1326,6 +1497,11 @@ class ClaudeFacade:
                 indexingContinuation=self._ref('events', (execution, idx.epoch, scope, generation, end,
                     'forward', idx.revision, diagnostic_end, incident_end))
                     if idx.status == 'indexing' and end == len(rows) else None)
+            # The context line rides every page: the figure arrives with the first page
+            # (bounded transcript tail read), never after the whole durable feed replays.
+            result['contextReadout'] = self._host_context_readout(state, generation)
+            result['sourceProgress'] = {'indexedBytes': idx.indexed_bytes, 'indexedRecords': len(idx.rows),
+                'sourceBytes': self._host_raw_bytes(state), 'status': idx.status, 'kind': 'host-raw'}
             if target:
                 result['targetInfo'] = self.target_info(result, state)
             return result

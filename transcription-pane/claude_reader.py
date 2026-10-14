@@ -6,12 +6,14 @@ native input authority.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -303,6 +305,33 @@ def open_contained(root, path):
         raise ReaderError(403, "containment", "source containment refused") from e
 
 
+# The pane's context line reads the LAST completed model call through the shared host-context
+# module (scripts/claude_headless/context.py): one bounded reverse witness scan and one pure
+# report function, so the pane and the bound tool can never disagree about the number. No
+# local arithmetic duplicates the shared report: a missing module is an honest unknown.
+CONTEXT_CACHE_FILES = 8
+CONTEXT_DISCOVERY_DIRS = 4096
+
+
+def _shared_context():
+    """The ONE shared context module, imported through the pane's existing scripts/ seam.
+
+    server.py inserts ../scripts; a standalone reader import installs the same seam once.
+    Availability is explicit, so a missing module can never produce a lookalike number.
+    """
+    try:
+        import claude_headless.context as shared
+    except ImportError:
+        scripts = str(Path(__file__).resolve().parents[1] / "scripts")
+        try:
+            if scripts not in sys.path:
+                sys.path.insert(0, scripts)
+            import claude_headless.context as shared
+        except ImportError:
+            return None
+    return shared
+
+
 @dataclass
 class Record:
     offset: int
@@ -367,6 +396,7 @@ class ClaudeReader:
         self.discovery_done = False
         self.inventory_generation = secrets.token_urlsafe(24)
         self.inventory_revision = 0
+        self.context_cache = OrderedDict()
         self.lock = threading.RLock()
 
     def _ref(self, kind, identity):
@@ -786,6 +816,156 @@ class ClaudeReader:
             return relative.parts[at - 1]
         return path.stem
 
+    @staticmethod
+    def _context_unavailable(record, source, reason):
+        record = record if isinstance(record, dict) else {}
+        return {"state": "unavailable", "occupancy_tokens": None, "window_tokens": None,
+                "fraction_used": None, "target": None, "advice": None, "as_of": None,
+                "age_seconds": None, "source": source, "reason": reason,
+                "label": "UNKNOWN: " + reason, "report_source": "pane",
+                "identity": {"execution_id": record.get("execution_id"),
+                             "generation": record.get("generation"),
+                             "uuid": record.get("native_uuid"), "role": record.get("role")}}
+
+    def transcript_path(self, uuid, cwd=None):
+        """Locate one session's native transcript under the configured roots only.
+
+        A cwd hint checks the exact expected project directory first; otherwise each
+        configured root's direct children are scanned (bounded) for <uuid>.jsonl. Only a
+        real regular file is returned; open_contained re-verifies containment at open.
+        """
+        if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+            return None, None
+        stores = [config for config in self.stores.values() if config.get("native")] or list(self.stores.values())
+        for config in stores:
+            root = config["root"]
+            candidates = []
+            if isinstance(cwd, str) and cwd.startswith("/"):
+                candidates.append(root / re.sub(r"[^a-zA-Z0-9]", "-", cwd) / (uuid + ".jsonl"))
+            for candidate in candidates:
+                if candidate.is_file():
+                    return config["id"], candidate
+            try:
+                with os.scandir(root) as entries:
+                    for count, entry in enumerate(entries):
+                        if count >= CONTEXT_DISCOVERY_DIRS:
+                            break
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        candidate = Path(entry.path) / (uuid + ".jsonl")
+                        if candidate.is_file():
+                            return config["id"], candidate
+            except OSError:
+                continue
+        return None, None
+
+    def _compose_context(self, record, usage, measured_at, *, source, window=None, windows=None,
+                         model=None, message_id=None, timestamp=None, now=None, witness=None):
+        """One honest report from a completed model call's usage (shared function only).
+
+        Composed fresh on every call, so age/as-of/target/window/role can never be stale;
+        only the raw witness may be cached by the caller.
+        """
+        shared = _shared_context()
+        if shared is None:
+            return self._context_unavailable(record, source, "shared context report unavailable")
+        record = dict(record) if isinstance(record, dict) else {}
+        model = model if isinstance(model, str) else None
+        if model:
+            record["context_model"] = model
+        if window is None and isinstance(windows, dict) and model in windows:
+            candidate = windows.get(model)
+            window = candidate if type(candidate) is int and candidate > 0 else None
+        report = shared.previous_call_report(record, usage, measured_at, window=window, source=source, now=now)
+        if not isinstance(report, dict):
+            return self._context_unavailable(record, source, "shared context report unavailable")
+        report.setdefault("report_source", "shared")
+        report["source"] = source
+        report["occupancy_basis"] = "input + cache_read + cache_creation (no output)"
+        report["identity"] = {"execution_id": record.get("execution_id"), "generation": record.get("generation"),
+                              "uuid": record.get("native_uuid"), "role": record.get("role")}
+        report["model"] = model
+        report["message_id"] = message_id if isinstance(message_id, str) else None
+        if isinstance(timestamp, str):
+            report["timestamp"] = timestamp
+        if witness is not None:
+            report["witness"] = witness
+        report["measured_at"] = shared.timestamp_seconds(report.get("as_of"))
+        return report
+
+    def context_report(self, usage, measured_at, *, record=None, source="host completed model call",
+                       window=None, windows=None, model=None, message_id=None, now=None):
+        """A report from a host-recorded completed model call (no transcript read)."""
+        return self._compose_context(record, usage, measured_at, source=source, window=window,
+                                     windows=windows, model=model, message_id=message_id, now=now)
+
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.transcript_context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The pane's context line: one shared bounded witness scan (stat-cached) plus a pure report recomposed every read, so the figure never waits for the viewer index and never goes stale.,
+    # ]
+    def transcript_context(self, root, path, *, uuid=None, record=None, source="native-transcript",
+                           window=None, windows=None, now=None, not_before=None):
+        """One transcript's context report from the SHARED witness scan and report function.
+
+        Only the raw witness (shared `latest_transcript_call` result + file signature) is
+        cached, so a poll never rereads an unchanged file; the report itself is recomposed
+        on every call. The witness read uses the contained opener, never a check-then-reopen.
+        `windows` may supply the native observed window for the witness model; without one
+        the measured tokens are still reported with an unavailable window. A missing or
+        unreadable file, or a missing shared module, is an honest unknown.
+        """
+        shared = _shared_context()
+        if shared is None:
+            return self._context_unavailable(record, source, "shared context report unavailable")
+        key = (str(root), str(path), uuid, repr(not_before))
+        try:
+            with open_contained(root, path) as source_file:
+                st = os.fstat(source_file.fileno())
+            signature = (st.st_ino, st.st_size, st.st_mtime_ns)
+            cached = self.context_cache.get(key)
+            if cached is not None and cached[0] == signature:
+                self.context_cache.move_to_end(key)
+                witness = copy.deepcopy(cached[1])
+            else:
+                witness = shared.latest_transcript_call(str(path), uuid, not_before,
+                                                        opener=lambda: open_contained(root, path))
+                self.context_cache[key] = (signature, copy.deepcopy(witness))
+                self.context_cache.move_to_end(key)
+                while len(self.context_cache) > CONTEXT_CACHE_FILES:
+                    self.context_cache.popitem(last=False)
+        except (ReaderError, OSError, ValueError) as error:
+            return self._context_unavailable(record, source, "transcript unavailable: " + str(error)[:120])
+        if not isinstance(witness, dict) or not witness.get("usage"):
+            return self._context_unavailable(record, source, "no completed model call yet in this generation"
+                                             if not_before is not None else
+                                             "no completed model call in the transcript tail yet")
+        record = dict(record) if isinstance(record, dict) else {}
+        record.setdefault("native_uuid", uuid)
+        stamp = witness.get("measured_at") if isinstance(witness.get("measured_at"), str) else None
+        return self._compose_context(record, witness["usage"], witness.get("measured_at"), source=source,
+                                     window=window, windows=windows, model=witness.get("model"),
+                                     message_id=witness.get("message_id"), timestamp=stamp, now=now,
+                                     witness={"sizeBytes": signature[1]})
+
+    def context_readout_for_uuid(self, uuid, *, cwd=None, record=None, window=None, windows=None, now=None,
+                                 not_before=None):
+        """A host session's context report from its exact native transcript.
+
+        No viewer index participates: the transcript is located under the configured roots
+        and its tail is read only, so the figure appears within seconds of a cold load.
+        """
+        store, path = self.transcript_path(uuid, cwd)
+        if store is None:
+            return self._context_unavailable(record, "native-transcript",
+                                             "no native transcript found for this session yet")
+        # A host session's transcript is the CLI's own native transcript wherever the
+        # configured root that contains it sits; the store flag governs history rows.
+        return self.transcript_context(self.stores[store]["root"], path, uuid=uuid, record=record,
+                                       source="native-transcript",
+                                       window=window, windows=windows, now=now, not_before=not_before)
+
     def _scope_ref(self, index, scope):
         return self._ref("scope", (index.store, index.path, scope))
 
@@ -990,12 +1170,26 @@ class ClaudeReader:
                 diagnostics.append({"offset": record.offset, "status": record.reason,
                                     "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset))})
             more = end < len(selected) or diagnostic_end < len(boundaries)
+            # The context line is auxiliary: its bounded tail read must never break
+            # history paging, so any failure is an honest unknown, not a failed page.
+            try:
+                context_readout = self.transcript_context(
+                    index.root, index.path, uuid=index.session,
+                    record={"role": "history", "execution_id": None, "generation": None,
+                            "native_uuid": index.session},
+                    source="native-transcript" if self.stores[index.store].get("native") else "windows-history")
+            except Exception as error:  # noqa: BLE001
+                context_readout = self._context_unavailable({}, "native-transcript", "context read failed: " + str(error)[:120])
+            source_progress = {"indexedBytes": index.offset, "indexedRecords": len(index.records),
+                               "sourceBytes": index.signature[2] if index.signature else None,
+                               "status": index.status, "kind": "native-transcript"}
             return envelope(sessionRef=self._ref("session", (index.store, index.path)),
                             scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", identity),
                             fileEpoch=index.epoch, targetRef=target, events=rows, branches=choices,
                             traces=sorted({r.scope for r in index.records if r.scope != "main"}),
                             diagnostics=diagnostics, indexRevision=index.revision, snapshotRevision=snapshot_revision,
                             status=path_status, hasMore=more,
+                            contextReadout=context_readout, sourceProgress=source_progress,
                             indexLimit={"status": "index-limit", "message": "Later history not indexed; only the indexed prefix is available.",
                                         "indexedRecords": len(index.records), "indexedBytes": index.offset,
                                         "sourceBytes": index.signature[2], "summaryBytes": index.summary_bytes,

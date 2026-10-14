@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode
 from unittest.mock import patch
@@ -596,6 +597,148 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(page['status'], 'index-limit')
         self.assertLess(len(self.reader.indexes[EX].rows), 50)
         self.assertEqual(page['indexLimit']['summaryLimitBytes'], 3000)
+
+    def test_events_carry_the_measured_context_and_raw_source_progress(self):
+        base = Path(self.temp.name)
+        (base / '-fixture').mkdir()
+        transcript = base / '-fixture' / (UUID + '.jsonl')
+        transcript.write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
+            'timestamp': '2026-10-14T19:13:03.797Z',
+            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
+                'input_tokens': 2, 'cache_read_input_tokens': 293869,
+                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
+        run = base / UUID / 'g000001'
+        run.mkdir(parents=True)
+        result = (json.dumps({'type': 'result', 'subtype': 'success',
+                              'modelUsage': {'claude-opus-5-5': {'contextWindow': 1000000,
+                                                                 'outputTokens': 62}}}) + '\n').encode()
+        stdout = result + b'x' * 4096
+        (run / 'stdout.bin').write_bytes(stdout)
+        (run / 'stdin.bin').write_bytes(b'y' * 1024)
+        self.host.record['run_dir'] = str(run)
+        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
+            '2026-10-14T17:00:00+00:00').timestamp()  # this generation started before its last call
+        self.host.user('hello')
+        page = self.page(self.address())
+        readout = page['contextReadout']
+        self.assertEqual(readout['state'], 'measured')
+        self.assertEqual(readout['occupancy_tokens'], 294246)  # output 1293 is never occupancy
+        self.assertEqual(readout['window_tokens'], 1000000)    # the CLI's own modelUsage window
+        self.assertAlmostEqual(readout['fraction_used'], 0.294246)
+        self.assertEqual(readout['timestamp'], '2026-10-14T19:13:03.797Z')
+        self.assertAlmostEqual(readout['measured_at'],
+                               datetime.fromisoformat('2026-10-14T19:13:03.797+00:00').timestamp(), places=3)
+        self.assertEqual(readout['identity'], {'execution_id': EX, 'generation': self.host.record['generation'],
+                                               'uuid': UUID, 'role': 'Manager'})
+        self.assertEqual(readout['source'], 'native-transcript')
+        progress = page['sourceProgress']
+        self.assertEqual((progress['kind'], progress['sourceBytes']), ('host-raw', len(stdout) + 1024))
+        self.assertGreater(progress['indexedBytes'], 0)
+        # A newly completed call updates the figure on the next delta page.
+        with transcript.open('a') as stream:
+            stream.write(json.dumps({'type': 'assistant', 'sessionId': UUID,
+                'timestamp': '2026-10-14T19:16:04.917Z',
+                'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
+                    'input_tokens': 2, 'cache_read_input_tokens': 296879,
+                    'cache_creation_input_tokens': 1994, 'output_tokens': 5}}}) + '\n')
+        delta = self.page({'sessionRef': page['sessionRef'], 'scopeRef': page['scopeRef'], 'cursor': page['deltaCursor']})
+        self.assertEqual(delta['contextReadout']['occupancy_tokens'], 298875)
+        self.assertGreater(delta['contextReadout']['measured_at'], readout['measured_at'])
+
+    def test_measured_tokens_survive_a_stream_without_a_reported_window(self):
+        base = Path(self.temp.name)
+        (base / '-fixture').mkdir()
+        (base / '-fixture' / (UUID + '.jsonl')).write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
+            'timestamp': '2026-10-14T19:13:03.797Z',
+            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
+                'input_tokens': 2, 'cache_read_input_tokens': 293869,
+                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
+        run = base / UUID / 'g000001'
+        run.mkdir(parents=True)
+        (run / 'stdout.bin').write_bytes(b'no result frame yet\n')
+        self.host.record['run_dir'] = str(run)
+        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
+            '2026-10-14T17:00:00+00:00').timestamp()
+        self.host.user('hello')
+        readout = self.page(self.address())['contextReadout']
+        self.assertEqual(readout['state'], 'measured')
+        self.assertEqual(readout['occupancy_tokens'], 294246)  # the number is never erased
+        self.assertIsNone(readout['window_tokens'])            # an unobserved window stays unknown
+        self.assertIsNone(readout['fraction_used'])
+
+    def test_the_generation_cutoff_uses_launch_stamp_then_launch_json_mtime(self):
+        base = Path(self.temp.name)
+        run = base / UUID / 'g000002'
+        run.mkdir(parents=True)
+        record = {'run_dir': str(run), 'context_generation_started_at': 1792006000.25}
+        self.assertEqual(ClaudeFacade._host_generation_cutoff(record), 1792006000.25)
+        # Without the launch stamp, launch.json's mtime is the immutable launch evidence;
+        # the directory's st_ctime moves when a new stream file is created and is not used.
+        (run / 'launch.json').write_text('{}')
+        launched = (run / 'launch.json').stat().st_mtime
+        self.assertEqual(ClaudeFacade._host_generation_cutoff({'run_dir': str(run)}), launched)
+        self.assertIsNone(ClaudeFacade._host_generation_cutoff({'run_dir': str(base / UUID / 'g000001')}))
+        self.assertIsNone(ClaudeFacade._host_generation_cutoff({'run_dir': 'relative/path'}))
+
+    def test_a_matching_generation_host_call_wins_over_the_transcript(self):
+        base = Path(self.temp.name)
+        run = base / UUID / 'g000001'
+        run.mkdir(parents=True)
+        self.host.record['run_dir'] = str(run)
+        self.host.record['context_windows'] = {'claude-opus-5-5': 1000000}
+        self.host.record['last_completed_model_call'] = {
+            'usage': {'input_tokens': 2, 'cache_read_input_tokens': 296879,
+                      'cache_creation_input_tokens': 1994, 'output_tokens': 5},
+            'model': 'claude-opus-5-5', 'message_id': 'msg_1', 'generation': self.host.record['generation'],
+            'measured_at': 1792005364.917, 'source': 'host completed assistant model-call usage'}
+        self.host.user('hello')
+        readout = self.page(self.address())['contextReadout']
+        self.assertEqual(readout['state'], 'measured')
+        self.assertEqual(readout['occupancy_tokens'], 298875)
+        self.assertEqual(readout['window_tokens'], 1000000)  # the host-recorded window is preferred
+        self.assertEqual(readout['source'], 'host completed assistant model-call usage')
+        self.assertEqual(readout['message_id'], 'msg_1')
+        # A snapshot from another generation is never borrowed, and an unknown cutoff refuses.
+        self.host.record['last_completed_model_call'] = {**self.host.record['last_completed_model_call'],
+                                                        'generation': self.host.record['generation'] + 1}
+        self.host.record.pop('context_generation_started_at', None)
+        page = self.page(self.address())
+        self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
+                         ('unavailable', 'no matching-generation host call and the generation cutoff is unknown'))
+
+    def test_absent_or_call_free_transcripts_are_honest_unknowns_that_never_break_the_page(self):
+        self.host.record['context_generation_started_at'] = 1792000000.0
+        self.host.user('hello')
+        page = self.page(self.address())
+        readout = page['contextReadout']
+        self.assertEqual((readout['state'], readout['reason']),
+                         ('unavailable', 'no native transcript found for this session yet'))
+        self.assertIsNone(readout['occupancy_tokens'])
+        self.assertEqual(readout['identity']['execution_id'], EX)
+        self.assertTrue(page['events'])
+        # A transcript that exists but has no completed call yet says exactly that.
+        base = Path(self.temp.name)
+        (base / '-fixture').mkdir(exist_ok=True)
+        (base / '-fixture' / (UUID + '.jsonl')).write_text(
+            json.dumps({'type': 'user', 'sessionId': UUID, 'uuid': 'u1'}) + '\n')
+        page = self.page(self.address())
+        self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
+                         ('unavailable', 'no completed model call yet in this generation'))
+
+    def test_a_launch_cutoff_never_borrows_the_previous_generations_call(self):
+        base = Path(self.temp.name)
+        (base / '-fixture').mkdir()
+        (base / '-fixture' / (UUID + '.jsonl')).write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
+            'timestamp': '2026-10-14T19:13:03.797Z',
+            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
+                'input_tokens': 2, 'cache_read_input_tokens': 293869,
+                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
+        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
+            '2026-10-14T19:20:00+00:00').timestamp()
+        self.host.user('hello')
+        page = self.page(self.address())
+        self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
+                         ('unavailable', 'no completed model call yet in this generation'))
 
 
 if __name__ == '__main__':

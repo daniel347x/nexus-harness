@@ -281,3 +281,33 @@ test('host observes at 600ms while history retains 3s; hidden/no-overlap/backoff
   offline=false;f.setNow(104800);await f.api.poll();assert.equal(f.api.state.failures,0);assert.equal(f.api.state.nextPoll,105400);
   f.setNow(200000);await f.api.browse({...host,source:'linux-history'});assert.equal(f.api.pollDelay(),3000);assert.equal(f.api.state.nextPoll,203000);f.setNow(202999);await f.api.poll();const before=f.requests.length;f.setNow(203000);await f.api.poll();assert.equal(f.requests.length,before+1);
 });
+test('a measured context readout rides the live activity line with its as-of time and the raw source progress explains a slow index',async()=>{
+  const readout={state:'measured',occupancy_tokens:294246,window_tokens:1000000,fraction_used:0.294246,
+    measured_at:1792005183.797,as_of:'2026-10-14T19:13:03Z',label:'measured: as of the previous model call (2026-10-14T19:13:03Z, 12s old)'};
+  const progress={indexedBytes:2516582,indexedRecords:120,sourceBytes:5029000,status:'indexing',kind:'host-raw'};
+  const liveState={state:'ready',owner:'owned',activity:{state:'idle',thinkingTokens:null,tool:null,attempt:null,lastEventAt:100}};
+  const f=fixture(()=>page([event(1)],{liveState,contextReadout:readout,sourceProgress:progress}));await f.api.browse(host);
+  assert.match(f.el('history-activity').textContent,/^Idle · last event \d+ s ago · context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/);
+  assert.equal(f.el('history-activity').dataset.context,'measured');
+  assert.equal(f.el('history-activity').title,readout.label);
+  assert.match(f.el('history-window').textContent,/viewer memory \d+ bytes \(resident rows, not context\)/);
+  assert.match(f.el('history-window').textContent,/viewer source 2\.5 MB \/ 5\.0 MB indexed \(raw stream\)/);
+  assert.doesNotMatch(f.el('history-window').textContent,/stored view bytes/);
+});
+test('an unknown live context readout says why, and a session without one invents nothing',async()=>{
+  const f=fixture(()=>page([event(1)],{contextReadout:{state:'unavailable',reason:'no native transcript found for this session yet'}}));
+  await f.api.browse(host);
+  assert.match(f.el('history-activity').textContent,/ · context unknown: no native transcript found for this session yet$/);
+  assert.equal(f.el('history-activity').dataset.context,'unavailable');
+  const g=fixture();await g.api.browse(host);
+  assert.equal(g.el('history-activity').dataset.context,'none');assert.doesNotMatch(g.el('history-activity').textContent,/context/);
+});
+test('the next live page updates the context figure after a completed turn without its own request',async()=>{
+  let second=null;
+  const f=fixture(()=>second?page([event(2)],{contextReadout:second})
+    :page([event(1)],{contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:1792005183.797}}));
+  await f.api.browse(host);assert.equal(f.requests.length,1);assert.match(f.el('history-activity').textContent,/context 294K/);
+  second={state:'measured',occupancy_tokens:298875,window_tokens:1000000,measured_at:1792005364.917};
+  await f.api.page('delta','delta');assert.match(f.el('history-activity').textContent,/context 299K/);
+  assert.equal(f.requests.length,2); // the figure rides the existing page, never a request of its own
+});

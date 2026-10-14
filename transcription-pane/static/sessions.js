@@ -5,6 +5,10 @@
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  // Tokens as the context line reads them: 294246 -> 294K, 1000000 -> 1M. Display only.
+  const tokenCount = value => value >= 1000000 ? (Math.round(value / 100000) / 10) + 'M' : value >= 1000 ? Math.round(value / 1000) + 'K' : String(value);
+  // Decimal MB, matching how Dan reads the raw stream sizes; source bytes only.
+  const megabytes = value => (value / 1000000).toFixed(1) + ' MB';
   // Wire vocabulary used by both the native reader and the host call join. New
   // display statuses are not identity failures: retain the event, label unknown.
   const CALL_STATUS = Object.freeze({'not-final-fragment':'streaming (not-final fragment)',streaming:'streaming',stored:'stored',error:'error','pending-or-missing':'pending-or-missing',ambiguous:'ambiguous'});
@@ -23,7 +27,8 @@
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
-      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null, warnings:new Set() };
+      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      contextReadout:null, sourceProgress:null, warnings:new Set() };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -57,11 +62,35 @@
     function role(row) { return row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
+    // The context figure rides the same page responses as the conversation; it is the
+    // last completed model call's prompt (input + cache read + cache creation, no output)
+    // with its honest as-of time, or an explicit unknown — never a byte ratio or a guess.
+    function contextText() {
+      const readout=state.contextReadout;
+      if(!state.session || !readout || typeof readout!=='object')return '';
+      if(readout.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0) {
+        // Measured tokens are shown even when the native window is not available yet;
+        // the fraction appears only with a real window, never an assumed one.
+        const window=Number.isSafeInteger(readout.window_tokens) && readout.window_tokens>0 ? readout.window_tokens : null;
+        const percent=window? ' ('+Math.round(100*readout.occupancy_tokens/window)+'%)' : '';
+        const at=typeof readout.measured_at==='number' && Number.isFinite(readout.measured_at) && readout.measured_at>0
+          ? ' · as of '+new Date(readout.measured_at*1000).toTimeString().slice(0,5) : '';
+        return ' · context '+tokenCount(readout.occupancy_tokens)+(window?' / '+tokenCount(window)+percent:'')+at;
+      }
+      const reason=typeof readout.reason==='string'&&readout.reason?': '+readout.reason.slice(0,160):'';
+      return ' · context unknown'+reason;
+    }
+    function sourceText() {
+      const progress=state.sourceProgress;
+      if(!progress || typeof progress!=='object' || !Number.isSafeInteger(progress.indexedBytes) || progress.indexedBytes<0)return '';
+      const label=progress.kind==='host-raw'?'raw stream':progress.kind==='native-transcript'?'transcript':'source';
+      return megabytes(progress.indexedBytes)+(Number.isSafeInteger(progress.sourceBytes)&&progress.sourceBytes>=0?' / '+megabytes(progress.sourceBytes):'')+' indexed ('+label+')';
+    }
     // @beacon[
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and ticking event age from explicit host observations only; history/offline stay unknown and silence never drives controls.,
+    //   comment=Selected-session activity and ticking event age from explicit host observations only, with the bounded last-call context figure attached; history/offline stay unknown and silence never drives controls.,
     // ]
     function activity(now=Date.now()) {
       const banner=$('history-activity');if(!banner)return;
@@ -86,7 +115,9 @@
         label+=' · '+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
         if(offline && observed?.state)label+=' · last observed: '+observed.state;
       }
-      text(banner,label);banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
+      text(banner,label+contextText());banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
+      banner.dataset.context=state.contextReadout?.state || 'none';
+      banner.title=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
     }
     function inventory() {
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
@@ -101,9 +132,19 @@
       $('sessions-list').replaceChildren(fragment);
       $('sessions-filter-status').textContent=`${shown} of ${state.inventory.length} on this inventory page · filters do not search unloaded pages; More sessions remains available.`;
     }
+    function readoutField(value) {
+      if(!value || typeof value!=='object' || typeof value.state!=='string')return null;
+      return value;
+    }
+    function progressField(value) {
+      if(!value || typeof value!=='object' || !Number.isSafeInteger(value.indexedBytes) || value.indexedBytes<0)return null;
+      return value;
+    }
     function disclosure(data={}) {
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
       if(Object.hasOwn(data,'liveState'))state.liveState=data.liveState;
+      if(Object.hasOwn(data,'contextReadout'))state.contextReadout=readoutField(data.contextReadout);
+      if(Object.hasOwn(data,'sourceProgress'))state.sourceProgress=progressField(data.sourceProgress);
       if(Object.hasOwn(data,'incidents')){
         const incidents=listField(data.incidents,'incidents').filter(i=>i&&typeof i==='object').slice(-100);
         if(incidents.length!==data.incidents?.length)warn('incidents');
@@ -130,7 +171,10 @@
       $('history-older').disabled=state.pageAt<=0 || state.loading || state.blocked;
       $('history-latest').disabled=!state.session || state.loading || state.blocked;
       $('sessions-more').disabled=!state.listNext; $('sessions-prev').disabled=!state.listBack.length;
-      $('history-window').textContent=`${state.order.length} resident events · ${state.used} stored view bytes · bounded ${WINDOW_EVENTS} events / 16 MiB. ${state.pages[0]?.cursor ? 'Older checkpoints evicted: Reload then page forward to reach earlier history. ' : ''}Older/later pages remain available; eviction never changes the held call.`;
+      // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
+      // mounted row's signature, bounded at 16 MiB) — not the session's context.
+      const source=sourceText();
+      $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded ${WINDOW_EVENTS} events / 16 MiB. ${state.pages[0]?.cursor ? 'Older checkpoints evicted: Reload then page forward to reach earlier history. ' : ''}Older/later pages remain available; eviction never changes the held call.`;
     }
     async function list(cursor=null, back=false) {
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
@@ -156,6 +200,7 @@
       state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
+      state.contextReadout=null;state.sourceProgress=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     async function browse(session, scope=null, leaf=null) {
@@ -407,7 +452,8 @@
         state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         const limit=data.indexLimit;
-        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore?' · Later pages available':''}\n`+
+        const source=sourceText();
+        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events${source?' · '+source:''}`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore?' · Later pages available':''}\n`+
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
           `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
           (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);

@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from claude_headless.context import normalize, validate_target
+from claude_headless.context import normalize, validate_target, previous_call_report, latest_transcript_call
 from claude_headless.host import Host
 from claude_headless.client import Client, HostError
 from test_claude_headless_host import auth, builder, teardown, until
@@ -26,13 +26,20 @@ def row(role='worker', model='claude-haiku-5-5', target=None):
         'native_api_usage_generation': 1, 'native_api_usage_cursor': 'fixture-api-stop'}
 
 
+def measured_row(role='worker', model='claude-haiku-5-5', target=None):
+    record = row(role, model, target)
+    record['last_completed_model_call'] = {'usage': dict(BODY['apiUsage']),
+        'generation': 1, 'model': model, 'measured_at': '2026-10-14T19:11:00Z'}
+    return record
+
+
 @pytest.mark.parametrize('role,expected,crossed', [('Manager', .55, True), ('conductor', .55, True),
     ('worker', .65, False), ('helper', .65, False), ('base', .65, False)])
 def test_shared_profile_role_targets_no_catalog_or_cumulative(role, expected, crossed):
-    result = normalize(row(role), BODY, {})
+    result = normalize(measured_row(role), BODY, {})
     assert result['ok'] and result['target']['fraction'] == expected
     assert result['target']['crossed'] is crossed
-    assert result['occupancy_tokens'] == 600020  # ONE measured prompt + its output, not category sums
+    assert result['occupancy_tokens'] == 600000  # ONE measured input, output deliberately excluded
     assert result['window_tokens'] == 1000000 and result['output_reserve_tokens'] == 0
     assert result['profile_fallback']  # Haiku/Sonnet honestly use the shared fallback
 
@@ -40,7 +47,7 @@ def test_shared_profile_role_targets_no_catalog_or_cumulative(role, expected, cr
 @pytest.mark.parametrize('target', [.4, 1, .01])
 def test_explicit_launch_target_beats_both_roles(target):
     for role in ('Manager', 'worker'):
-        result = normalize(row(role, target=target), BODY, {})
+        result = normalize(measured_row(role, target=target), BODY, {})
         assert result['target']['fraction'] == target
         assert result['target']['source'] == 'launch context_target'
 
@@ -54,50 +61,49 @@ def test_invalid_launch_target_refuses(target):
 def test_actual_opus_profile_and_absolute_target_normalization(monkeypatch):
     import oc_common
     body = {**BODY, 'model': 'claude-opus-5-5'}
-    result = normalize(row(model='claude-opus-5-5'), body, {})
+    result = normalize(measured_row(model='claude-opus-5-5'), body, {})
     assert result['profile']['name'] == 'Claude Opus 5.5' and not result['profile_fallback']
     # Change authority in memory, not a second target table: native normalization follows it.
     monkeypatch.setattr(oc_common, 'context_profile', lambda _: {'name': 'authority', 'land_by_tokens': 321000})
-    assert normalize(row(), BODY, {})['target']['tokens'] == 321000
+    assert normalize(measured_row(), BODY, {})['target']['tokens'] == 321000
 
 
 @pytest.mark.parametrize('patch', [{'totalTokens': None}, {'totalTokens': -1}, {'totalTokens': True},
     {'rawMaxTokens': None}, {'rawMaxTokens': 0}, {'maxTokens': 1000001},
     {'model': 'claude-opus-5-5'}, {'isAutoCompactEnabled': True}])
-def test_missing_unsupported_or_unverified_is_never_zero(patch):
-    result = normalize(row(), {**BODY, **patch}, {})
-    assert not result['ok'] and result['occupancy_tokens'] is None
-    assert result['window_tokens'] is None and not result['fresh'] and result['target'] is None
+def test_native_diagnostic_or_settings_drift_never_hides_previous_input(patch):
+    result = normalize(measured_row(), {**BODY, **patch}, {})
+    assert result['ok'] and result['occupancy_tokens'] == 600000
+    assert not result['fresh'] and 'previous model call' in result['label']
 
 
 def test_native_raw_window_not_compact_buffer_or_profile_window():
-    result = normalize(row(), {**BODY, 'rawMaxTokens': 1100000, 'maxTokens': 1000000}, {})
-    assert result['window_tokens'] == 1100000 and result['native_max_tokens'] == 1000000
+    result = normalize(measured_row(), {**BODY, 'rawMaxTokens': 1100000, 'maxTokens': 1000000}, {})
+    assert result['window_tokens'] == 1100000
 
 
 def test_actual_native_fixture_single_context_count_not_turn_usage_sum():
     evidence = json.loads((Path(__file__).parent/'fixtures/claude_context_2_1_299.json').read_text())
-    record = row()
-    record['native_api_usage'] = evidence['after_tool_turn']['apiUsage']
+    record = measured_row()
+    record['last_completed_model_call']['usage'] = evidence['after_tool_turn']['apiUsage']
     before = normalize(record, evidence['before_first_turn'], {})
     after = normalize(record, evidence['after_tool_turn'], {})
-    assert not before['ok'] and before['occupancy_tokens'] is None
-    assert after['occupancy_tokens'] == 19566 and after['native_reported_total_tokens'] == 19559
+    assert before['ok'] and before['occupancy_tokens'] == 19559
+    assert after['occupancy_tokens'] == 19559
     assert after['window_tokens'] == evidence['native_model_usage_window_witness']['contextWindow']
     assert sum(evidence['turn_usage_not_occupancy'].values()) != after['occupancy_tokens']
-    assert 'apiUsage absent' in before['reason']
-    assert 'measured native single API response' in after['count_basis']
+    assert 'ONE model call' in after['count_basis']
 
 
 @pytest.mark.parametrize('patch', [{'apiUsage': None}, {'apiUsage': {}}, {'totalTokens': 600100}])
 def test_native_estimates_or_tail_are_never_used_as_measured_occupancy(patch):
-    result = normalize(row(), {**BODY, **patch}, {})
-    assert not result['ok'] and result['occupancy_tokens'] is None
+    result = normalize(measured_row(), {**BODY, **patch}, {})
+    assert result['ok'] and result['occupancy_tokens'] == 600000
 
 
 @pytest.mark.parametrize('phase', ['provisional', 'multiple_iterations', 'window_override'])
-def test_actual_native_publication_limits_fail_closed(phase):
-    record, body = row(), dict(BODY)
+def test_current_native_publication_does_not_invalidate_previous_call(phase):
+    record, body = measured_row(), dict(BODY)
     if phase == 'provisional':
         record['native_api_usage_complete'] = False
     elif phase == 'multiple_iterations':
@@ -105,7 +111,9 @@ def test_actual_native_publication_limits_fail_closed(phase):
     else:
         body['autocompactSource'] = 'env'
     result = normalize(record, body, {})
-    assert not result['ok'] and result['occupancy_tokens'] is None and not result['fresh']
+    assert result['ok'] and result['occupancy_tokens'] == 600000 and not result['fresh']
+    if phase == 'window_override':
+        assert result['window_tokens'] is None  # input still visible without a qualified window
 
 
 async def setup_context(tmp_path, *, role='worker', target=None, body=None, permission=False):
@@ -170,7 +178,7 @@ def test_resume_rotates_binding_preserves_target_and_refuses_old_generation(tmp_
             assert (await client.context(identity, 1))['ok']
             session.writes.put_nowait('close_input')
             await asyncio.gather(*session.tasks)
-            assert not (await client.context(identity, 1))['ok']
+            assert (await client.context(identity, 1))['occupancy_tokens'] == 600000
             await host.resume_snapshot(identity)
             current = host.sessions[session.sid]
             await until(lambda: not current.record['setting_control_pending'])
@@ -191,7 +199,7 @@ def test_resume_rotates_binding_preserves_target_and_refuses_old_generation(tmp_
     asyncio.run(scenario())
 
 
-def test_in_flight_semantic_change_or_aged_reply_refuses_stale(tmp_path, monkeypatch):
+def test_in_flight_semantic_change_or_aged_reply_keeps_as_of_number(tmp_path, monkeypatch):
     async def scenario():
         from claude_headless import context
         host, serving, client, session, _ = await setup_context(tmp_path)
@@ -204,7 +212,7 @@ def test_in_flight_semantic_change_or_aged_reply_refuses_stale(tmp_path, monkeyp
         try:
             monkeypatch.setattr(context, 'await_control', changed)
             result = await client.context(session.record['execution_id'], 1)
-            assert result['state'] == 'stale' and result['occupancy_tokens'] is None
+            assert result['state'] == 'measured' and result['occupancy_tokens'] == 600000
             warm = str(uuid.uuid4())
             await session.send(warm, 'warm again', 'warm again')
             await until(lambda: host.store.get('receipts', session.sid, warm)['completed'])
@@ -214,7 +222,7 @@ def test_in_flight_semantic_change_or_aged_reply_refuses_stale(tmp_path, monkeyp
                 return reply
             monkeypatch.setattr(context, 'await_control', aged)
             result = await client.context(session.record['execution_id'], 1)
-            assert result['state'] == 'stale' and not result['fresh']
+            assert result['state'] == 'measured' and not result['fresh']
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -225,12 +233,12 @@ def test_missing_native_fields_no_fallback_and_dead_host_record_not_fresh(tmp_pa
         host, serving, client, session, _ = await setup_context(tmp_path, body={})
         try:
             result = await client.context(session.record['execution_id'], 1)
-            assert result['state'] == 'unsupported' and result['occupancy_tokens'] is None
+            assert result['state'] == 'unknown' and result['occupancy_tokens'] is None
             session.writes.put_nowait('close_input')
             await asyncio.gather(*session.tasks)
             host.sessions.pop(session.sid)
             result = await client.context(session.record['execution_id'], 1)
-            assert result['state'] == 'unavailable' and result['window_tokens'] is None
+            assert result['state'] == 'unknown' and result['window_tokens'] is None
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
@@ -274,7 +282,7 @@ def test_real_stdio_mcp_callback_waits_while_host_drains_permission_and_control(
             assert schema['properties'] == {} and schema['additionalProperties'] is False
             result = await rpc(3, 'tools/call', {'name':'context_status','arguments':{}})
             report = json.loads(result['result']['content'][0]['text'])
-            assert report['ok'] and report['fresh'] and report['execution_id'] == session.record['execution_id']
+            assert report['ok'] and not report['fresh'] and report['execution_id'] == session.record['execution_id']
             assert host.store.permission(session.sid, 1, 'context-drain-permission')['behavior'] == 'allow'
             assert session.pending == {mid}  # callback neither finishes nor interrupts the turn
             before = host.store.path(session.sid, 1, 'stdin').read_bytes()
@@ -290,3 +298,84 @@ def test_real_stdio_mcp_callback_waits_while_host_drains_permission_and_control(
                 await asyncio.wait_for(adapter.wait(), 5)
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+def test_measured_previous_call_live_order_of_magnitude_timestamp_age_and_no_output():
+    usage = {'input_tokens': 2, 'cache_read_input_tokens': 280292,
+             'cache_creation_input_tokens': 2318, 'output_tokens': 99999}
+    result = previous_call_report(measured_row('Manager'), usage, '2026-10-14T19:11:00Z',
+        1000000, now=1792005120)
+    assert result['occupancy_tokens'] == 282612
+    assert result['fraction_used'] == .282612
+    assert result['target']['tokens'] == 550000
+    assert result['age_seconds'] == 60
+    assert result['label'] == 'measured: as of the previous model call (2026-10-14T19:11:00Z, 60s old)'
+    assert result['unattended_roles_enabled'] is False and not result['fresh']
+
+
+def test_as_of_age_never_expires_the_number_and_unknown_is_only_absent_call():
+    record = measured_row()
+    result = previous_call_report(record, BODY['apiUsage'], 1, 1000000, now=10**9)
+    assert result['occupancy_tokens'] == 600000 and result['age_seconds'] == 10**9-1
+    assert previous_call_report(record, None, 1)['reason'] == 'no completed model call yet in this generation'
+    assert normalize({**record, 'generation': 2}, BODY, {})['occupancy_tokens'] is None
+
+
+def test_transcript_reverse_read_ignores_partial_foreign_sidechain_and_old_generation(tmp_path):
+    identity = str(uuid.uuid4())
+    def event(stamp='2026-10-14T19:11:00Z', **patch):
+        return {'type':'assistant', 'sessionId':identity, 'timestamp':stamp,
+            'message':{'id':'message', 'model':'fixture-model', 'stop_reason':'tool_use', 'usage':BODY['apiUsage']}, **patch}
+    path = tmp_path/'transcript.jsonl'
+    rows = [event(), {'type':'user','pad':'x'*200000}, event(sessionId=str(uuid.uuid4())),
+            event(isSidechain=True), event(message={'usage':BODY['apiUsage'], 'stop_reason':None})]
+    path.write_text(''.join(json.dumps(r)+'\n' for r in rows)+json.dumps(event('2026-10-14T19:12:00Z')))
+    call = latest_transcript_call(path, identity)
+    assert call['usage'] == BODY['apiUsage'] and call['measured_at'] == '2026-10-14T19:11:00Z'
+    assert latest_transcript_call(path, identity, '2026-10-14T19:11:01Z') is None
+    assert latest_transcript_call(path, identity, max_bytes=65536) is None
+    assert latest_transcript_call(tmp_path/'missing', identity) is None
+    path.write_text(json.dumps(event()))
+    assert latest_transcript_call(path, identity) is None
+    path.write_text(json.dumps(event())+'\n')
+    assert latest_transcript_call(path, identity)['usage'] == BODY['apiUsage']
+
+
+def test_host_snapshot_survives_new_call_and_uses_start_delta_merged_usage(tmp_path):
+    async def scenario():
+        host, serving, client, session, _ = await setup_context(tmp_path)
+        try:
+            identity = session.record['execution_id']
+            prior = await client.context(identity, 1)
+            session.project({'type':'stream_event','event':{'type':'message_start','message':{
+                'id':'next','model':'claude-haiku-5-5','usage':{'input_tokens':2,
+                    'cache_read_input_tokens':280292,'cache_creation_input_tokens':2318}}}}, '{}', 'start')
+            assert (await client.context(identity, 1))['occupancy_tokens'] == prior['occupancy_tokens']
+            session.project({'type':'stream_event','parent_tool_use_id':'child', 'event':{
+                'type':'message_start', 'message':{'usage':{'input_tokens':99}}}}, '{}','child')
+            session.project({'type':'stream_event','event':{'type':'message_delta',
+                'usage':{'output_tokens':9999}}}, '{}','delta')
+            assert (await client.context(identity, 1))['occupancy_tokens'] == 600000
+            session.project({'type':'stream_event','event':{'type':'message_stop'}}, '{}','stop')
+            final = await client.context(identity, 1)
+            assert final['occupancy_tokens'] == 282612
+            assert final['provenance']['assistant_usage_cursor'] == 'stop'
+            session.update(setting_control_pending=True, settings_mismatch=True)
+            assert (await client.context(identity, 1))['occupancy_tokens'] == 282612
+            session.update(setting_control_pending=False, settings_mismatch=False)
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_transcript_reader_uses_callers_contained_open_handle_not_a_second_path_open():
+    import io
+    identity = str(uuid.uuid4())
+    event = {'type': 'assistant', 'sessionId': identity, 'timestamp': '2026-10-14T19:11:00Z',
+        'message': {'stop_reason': 'end_turn', 'usage': BODY['apiUsage']}}
+    opened = []
+    def contained_open():
+        opened.append(True)
+        return io.BytesIO((json.dumps(event)+'\n').encode())
+    call = latest_transcript_call('/path/that/must/not/be/opened', identity, opener=contained_open)
+    assert call['usage'] == BODY['apiUsage'] and opened == [True]
