@@ -9,7 +9,7 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport) {
+function fixture(transport,{embedded=true}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v};
@@ -26,14 +26,16 @@ function fixture(transport) {
   }
   const el=name=>{if(!elements.has(name)){const n=new Node();n.id=name;elements.set(name,n);}return elements.get(name);};
   let box=env({epoch:'mail',revision:1,selection:null});
-  const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment')};
+  const parent={postMessage:m=>messages.push(m)},origin='http://127.0.0.1:9911';
+  const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),
+    defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){}}:null};
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
-  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,messages,timers,box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
@@ -102,13 +104,30 @@ test('index saturation displays later-history marker while indexed prefix pages 
   await f.api.page(f.api.state.next);assert.ok(f.api.state.rows.has('r1'));assert.ok(f.api.state.rows.has('r2'));
   assert.equal(f.api.state.next,null);assert.match(f.el('history-status').textContent,/Later history not indexed/);
 });
-test('target hello/presence/ACK is metadata-only and absent editor not applied; late ACK cannot claim newer action',async()=>{
+test('target direct parent presence/ACK is metadata-only; another tab answering first never receives it',async()=>{
   const f=fixture();await f.api.browse(session);f.api.useTarget();const first=f.messages[0];
-  assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);const absent=[...f.timers.values()].at(-1);absent();assert.match(f.el('target-status').textContent,/not applied: no editor/);
-  f.api.useTarget();const hello=f.messages.at(-1);f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:9}});
+  assert.equal(f.el('target-status').textContent.includes('not yet applied'),true);const absent=[...f.timers.values()].at(-1);absent();assert.match(f.el('target-status').textContent,/not applied: no parent editor/);
+  f.api.useTarget();const hello=f.messages.at(-1);
+  f.api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'another-editor',targetRevision:2}});
+  assert.equal(f.messages.filter(m=>m.type==='target').length,0);
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:9}));
+  [...f.timers.values()].at(-1)();
   const action=f.messages.at(-1);assert.equal(action.targetRevision,9);assert.deepEqual(Object.keys(action).sort(),['schemaVersion','type','clientId','editorId','actionId','actionRevision','targetRevision','targetRef'].sort());
-  f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:first.clientId,editorId:'editor',actionId:first.requestId,actionRevision:1,applied:true}});assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
-  f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}});assert.match(f.el('target-status').textContent,/Target applied/);
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:first.clientId,editorId:'editor',actionId:first.requestId,actionRevision:1,applied:true}));assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
+  f.api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true}});assert.doesNotMatch(f.el('target-status').textContent,/Target applied/);
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}));assert.match(f.el('target-status').textContent,/another pane tab is open; target applied here only/);
+});
+test('standalone sessions never sends a target or selects an integrated editor',async()=>{
+  const f=fixture(undefined,{embedded:false});await f.api.browse(session);f.api.useTarget();
+  assert.equal(f.messages.length,0);assert.match(f.el('target-status').textContent,/standalone sessions is read-only/);
+});
+test('integrated target delivery still works when BroadcastChannel duplicate discovery is unavailable',async()=>{
+  const f=fixture();await f.api.browse(session);f.api.state.channel=null;f.api.useTarget();
+  const hello=f.messages.at(-1);assert.equal(f.messages.length,1);
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'parent',targetRevision:3}));
+  [...f.timers.values()].at(-1)();const action=f.messages.at(-1);
+  f.api.targetMessage(f.direct({schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'parent',actionId:action.actionId,actionRevision:action.actionRevision,applied:true}));
+  assert.match(f.el('target-status').textContent,/Target applied here only/);assert.equal(action.targetRevision,3);
 });
 test('Inspect is serial/latest-coalesced, ACK-only highlight, no retry/arrival selection',async()=>{
   let release;let post=0;const f=fixture((url,opts)=>{if(url==='/api/claude/inspect'){post++;return new Promise(r=>release=()=>{const c=JSON.parse(opts.body);const m={epoch:'mail',revision:post,selection:{...c,selectorId:c.selectorId}};f.box(m);r(m);});}});
@@ -136,17 +155,18 @@ test('exact accepted call rehydrates remount and scope reset does not clear serv
   await f.api.browse(session);assert.equal(f.api.state.accepted,null);assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,postCount);
   f.box({epoch:'mail',revision:3,selection:null});await f.api.poll();assert.equal(f.api.state.accepted,null);
 });
-test('production history sender and production pane receiver handshake over the same channel, browse independent',async()=>{
+test('production history sender and pane receiver handshake only across their own embedded window, browse independent',async()=>{
   const {pane}=require('./pane-fixture.cjs'),editor=pane();
   vm.runInContext('this.bridge={handleTargetMessage,setBackend};',editor.ctx);editor.api.state.editorId='editor';
   const target='T'.repeat(32),identity={storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32)};
   const targetData=env({...identity,status:'complete',targetRef:target,targetInfo:env({...identity,targetRef:target,scope:'main',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:'22222222-2222-4222-8222-222222222222',title:'Validated',source:'windows-history',bindingRef:null})});
   editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});
   const f=fixture(()=>page([event(1)],{targetRef:target}));await f.api.browse(session);editor.box.value='draft stays';
-  const work=[];f.api.state.channel={postMessage:data=>work.push(editor.ctx.bridge.handleTargetMessage({data}))};
-  editor.api.state.targetChannel={postMessage:data=>f.api.targetMessage({data})};
+  const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};
+  editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
+  f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));
   assert.equal(editor.api.state.backend,'opencode');assert.equal(editor.api.state.targetRevision,0);
-  f.api.useTarget();await Promise.all(work);await f.flush();await Promise.all(work);
+  f.api.useTarget();await Promise.all(work);[...f.timers.values()].at(-1)();await f.flush();await Promise.all(work);
   assert.equal(editor.api.state.backend,'claude');assert.equal(editor.api.state.claudeTarget.targetRef,target);assert.match(f.el('target-status').textContent,/Target applied/);
   assert.equal(editor.box.value,'draft stays');assert.equal(editor.el('send-btn').disabled,true);assert.equal(editor.api.state.targetRevision,1);
   await f.api.browse(session);assert.equal(editor.api.state.targetRevision,1);assert.equal(editor.api.state.claudeTarget.targetRef,target);

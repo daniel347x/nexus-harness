@@ -53,13 +53,25 @@ function targets(options = {}) {
   };
   vm.runInContext('this.targetAPI = {invalidateTarget,setBackend,resolveTarget,pollWatcher,renderTarget,refreshContext,acceptClaudeTarget,handleTargetMessage,initializeTargetState,validatedClaudeTarget};', f.ctx);
   f.api = {...f.api,...f.ctx.targetAPI};
+  const origin='http://127.0.0.1:9911', child={postMessage:m=>posted.push(JSON.parse(JSON.stringify(m)))};
+  f.ctx.location={origin};f.el('claude-sessions-frame').contentWindow=child;
+  const receive=f.api.handleTargetMessage;
+  // Retained target-race tests now arrive through the authorized embedded frame.
+  f.api.handleTargetMessage=event=>receive(event.data.type==='target' && !event.source ? {...event,source:child,origin} : event);
   f.ctx.fetch = async url => ({ok:true,text:async()=>JSON.stringify(nativeTarget(new URL(url,'http://fixture').searchParams.get('targetRef')))});
   f.api.state.editorId = 'editor-fixture';
   f.api.state.targetChannel = {postMessage:m=>posted.push(JSON.parse(JSON.stringify(m)))};
   const message = (actionRevision = 1, targetRef = ref('A'), targetRevision = f.api.state.targetRevision) =>
     ({schemaVersion:1,type:'target',clientId:'history',editorId:f.api.state.editorId,actionId:'action-'+actionRevision,actionRevision,targetRevision,targetRef});
-  return {...f, posted, channels, message};
+  return {...f, posted, channels, message, receive, child, origin};
 }
+test('BroadcastChannel targets, standalone windows and wrong origins never retarget an editor',async()=>{
+  const f=targets();
+  for(const event of [{data:f.message()},{data:f.message(),source:{},origin:f.origin},
+    {data:f.message(),source:f.child,origin:'http://other'}])await f.receive(event);
+  assert.equal(f.api.state.claudeTarget,null);assert.equal(f.posted.length,0);assert.equal(f.api.state.targetRevision,0);
+  await f.receive({data:f.message(),source:f.child,origin:f.origin});assert.equal(f.api.state.targetRevision,1);
+});
 const response = data => ({ok:true,text:async()=>JSON.stringify(data)});
 test('explicit validated native target has full server identity, ACK, versioned keys and no saved binding or event bodies', async () => {
   const f = targets(); f.box.value = 'draft remains'; f.api.state.ctx = {text:'old'};

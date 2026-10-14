@@ -198,8 +198,10 @@
     const targetIdentity = {storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32)};
     w.fixture.targetData = {schemaVersion:1,backend:'claude',targetRef:tref,...targetIdentity,status:'complete',
       targetInfo:{schemaVersion:1,backend:'claude',targetRef:tref,...targetIdentity,scope:'main',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:'22222222-2222-4222-8222-222222222222',title:'History target',source:'windows-history'}};
-    targetState.editorId='fixture-editor'; targetState.targetChannel={postMessage:m=>acks.push(m)};
-    const action = n => ({data:{schemaVersion:1,type:'target',clientId:'history-fixture',editorId:'fixture-editor',actionId:'a'+n,actionRevision:n,targetRevision:targetState.targetRevision,targetRef:tref}});
+    targetState.editorId='fixture-editor';
+    const targetChild=el('claude-sessions-frame').contentWindow;
+    targetChild.postMessage=m=>acks.push(m);
+    const action = n => ({source:targetChild,origin:w.origin,data:{schemaVersion:1,type:'target',clientId:'history-fixture',editorId:'fixture-editor',actionId:'a'+n,actionRevision:n,targetRevision:targetState.targetRevision,targetRef:tref}});
     const heldInput = input.textContent, heldOrigin = el('inspector-origin').textContent;
     await targetAPI.handleTargetMessage(action(1));
     check('real pane target ACK applies full native identity independently of held inspector/draft/focus', acks.at(-1).applied && el('target-pill').textContent.includes('11111111-1111') && input.textContent===heldInput && el('inspector-origin').textContent===heldOrigin && box.value==='dictation\n\nkept' && d.activeElement===box);

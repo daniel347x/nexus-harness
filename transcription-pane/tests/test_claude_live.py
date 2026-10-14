@@ -224,8 +224,15 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(now['identity'], snap['identity'])
         self.assertEqual(now['snapshot']['input'], '{"x": 1}')
         self.assertEqual(now['snapshot']['output'], 'done')
-        code, _, error = self.request('/api/claude/context?' + urlencode({'targetRef':initial['targetRef'],'targetRevision':1}))
-        self.assertEqual(code, 409, error)
+        # The host target is the session's authority, not the replaced selection leaf.
+        # A Refine-context read freezes the current path (the final record) instead of
+        # refusing the whole target, and the target itself is unchanged.
+        verified = self.page({'targetRef':initial['targetRef']})
+        self.assertEqual(verified['targetRef'], initial['targetRef'])
+        self.assertEqual(verified['targetInfo']['generation'], 1)
+        code, _, context = self.request('/api/claude/context?' + urlencode({'targetRef':initial['targetRef'],'targetRevision':1}))
+        self.assertEqual(code, 200, context)
+        self.assertEqual(context['text'], '[ASSISTANT]\npartial final')
 
     def test_same_provider_id_distinct_events_and_generations_never_collapsed(self):
         for n in range(3):
@@ -329,7 +336,9 @@ class LiveTests(unittest.TestCase):
         page = self.page(self.address())
         self.assertEqual(page['status'], 'index-limit')
         self.assertEqual(len(page['events']), 2)
-        self.assertIsNone(page['targetRef'])
+        self.assertTrue(page['targetRef'])  # Registered session target is independent of bounded history.
+        with self.assertRaises(ReaderError):
+            self.reader.context(page['targetRef'], 1)
         self.assertIn('Later history', page['indexLimit']['message'])
         self.reader = ClaudeFacade(self.reader.history, self.host)
         self.httpd.claude_reader = self.reader
@@ -360,18 +369,29 @@ class LiveTests(unittest.TestCase):
             {'type':'tool_use','id':'c','name':'Read','input':{'huge':'🌈'*100000}}], 'a')
         address = self.address()
         first = self.page(address)
+        frozen = self.reader.context(first['targetRef'], 1)
+        self.assertIn('long prose', frozen['text'])
         self.host.calls.clear()
         result_cursor = self.host.frame('user', [{'type':'tool_result','tool_use_id':'c','content':'done'}], 'r')
         delta = self.page({**address, 'cursor':first['deltaCursor']})
         self.assertEqual(delta['eventUpdates'], [])
         self.assertEqual(len(delta['summaryUpdates']), 1)
         self.assertEqual([p['cursor'] for m,p in self.host.calls if m=='raw'], [result_cursor])
-        context = self.reader.context(first['targetRef'], 1)
-        self.assertIn('long prose', context['text'])
+        # The session target is unchanged by a metadata-only result update ...
         verified = self.page({'targetRef':first['targetRef']})
         self.assertEqual(verified['targetRef'], first['targetRef'])
-        self.assertEqual(verified['targetInfo']['leafRef'], first['targetInfo']['leafRef'])
-        self.assertEqual(verified['targetInfo']['contextIdentity'], first['targetInfo']['contextIdentity'])
+        self.assertEqual(verified['targetInfo']['executionId'], first['targetInfo']['executionId'])
+        self.assertEqual(verified['targetInfo']['generation'], first['targetInfo']['generation'])
+        self.assertEqual(verified['targetInfo']['capabilities'], first['targetInfo']['capabilities'])
+        # ... and the frozen Refine read is witnessed by its own path, revalidated
+        # through targetRef+leafRef+fileEpoch without rereading prose bodies.
+        pinned = self.page({'targetRef':first['targetRef'], 'leafRef':frozen['leafRef'],
+                            'fileEpoch':frozen['fileEpoch']})
+        self.assertEqual(pinned['targetRef'], first['targetRef'])
+        self.assertEqual(pinned['targetInfo']['leafRef'], frozen['leafRef'])
+        self.assertEqual(pinned['targetInfo']['leafUuid'], frozen['leafUuid'])
+        self.assertEqual(pinned['targetInfo']['fileEpoch'], frozen['fileEpoch'])
+        self.assertEqual(pinned['targetInfo']['contextIdentity'], frozen['contextIdentity'])
 
     def test_array_replay_exact_receipt_proof_partial_preview_and_visible_result_receipt(self):
         self.host.receipts['external'] = {'submitted':'genuine array human','acknowledged':False}

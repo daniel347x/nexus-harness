@@ -64,7 +64,7 @@ test('host context echoes source/execution/generation and frozen targets reject 
   const prose='[USER]\ngenuine 😀\n\n---\n\n[ASSISTANT]\nonly prose';
   for(const change of [{},{generation:2},{executionId:'cc-other'},{source:'native'}]){
     f.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify({...t,...change,status:'stored',targetRevision:0,
-      text:prose,bytes:Buffer.byteLength(prose),turns:2,users:1,readAt:Date.now()})});
+      contextIdentity:ref('C'),text:prose,bytes:Buffer.byteLength(prose),turns:2,users:1,readAt:Date.now()})});
     if(Object.keys(change).length)await assert.rejects(f.api.buildContext(frozen),/identity/);
     else assert.equal((await f.api.buildContext(frozen)).text,prose);
   }

@@ -61,12 +61,10 @@
     w.fixture.mail={epoch:'mail',revision:99,selection:null};await api.poll();
     check('Close replacement removes accepted marker',el('history-events').querySelector('.tool-bar').getAttribute('aria-pressed')==='false');
     el('history-target').click();await sleep(1600);
-    check('absent editor does not claim applied',el('target-status').textContent.includes('not applied: no editor'));
-    el('history-target').click();const hello=w.fixture.messages.at(-1);
-    api.targetMessage({data:{schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId:'editor',targetRevision:7}});
-    const action=w.fixture.messages.at(-1);check('metadata-only target request',action.targetRef==='target'&&action.targetRevision===7&&!('text'in action));
-    api.targetMessage({data:{schemaVersion:1,type:'ack',clientId:action.clientId,editorId:'editor',actionId:action.actionId,actionRevision:action.actionRevision,applied:true,reason:'read-only'}});
-    check('explicit matching ACK claims applied',el('target-status').textContent.includes('Target applied'));
+    check('standalone viewer does not claim applied',el('target-status').textContent.includes('standalone sessions is read-only'));
+    el('history-target').click();
+    check('standalone sends no hello or target despite another integrated editor',w.fixture.messages.length===0);
+    check('standalone gives explicit integrated-panel instructions',el('target-status').textContent.includes('inside the pane you want to target'));
     frame.style.width='420px';await sleep(50);
     check('narrow page no horizontal widening',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     check('Claude Send unavailable and no second editor',!d.querySelector('textarea')&&d.body.textContent.includes('Claude Send is unavailable'));

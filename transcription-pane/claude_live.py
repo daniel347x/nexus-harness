@@ -170,6 +170,7 @@ class ClaudeFacade:
             raise ReaderError(409, 'stale', 'host handle expired; reselect')
         if value[0] != kind:
             raise ReaderError(400, 'schema', 'wrong host handle kind')
+        self.handles.move_to_end(ref)  # Actively observed session targets remain live in the bounded LRU.
         return value[1]
 
     def _call(self, method, **params):
@@ -529,6 +530,43 @@ class ClaudeFacade:
         if state.get('generation') != generation:
             raise ReaderError(409, 'stale-generation', 'host generation changed; reselect')
         return state
+
+    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed'))
+
+    @classmethod
+    def _ended(cls, state):
+        """Terminal host states: stored target authority then requires reselection."""
+        return (state.get('state') in cls.ENDED_STATES or state.get('owner') in ('gone', 'draining')
+                or state.get('exit_code') is not None)
+
+    def _target_state(self, execution, generation):
+        """Stable host target authority: exact execution/generation and a live owner.
+        The selection-time leaf is deliberately not part of it; transcript growth and
+        per-block partial->final swaps keep a target valid, an ended session does not."""
+        state = self._state(execution, generation)
+        if self._ended(state):
+            raise ReaderError(409, 'exit', 'host session exited or ownership is unknown; reselect')
+        return state
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._settle,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Catches a strict context read's durable index up inside the observer budget; refuses specifically instead of publishing an incomplete frozen read.,
+    # ]
+    def _settle(self, idx):
+        """Catch a strict context read's durable index up inside this reader's observer
+        budget. Target/Send authority never depends on this: a stored host target is
+        echoed at any honest index status, while a Refine context read must be complete
+        to freeze a whole-history path. A too-deep backlog refuses specifically."""
+        deadline = getattr(self, '_deadline', None) or (time.monotonic() + 12)
+        self._refresh(idx, deadline)
+        while idx.status == 'indexing' and time.monotonic() < deadline - 0.5:
+            self._refresh(idx, deadline)
+        if idx.status == 'indexing':
+            raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
+        if idx.status != 'complete':
+            raise ReaderError(409, 'index-limit', 'host Refine context exceeds the indexed bound; session Send authority is unchanged')
 
     def _raw(self, cursor, cache):
         if cursor in cache:
@@ -915,13 +953,13 @@ class ClaudeFacade:
         idx.content_witnesses.add((typ, scope, uuid, fingerprint))
         self._touch(idx, row)
 
-    def _refresh(self, idx):
+    def _refresh(self, idx, until=None):
         if idx.status == 'index-limit':
             return
         page = self._call('replay', execution_id=idx.execution, cursor=idx.cursor, limit=100)
         if page.get('gap'):
             raise ReaderError(409, 'gap', 'durable replay gap; reselect')
-        work, cache, deadline = 0, {}, time.monotonic() + 12
+        work, cache, deadline = 0, {}, until or (time.monotonic() + 12)
         for event in page['events']:
             if (len(idx.rows) >= self.index_records or idx.revision >= self.index_records or idx.summary_bytes >= self.summary_limit):
                 idx.status = 'index-limit'
@@ -1119,7 +1157,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Bounded live paging carries earlier row replacements across every cursor continuation and identifies tail-only replay work for automatic observation.,
+    #   comment=Paging plus a session-authority target: stable per execution+generation across growth and partial->final swaps, with an optional frozen-path pin for Refine revalidation.,
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
@@ -1130,19 +1168,48 @@ class ClaudeFacade:
                                        fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor)
         with self.lock:
             if targetRef:
-                if any((sessionRef, scopeRef, leafRef, fileEpoch)):
+                # A host targetRef is the session's authority — exact execution, generation
+                # and live role/capabilities — never the selection-time leaf. Transcript
+                # growth, per-block partial->final swaps and a replaced leaf record keep it
+                # valid; only a generation change or an ended session require reselection.
+                # An optional leafRef(+fileEpoch) pins a frozen context path (Refine),
+                # validated against the durable index without re-reading prose.
+                if any((sessionRef, scopeRef)):
                     raise ReaderError(400, 'schema', 'mixed addressing forms')
-                execution, generation, epoch, boundary, revision = self._get_live(targetRef, 'target')
+                execution, generation = self._get_live(targetRef, 'target')
                 scope = 'main'
+                state = self._target_state(execution, generation)
+                idx = self._index_live(execution)
+                # One bounded refresh only: a stored Send target is session authority, so a
+                # cold/bursty/saturated index must never invalidate it or force the viewer's
+                # whole-log drain here. The envelope reports the honest index status.
+                if leafRef:
+                    # A context pin is different: unprocessed final replacements can
+                    # change its old prefix. Catch up before claiming it unchanged.
+                    self._settle(idx)
+                else:
+                    self._refresh(idx)
+                epoch = idx.epoch
+                boundary, revision = None, None
+                if fileEpoch is not None and fileEpoch != epoch:
+                    raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+                if leafRef:
+                    # Frozen-context pin: the path witness is validated against the durable
+                    # complete index; unlike session authority it must observe every
+                    # pending replacement before claiming the frozen read unchanged.
+                    ex, ep, sc, count, pinned = self._get_live(leafRef, 'leaf')
+                    if (ex, ep, sc) != (execution, epoch, scope):
+                        raise ReaderError(409, 'stale-epoch', 'host frozen path identity changed; reselect')
+                    boundary, revision = count, pinned
             else:
                 execution, generation = self._get_live(sessionRef, 'session')
                 ex, gen, scope = self._get_live(scopeRef, 'scope')
                 if (ex, gen) != (execution, generation):
                     raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
                 epoch, boundary, revision = fileEpoch, None, None
-            state = self._state(execution, generation)
-            idx = self._index_live(execution, epoch)
-            self._refresh(idx)
+                state = self._state(execution, generation)
+                idx = self._index_live(execution, epoch)
+                self._refresh(idx)
             rows = [r for r in idx.rows if r['scope'] == scope]
             start, mode, old_revision = 0, 'forward', idx.revision
             diagnostic_start, incident_start = 0, 0
@@ -1161,7 +1228,7 @@ class ClaudeFacade:
             if boundary is not None and mode != 'delta':
                 rows = rows[:boundary]
                 if any(r['body_changed'] > revision for r in rows):
-                    raise ReaderError(409, 'changed-context', 'frozen host prefix changed; reselect')
+                    raise ReaderError(409, 'changed-context', 'frozen host path changed; reselect')
             cache, events, used, end = {}, [], 0, start
             for number in range(start, len(rows)):
                 row = self._event(idx, rows[number], cache)
@@ -1197,14 +1264,20 @@ class ClaudeFacade:
                         updates.append(value)
                     used += size
                     summaries.extend(summary)
-            pinned_revision = revision if targetRef and mode != 'delta' else idx.revision
+            pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
             identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
             diagnostic_end = min(diagnostic_start + 100, len(idx.diagnostics))
             incident_end = min(incident_start + 100, len(idx.incidents))
             more = end < len(rows) or idx.status == 'indexing' or diagnostic_end < len(idx.diagnostics) or incident_end < len(idx.incidents)
             leaf = self._ref('leaf', identity)
             unsafe = any(d['status'] != 'result-receipt; task acceptance unjudged' for d in idx.diagnostics)
-            target = self._ref('target', (execution, generation, idx.epoch, len(rows), pinned_revision)) if scope == 'main' and idx.status == 'complete' and not unsafe else None
+            # A requested target is echoed: its authority is the live session, not this
+            # page's completion. A fresh selection uses registered session authority,
+            # not index completeness; unsupported/conflicting data remain disclosed
+            # and require an existing explicit target rather than fresh promotion.
+            target = targetRef if targetRef else (
+                self._ref('target', (execution, generation))
+                if scope == 'main' and not unsafe and not self._ended(state) else None)
             result = envelope(sessionRef=self._ref('session', (execution, generation)),
                 scopeRef=self._ref('scope', (execution, generation, scope)), leafRef=leaf,
                 fileEpoch=idx.epoch, targetRef=target, events=events, branches=[],
@@ -1225,7 +1298,7 @@ class ClaudeFacade:
                     'forward', idx.revision, diagnostic_end, incident_end))
                     if idx.status == 'indexing' and end == len(rows) else None)
             if target:
-                result['targetInfo'] = self.target_info(result)
+                result['targetInfo'] = self.target_info(result, state)
             return result
 
     @staticmethod
@@ -1246,24 +1319,29 @@ class ClaudeFacade:
         return result.get('source') == 'host'
 
     @reader_operation
-    def target_info(self, result):
+    def target_info(self, result, state=None):
         ref = result['targetRef']
         if ref not in self.handles:
             return None
-        execution, generation, epoch, boundary, revision = self._get_live(ref, 'target')
-        state = self._state(execution, generation)
-        idx = self._index_live(execution, epoch)
-        rows = [r for r in idx.rows if r['scope'] == 'main'][:boundary]
+        execution, generation = self._get_live(ref, 'target')
+        state = state if state is not None else self._target_state(execution, generation)
+        idx = self._index_live(execution)
+        rows = [r for r in idx.rows if r['scope'] == 'main']
+        leaf = self.handles.get(result.get('leafRef'))
+        boundary, revision = len(rows), idx.revision
+        if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):
+            boundary, revision = leaf[1][3], leaf[1][4]
+        rows = rows[:boundary]
         return envelope(targetRef=ref, storeRef=self.store_ref, sessionRef=result['sessionRef'],
-            scopeRef=result['scopeRef'], leafRef=result['leafRef'], fileEpoch=epoch, scope='main',
+            scopeRef=result['scopeRef'], leafRef=result['leafRef'], fileEpoch=idx.epoch, scope='main',
             uuid=execution[3:], leafUuid=canonical_leaf(rows),
             title=state.get('title') or str(state.get('role', 'unknown')) + ' · ' + execution,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
-            capabilities=self._capabilities(state), status='complete', bindingRef=None,
-            contextIdentity=self._ref('context', (execution, generation, epoch, boundary, revision)))
+            capabilities=self._capabilities(state), status=idx.status, bindingRef=None,
+            contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)))
 
-    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False):
+    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False):
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
@@ -1275,7 +1353,7 @@ class ClaudeFacade:
                 raise ReaderError(409, 'target-mismatch', 'exact registered execution required')
             execution, gen = executionId, generation
         elif targetRef in self.handles:
-            execution, gen, *_ = self._get_live(targetRef, 'target')
+            execution, gen = self._get_live(targetRef, 'target')
         else:
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
         if execution != executionId or type(generation) is not int or generation < 1:
@@ -1288,9 +1366,17 @@ class ClaudeFacade:
         if (type(current) is not int or (not recovery and (gen != generation or current != generation))
                 or (recovery and not 1 <= generation <= current)):
             raise ReaderError(409, 'generation', 'generation changed; reselect before mutation')
+        capabilities = self._capabilities(state)
+        if not recovery:
+            # Live authority, not a captured leaf: the exact session must still be owned
+            # and unexited, and mutations additionally need the current Manager capability.
+            if self._ended(state):
+                raise ReaderError(409, 'exit', 'host session exited or ownership is unknown; reselect')
+            if mutation and not (capabilities['nativeInput'] and capabilities['controls']):
+                raise ReaderError(409, 'authority', 'Manager native input authority is unavailable; reselect')
         return state, envelope(targetRef=targetRef, source='host', role='Manager',
             executionId=execution, generation=generation, currentGeneration=current,
-            uuid=state['native_uuid'], capabilities=self._capabilities(state))
+            uuid=state['native_uuid'], capabilities=capabilities)
 
     def _command(self, method, **params):
         try:
@@ -1311,7 +1397,8 @@ class ClaudeFacade:
     @reader_operation
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         recovery = action in ('receipt', 'control-receipt')
-        state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery)
+        state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
+                                               mutation=action in ('send', 'control'))
         if action == 'state':
             return {**result, 'liveState': self._live_state(state)}
         if action == 'send':
@@ -1367,13 +1454,14 @@ class ClaudeFacade:
         if targetRef not in self.handles:
             return self.history.validate_target(targetRef)
         with self.lock:
-            execution, generation, epoch, boundary, revision = self._get_live(targetRef, 'target')
-            self._state(execution, generation)
-            idx = self._index_live(execution, epoch)
-            if any(r['body_changed'] > revision for r in [r for r in idx.rows if r['scope'] == 'main'][:boundary]):
-                raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
-            return envelope(targetRef=targetRef, fileEpoch=epoch, indexRevision=revision,
-                            executionId=execution, generation=generation, status='valid')
+            # Authority only: exact execution/generation, live owner, no leaf/path freeze.
+            # Refine's frozen history is validated by its own context read and pinned path.
+            execution, generation = self._get_live(targetRef, 'target')
+            state = self._target_state(execution, generation)
+            idx = self._index_live(execution)
+            return envelope(targetRef=targetRef, fileEpoch=idx.epoch, indexRevision=idx.revision,
+                            executionId=execution, generation=generation, status='valid',
+                            capabilities=self._capabilities(state))
 
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024):
@@ -1382,14 +1470,17 @@ class ClaudeFacade:
         if type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024 or type(targetRevision) is not int or not 0 <= targetRevision <= 2**53 - 1:
             raise ReaderError(400, 'schema', 'invalid context revision/budget')
         with self.lock:
-            self.validate_target(targetRef)
-            execution, generation, epoch, boundary, revision = self._get_live(targetRef, 'target')
-            idx = self._index_live(execution, epoch)
-            self._refresh(idx)
+            execution, generation = self._get_live(targetRef, 'target')
+            self._target_state(execution, generation)
+            idx = self._index_live(execution)
+            self._settle(idx)
             if idx.status != 'complete' or any(d['status'] != 'result-receipt; task acceptance unjudged' for d in idx.diagnostics):
                 raise ReaderError(409, 'incomplete-context', 'host context requires a complete unambiguous replay')
-            self.validate_target(targetRef)
-            rows = [r for r in idx.rows if r['scope'] == 'main'][:boundary]
+            # Freeze this read's own main path. The provider must see exactly this
+            # history: growth beyond it stays out, and content changing inside it while
+            # reading refuses rather than publishing text no longer reproducible.
+            rows = [r for r in idx.rows if r['scope'] == 'main']
+            boundary, revision = len(rows), idx.revision
             blocks, users, exclusions, cache = [], 0, [], {}
             for row in reversed(rows):
                 if not row['genuine'] or row['status'] != 'stored':
@@ -1412,14 +1503,16 @@ class ClaudeFacade:
                     break
                 blocks.append(block)
                 users += row['kind'] == 'user'
-            self.validate_target(targetRef)
+            self._target_state(execution, generation)
+            if any(r['body_changed'] > revision for r in rows):
+                raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
             result = '\n\n---\n\n'.join(reversed(blocks))
-            leaf = self._ref('leaf', (execution, epoch, 'main', boundary, revision))
+            leaf = self._ref('leaf', (execution, idx.epoch, 'main', boundary, revision))
             return envelope(targetRef=targetRef, targetRevision=targetRevision, storeRef=self.store_ref,
                 sessionRef=self._ref('session', (execution, generation)), scopeRef=self._ref('scope', (execution, generation, 'main')),
-                leafRef=leaf, fileEpoch=epoch, leafUuid=canonical_leaf(rows),
-                indexRevision=revision, executionId=execution, generation=generation, source='host',
-                contextIdentity=self._ref('context', (execution, generation, epoch, boundary, revision)),
+                leafRef=leaf, fileEpoch=idx.epoch, leafUuid=canonical_leaf(rows),
+                indexRevision=idx.revision, executionId=execution, generation=generation, source='host',
+                contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)),
                 text=result, bytes=len(result.encode()), turns=len(blocks), users=users,
                 readAt=int(time.time() * 1000), exclusions=exclusions[:100], status='stored')
 

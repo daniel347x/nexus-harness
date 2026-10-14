@@ -13,6 +13,8 @@
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
+    const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
+    const origin = view?.origin || view?.location?.origin;
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
       listCursor:null, listBack:[], listNext:null, listAbort:null, abort:null, loading:false,
       pages:[], pageAt:-1, rows:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
@@ -431,20 +433,37 @@
     function finishTarget(text,error) {clearTimeout(state.targetAction?.timer);state.targetAction=null;message('target-status',text,error);}
     function targetMessage(event) {
       const m=event.data,a=state.targetAction;if(!a || !m || m.schemaVersion!==1 || m.clientId!==clientId)return;
-      if(m.type==='presence' && m.requestId===a.id && !a.editorId && typeof m.editorId==='string' && Number.isSafeInteger(m.targetRevision)) {
-        a.editorId=m.editorId;clearTimeout(a.timer);
-        a.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check the editor before another deliberate action.',true),13000);
-        state.channel.postMessage({schemaVersion:1,type:'target',clientId,editorId:m.editorId,actionId:a.id,actionRevision:a.sequence,targetRevision:m.targetRevision,targetRef:a.ref});
-      } else if(m.type==='ack' && m.editorId===a.editorId && m.actionId===a.id && m.actionRevision===a.sequence && typeof m.applied==='boolean') {
-        finishTarget((m.applied?'Target applied: ':'Target not applied: ')+(m.reason||'explicit editor ACK'),!m.applied);
+      const direct=event.source===parentEditor && parentEditor && event.origin===origin;
+      if(event.source && !direct)return;
+      if(m.type==='presence' && m.requestId===a.id && typeof m.editorId==='string' && m.editorId.length<=128 && Number.isSafeInteger(m.targetRevision)) {
+        a.editors.add(m.editorId);
+        if(direct && !a.sent){a.editorId=m.editorId;a.targetRevision=m.targetRevision;}
+      } else if(direct && a.sent && m.type==='ack' && m.editorId===a.editorId && m.actionId===a.id && m.actionRevision===a.sequence && typeof m.applied==='boolean') {
+        finishTarget((m.applied?'Target applied here only: ':'Target not applied: ')+(m.reason||'explicit parent editor ACK')+
+          (a.editors.size>1?' · another pane tab is open; '+(m.applied?'target applied here only':'no other tab was targeted'):''),!m.applied);
       }
     }
+    // @beacon[
+    //   id=opc-pane@useClaudeTarget,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Integrated viewer addresses only its actual parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only.,
+    // ]
     function useTarget() {
       if(!state.target || state.blocked)return;
-      if(!state.channel){message('target-status','Target not applied: same-origin channel unavailable. Open the editor.',true);return;}
-      clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:state.target,editorId:null};state.targetAction=action;
-      action.timer=setTimeout(()=>finishTarget('Target not applied: no editor answered. Open one editor on this same origin, then click again.',true),1500);
-      message('target-status','Waiting for editor presence; target not yet applied');state.channel.postMessage({schemaVersion:1,type:'hello',clientId,requestId:action.id});
+      if(!parentEditor){message('target-status','Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.',true);return;}
+      clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:state.target,editorId:null,editors:new Set(),sent:false};state.targetAction=action;
+      action.timer=setTimeout(()=>{
+        if(state.targetAction!==action)return;
+        if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
+        action.sent=true;
+        action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
+        parentEditor.postMessage({schemaVersion:1,type:'target',clientId,editorId:action.editorId,actionId:action.id,actionRevision:action.sequence,targetRevision:action.targetRevision,targetRef:action.ref},origin);
+      },1500);
+      message('target-status','Waiting for this parent editor; target not yet applied');
+      const hello={schemaVersion:1,type:'hello',clientId,requestId:action.id};
+      parentEditor.postMessage(hello,origin);
+      try{state.channel?.postMessage(hello);}catch(_){/* optional duplicate discovery only */}
     }
     function pollDelay() {return state.session?.source==='host'?600:3000;}
     // @beacon[
@@ -482,6 +501,7 @@
       doc.addEventListener?.('selectionchange',flushRepaints);
       doc.addEventListener?.('focusout',()=>setTimeout(flushRepaints,0));
       try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
+      view?.addEventListener?.('message',targetMessage);
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);

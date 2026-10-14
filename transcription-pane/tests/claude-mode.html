@@ -13,7 +13,7 @@
     window.inert={requests:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
     const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
       scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
-      executionId:'cc-11111111-1111-4111-8111-111111111111',capabilities:{history:true,nativeInput:false,controls:false}};
+      executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
     const session={...t,cwd:'fixture only',status:'ready',scopes:[{scopeRef:t.scopeRef,label:'main'}]};
     const input='{"n":900719925474099312345,"doc":"line\\n\\tsecond 😀","literal":"intentional\\\\n"}', output='stored output 😀\n'.repeat(14000)+'TAIL';
     const events=Array.from({length:40},(_,n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text:n===0?'complete prose 😀\n'+ '🌈'.repeat(100001):'',
@@ -63,7 +63,7 @@
     check('full Unicode prose remains available',he('history-events').textContent.includes('🌈'.repeat(100001)));
     check('full-width layout puts same-origin live browser to the right',inner.getBoundingClientRect().left>=el('pane-editor').getBoundingClientRect().right&&inner.clientWidth>600);
     check('inventory distinguishes Manager and all Claude Send disabled',he('sessions-list').textContent.includes('Manager')&&el('send-btn').disabled);
-    he('history-target').click();await sleep(100);check('existing channel validates exact host Refine target',w.fixture.api.state.claudeTarget?.executionId===t.executionId);
+    he('history-target').click();await sleep(1700);check('direct parent relay validates exact host Refine target',w.fixture.api.state.claudeTarget?.executionId===t.executionId);
     await w.fixture.api.pollWatcher();check('CodeNomad watcher never retargets Claude',w.fixture.api.state.backend==='claude'&&w.fixture.api.state.claudeTarget.uuid===t.uuid);
     he('history-events').querySelectorAll('.tool-bar')[17].click();box.focus();await sleep(900);
     check('deliberate bar opens existing inspector without stealing dictation focus',!el('tool-inspector').hidden&&d.activeElement===box&&/tool17/.test(el('inspector-origin').textContent));

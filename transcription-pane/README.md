@@ -72,10 +72,13 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. Role filters distinguish Manager, Conductor,
 workers and unmanaged history. Browsing never
-targets or Inspects. **Use-for-target** performs hello → editor-presence →
-metadata target → validation with an explicit applied/rejected ACK; absent editor
-says not applied, timeout withholds an applied claim, and there is no retry or
-second editor. Paging: the inventory pages to exhaustion (More/Previous); history
+targets or Inspects. **Use-for-target** addresses only the integrated panel's
+actual same-origin parent editor: hello → parent presence → metadata target →
+validation with an explicit applied/rejected ACK. BroadcastChannel discovers
+other pane tabs but never carries target authority; multiple answers produce
+**another pane tab is open; target applied here only**. A standalone `/sessions`
+view explicitly refuses targeting. Absent parent says not applied; timeout
+withholds an applied claim; there is no automatic retry. Paging: the inventory pages to exhaustion (More/Previous); history
 starts chronologically (Load later page continues its cursor, Jump to latest
 exhausts later pages, Load older reloads a checkpoint/prepends while preserving an
 event/pixel anchor); a unique append while scrolled up retains the viewport. A
@@ -95,7 +98,8 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`; whole inventory
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff.
 - `GET /api/claude/events` — `sessionRef`+`scopeRef` plus optional `leafRef`,
-  `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed); explicit
+  `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope);
+  host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.
 - `GET /api/claude/context` — `targetRef` plus required integer `targetRevision`,
@@ -174,6 +178,11 @@ switches it ON. Native context budget defaults to 50 KiB and accepts 5–400 KiB
 (outside values are refused, never clamped); native cache is `—`, not OpenCode
 tokens. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
 stay view-only; registered Manager Send is the separately guarded native path below.
+Host sessions freeze Refine's own context path at the context read, separately
+from Send authority; `leafRef`/`fileEpoch` pin that path during provider/clipboard
+awaits. Later transcript growth is excluded from that frozen context; changing
+a record inside it refuses application. Native/windows-history retain their
+strict selected-path behavior.
 
 ### Guarded Manager Send and controls (U06 prepared; production activation pending)
 
@@ -181,6 +190,16 @@ The editor's ordinary Send button/hotkeys dispatch by backend; no native identif
 OpenCode. For a registered Manager, Send first observes state and freezes UUID/generation plus
 target/draft/page revisions. Busy keeps the draft and offers **Wait (keep draft)** or an explicit
 **Interrupt**. Wait never queues/sends, and interrupt never rolls back tool effects. No hidden queue.
+
+Host Send binds to the registered **executionId + generation, role and current
+capabilities**, not a selection-time history leaf. New records and per-block
+partial→final replacements cannot invalidate it; incomplete/bounded history may
+block Refine, not session Send authority. Resume changes generation and exited/
+unknown-owned sessions require reselection. Validation failures name the specific
+reason in the status line. If that exact execution ID still has a ready registered
+Manager, **Reselect current Manager** is offered: one explicit click revalidates
+its current generation here, preserving draft and uncertain receipts. It never
+picks an unrelated newest Manager or launches/resumes a process.
 
 Before one POST, the full untrimmed original is saved/read back in existing browser recovery, then
 an exact operation journal (original, submitted boundary-trimmed text, caller UUID, frozen identity)
@@ -538,6 +557,16 @@ is needed. Do not restart the pane server while a Send/Refine request is in flig
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
+
+Run every retained actual-markup browser suite plus the two-editor target regression
+through an ephemeral HTTP origin (real same-origin WindowProxy/postMessage, inert
+API transport, isolated Chrome profiles, never production 9911):
+
+    python3 transcription-pane/tests/run_browser_checks.py --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
+
+The receipt retains seven Chrome exit codes, per-suite check counts and full DOM/
+stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
+than a `file://` opaque origin for their direct parent handshake.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture
