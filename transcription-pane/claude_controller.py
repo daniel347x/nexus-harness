@@ -2553,11 +2553,11 @@ class PreflightCoordinator:
                          "shows confirmed, and `↩ last sent` bring your text back. Type the line below once you have seen that."),
                         ("send", "SECOND BROWSER SEND. Keep the tool call open in the editor's Tool inspector (a large one "
                          "if the history has one; the ping is fine): it must stay open, untouched by the Send. Type a new "
-                         "short prompt ending with exactly `Reply in at most 128 tokens.` and press Send ONCE. Right away, "
-                         "before the delivery shows confirmed, change the text in the box a little (add a word). You should "
-                         "see Claude Code receive the ORIGINAL text in this same session, the delivery show confirmed, and "
-                         "your edited text STAY in the box (it no longer matches what was sent, so it is not cleared). If "
-                         "it confirms too fast to edit, tell the Manager afterwards; still type the line below."),
+                         "short prompt ending with exactly `Reply in at most 128 tokens.` and press Send ONCE. You should "
+                         "see Claude Code receive it in this same session and the delivery show confirmed. Optional, no "
+                         "rush: confirmation takes only a few seconds, so if you happen to change the text in the box "
+                         "before it confirms, your edited text should STAY in the box. The automated tests already cover "
+                         "that case, so it is fine to skip it."),
                         ("model", "MODEL CONTROL from the browser. In the editor, open `Claude native input`. Under "
                          "Native model / effort, choose " + model + " in Request native model, tick the consent box (this "
                          "may save your default model in Claude Code), and press `Arm one /model request` just once. You should "
@@ -2581,7 +2581,7 @@ class PreflightCoordinator:
                 if not self.ask("LAST CHECK, by eye, in the editor. The context `view` shows exactly the text you sent. "
                                 "Refine works on its own (try it on any text; it never sends). The history works, and the "
                                 "Tool inspector's Copy and size work for the call you kept open. After the unchanged first "
-                                "Send the box cleared; after the edited second Send your edit stayed. Release and Arm "
+                                "Send the box cleared (and if you edited during the second Send, your edit stayed). Release and Arm "
                                 "behaved as described. Requested and Effective model and effort are shown separately. "
                                 "This checks the isolated test cockpit only, not daily use with dictation.",
                                 "COCKPIT " + c.meta["session"]):
