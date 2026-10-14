@@ -85,7 +85,7 @@ On the committed installed source, run this in an attended WSL terminal:
 ```sh
 python3 transcription-pane/tools/claude-preflight.py --qualify-build --attended --allow-inference \
   --model claude-opus-5-5 --effort xhigh --permission default \
-  --control-model claude-sonnet-5 --control-effort high --persistence-consent \
+  --control-model claude-sonnet-5 --control-effort medium --persistence-consent \
   --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions
 ```
 
@@ -347,7 +347,7 @@ in this invocation; do not confuse the two invocations' combined usage):
 ```sh
 python3 transcription-pane/tools/claude-preflight.py --phase N3 --attended --allow-inference \
   --model claude-opus-5-5 --effort xhigh --permission default \
-  --control-model claude-sonnet-5 --control-effort high --persistence-consent \
+  --control-model claude-sonnet-5 --control-effort medium --persistence-consent \
   --exit-proof /home/daniel347x/.local/state/opencode-companion/claude-cockpit-tests/U3-exit-UNIQUE \
   --cwd /mnt/e/__daniel347x/__Dan_Root/__repos/manager-sessions \
   --run-name U3-native-UNIQUE \
