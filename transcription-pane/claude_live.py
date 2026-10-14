@@ -664,7 +664,15 @@ class ClaudeFacade:
                 title = self._label(best, execution)
                 successor = {'executionId': execution, 'generation': generation, 'uuid': best.get('native_uuid'),
                              'title': title, 'name': title, 'cwd': best.get('cwd'),
-                             'sessionRef': self._ref('session', (execution, generation))}
+                             'sessionRef': self._ref('session', (execution, generation)),
+                             # A usable row link even when that workspace's Manager is
+                             # beyond the currently mounted inventory page. These are
+                             # observation refs; the parent still validates before Send.
+                             'source': 'host', 'role': 'Manager', 'state': 'ready', 'lifecycle': 'live',
+                             'capabilities': self._capabilities(best),
+                             'targetRef': self._ref('target', (execution, generation)),
+                             'scopes': [{'label': 'main',
+                                         'scopeRef': self._ref('scope', (execution, generation, 'main'))}]}
             found[record.get('execution_id')] = successor
         return found
 

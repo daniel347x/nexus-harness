@@ -217,6 +217,10 @@ class InventorySurfaceTests(FacadeFixture):
         self.assertEqual(successor['title'], LIVE)
         self.assertEqual(successor['name'], LIVE)
         self.assertEqual(successor['sessionRef'], by[execution(LIVE)]['sessionRef'])
+        self.assertEqual(successor['targetRef'], by[execution(LIVE)]['targetRef'])
+        self.assertEqual(successor['scopes'], by[execution(LIVE)]['scopes'])
+        self.assertEqual(successor['source'], 'host')
+        self.assertTrue(successor['capabilities']['nativeInput'])
         self.assertNotIn('successor', by[execution(OLDER)])             # still ready: no successor metadata
         for row in rows:
             if row['executionId'] != execution(OLD):

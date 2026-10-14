@@ -197,6 +197,13 @@ test('Dan: inventory follows fresh launches on its modest automatic cadence with
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;
   for(let i=0;i<4;i++)f.advance();await f.api.poll();assert.equal(lists,2);assert.match(f.el('sessions-list').children[0].children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
 });
+test('ended Manager successor link works even when the live row is outside the mounted inventory page',async()=>{
+  const live={...session,sessionRef:'live-session',uuid:'live-uuid',title:'Live outside this page',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-live',targetRef:'N'.repeat(32),scopes:[{label:'main',scopeRef:'live-scope'}],capabilities:{nativeInput:true,controls:true}},old={...session,source:'host',role:'Manager',state:'exited',lifecycle:'ended',successor:live};
+  const f=fixture(url=>url.includes('sessionRef=live-session')?page([],{sessionRef:live.sessionRef,scopeRef:'live-scope',fileEpoch:'live-epoch',targetRef:live.targetRef,liveState:{state:'ready'},targetInfo:live}):page([],{targetInfo:old,liveState:{state:'exited'}}));
+  f.api.state.inventory=[old];await f.api.browse(old);f.el('history-successor').onclick();await f.flush();
+  assert.equal(f.api.state.session,live);assert.ok(f.messages.some(m=>m.type==='hello'));assert.equal(f.el('target-status').dataset.error,'false');assert.equal(f.api.state.blocked,false);
+  assert.ok(f.requests.every(([url])=>!url.startsWith('/api/claude/sessions'))); // no first-page-only rediscovery dead end
+});
 test('accepted exact identity survives actual viewport eviction and older-page remount without another POST',async()=>{
   const f=fixture((url,opts)=>{if(url.startsWith('/api/claude/events'))return page([callEvent(1)]);if(url==='/api/claude/inspect'){const m={epoch:'mail',revision:2,selection:JSON.parse(opts.body)};f.box(m);return m;}});
   await f.api.browse(session);f.api.state.rows.get('r1').calls[0].node.onclick();await f.flush();await f.flush();const held=f.api.state.accepted.key;
