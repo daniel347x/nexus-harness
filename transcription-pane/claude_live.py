@@ -446,11 +446,13 @@ class ClaudeFacade:
                 if scalar(b, 'type', 'string') == 'tool_use':
                     a['toolUseId'] = scalar(b, 'id', 'string')
         elif typ == 'result':
-            origin = fields.get('origin')
-            if not origin or scalar(origin.members(), 'kind', 'string') != 'task-notification':
-                state = 'idle'  # terminal receipt, never task acceptance
-                for key in [key for key in idx.permission_requests if key[0] == gen]:
-                    idx.permission_requests.pop(key)
+            # Every primary result closes the Manager's own turn (2.1.299 alternates primary
+            # system/init and result strictly; the host's primary_turn_open uses the same rule).
+            # A task-notification result closes a notification-started turn: idle too, or that
+            # turn's last 'writing' would stay on screen until Dan's next Send.
+            state = 'idle'  # terminal receipt, never task acceptance
+            for key in [key for key in idx.permission_requests if key[0] == gen]:
+                idx.permission_requests.pop(key)
         if state:
             a.update(state=state, tool=tool if state == 'tool' else None,
                      attempt=a.get('attempt') if state == 'retrying' else None)

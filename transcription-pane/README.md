@@ -74,7 +74,7 @@ only; a reload starts expanded). The data is the host's own stream: forwarded ch
 native task events attributed by `tool_use_id` / `owned_by_subagent` + `parent_task_id`; never main
 rows, leaf, cursor or Refine context. **Running now** (host signals only): the live Manager's
 result-less call in its still-open turn and a running subagent's result-less calls are yellow; the
-sidebar row of a working Manager (own turn open, Send unanswered, or thinking/writing/tool) and of a
+sidebar row of a working Manager (its own turn open, however it started, or a Send unanswered) and of a
 running subagent (in the Manager's native background-task registry) gets a yellow spinner; pending
 background tasks show as a secondary `◌ N in background` on the row and the banner. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
@@ -461,9 +461,13 @@ current behavior only.
   would accept it (`reconnect_blockers`, under the host's stamped `reconnect_policy`); otherwise the
   ended row and status line show the host's reason in plain words plus the way out (usually ＋ New
   Manager). A refused reconnect keeps that reason on screen and never marks the target broken.
-* **Spinner.** The sidebar spinner counts the selected view's live activity only while that
-  view's own poll keeps it fresh (5 s); otherwise host truth (own turn open, Send unanswered) from
-  the 10 s inventory decides. A background subagent's permission prompt is not the Manager's turn.
+* **Spinner.** A Manager's sidebar spinner means its **own turn** is running: the host's
+  `primary_turn_open` (primary `system/init` opens a turn, its primary `result` closes it, so a turn
+  started by a background-task notification counts too) or a Send still unanswered, read from the
+  newer of the listed and the selected view's polled host record. Streamed activity (thinking,
+  writing, tool) never lights it, so the selected and listed rows always agree; a running background
+  subagent spins on its own row and never on the Manager's. A task-notification `result` also
+  returns the activity line to Idle.
 * A completed native result for an earlier Send settles it for the next Send even when its echo
   never matched byte for byte (it is still never resent).
 
