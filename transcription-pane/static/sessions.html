@@ -18,7 +18,7 @@
 </div>
 <div id="claude-new-status" role="status"></div>
 </section>
-<div class="side-bar"><select id="sessions-role" aria-label="Show sessions of one role" title="Show only sessions of one role, across the whole list"><option value="all">Show: every session</option><option value="manager">Managers only</option><option value="conductor">Conductors only</option><option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option><option value="worker">Workers only</option><option value="subagent">Native subagents only</option><option value="base">Base sessions only</option><option value="history">Other history only (no known role)</option><option value="unknown">Unknown host role only</option></select>
+<div class="side-bar"><select id="sessions-role" aria-label="Show sessions of one role" title="Show only sessions of one role, across the whole list"><option value="all">Show: every session</option><option value="manager">Managers only</option><option value="conductor">Conductors only</option><option value="lead-seat">Lead seats only</option><option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option><option value="worker">Workers only</option><option value="subagent">Native subagents only</option><option value="base">Base sessions only</option><option value="history">Other history only (no known role)</option><option value="unknown">Unknown host role only</option></select>
 <button id="sessions-refresh" class="icon" title="Reload the whole session list now (it also refreshes itself every 10 s)" aria-label="Reload the session list">⟳</button></div>
 <p id="sessions-notice" role="status" hidden></p>
 </div>
@@ -27,6 +27,7 @@
 <section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
 <div class="children-foot"><span id="subagents-status" role="status">Choose a primary session to watch its subagents.</span><button id="subagents-refresh" class="link" title="Refresh subagents">refresh</button><button id="subagents-more" class="link" disabled>more</button></div></section>
 </aside>
+<div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation">
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div></div>

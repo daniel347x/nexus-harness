@@ -93,6 +93,29 @@ def test_claude_quick_worker_start(host, monkeypatch):
     assert oc_claude.HINT != oc_seat.SEAT_HINT                                # hints restored after the start
 
 
+def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, monkeypatch):
+    """oc_quick starts its worker before its Conductor (no lookup): conductor_n=1 is stamped with no Conductor id, and
+    the title carries -001, so the pane nests it under the program's first Conductor by label."""
+    no_opencode_resolver(monkeypatch)
+    run(oc_seat.start_quick, agent="quick-opus55-high", socket="[ap:JOB]", program="[ap:ROOT]", title="the job",
+        lookup_conductor=False, conductor_n=1)
+    labels = host.launched["labels"]
+    assert labels["conductor_n"] == 1 and "conductor_id" not in labels and host.launched["owning_conductor"] is None
+    assert labels["title"] == "[ap:ROOT]-001 ▸ ⚡ quick worker · the job"
+    created = {}
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
+    monkeypatch.setattr(oc_seat, "oc_create_session", lambda **k: (created.update(k), (200, {"id": "ses_w"}))[1])
+    monkeypatch.setattr(oc_seat, "send", lambda sid, text: None)
+    run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:JOB2]", program="[ap:ROOT]", title="t",
+        lookup_conductor=False, conductor_n=1)
+    assert created["metadata"]["conductor_n"] == 1 and "conductor_sid" not in created["metadata"]
+    assert created["title"].startswith("[ap:ROOT]-001 ▸ ⚡ quick worker")
+    run(oc_seat.start_quick, agent="quick-ds41-flash", socket="[ap:JOB3]", title="t", lookup_conductor=False,
+        conductor_n=1)                                                    # no program: no number, no prefix
+    assert "conductor_n" not in created["metadata"] and created["title"].startswith("▸ ⚡ quick worker")
+
+
 def test_model_and_variant_overrides_and_conflicts(host):
     run(oc_seat.start_quick, agent="quick-opus55-high", socket="[ap:A]", model="anthropic/claude-haiku-5-5",
         variant="low")

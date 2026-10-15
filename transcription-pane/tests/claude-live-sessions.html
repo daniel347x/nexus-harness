@@ -32,7 +32,8 @@
       fixture.page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',branches:[],liveState:{owner:'unknown',nativeRetry:{attempt:3},silence:{duration:601},backgroundTasks:{task:'running'},settings:{status:'unverified'},escalation:{state:'pending'}},incidents:[{kind:'unknown_error',recipient:'Dan'}],...extra});
       fixture.data=fixture.page(Array.from({length:40},(_,i)=>fixture.tool(i,'streaming',i===0?'🌈'.repeat(100001)+'TAIL-A':undefined)));
       window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);}};
-      window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
+      window.fetch=async(url,opts)=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
+      fixture.requests.push([url,opts]);let data;
         if(url.startsWith('/api/claude/sessions'))data=env({sessions:fixture.sessions,hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/subagents'))data=env({sessions:fixture.children || [],hasMore:false,status:'complete'});
          else if(url.startsWith('/api/claude/events'))data=fixture.eventQueue?.length?fixture.eventQueue.shift():fixture.data;

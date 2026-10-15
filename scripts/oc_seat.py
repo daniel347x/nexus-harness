@@ -341,7 +341,15 @@ def conductor_of(program: str | None) -> tuple[str, int] | None:
         return None
 
 
-def title_prefix(program: str | None, cond: tuple[str, int] | None) -> str:
+def seat_number(program: str | None, cond: tuple[str, int] | None, conductor_n: int | None) -> tuple | None:
+    """The (Conductor id, number) a seat is stamped with: the looked-up Conductor, else an explicit number with no id
+    (oc_quick's worker starts before its Conductor, whose registry row is 001), else none. A number needs a program."""
+    if cond:
+        return cond
+    return (None, int(conductor_n)) if program and conductor_n else None
+
+
+def title_prefix(program: str | None, cond: tuple | None) -> str:
     core = ap_core(program or "")
     if core and cond:
         return f"[ap:{core}]-{cond[1]:03d}"
@@ -794,16 +802,17 @@ def guard_socket(socket: str, force: bool) -> None:
 def start_quick(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
                 parent_seat: str | None = None, helper: bool = False, force: bool = False,
-                lookup_conductor: bool = True) -> str:
+                lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
     """Start one quick worker (or, with parent_seat / helper, a quick helper) → its session id. The id is printed
     before the message is sent, so a failed send still leaves it on screen for reconciliation. Raises SystemExit, or
-    oc_backend.SeatError (with its exit code) on the Claude side."""
+    oc_backend.SeatError (with its exit code) on the Claude side. conductor_n numbers a seat started without the
+    Conductor lookup (oc_quick's worker, started before its Conductor: row 001)."""
     if not Path(QUICK_DIR, "AGENTS.md").exists():
         raise SystemExit(f"❌ {QUICK_DIR}/AGENTS.md is missing: the quick workers' instructions live there")
     if seat_backend(agent, model) == "claude":
         return start_quick_claude(agent=agent, socket=socket, program=program, title=title, model=model,
                                   variant=variant, target=target, parent_seat=parent_seat, helper=helper,
-                                  force=force, lookup_conductor=lookup_conductor)
+                                  force=force, lookup_conductor=lookup_conductor, conductor_n=conductor_n)
     helper = bool(parent_seat) or helper
     parent_program = None
     if parent_seat:
@@ -821,8 +830,9 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     if not program and parent_seat:
         program = parent_program
     cond = conductor_of(program) if lookup_conductor else None
+    numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
-    full_title = f"{title_prefix(program, cond)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {title or socket}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {title or socket}".strip()
     meta = {"kind": kind, "quick": True, "program": program, "socket": socket, "agent": agent,
             "model": model_str, "manager_session": manager_session()}
     if variant:
@@ -831,6 +841,8 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
         meta["parent_seat"] = parent_seat
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
+    elif numbered:
+        meta["conductor_n"] = numbered[1]
     if target is not None:
         if not 0 < target <= 1:
             raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
@@ -885,7 +897,7 @@ def compose_quick_prompt(agent: str) -> dict:
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
                        parent_seat: str | None = None, helper: bool = False, force: bool = False,
-                       lookup_conductor: bool = True) -> str:
+                       lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
     """Start one quick worker or helper as a top-level Claude Code session → its `cc-…` id, printed (as the OpenCode
     start prints its `ses_…`) as soon as the host has registered it. Raises oc_backend.SeatError with its exit code
     (6 Max quota, 7 seat cap, 8 no host, 4/5 never ready) or SystemExit."""
@@ -901,9 +913,10 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
         program = parent_program
     composed = compose_quick_prompt(agent)
     cond = conductor_of(program) if lookup_conductor else None
+    numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     who = "helper" if helper else "worker"
-    full_title = f"{title_prefix(program, cond)} ▸ ⚡ quick {who} · {title or socket}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {title or socket}".strip()
     labels = {"title": full_title, "kind": kind, "quick": True, "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], "composer": composed["kind"],
               "prompt_sha256": composed["prompt_sha256"][:16]}
@@ -911,6 +924,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
         labels["parent_seat"] = parent_seat
     if cond:
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
+    elif numbered:
+        labels["conductor_n"] = numbered[1]
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -994,7 +1009,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handle: str | None = None,
-                     force: bool = False, lookup_conductor: bool = True) -> str:
+                     force: bool = False, lookup_conductor: bool = True, conductor_n: int | None = None) -> str:
     """Fork the Manager's session before `before` (a msg_ id recorded at launch, so every fork of the job copies the same
     conversation) → the fork worker's session id. It keeps the source's agent and model unless `model` is given."""
     refuse_claude_fork(source)
@@ -1008,7 +1023,8 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
         raise SystemExit(f"❌ {before} is not a message of {source}: nothing forked")
     guard_socket(socket, force)
     cond = conductor_of(program) if lookup_conductor else None
-    prefix = title_prefix(program, cond) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
+    numbered = seat_number(program, cond, conductor_n)
+    prefix = title_prefix(program, numbered) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
     full_title = f"{prefix} ▸ ⚡ quick fork worker · {title or socket}"
     src_model = model_ref_str(src.get("model"))
     meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
@@ -1016,6 +1032,8 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
             "manager_session": manager_session()}
     if cond:
         meta["conductor_sid"], meta["conductor_n"] = cond
+    elif numbered:
+        meta["conductor_n"] = numbered[1]
     sid = fork_session(source, full_title, metadata=meta, before=before)
     print(f"⚡ QUICK FORK WORKER {sid} · fork of {source} before {before} · {src.get('agent')} ({src_model}) · "
           f"socket {socket}", flush=True)

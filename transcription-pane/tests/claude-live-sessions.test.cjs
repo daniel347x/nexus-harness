@@ -10,8 +10,8 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map();let selection=null,clock=null;
+function fixture(transport,{opencode}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[];let selection=null,clock=null;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -28,13 +28,15 @@ function fixture(transport) {
   const doc={hidden:false,activeElement:null,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
+    // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
+    if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
     requests.push([url,opts]);let data=await transport?.(url,opts);
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return new Response(JSON.stringify(data));
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,ocRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 // Every session row in the sidebar, across its groups.
 const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found;};
@@ -453,9 +455,11 @@ test('real roles: a worker or Conductor named after a Manager Session never join
   const groups=f.el('sessions-list').children.map(g=>g.children[0].textContent);
   assert.deepEqual(groups,['Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','Home folder · dan · 1','manager-sessions folder · not Managers · 1']);
   const managers=f.el('sessions-list').children[0].textContent;assert.match(managers,/Manager-Session-184.*its native transcript.*Manager-Session-170/s);assert.doesNotMatch(managers,/quick worker|Native history boundary/);
-  const badges=[];const walk=n=>{if(n.className==='role-badge')badges.push([n.textContent,n.dataset.role,n.title]);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
-  assert.deepEqual(badges.map(b=>b[0]),['Manager','Manager','Quick worker','Conductor','History']);
-  assert.match(badges[2][2],/host registry/);assert.match(badges[1][2],/working folder/);
+  // Round 7: the role word leads line 1 (no second-line badge); the role's source stays on hover.
+  const words=[];const walk=n=>{if(n.className==='role-word')words.push([n.textContent,n.dataset.role,n.parentNode.parentNode.title]);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
+  assert.deepEqual(words.map(b=>b[0]),['Manager:','Manager:','Quick worker:','Conductor:','History:']);
+  assert.match(words[2][2],/host registry/);assert.match(words[1][2],/working folder/);
+  assert.match(sidebarItems(f)[2].textContent,/^Quick worker:task/); // the script prefix "[ap:X] ▸ ⚡ quick worker ·" is gone
   assert.match(f.el('sessions-list').children[1].textContent,/for Manager-Session-183/);
   const link=[];const find=n=>{if(n.className==='session-twin')link.push(n);for(const c of n.children||[])find(c);};find(f.el('sessions-list'));
   assert.equal(link.length,1);link[0].onclick({stopPropagation(){}});await f.flush();assert.equal(f.api.state.session.sessionRef,'t');
@@ -481,4 +485,120 @@ test('rename from the sidebar: the pencil turns the name into an input; Enter wr
   findClass('session-rename')[0].onclick({stopPropagation(){}});input=findClass('session-rename-input')[0];input.value='  ';input.onkeydown(key('Enter'));await f.flush();await f.flush();
   assert.equal(posts[1].name,'');assert.match(f.el('sessions-list').textContent,/Session 00000009/);assert.match(f.el('sessions-notice').textContent,/automatic name/);
   assert.equal(f.messages.length,0);
+});
+
+// ---------------------------------------------------------------- round 7: programs nested, role first, OpenCode rows
+const cc=n=>'cc-'+String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+const seat=(n,lineage,over={})=>({...host,sessionRef:'h'+n,uuid:U(100+n),executionId:cc(n),role:'worker',displayRole:'quick-worker',roleSource:'host',
+  state:'exited',lifecycle:'ended',cwd:'/r/quick-worker',createdAt:1000+n,title:lineage.title || 'seat '+n,lineage,...over});
+const cond=(n,core,number,{lineage:extra={},...over}={})=>seat(n,{program:core,kind:'conductor',conductorN:number,quickProgram:true,managerSession:'184',
+  title:`[ap:${core}]-${String(number).padStart(3,'0')} · ⚡ Pane round 7: programs`,...extra},{role:'conductor',displayRole:'conductor',cwd:'/home/dan',...over});
+const ocRow=(id,over)=>({id:'ses_'+id.padEnd(10,'x'),program:'UHZREM',kind:'helper',title:'[ap:UHZREM]-001 ▸ ⚡ quick helper · [ap:WB93JF]',busy:false,outcome:'succeeded',
+  model:'openrouter/deepseek/deepseek-v4.1-flash#max',cost:0.0012,createdAt:1500,...over});
+const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',sessions});
+const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
+const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
+
+test('lineageTree: program → Conductors by number (handoff -001/-002) → seats by number → helpers by their lead; an unlisted parent puts the row one level up with a note',async()=>{
+  const f=fixture();
+  const c1=cond(1,'UF5GX3',1),c2=cond(2,'UF5GX3',2,{lineage:{entryAction:'resume'}});
+  const pre=seat(3,{program:'UF5GX3',kind:'seat',quick:true,title:'[ap:UF5GX3] ▸ ⚡ quick worker · the job'},{createdAt:990}); // oc_quick's worker, before its Conductor
+  const s2=seat(4,{program:'UF5GX3',kind:'seat',quick:true,conductorN:2,conductorId:c2.executionId,title:'[ap:UF5GX3]-002 ▸ ⚡ quick worker · second'});
+  const helper=seat(5,{program:'UF5GX3',kind:'helper',quick:true,conductorN:2,parentSeat:s2.executionId,title:'[ap:UF5GX3]-002 ▸ ⚡ quick helper · [ap:HHHHHH]'},{role:'helper',displayRole:'helper'});
+  const orphan=seat(6,{program:'UF5GX3',kind:'helper',quick:true,conductorN:1,parentSeat:'ses_gonegonegone',title:'h'},{role:'helper',displayRole:'helper'});
+  const lost=seat(7,{program:'UF5GX3',kind:'seat',quick:true,conductorN:3,conductorId:cc(99),title:'[ap:UF5GX3]-003 ▸ ⚡ quick worker · lost'});
+  const tree=f.api.lineageTree([c1,c2,pre,s2,helper,orphan,lost]),p=tree.programs[0],byId=tree.byId;
+  assert.equal(tree.programs.length,1);assert.deepEqual(Array.from(p.top,x=>x.id),[c1.executionId,c2.executionId,lost.executionId]);
+  assert.equal(byId.get(pre.executionId).parent.id,c1.executionId);          // no number, started before -001: row 001's
+  assert.equal(byId.get(s2.executionId).parent.id,c2.executionId);
+  assert.equal(byId.get(helper.executionId).parent.id,s2.executionId);        // the helper → lead edge, by id
+  const o=byId.get(orphan.executionId);assert.equal(o.parent.id,c1.executionId);assert.match(o.note,/started by ses_gonegonego.*not listed/);
+  const l=byId.get(lost.executionId);assert.equal(l.parent,null);assert.match(l.note,/started by Conductor -003 \(cc-00000099\), not listed/);
+  assert.equal(p.title,'Pane round 7: programs');assert.equal(p.kind,'quick');assert.equal(p.managerSession,'184');assert.equal(p.count,7);
+  assert.deepEqual(Array.from(tree.ancestors.get('s:'+helper.executionId)),['p:UF5GX3','s:'+c2.executionId,'s:'+s2.executionId]);
+});
+test('a mixed program reads as one tree: a Claude Conductor and lead seat with OpenCode helpers under the lead, an OpenCode worker under the Conductor; non-program rows keep their groups',async()=>{
+  const c=cond(1,'UHZREM',1),lead=seat(2,{program:'UHZREM',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,conductorId:cc(1),title:'[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'},{displayRole:'lead-seat',cwd:'/home/dan'});
+  const manager={...host,sessionRef:'m',uuid:U(1),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50};
+  const lone={...seat(9,{}),lineage:undefined,title:'▸ ⚡ quick worker · Throwaway'};
+  const helperOc=ocRow('help1',{parentSeat:lead.executionId,conductorN:1,conductorId:c.executionId}),workerOc=ocRow('work1',{kind:'seat',seatRole:'worker',fresh:true,quick:undefined,conductorN:1,title:'[ap:UHZREM]-001 ▸ worker · recheck (d)',busy:true});
+  const f=fixture(sessionsOf(manager,c,lead,lone),{opencode:url=>url==='/api/opencode/programs'?ocEnv([helperOc,workerOc]):undefined});
+  await f.api.list();await f.api.ocList();
+  const groups=f.el('sessions-list').children.map(g=>g.children[0].textContent);
+  assert.deepEqual(groups,['Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
+  const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
+  assert.match(head.textContent,/Pane round 7: programs\[ap:UHZREM\] · from Manager-Session-184 · 4 sessions/);
+  assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
+  const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
+  const names=find(program,'name-text').map(n=>n.textContent);assert.deepEqual(names.slice(1),['-001','[ap:VRF26N]','[ap:WB93JF]','recheck (d)']);
+  const chips=find(program,'backend-chip').map(n=>n.textContent);assert.deepEqual(chips,['Claude Code','Claude Code','OpenCode','OpenCode']);
+  // The lead's tree-node holds the OpenCode helper; the Conductor's holds the lead and the OpenCode worker.
+  const conductorNode=program.children[1].children[0],leadNode=conductorNode.children.at(-1).children[0];
+  assert.match(leadNode.textContent,/Lead seat:\[ap:VRF26N\].*Helper:\[ap:WB93JF\]/s);
+  assert.match(f.el('sessions-list').children[2].textContent,/Quick worker:Throwaway/);
+  assert.equal(sidebarItems(f).length,4); // Manager, Conductor, lead, the lone quick worker: each Claude row once
+});
+test('expanders: a program closes once it has ended, a click persists the choice, selecting a session opens its ancestors',async()=>{
+  const c=cond(1,'AAAAAA',1),s=seat(2,{program:'AAAAAA',kind:'seat',quick:true,conductorN:1,title:'[ap:AAAAAA]-001 ▸ ⚡ quick worker · job'});
+  const f=fixture(sessionsOf(c,s));await f.api.list();
+  let program=find(f.el('sessions-list'),'program')[0];
+  assert.equal(program.children.length,1,'ended program: closed by default');assert.equal(sidebarItems(f).length,0);
+  program.children[0].onclick({stopPropagation(){}});program=find(f.el('sessions-list'),'program')[0];
+  assert.equal(sidebarItems(f).length,2);assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true);
+  const toggle=find(program,'tree-toggle')[1];toggle.onclick({stopPropagation(){}});assert.equal(sidebarItems(f).length,1);  // the Conductor folds its seat
+  f.api.state.lineageOpen.set('p:AAAAAA',false);f.api.inventory();assert.equal(sidebarItems(f).length,0);
+  await f.api.browse(s);assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true);assert.equal(f.api.state.lineageOpen.get('s:'+c.executionId),true);
+  assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1,'the selected seat is on screen');
+});
+test('the role filter flattens programs into one list with a breadcrumb under each match',async()=>{
+  const c=cond(1,'BBBBBB',1),lead=seat(2,{program:'BBBBBB',kind:'seat',fresh:true,seatRole:'lead',conductorN:1,title:'[ap:BBBBBB]-001 ▸ seat · [ap:LEAD01]'},{displayRole:'lead-seat'});
+  const f=fixture(sessionsOf(c,lead),{opencode:()=>ocEnv([ocRow('hh',{program:'BBBBBB',parentSeat:lead.executionId,conductorN:1,title:'[ap:BBBBBB]-001 ▸ ⚡ quick helper · [ap:HELP01]'})])});
+  await f.api.list();await f.api.ocList();
+  f.el('sessions-role').value='helper';f.el('sessions-role').onchange();
+  const crumbs=find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent);
+  assert.deepEqual(crumbs,['[ap:BBBBBB] ▸ -001 ▸ Lead seat [ap:LEAD01] ▸']);
+  f.el('sessions-role').value='lead-seat';f.el('sessions-role').onchange();
+  assert.equal(sidebarItems(f).length,1);assert.match(find(f.el('sessions-list'),'session-crumb')[0].textContent,/^\[ap:BBBBBB\] ▸ -001 ▸$/);
+});
+test('an OpenCode row opens a glance under itself and never touches the conversation view; its id has a copy button',async()=>{
+  const c=cond(1,'CCCCCC',1),oc=ocRow('glance1',{program:'CCCCCC',kind:'seat',quick:true,conductorN:1,busy:true,title:'[ap:CCCCCC]-001 ▸ ⚡ quick worker · ask'});
+  const glance={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,title:oc.title,busy:true,outcome:null,model:oc.model,agent:'quick-ds41-flash',cost:0.01,
+    messages:[{role:'user',time:1,chars:5,text:'hello'},{role:'assistant',time:2,chars:4000,text:'x'.repeat(1200)+'…'}]};
+  const f=fixture(sessionsOf(c),{opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv([oc])});
+  await f.api.list();await f.api.browse(c);await f.flush();const before={session:f.api.state.session,generation:f.api.state.generation,scope:f.api.state.scope,events:f.el('history-events').children.length};
+  await f.api.ocList();
+  const ocButton=find(f.el('sessions-list'),'oc-item')[0].children[0];
+  ocButton.onclick();await f.flush();await f.flush();
+  assert.deepEqual(f.ocRequests.filter(u=>u.startsWith('/api/opencode/glance')),['/api/opencode/glance?id='+oc.id]);
+  const box=find(f.el('sessions-list'),'oc-glance')[0];
+  assert.match(box.textContent,/busy · quick-ds41-flash · deepseek-v4.1-flash#max · \$0.010.*prompt.*hello.*said.*x{20}/s);assert.match(box.textContent,new RegExp(oc.id));
+  assert.equal(find(box,'glance-copy').length,1);
+  assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);assert.equal(f.api.state.scope,before.scope);
+  assert.equal(f.el('history-events').children.length,before.events);assert.equal(f.messages.length,0);
+  find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();assert.equal(find(f.el('sessions-list'),'oc-glance').length,0);
+});
+test('Claude rows never wait on OpenCode: a hung OpenCode read leaves the list complete; a failed one says "OpenCode unavailable" and keeps the last rows, marked',async()=>{
+  const c=cond(1,'DDDDDD',1);let answer=new Promise(()=>{});
+  const f=fixture(sessionsOf(c),{opencode:()=>answer});
+  void f.api.ocList();await f.api.list();
+  assert.equal(f.api.state.inventory.length,1);assert.equal(find(f.el('sessions-list'),'program').length,1);
+  assert.equal(f.api.state.oc.status,'loading');
+  const g=fixture(sessionsOf(c),{opencode:()=>answer});
+  answer=ocEnv([ocRow('kept',{program:'DDDDDD',kind:'seat',quick:true,conductorN:1,busy:true})]);await g.api.list();await g.api.ocList();
+  answer={schemaVersion:1,backend:'opencode',status:'unavailable',error:'OpenCode unreachable: refused',sessions:[]};await g.api.ocList();
+  assert.match(g.el('sessions-list').textContent,/OpenCode unavailable: OpenCode unreachable: refused · OpenCode rows show their last known state/);
+  g.api.state.lineageOpen.set('p:DDDDDD',true);g.api.inventory();
+  assert.match(find(g.el('sessions-list'),'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
+  assert.equal(find(g.el('sessions-list'),'oc-item')[0].classList.contains('active'),false,'no busy spinner from a stale row');
+});
+test('role word first on line 1 and the script prefixes stripped; a name chosen with rename wins as typed',async()=>{
+  const f=fixture();
+  assert.equal(f.api.shortTitle('[ap:O220H4]-001 ▸ ⚡ quick helper · [ap:4VW7V3]'),'[ap:4VW7V3]');
+  assert.equal(f.api.shortTitle('[ap:O220H4] ▸ ⚡ quick worker · Pane round 7'),'Pane round 7');
+  assert.equal(f.api.shortTitle('[ap:UHZREM]-001 ▸ seat · [ap:VRF26N]'),'[ap:VRF26N]');
+  assert.equal(f.api.shortTitle('[ap:UF5GX3]-002 · QUICK PROGRAM · TEST'),'QUICK PROGRAM · TEST');
+  assert.equal(f.api.shortTitle('▸ ⚡ quick worker · Throwaway'),'Throwaway');
+  const s=seat(1,{program:'EEEEEE',kind:'seat',quick:true,conductorN:1,title:'[ap:EEEEEE]-001 ▸ ⚡ quick worker · job'},{sessionLabel:'My chosen name',nameSource:'chosen',lifecycle:'live',state:'ready'});
+  const g=fixture(sessionsOf(s));await g.api.list();
+  assert.match(find(g.el('sessions-list'),'session-item')[0].textContent,/^Quick worker:My chosen name/);
 });

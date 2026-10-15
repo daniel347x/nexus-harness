@@ -22,7 +22,8 @@
         state:'exited',lifecycle:'sleeping',close_reason:'collected',generation:1,executionId:'cc-collected-uuid',
         capabilities:{history:true,nativeInput:false,controls:false,reconnect:true},scopes:[{scopeRef:'collected-scope',label:'main'}]};
       window.BroadcastChannel=class{postMessage(m){fixture.messages.push(m);fixture.channel=this;}};
-      window.fetch=async(url,opts)=>{fixture.requests.push([url,opts]);let data;
+      window.fetch=async(url,opts)=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
+      fixture.requests.push([url,opts]);let data;
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[fixture.session,fixture.sleeping],hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/events'))data=fixture.data;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
@@ -133,6 +134,38 @@
     check('round 3: tool turn headers always shown, a little faded; mid-round prose on a dim red ground',
       getComputedStyle(label).display==='flex'&&Number(getComputedStyle(label).opacity)<1&&getComputedStyle(turn(21)).backgroundColor!=='rgba(0, 0, 0, 0)'&&
       getComputedStyle(turn(21)).backgroundColor!==getComputedStyle(turn(25)).backgroundColor);
+    // ---- round 7: the session list's divider, one-line rows, the program tree and an OpenCode glance (real markup and CSS)
+    const aside=d.querySelector('aside'),main=d.querySelector('main'),divider=el('sessions-divider');
+    const share=()=>aside.getBoundingClientRect().width/main.getBoundingClientRect().width*100;
+    check('round 7: a wider default session list (34%, was 25%) beside a visible divider',Math.abs(share()-34)<3&&divider.getBoundingClientRect().width>=6&&getComputedStyle(divider).cursor==='col-resize');
+    divider.focus();for(let i=0;i<3;i++)divider.dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+    check('round 7: Right arrow widens it and the width is remembered',Math.abs(share()-40)<3&&w.localStorage.getItem('pane_sidebar_width')==='40');
+    divider.dispatchEvent(new w.KeyboardEvent('keydown',{key:'End',bubbles:true}));check('round 7: the width stops at its maximum (70%)',Math.abs(share()-70)<3);
+    const r=divider.getBoundingClientRect();divider.dispatchEvent(new w.PointerEvent('pointerdown',{pointerId:1,button:0,clientX:r.x+2,clientY:r.y+20,bubbles:true}));
+    divider.dispatchEvent(new w.PointerEvent('pointermove',{pointerId:1,clientX:r.x+2-main.getBoundingClientRect().width*0.3,clientY:r.y+20,bubbles:true}));
+    divider.dispatchEvent(new w.PointerEvent('pointerup',{pointerId:1,bubbles:true}));
+    check('round 7: dragging the divider sets the width (70% → 40%)',Math.abs(share()-40)<3&&w.localStorage.getItem('pane_sidebar_width')==='40');
+    const cc=n=>'cc-0000000'+n+'-0000-4000-8000-000000000000',seatRow=(n,lineage,extra={})=>({sessionRef:'tree'+n,uuid:'0000000'+n+'-0000-4000-8000-000000000000',executionId:cc(n),generation:1,source:'host',role:'worker',displayRole:'quick-worker',
+      state:'ready',lifecycle:'live',cwd:'/home/dan',createdAt:2000+n,title:lineage.title,lineage,capabilities:{history:true},scopes:[{scopeRef:'tree-scope'+n,label:'main'}],...extra});
+    const conductor=seatRow(1,{program:'TREE01',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'184',title:'[ap:TREE01]-001 · ⚡ A long program title that would certainly have wrapped onto a second and third line in the old narrow sidebar'},{role:'conductor',displayRole:'conductor'});
+    const lead=seatRow(2,{program:'TREE01',kind:'seat',quick:true,conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick worker · Pane round 7: programs nested in the sidebar, role word first, OpenCode rows, adjustable sidebar width'});
+    const selectedBefore=api.state.session,generationBefore=api.state.generation;
+    api.state.inventory=[...api.state.inventory,conductor,lead];
+    api.state.oc={rows:[{id:'ses_glance0001',program:'TREE01',kind:'helper',quick:true,parentSeat:cc(2),conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick helper · [ap:HELP01]',busy:false,outcome:'succeeded',model:'openrouter/x/flash',cost:0.002,createdAt:2005}],status:'complete',error:null,stale:false};
+    api.inventory();
+    const program=d.querySelector('.program');
+    check('round 7: the program row heads its tree (title from its Conductor, core, Manager Session, size) and opens while live',
+      program && /A long program title/.test(program.querySelector('.program-title').textContent)&&/\[ap:TREE01\] · from Manager-Session-184 · 3 sessions/.test(program.querySelector('.program-meta').textContent)&&program.querySelectorAll('.session-item').length===3);
+    const names=[...program.querySelectorAll('.session-name')];
+    check('round 7: role word first, one line per name (ellipsis, no wrapping)',names.map(n=>n.querySelector('.role-word').textContent).join(',')==='Conductor:,Quick worker:,Helper:'&&
+      names.every(n=>n.getBoundingClientRect().height<parseFloat(getComputedStyle(n).lineHeight || '20')*1.6+2)&&getComputedStyle(names[1].querySelector('.name-text')).textOverflow==='ellipsis');
+    const depth=n=>n.getBoundingClientRect().left;
+    check('round 7: nested by indentation: Conductor → its quick worker → that worker\'s OpenCode helper',depth(names[0])<depth(names[1])&&depth(names[1])<depth(names[2]));
+    w.fixture.glance=0;const oldFetch=w.fetch;w.fetch=async(url,opts)=>String(url).startsWith('/api/opencode/glance')?(w.fixture.glance++,new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',id:'ses_glance0001',busy:false,outcome:'succeeded',messages:[{role:'assistant',time:2006,chars:9,text:'all done.'}]}))):oldFetch(url,opts);
+    program.querySelector('.oc-item .session-open').click();await sleep(80);
+    check('round 7: clicking an OpenCode row opens a glance under it and never changes the conversation view',
+      d.querySelector('.oc-glance')?.textContent.includes('all done.')&&d.querySelector('.oc-glance').textContent.includes('ses_glance0001')&&w.fixture.glance===1&&api.state.session===selectedBefore&&api.state.generation===generationBefore);
+    w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));

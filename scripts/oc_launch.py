@@ -262,6 +262,16 @@ def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: s
             "prompt_sha256": composed["prompt_sha256"][:16]}
 
 
+def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None) -> dict:
+    """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
+    tree) place it by label rather than by its title prefix: kind, program, number, Manager Session (+ context target)."""
+    meta = {"kind": "conductor", "program": program, "conductor_n": int(n), "quick_program": bool(quick),
+            "manager_session": str(load_config().get("manager_session") or "?")}
+    if target is not None:
+        meta["context_target"] = target
+    return meta
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -612,7 +622,8 @@ async def run(args: argparse.Namespace) -> int:
         else:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
-                                              metadata={"context_target": args.target} if args.target is not None else None)
+                                              metadata=opencode_conductor_metadata(program=program, n=n, quick=bool(qp),
+                                                                                   target=args.target))
             if code != 200 or not isinstance(created, dict) or not created.get("id"):
                 print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
                 print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")

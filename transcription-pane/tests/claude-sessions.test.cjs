@@ -9,8 +9,8 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true}={}) {
-  const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
+function fixture(transport,{embedded=true,opencode}={}) {
+  const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[];let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v};
       const classes=new Set();this.classList={add:k=>classes.add(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
@@ -31,11 +31,14 @@ function fixture(transport,{embedded=true}={}) {
     defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){}}:null};
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
-    BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{requests.push([url,options]);
+    BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
+      // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
+      if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
+      requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
   vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
-  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
+  const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');

@@ -441,12 +441,14 @@ def main() -> int:
     worker_sid, record, state = None, None, "seeded"
     if a.route in ("fork", "fresh"):
         try:
+            # Started before its Conductor, so no lookup: that Conductor will be registry row 001 (conductor_n=1).
             if a.route == "fork":
                 worker_sid = oc_seat.start_quick_fork(source=fork_from, before=before, socket=job, program=root,
-                                                      title=a.title, map_handle=map_handle, lookup_conductor=False)
+                                                      title=a.title, map_handle=map_handle, lookup_conductor=False,
+                                                      conductor_n=1)
             else:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
-                                                 lookup_conductor=False)
+                                                 lookup_conductor=False, conductor_n=1)
             state = "running"
         except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"

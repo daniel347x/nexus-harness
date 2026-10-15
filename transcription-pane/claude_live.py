@@ -480,14 +480,82 @@ class ClaudeFacade:
         if role == 'helper' or labels.get('kind') == 'helper':
             return 'helper'
         if role == 'worker':
-            return 'quick-worker' if labels.get('quick') is True else 'worker'
+            if labels.get('quick') is True:
+                return 'quick-worker'
+            return 'lead-seat' if ClaudeFacade._seat_role(labels) == 'lead' else 'worker'
         return 'base' if role == 'base' else 'unknown'
+
+    @staticmethod
+    def _seat_role(labels):
+        """A fresh seat's role: seat_role when stamped; before it was (efdd0f6), a fresh lead was kind seat and a
+        fresh worker kind worker."""
+        if labels.get('seat_role') in ('lead', 'worker'):
+            return labels['seat_role']
+        if labels.get('fresh') is True and labels.get('kind') in ('seat', 'worker'):
+            return 'lead' if labels['kind'] == 'seat' else 'worker'
+        return None
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._lineage,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The program tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session); malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
+    # ]
+    @staticmethod
+    def _lineage(record):
+        """Where a host session sits in its program's tree (display only), or None for a non-program session.
+
+        Every field comes from labels the oc_* scripts stamp at launch (immutable); a value of the wrong shape is
+        dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped."""
+        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+        program = record.get('program') if isinstance(record.get('program'), str) else ''
+        found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
+        core = found.group(1) if found else labels.get('program_core')
+        if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
+            return None
+        role = str(record.get('role') or '').lower()
+        kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
+        kind = 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
+        lineage = {'program': core, 'kind': kind}
+
+        def number(value):
+            return value if type(value) is int and 1 <= value <= 999 else None
+
+        n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
+        title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
+        if n is None and title:
+            prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
+            if prefix and number(int(prefix.group(1))):
+                n, lineage['numberSource'] = int(prefix.group(1)), 'title'
+        if n is not None:
+            lineage['conductorN'] = n
+        ident = r'(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[A-Za-z0-9]{8,64})'
+        for key, values in (('conductorId', (labels.get('conductor_id'), record.get('owning_conductor'))),
+                            ('parentSeat', (labels.get('parent_seat'), record.get('parent')))):
+            value = next((v for v in values if isinstance(v, str) and re.fullmatch(ident, v)), None)
+            if value and kind != 'conductor':
+                lineage[key] = value
+        if kind != 'conductor' and ClaudeFacade._seat_role(labels):
+            lineage['seatRole'] = ClaudeFacade._seat_role(labels)
+        for key, label in (('quick', 'quick'), ('fresh', 'fresh'), ('quickProgram', 'quick_program')):
+            if isinstance(labels.get(label), bool):
+                lineage[key] = labels[label]
+        if labels.get('entry_action') in ('seeded', 'resume'):
+            lineage['entryAction'] = labels['entry_action']
+        if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
+            lineage['managerSession'] = labels['manager_session']
+        if title:
+            lineage['title'] = title.strip()
+        return lineage
 
     def _inventory_record(self, record, successor=None):
         summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'createdAt') if k in record}
         summary['title'] = self._label(record)
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         summary['displayRole'] = self._display_role(record)
+        lineage = self._lineage(record)
+        if lineage:
+            summary['lineage'] = lineage  # the program tree's edges (display only)
         if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
             summary['managerSession'] = labels['manager_session']  # the Manager Session it was started under
         if isinstance(record.get('label'), str) and record['label'].strip():
@@ -573,6 +641,8 @@ class ClaudeFacade:
                         row['displayRole'], row['roleSource'] = record['displayRole'], 'host'
                     if record.get('managerSession'):
                         row['managerSession'] = record['managerSession']
+                    if record.get('lineage'):
+                        row['lineage'] = record['lineage']
                     if 'successor' in record:
                         row['successor'] = record['successor']
                     if record.get('reconnectBlocked'):

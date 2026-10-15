@@ -8,6 +8,11 @@
   // Conversation: ▲/▼ clicks queue up to NAV_QUEUE moves; a move loads at most JUMP_PAGES pages;
   // scrolling within EDGE_PX of either end loads the next batch that way.
   const NAV_QUEUE = 20, JUMP_PAGES = 300, EDGE_PX = 160;
+  // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
+  // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
+  const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 400, OC_POLL_MS = 15000;
+  // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
+  const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
@@ -39,7 +44,9 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
-      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null };
+      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null,
+      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      tree:null, treeDefaults:new Map() };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -49,6 +56,7 @@
     function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
     function storedList(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch(_){return [];} }
+    function storedPairs(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return new Map(Array.isArray(v)?v.filter(x=>Array.isArray(x)&&typeof x[0]==='string'&&typeof x[1]==='boolean'):[]);}catch(_){return new Map();} }
     function storeList(key,values) { try{doc.defaultView?.localStorage?.setItem(key,JSON.stringify(values));}catch(_){/* display preference only */} }
     // Human-readable time for an epoch-seconds stamp: 21:58:03 today, otherwise Oct 14 21:58.
     function clock(seconds) {
@@ -92,7 +100,7 @@
     function envelope(data) { if(!data || data.schemaVersion!==1 || data.backend!=='claude')throw new Error('wrong history schema/backend'); }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
-    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
+    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
     // The real role for the sidebar badge, filter and the Manager group (display only): the
     // server's displayRole (host registry role refined by seat labels; a host twin's role for its
     // native transcript; else the working folder), never a name. Older rows fall back to role().
@@ -212,11 +220,38 @@
       if(typeof row?.title==='string' && row.title && row.title!==row.uuid)return row.title;
       return 'Session '+String(row?.uuid || 'unknown').slice(0,8);
     }
-    // The row's second line after its role badge (the badge carries the role).
-    function sessionStatus(row) {
+    // The row's second line (line 1 carries the role word). Inside a program the program row
+    // already names its Manager Session.
+    function sessionStatus(row,inProgram=false) {
       return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
-        (typeof row.managerSession==='string' && realRole(row)!=='manager'?' · for Manager-Session-'+row.managerSession:'');
+        (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'');
     }
+    // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·"):
+    // the program tree (or the breadcrumb) already says all of that.
+    function shortTitle(text) {
+      return String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*▸\s*/,'')
+        .replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
+    }
+    // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
+    function displayName(row) {
+      const name=sessionName(row);
+      return row?.nameSource==='chosen' || row?.source!=='host' ? name : shortTitle(name) || name;
+    }
+    function conductorName(n,title,programTitle,entry) {
+      const own=shortTitle(title).replace(/^⚡\s*/,'');
+      return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
+    }
+    // Line 1 of every row: the role word first, then the name (one line, ellipsis; the full text is on hover).
+    function nameLine(roleName,name) {
+      const line=element('span',undefined,'session-name'),word=element('span',(ROLE_BADGE[roleName] || 'Unknown')+':','role-word');
+      word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));return line;
+    }
+    function backendChip(backend) {
+      const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
+      chip.title=backend==='opencode'?'An OpenCode session: click for a glance; read its transcript in CodeNomad':'A Claude Code session: click to open its conversation here';return chip;
+    }
+    const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
+    const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
     // Sidebar groups: every true Manager in one group; everything else by working folder.
     function groupOf(row) {
       if(realRole(row)==='manager')return {key:'managers',label:'Manager Sessions',
@@ -284,11 +319,174 @@
       } catch(e) {state.childCache.set(key,{rows:prior?.rows || [],error:e.message});}
       inventory();
     }
+    // ------------------------------------------------------------- program tree (lineage)
+    // @beacon[
+    //   id=opc-pane@lineageTree,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One tree per program across Claude Code and OpenCode: program → its Conductors by number → the seats each started (keyed on program core + Conductor number) → their helpers (the only direct-id edge); a row whose parent is not listed sits one level higher with a dim "started by …, not listed" note, never hidden, never under the wrong parent.,
+    // ]
+    function lineageTree(claudeRows,ocRows=[]) {
+      const programs=new Map(),byId=new Map(),items=[];
+      const program=core=>{if(!programs.has(core))programs.set(core,{core,key:'p:'+core,slots:new Map(),top:[],members:[]});return programs.get(core);};
+      for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' && /^[A-Z0-9]{6}$/.test(row.lineage?.program || ''))
+        items.push({backend:'claude',row,lin:row.lineage,id:row.executionId});
+      for(const row of ocRows)if(typeof row?.id==='string' && /^[A-Z0-9]{6}$/.test(row.program || ''))items.push({backend:'opencode',row,lin:row,id:row.id});
+      for(const it of items){if(byId.has(it.id))continue;byId.set(it.id,it);
+        Object.assign(it,{key:'s:'+it.id,children:[],parent:null,note:null,created:typeof it.row.createdAt==='number'&&Number.isFinite(it.row.createdAt)?it.row.createdAt:0});
+        it.home=program(it.lin.program);it.home.members.push(it);}
+      const nodes=[...byId.values()],number=v=>Number.isSafeInteger(v) && v>0?v:null,byCreated=(a,b)=>a.created-b.created;
+      const label=n=>'Conductor -'+String(n).padStart(3,'0'),short=id=>String(id).startsWith('cc-')?String(id).slice(0,11):String(id).slice(0,16)+'…';
+      for(const it of nodes.filter(x=>x.lin.kind==='conductor').sort((a,b)=>(number(a.lin.conductorN)||1e9)-(number(b.lin.conductorN)||1e9) || byCreated(a,b))) {
+        const n=number(it.lin.conductorN);
+        if(n && !it.home.slots.has(n)){it.home.slots.set(n,it);it.slot=n;}else if(!n)it.note='Conductor number not recorded';
+      }
+      for(const it of nodes) {
+        if(it.lin.kind==='conductor')continue;
+        const lin=it.lin,p=it.home,pid=lin.parentSeat || lin.parentId;let note=null;
+        // The only direct-id edge: a helper's lead (or an OpenCode child's parent).
+        if(pid){const lead=byId.get(pid);if(lead && lead!==it && lead.home===p){it.parent=lead;continue;}note='started by '+short(pid)+', not listed';}
+        let n=number(lin.conductorN);
+        if(!n && lin.conductorId){const c=byId.get(lin.conductorId);if(c?.lin.kind==='conductor')n=number(c.lin.conductorN);}
+        if(n){const slot=p.slots.get(n);if(slot)it.parent=slot;else note=note || 'started by '+label(n)+(lin.conductorId?' ('+short(lin.conductorId)+')':'')+', not listed';it.note=note;continue;}
+        if(lin.conductorId){it.note=note || 'started by '+short(lin.conductorId)+', not listed';continue;}
+        // oc_quick starts a program's first worker before its Conductor (older launches stamped no
+        // number): that worker belongs to row 001, never to a later Conductor.
+        const first=p.slots.get(1);
+        if(first && lin.quick===true && !(it.created && first.created && it.created>first.created+120)){it.parent=first;it.note=note;continue;}
+        it.note=note || 'Conductor number not recorded';
+      }
+      // A chain must end at its program: a loop (never stamped by the scripts) is cut, not followed.
+      for(const it of nodes){let at=it.parent,steps=0;while(at && at!==it && steps<12){at=at.parent;steps++;}if(at){it.parent=null;it.note='lineage loop: shown at program level';}}
+      for(const it of nodes)(it.parent?it.parent.children:it.home.top).push(it);
+      for(const it of nodes)it.children.sort(byCreated);
+      const titleOf=it=>it.backend==='claude'?(it.lin.title || it.row.title):it.row.title;
+      for(const p of programs.values()) {
+        p.top.sort((a,b)=>(a.slot?0:1)-(b.slot?0:1) || (a.slot||0)-(b.slot||0) || byCreated(a,b));
+        const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
+        const first=[...p.members].sort(byCreated).find(m=>m.lin.kind!=='conductor');
+        p.conductorListed=!!newest;
+        p.title=shortTitle(newest?titleOf(newest):first?titleOf(first):'').replace(/^⚡\s*/,'') || '[ap:'+p.core+']';
+        const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
+        p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
+        p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
+        p.live=p.members.some(memberLive);p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
+      }
+      const ancestors=new Map();
+      for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
+      return {programs:[...programs.values()],byId,ancestors};
+    }
+    // A program member still running: a Claude Code session the host has not ended, an OpenCode session it lists as busy.
+    function memberLive(it) { return it.backend==='opencode' ? it.row.busy===true && !state.oc.stale : !ended(it.row); }
+    function nodeRole(it) {
+      if(it.backend==='claude')return realRole(it.row);
+      const r=it.row;
+      return r.kind==='conductor'?'conductor':r.kind==='helper'?'helper':r.kind==='subagent'?(it.parent?.lin.kind==='conductor'?'worker':'subagent'):
+        r.quick===true?'quick-worker':r.seatRole==='lead'?'lead-seat':'worker';
+    }
+    function nodeName(it) {
+      if(it.lin.kind==='conductor' && !(it.backend==='claude' && it.row.nameSource==='chosen'))
+        return conductorName(it.lin.conductorN,it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,it.home.title,it.lin.entryAction);
+      return it.backend==='claude'?displayName(it.row):shortTitle(it.row.title) || it.row.title || it.row.id;
+    }
+    // One line under a filtered (flattened) row: where it sits in its program.
+    function breadcrumb(it) {
+      const chain=[];for(let at=it.parent;at;at=at.parent)chain.unshift(at);
+      return ['[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
+        (ROLE_BADGE[nodeRole(a)] || 'Session')+' '+nodeName(a).slice(0,40))].join(' ▸ ')+' ▸';
+    }
+    function lineageOpen(key,fallback) { return state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
+    function setLineageOpen(key,open) {
+      state.lineageOpen.delete(key);state.lineageOpen.set(key,!!open);
+      while(state.lineageOpen.size>LINEAGE_OPEN_MAX)state.lineageOpen.delete(state.lineageOpen.keys().next().value);
+      try{doc.defaultView?.localStorage?.setItem(LINEAGE_OPEN,JSON.stringify([...state.lineageOpen]));}catch(_){/* display preference only */}
+    }
+    // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click).
+    function reveal(row) {
+      const keys=state.tree?.ancestors.get('s:'+(row?.executionId || ''));
+      for(const key of keys || [])if(!lineageOpen(key,state.treeDefaults.get(key) ?? true))setLineageOpen(key,true);
+    }
+    // @beacon[
+    //   id=opc-pane@listOpenCodePrograms,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=OpenCode program rows for the tree, read beside (never in front of) the Claude list on their own 15 s cadence; a failure keeps the last rows marked "OpenCode unavailable" and the Claude rows render as before.,
+    // ]
+    async function ocList() {
+      if(state.ocBusy)return;state.ocBusy=true;
+      try {
+        const data=await json('/api/opencode/programs');
+        if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
+        if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);
+        state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false};
+      } catch(e) {state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}
+      finally {state.ocBusy=false;state.ocNextPoll=Date.now()+OC_POLL_MS;}
+      inventory();
+    }
+    // @beacon[
+    //   id=opc-pane@openCodeGlance,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=An OpenCode row's click opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages, its ses_ id with copy); it never selects, browses or targets anything in the Claude conversation view.,
+    // ]
+    async function toggleGlance(id) {
+      if(state.glances.has(id)){state.glances.delete(id);inventory();return;}
+      state.glances.set(id,{loading:true});inventory();await loadGlance(id);
+    }
+    async function loadGlance(id) {
+      const prior=state.glances.get(id);if(!prior)return;
+      state.glances.set(id,{...prior,loading:true});inventory();
+      try {
+        const data=await json('/api/opencode/glance?'+new URLSearchParams({id}));
+        if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || data.id!==id || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid OpenCode glance');
+        if(state.glances.has(id))state.glances.set(id,data.status==='complete'?{data}:{data:prior.data,error:data.error || 'unavailable'});
+      } catch(e) {if(state.glances.has(id))state.glances.set(id,{data:prior.data,error:e.message});}
+      inventory();
+    }
+    function glanceBox(id) {
+      const g=state.glances.get(id) || {},d=g.data,box=element('div',undefined,'oc-glance'),head=element('div',undefined,'glance-head');
+      if(g.error)head.append(element('span','OpenCode unavailable: '+g.error+(d?' · showing the last glance':''),'glance-error'));
+      else if(g.loading && !d)head.append(element('span','loading …'));
+      if(d)head.append(element('span',[d.busy?'busy':'idle',d.outcome?'outcome '+d.outcome:null,d.agent,shortModel(d.model),dollars(d.cost),d.idleAt && !d.busy?'idle since '+clock(d.idleAt):null].filter(Boolean).join(' · ')));
+      box.append(head);
+      if(d) {
+        const list=element('div',undefined,'glance-messages');
+        for(const m of d.messages) {
+          const line=element('div',undefined,'glance-msg');line.dataset.role=m.role;
+          line.append(element('span',(m.role==='user'?'prompt':m.role==='assistant'?'said':String(m.role))+(clock(m.time)?' · '+clock(m.time):''),'glance-who'),element('span',String(m.text),'glance-text'));
+          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?' (shortened here; the whole message is in CodeNomad)':'');list.append(line);
+        }
+        if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
+        box.append(list);
+      }
+      const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
+      copy.title='Copy '+id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
+      refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
+      foot.append(element('span',id,'glance-id'),copy,refresh,element('span','· whole transcript: CodeNomad','glance-who'));box.append(foot);
+      return box;
+    }
+    function ocItem(it,crumb=null) {
+      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale;
+      const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',r.busy===true && !stale);item.classList.toggle('glancing',open);
+      const button=element('button',undefined,'session-open');button.type='button';
+      button.append(nameLine(roleName,nodeName(it)));
+      const meta=element('span',undefined,'session-meta');
+      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':r.busy?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost)].filter(Boolean).join(' · ')));
+      button.append(meta);
+      if(it.note)button.append(element('span',it.note,'session-note'));
+      if(crumb)button.append(element('span',crumb,'session-crumb'));
+      button.title=[r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
+      button.setAttribute('aria-expanded',String(open));
+      button.onclick=()=>void toggleGlance(r.id); // a glance only: the conversation view never changes
+      item.append(button);
+      if(open)item.append(glanceBox(r.id));
+      return item;
+    }
     // @beacon[
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar inventory over the WHOLE list: one Manager Sessions group (true Managers only) then one group per working folder, each newest first with its own show-more at its bottom; a real-role badge per row, a rename pencil, a host session's native transcript under its row, and native subagents nested under their parent.,
+    //   comment=Sidebar inventory over the WHOLE list: Manager Sessions (true Managers only), Full programs and Quick programs (one tree each: Conductors → seats → helpers, Claude Code and OpenCode together, persisted expanders, a role filter that flattens with breadcrumbs), then one group per working folder; each group newest first with its own show-more.,
     // ]
     function inventory() {
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild under a rename in progress
@@ -309,28 +507,42 @@
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
         primaries.find(p=>p.sessionRef===watched.sessionRef) || primaries.find(p=>p.uuid && p.uuid===watched.uuid) || null;
       const block=$('subagents-block');let placed=false;
+      // Program sessions (host rows with launch labels, and OpenCode's program rows) form one tree per program.
+      const tree=lineageTree(primaries,state.oc.rows),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
+      for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
+      const programGroup=kind=>({key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
+        title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'});
+      const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[],newest:0};groups.set(g.key,group);}return group;};
+      if(filter==='all') {
+        for(const p of tree.programs){const group=groupFor(programGroup(p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;}
+      } else {
+        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
+      }
       for(const row of rows) {
+        if(inTree.has(row))continue; // listed in its program
         if(filter!=='all' && realRole(row)!==filter)continue;
         if(filter==='all' && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
         if(twins.get(row.uuid)===row)continue; // shown under its host row
-        const g=groupOf(row);let group=groups.get(g.key);
-        if(!group){group={...g,rows:[],newest:0};groups.set(g.key,group);}
+        const group=groupFor(groupOf(row));
         group.rows.push(row);group.newest=Math.max(group.newest,created(row));matching++;
       }
-      const ordered=[...groups.values()].sort((a,b)=>Number(b.key==='managers')-Number(a.key==='managers') || b.newest-a.newest);
-      function item(row) {
+      const rank=g=>g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:3;
+      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || b.newest-a.newest);
+      function item(row,{node=null,crumb=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
         const open=element('button',undefined,'session-open');open.type='button';
-        open.append(element('span',sessionName(row),'session-name'));
-        if(row.sessionLabel && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
-        // The real role leads the status line, so a session NAMED after a Manager Session never reads as one.
-        const meta=element('span',undefined,'session-meta'),badge=element('span',roleLabel(row),'role-badge');
-        badge.dataset.role=realRole(row);badge.title=roleLabel(row)+' · '+roleSource(row);
-        meta.append(badge,element('span',' '+sessionStatus(row)));open.append(meta);
+        const name=node?nodeName(node):displayName(row);
+        open.append(nameLine(realRole(row),name));
+        if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
+        const meta=element('span',undefined,'session-meta');
+        if(node || crumb)meta.append(backendChip('claude'));
+        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb))));open.append(meta);
+        if(node?.note)open.append(element('span',node.note,'session-note'));
+        if(crumb)open.append(element('span',crumb,'session-crumb'));
         const background=backgroundCount(row);
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=['UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row)].filter(Boolean).join('\n');
+        open.title=[name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(state.session?.sessionRef===key));
         open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
@@ -362,27 +574,67 @@
             box.append(list,foot);item.append(box);
           }
         }
+        shown++;
         return item;
+      }
+      // One session of a program's tree and, when open, the sessions it started.
+      function treeNode(it) {
+        const box=element('div',undefined,'tree-node'),kids=it.children,open=kids.length?lineageOpen(it.key,true):false;
+        if(kids.length) {
+          state.treeDefaults.set(it.key,true);
+          const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
+          toggle.setAttribute('aria-expanded',String(open));pressable(toggle,()=>{setLineageOpen(it.key,!open);inventory();});box.append(toggle);
+        }
+        box.append(it.backend==='claude'?item(it.row,{node:it}):(shown++,ocItem(it)));
+        if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid));box.append(sub);}
+        return box;
+      }
+      // A program row: its title (from its newest Conductor), core, Manager Session and size; open while live.
+      function programBlock(p) {
+        state.treeDefaults.set(p.key,p.live);
+        const open=lineageOpen(p.key,p.live),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
+        box.classList.toggle('live',p.live);
+        const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
+        title.append(element('span',p.title,'name-text'));
+        head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
+        head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
+        head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setLineageOpen(p.key,!open);inventory();});
+        box.append(head);
+        if(open){const kids=element('div',undefined,'tree-children');for(const it of p.top)kids.append(treeNode(it));box.append(kids);}
+        return box;
+      }
+      const selectedIn=p=>p.members.some(m=>m.backend==='claude' && m.row.sessionRef===state.session?.sessionRef);
+      function foot(group,total,limit,page,unit) {
+        if(!(total>limit || limit>page))return null;
+        const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);
+        if(hidden){const more=element('button','Show '+Math.min(page,hidden)+' more of '+hidden+' older '+(unit?unit+' ':'')+'in this group','link');more.type='button';
+          more.onclick=()=>{state.groupShown.set(group.key,limit+page);inventory();};node.append(more);}
+        if(limit>page){const fewer=element('button','Show only the newest '+page,'link');fewer.type='button';
+          fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};node.append(fewer);}
+        return node;
       }
       for(const group of ordered) {
         const box=element('div',undefined,'session-group'),heading=element('h3');
-        heading.append(element('span',group.label),element('span',' · '+group.rows.length,'group-count'));heading.title=group.title;box.append(heading);
-        const limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
-        // The session on screen stays listed even beyond its group's limit.
-        group.rows.forEach((row,i)=>{if(i<limit || state.session?.sessionRef===row.sessionRef){box.append(item(row));shown++;}});
-        if(group.rows.length>limit || limit>GROUP_PAGE) {
-          const foot=element('div',undefined,'group-foot'),hidden=Math.max(0,group.rows.length-limit);
-          if(hidden){const more=element('button','Show '+Math.min(GROUP_PAGE,hidden)+' more of '+hidden+' older in this group','link');more.type='button';
-            more.onclick=()=>{state.groupShown.set(group.key,limit+GROUP_PAGE);inventory();};foot.append(more);}
-          if(limit>GROUP_PAGE){const fewer=element('button','Show only the newest '+GROUP_PAGE,'link');fewer.type='button';
-            fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};foot.append(fewer);}
-          box.append(foot);
+        const count=group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.flat.length) : String(group.rows.length);
+        heading.append(element('span',group.label),element('span',' · '+count,'group-count'));heading.title=group.title;box.append(heading);
+        if(group.programs && state.oc.status==='unavailable')box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
+        if(group.programs && filter==='all') {
+          const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
+          const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
+          programs.forEach((p,i)=>{if(i<limit || selectedIn(p))box.append(programBlock(p));});
+          const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);
+        } else {
+          const list=group.programs?group.flat.sort((a,b)=>b.created-a.created):group.rows,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
+          // The session on screen stays listed even beyond its group's limit.
+          list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if(i<limit || state.session?.sessionRef===row.sessionRef)
+            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry)}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
+          const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
         fragment.append(box);
       }
       $('sessions-list').replaceChildren(fragment);
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
-      $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''}`;
+      $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' program sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
     }
     // @beacon[
     //   id=opc-pane@renameSession,
@@ -543,7 +795,7 @@
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
-      disclosure();inventory();renderChildren();
+      reveal(session);disclosure();inventory();renderChildren();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
@@ -1369,6 +1621,8 @@
       try {
         // The whole-list refresh runs beside the conversation poll, never in front of it.
         if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
+        // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
+        if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
@@ -1390,10 +1644,46 @@
         }
       } finally {state.pollBusy=false;enforceFollow();}
     }
+    // @beacon[
+    //   id=opc-pane@sideDivider,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The draggable divider between the session list and the conversation (pointer capture, Left/Right arrows, Home/End), the round-5 column-divider pattern: one percent width in a CSS variable, clamped and remembered in this browser.,
+    // ]
+    function setSideWidth(value,save=false) {
+      const main=$('sessions-divider')?.parentNode,width=Math.max(SIDE_MIN,Math.min(SIDE_MAX,Number.isFinite(value)?value:SIDE_DEFAULT));
+      state.sideWidth=width;main?.style?.setProperty?.('--side-width',width+'%');
+      $('sessions-divider')?.setAttribute?.('aria-valuenow',String(Math.round(width)));
+      if(save)try{doc.defaultView?.localStorage?.setItem(SIDE_WIDTH,String(Math.round(width*10)/10));}catch(_){/* display preference only */}
+      return width;
+    }
+    function sideDivider() {
+      const divider=$('sessions-divider');if(!divider?.addEventListener)return;
+      let stored=null;try{stored=Number(doc.defaultView?.localStorage?.getItem(SIDE_WIDTH));}catch(_){stored=null;}
+      setSideWidth(stored || SIDE_DEFAULT);
+      divider.setAttribute('aria-valuemin',String(SIDE_MIN));divider.setAttribute('aria-valuemax',String(SIDE_MAX));
+      let drag=null;
+      const finish=()=>{if(!drag)return;drag=null;divider.classList.remove('dragging');doc.body?.classList?.remove('side-dragging');setSideWidth(state.sideWidth,true);};
+      divider.addEventListener('pointerdown',event=>{
+        if(event.button!==0)return;event.preventDefault();divider.focus?.();
+        try{divider.setPointerCapture?.(event.pointerId);}catch(_){/* drag still works inside the divider */}
+        drag={id:event.pointerId,x:event.clientX,width:state.sideWidth};divider.classList.add('dragging');doc.body?.classList?.add('side-dragging');
+      });
+      divider.addEventListener('pointermove',event=>{
+        if(!drag || drag.id!==event.pointerId)return;
+        const total=divider.parentNode?.getBoundingClientRect?.().width;if(total)setSideWidth(drag.width+(event.clientX-drag.x)/total*100);
+      });
+      divider.addEventListener('pointerup',finish);divider.addEventListener('pointercancel',finish);divider.addEventListener('lostpointercapture',finish);
+      divider.addEventListener('keydown',event=>{
+        if(event.key==='ArrowLeft' || event.key==='ArrowRight'){event.preventDefault();setSideWidth(state.sideWidth+(event.key==='ArrowLeft'?-2:2),true);}
+        else if(event.key==='Home' || event.key==='End'){event.preventDefault();setSideWidth(event.key==='Home'?SIDE_MIN:SIDE_MAX,true);}
+      });
+    }
     function wire() {
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
-      $('sessions-refresh').onclick=()=>void list();
+      $('sessions-refresh').onclick=()=>{void list();void ocList();};
+      sideDivider();
       $('sessions-role').onchange=inventory;
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
@@ -1460,7 +1750,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst};
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,shortTitle,setSideWidth};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

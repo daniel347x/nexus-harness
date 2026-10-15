@@ -41,6 +41,7 @@ sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from claude_live import ClaudeFacade  # noqa: E402
 import claude_launch  # noqa: E402
+from opencode_programs import OpenCodePrograms  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -53,6 +54,7 @@ PANE_ORIGINS = ("http://127.0.0.1:9911", "http://localhost:9911")
 TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
+_opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
 
 
 def configured_claude_reader():
@@ -1000,6 +1002,37 @@ class Handler(BaseHTTPRequestHandler):
             run_launch=getattr(self.server, 'claude_run_launch', None))
         return self._json(200, envelope(**result))
 
+    # @beacon[
+    #   id=opc-pane@Handler._opencode_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The sidebar's two OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows) and /api/opencode/glance?id=ses_… (one session's status and last few text messages); bounded and validated, OpenCode's password stays server-side.,
+    # ]
+    def _opencode_route(self, path, query):
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only OpenCode sidebar route")
+            programs = getattr(self.server, "opencode_programs", _opencode_programs)
+            if path == "/api/opencode/programs":
+                if query:
+                    raise ReaderError(400, "schema", "programs takes no query")
+                return self._json(200, programs.programs())
+            if path == "/api/opencode/glance":
+                try:
+                    q = parse_qs(query, strict_parsing=True, max_num_fields=2)
+                except ValueError:
+                    q = {}
+                if set(q) != {"id"} or len(q["id"]) != 1:
+                    raise ReaderError(400, "schema", "glance needs exactly one id")
+                try:
+                    return self._json(200, programs.glance(q["id"][0]))
+                except ValueError as e:
+                    raise ReaderError(400, "schema", str(e)) from e
+            raise ReaderError(404, "missing", "unknown OpenCode sidebar route")
+        except ReaderError as e:
+            return self._json(e.code, {"schemaVersion": 1, "backend": "opencode", "status": e.status, "error": str(e)})
+
     # ---- OpenCode proxy
     def _proxy(self):
         path = self.path[len("/oc"):] or "/"
@@ -1023,6 +1056,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._tool_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/api/opencode/"):
+            return self._opencode_route(parsed.path, parsed.query)
         if self.path == "/api/send":
             # Only the pane submits here, not the cross-origin watcher. No CORS
             # grant and no arbitrary browser-control/model mutation endpoint.
@@ -1088,6 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "preview core grants no cross-origin preflight"})
         if urlsplit(self.path).path.startswith("/api/claude/"):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
+        if urlsplit(self.path).path.startswith("/api/opencode/"):
+            return self._json(403, {"error": "OpenCode sidebar routes grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if self.path == "/api/send":

@@ -52,7 +52,7 @@
 
     await load();
     check('production initializes without errors',w.fixture.errors.length===0);
-    check('several open Managers are listed newest created first',[...d.querySelectorAll('#sessions-list .session-name')].map(x=>x.textContent).join(',')==='Manager-Session-183,Manager-Session-182,Manager-Session-181');
+    check('several open Managers are listed newest created first',[...d.querySelectorAll('#sessions-list .session-name .name-text')].map(x=>x.textContent).join(',')==='Manager-Session-183,Manager-Session-182,Manager-Session-181');
     await open(0);
     const ref=()=>api.state.session.sessionRef;
     check('new session: lands Following on the last pixel of a conversation taller than the view',following()&&el('history-viewport').scrollHeight>el('history-viewport').clientHeight*2&&gap()<=1);

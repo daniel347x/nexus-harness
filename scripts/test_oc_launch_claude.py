@@ -381,6 +381,9 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch):
                      r"ignition delivered · model openai/gpt-6\.1-sol variant high$", line)
     assert "execution" not in env.wf.note and not env.host.records
     assert oc_quick.printed_sid(out) == "ses_new2"
+    md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
+    assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
+    assert isinstance(md["manager_session"], str) and "context_target" not in md
 
 
 # ------------------------------------------------------------------------------------ the other readers

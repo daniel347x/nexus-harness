@@ -20,7 +20,8 @@
       fixture.event=(n,text=fixture.source,fields={})=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[],...fields});
       fixture.page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
       fixture.data=fixture.page([]);
-      window.fetch=async url=>{fixture.requests.push(url);let data;
+      window.fetch=async url=>{if(String(url).startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]})); // its own channel
+      fixture.requests.push(url);let data;
         if(url.startsWith('/api/claude/sessions'))data=env({sessions:[fixture.session],hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/events'))data=fixture.queue?.length?fixture.queue.shift():fixture.data;
         else if(url==='/api/tool-selection')data=env({epoch:'mail',revision:1,selection:null});

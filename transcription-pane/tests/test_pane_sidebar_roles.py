@@ -109,7 +109,11 @@ class SidebarRoles(unittest.TestCase):
         self.assertEqual({r['source'] for r in rows}, {'host', 'native'})
         self.assertTrue(all(r['sessionLabel'] == 'Pane rename test' and r['nameSource'] == 'chosen' for r in rows))
         self.assertEqual(self.facade._display_role({'role': 'Manager', 'labels': {'kind': 'seat', 'quick': True}}), 'manager')
-        self.assertEqual(self.facade._display_role({'role': 'worker', 'labels': {'kind': 'seat', 'fresh': True}}), 'worker')
+        # Round 7: a fresh lead seat says so (seat_role; before it was stamped, a fresh lead was kind seat).
+        self.assertEqual(self.facade._display_role({'role': 'worker', 'labels': {'kind': 'seat', 'fresh': True}}), 'lead-seat')
+        self.assertEqual(self.facade._display_role({'role': 'worker', 'labels': {'kind': 'worker', 'fresh': True}}), 'worker')
+        self.assertEqual(self.facade._display_role(
+            {'role': 'worker', 'labels': {'kind': 'seat', 'fresh': True, 'seat_role': 'worker'}}), 'worker')
         self.assertEqual(self.facade._display_role({'role': 'mystery'}), 'unknown')
 
 

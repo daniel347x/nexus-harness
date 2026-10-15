@@ -211,18 +211,22 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOLE inventory
 (the server's bounded pages back to back; a refresh swaps the finished list at once, a refused
-one keeps the last list) and groups it: **Manager Sessions** first (true Managers only), then one
-group per working folder (quick-worker, the home folder, …), each listing every session of the
-group, live writable Managers first, then newest created first (`createdAt`: the transcript's first
-record, else the generation start; never the name), 30 at a time behind a **Show N more** at the
-bottom of that group. Each row carries a **role badge** with the session's real role
-(`displayRole`: Manager · Conductor · Quick worker · Helper · Worker; the host registry role,
-refined by the oc_* seat labels — `labels.quick` → quick worker, `kind`/role helper → helper; a host
+one keeps the last list) and groups it: **Manager Sessions** first (true Managers only), then
+**Full programs** and **Quick programs** (round 7, below), then one group per working folder
+(quick-worker, the home folder, …) for everything that belongs to no program, each listing every
+session of the group, live writable Managers first, then newest created first (`createdAt`: the
+transcript's first record, else the generation start; never the name), 30 at a time behind a
+**Show N more** at the bottom of that group. Line 1 of every row starts with the session's real
+**role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
+History), then its name on one line (ellipsis; the whole name, UUID, folder and role source on
+hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
+`seat_role lead` (or, before it was stamped, a fresh `kind seat`) → lead seat, `kind`/role helper → helper; a host
 session's native transcript takes its host row's role and is shown as **↳ its native transcript**
 under that row; a transcript with no host record: quick-worker folder → quick worker,
 manager-sessions folder + a Manager-Session label → Manager, otherwise History). A name that
 mentions a Manager Session never makes a session a Manager; a worker or Conductor shows its seat
-title and "for Manager-Session-NNN". The **Show** filter covers the whole list. `live`/`sleeping
+title (without the scripts' `[ap:CORE]-001 ▸ ⚡ quick worker ·` prefix) and, outside a program,
+"for Manager-Session-NNN". The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
 (Managers and unknown-role history only; a display-only bounded head read of its transcript),
@@ -231,7 +235,34 @@ small copy button. **✎ Rename** (on hover and on the selected row) turns the n
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
 same display-only `session-names.json` as New Manager. A thin outline marks the entry (session or
 subagent) whose conversation is on screen. The whole list refreshes every ten seconds while visible,
-and after an observed launch/readiness transition.
+and after an observed launch/readiness transition. A **divider** between the list and the
+conversation sets the list's width (drag it, or focus it and use Left/Right, Home/End; 16–70 % of
+the page, default 34 %, remembered in this browser).
+
+**Programs nested (round 7).** Every program session sits in one tree per program: the program row
+(title from its newest Conductor without the `[ap:CORE]-00N ·` prefix; `[ap:CORE] · from
+Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by
+registry number (`-001`, `-002 · resumed` …) → the seats each one started (workers, lead seats, quick
+workers) → their helpers. Edges come only from the immutable launch labels (`ClaudeFacade._lineage`:
+program core, `conductor_n`/`registry_n`, `conductor_id`, a helper's `parent_seat`/`parent`), keyed on
+(program core, Conductor number); the helper → lead edge is the only one by session id. The
+`[ap:CORE]-NNN` title prefix is read only when no number was stamped; an older oc_quick worker with
+no number (started before its Conductor) belongs to row 001. **A session whose parent is not listed
+sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
+wrong parent.** Expanders per program, Conductor and seat are remembered in this browser
+(`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
+once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
+filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
+…`) under each match; a program group's "Show more" counts programs (12 at a time). **OpenCode
+sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
+same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
+outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
+cost, its last five text messages (each clipped) and its `ses_…` id with a copy button — and never
+selects, browses or targets anything in the conversation view; the whole transcript stays in
+CodeNomad. Warm forks and OpenCode sessions that belong to no program are not listed; only program
+sessions created in the last 45 days are. OpenCode is read by the pane server (below), beside the
+Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
+with an "OpenCode unavailable" line (and earlier OpenCode rows marked "last known").
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
 sleeping one says nothing is lost: Send reconnects it. Selecting a live or initializing Manager targets only the integrated panel's actual parent;
 history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
@@ -263,6 +294,13 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`; whole inventory
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
+  Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
+  `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title).
+- `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
+  (Basic auth stays in the server), 4 s bound, cached 8 s, returned as program-tree rows
+  (`opencode_programs.program_rows`); OpenCode down answers `status:"unavailable"` with the reason.
+- `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost
+  and its last five text messages (text parts only, 1200 characters each); never a write.
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.

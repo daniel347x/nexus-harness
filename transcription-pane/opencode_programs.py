@@ -1,0 +1,300 @@
+"""OpenCode program sessions for the sidebar's program tree, and one session's glance (read-only, bounded).
+
+The pane lists OpenCode sessions only where they belong to a program (Conductors, seats, helpers, workers and the
+subagent children under them), so a mixed program reads as one tree beside its Claude Code sessions. Warm forks and
+sessions that belong to no program are not listed. Reading a transcript stays CodeNomad's job: a glance is the
+session's status, outcome, model, cost and its last few text messages.
+
+Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
+timeouts and size bounds; the Claude rows never wait on it (the browser asks separately), and a failure is reported
+as `unavailable`, never as an empty program.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
+LIST_TIMEOUT = 4.0                   # seconds for the whole session list
+GLANCE_TIMEOUT = 5.0
+CACHE_SECONDS = 8.0
+MAX_SESSIONS = 6000                  # read at most this many sessions from OpenCode
+MAX_ROWS = 2500                      # list at most this many program sessions
+WINDOW_DAYS = 45                     # program sessions created within this window
+GLANCE_MESSAGES = 5
+GLANCE_TEXT = 1200                   # characters per glance message
+SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
+CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
+# `[ap:CORE]-NNN · name` is a Conductor; `[ap:CORE](-NNN) ▸ …` a seat, helper or warm fork (the scripts' titles).
+CONDUCTOR_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\]-(\d{3})(?!\d)(?!\s*▸)")
+SEAT_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\](?:-(\d{3}))?\s*▸\s*(⚡\s*quick\s+)?(fork worker|seat|worker|helper|warm)\b", re.I)
+
+
+class Unavailable(Exception):
+    """OpenCode did not answer usably (down, slow, refused, malformed or oversized)."""
+
+
+def default_request(path: str, timeout: float):
+    """GET one OpenCode path with the server-side Basic auth → the unwrapped JSON (bounded read)."""
+    from oc_client import OPENCODE_BASE, auth_header  # the one OpenCode client: base URL + password
+    req = urllib.request.Request(OPENCODE_BASE + path, method="GET",
+                                 headers={"Authorization": auth_header(), "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(READ_LIMIT + 1)
+    except urllib.error.HTTPError as e:
+        raise Unavailable(f"OpenCode GET {path.split('?', 1)[0]}: HTTP {e.code}") from None
+    except Exception as e:  # noqa: BLE001
+        raise Unavailable(f"OpenCode unreachable: {str(e)[:160]}") from None
+    if len(raw) > READ_LIMIT:
+        raise Unavailable("OpenCode response exceeds 16 MiB; not cropped")
+    try:
+        parsed = json.loads(raw) if raw else None
+    except ValueError:
+        raise Unavailable("OpenCode answered with invalid JSON") from None
+    return parsed
+
+
+def _core(value) -> str | None:
+    found = CORE.fullmatch(value.strip()) if isinstance(value, str) else None
+    return found.group(1) if found else None
+
+
+def _number(value) -> int | None:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value):
+        value = int(value)
+    return value if type(value) is int and 1 <= value <= 999 else None
+
+
+def _text(value, limit=4096) -> str | None:
+    return value.strip()[:limit] if isinstance(value, str) and value.strip() else None
+
+
+def _ms(value) -> float | None:
+    """OpenCode stamps milliseconds; the pane's rows carry seconds."""
+    return value / 1000 if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def _model(value) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    name = "/".join(str(value[k]) for k in ("providerID", "id") if isinstance(value.get(k), str) and value[k])
+    if name and isinstance(value.get("variant"), str) and value["variant"] not in ("", "default"):
+        name += "#" + value["variant"]
+    return name[:200] or None
+
+
+def _identity(value) -> str | None:
+    return value if isinstance(value, str) and (SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value)) else None
+
+
+# @beacon[
+#   id=opc-pane@program_rows,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=OpenCode sessions → the sidebar's program-tree rows: metadata first (program, kind, conductor_n/sid, parent_seat, seat_role), the scripts' title prefix only as the fallback (old Conductors carry no metadata), subagent children by parentID; warm forks and non-program sessions dropped. Pure and bounded.,
+# ]
+def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
+    """OpenCode sessions → the program tree's rows (display only). Metadata decides; the title prefix is only the
+    fallback for sessions launched before the scripts stamped it. Subagent children join through parentID."""
+    now = time.time() if now is None else now
+    horizon = now - WINDOW_DAYS * 86400
+    by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
+             and SESSION_ID.fullmatch(s["id"])}
+    rows: dict[str, dict] = {}
+    for sid, s in by_id.items():
+        md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+        parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
+        if s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper") and _core(md.get("program"))):
+            continue                                         # a plain subagent child: joins below, by parentID
+        title = _text(s.get("title")) or ""
+        if md.get("kind") == "warm":
+            continue                                         # a parked warm fork, never a working session
+        core = _core(md.get("program"))
+        cond_title, seat_title = CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title)
+        if seat_title and seat_title.group(4).lower() == "warm":
+            continue
+        kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
+        if not core and cond_title and not kind:
+            core, kind = cond_title.group(1), "conductor"
+        if not core and seat_title:
+            core = seat_title.group(1)
+        if not core:
+            continue                                         # not a program session: not listed
+        if not kind:
+            word = seat_title.group(4).lower() if seat_title else ""
+            kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
+                    else "worker" if word == "worker" and not seat_title.group(3) else "seat")
+        n = _number(md.get("conductor_n"))
+        source = None
+        if n is None:
+            prefix = cond_title or seat_title
+            if prefix and prefix.group(1) == core and _number(prefix.group(2)):
+                n, source = _number(prefix.group(2)), "title"
+        row = {"id": sid, "kind": kind, "program": core}
+        if parent:
+            row["parentId"] = parent                         # e.g. a helper `oc_seat spawn --fire` made its lead's child
+        if n is not None:
+            row["conductorN"] = n
+            if source:
+                row["numberSource"] = source
+        if kind != "conductor":
+            for key, value in (("conductorId", md.get("conductor_sid")), ("parentSeat", md.get("parent_seat"))):
+                if _identity(value):
+                    row[key] = value
+            if md.get("seat_role") in ("lead", "worker"):
+                row["seatRole"] = md["seat_role"]
+            elif md.get("fresh") is True and md.get("kind") in ("seat", "worker"):
+                row["seatRole"] = "lead" if md["kind"] == "seat" else "worker"
+        for key, label in (("quick", "quick"), ("fresh", "fresh"), ("quickProgram", "quick_program")):
+            if isinstance(md.get(label), bool):
+                row[key] = md[label]
+        if isinstance(md.get("manager_session"), str) and re.fullmatch(r"[0-9]{1,6}", md["manager_session"]):
+            row["managerSession"] = md["manager_session"]
+        rows[sid] = row
+    # Subagent children (a Conductor's dispatched workers, a seat's own subagents), along the parentID chain.
+    grew = True
+    while grew:
+        grew = False
+        for sid, s in by_id.items():
+            parent = s.get("parentID")
+            if sid in rows or not isinstance(parent, str) or parent not in rows:
+                continue
+            md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+            if md.get("kind") == "warm":
+                continue
+            rows[sid] = {"id": sid, "kind": "subagent", "program": rows[parent]["program"], "parentId": parent}
+            grew = True
+    out = []
+    for sid, row in rows.items():
+        s = by_id[sid]
+        times = s.get("time") if isinstance(s.get("time"), dict) else {}
+        created = _ms(times.get("created"))
+        if created is not None and created < horizon:
+            continue
+        cost = s.get("cost")
+        row.update(title=_text(s.get("title"), 300) or sid, agent=_text(s.get("agent"), 80), model=_model(s.get("model")),
+                   cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
+                   createdAt=created, updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
+                   outcome=_text(s.get("outcome"), 40) if isinstance(s.get("outcome"), str) else None,
+                   busy=sid in busy)
+        out.append({k: v for k, v in row.items() if v is not None})
+    out.sort(key=lambda r: r.get("createdAt") or 0, reverse=True)
+    return out[:MAX_ROWS]
+
+
+def _message_text(m: dict) -> str:
+    """The readable text of one OpenCode message (text parts only; never tool input/output or reasoning)."""
+    kind = m.get("type")
+    if kind == "assistant":
+        return "\n".join(c.get("text", "") for c in (m.get("content") or [])
+                         if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str))
+    if kind in ("user", "synthetic", "system"):
+        if isinstance(m.get("text"), str):
+            return m["text"]
+        payload = m.get("payload")
+        return payload.get("text", "") if isinstance(payload, dict) and isinstance(payload.get("text"), str) else ""
+    return ""
+
+
+class OpenCodePrograms:
+    """The pane server's one OpenCode reader for the sidebar: a short-lived cached list and per-session glances."""
+
+    def __init__(self, request=default_request, clock=time.time):
+        self.request, self.clock = request, clock
+        self.lock = threading.Lock()
+        self.cached: tuple[float, dict] | None = None
+
+    def _list(self) -> list:
+        sessions, cursor, deadline = [], None, time.monotonic() + LIST_TIMEOUT
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Unavailable("OpenCode session list took longer than 4 s")
+            query = {"limit": 500, **({"cursor": cursor} if cursor else {})}
+            parsed = self.request("/api/session?" + urllib.parse.urlencode(query), remaining)
+            page = parsed.get("data") if isinstance(parsed, dict) else parsed
+            if not isinstance(page, list):
+                raise Unavailable("OpenCode session list has an unexpected shape")
+            sessions.extend(page)
+            cursor = ((parsed.get("cursor") or {}).get("next") if isinstance(parsed, dict) else None)
+            if not cursor or len(page) < 500 or len(sessions) >= MAX_SESSIONS:
+                return sessions[:MAX_SESSIONS]
+
+    def _busy(self, timeout) -> set:
+        parsed = self.request("/api/session/active", timeout)
+        data = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
+        return {sid for sid in (data if isinstance(data, dict) else {}) if isinstance(sid, str)}
+
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms.programs,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/opencode/programs: OpenCode's session list and busy map read server-side (Basic auth never leaves the server), 4 s bound, cached 8 s, turned into program-tree rows; a failure answers status unavailable with the reason, never an empty success.,
+    # ]
+    def programs(self) -> dict:
+        now = self.clock()
+        with self.lock:
+            if self.cached and now - self.cached[0] < CACHE_SECONDS:
+                return self.cached[1]
+            try:
+                sessions = self._list()
+                busy = self._busy(GLANCE_TIMEOUT)
+                result = {"schemaVersion": 1, "backend": "opencode", "status": "complete",
+                          "sessions": program_rows(sessions, busy, now), "read": len(sessions),
+                          "windowDays": WINDOW_DAYS}
+            except Unavailable as e:
+                result = {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e),
+                          "sessions": []}
+            self.cached = (now, result)
+            return result
+
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms.glance,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost and its last few text messages (text parts only, each clipped), read server-side and bounded; never a transcript, never a write.,
+    # ]
+    def glance(self, sid: str) -> dict:
+        if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            raise ValueError("an exact ses_ id is required")
+        base = "/api/session/" + urllib.parse.quote(sid, safe="")
+        try:
+            parsed = self.request(base, GLANCE_TIMEOUT)
+            session = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
+            if not isinstance(session, dict) or session.get("id") != sid:
+                raise Unavailable("OpenCode has no such session")
+            busy = sid in self._busy(GLANCE_TIMEOUT)
+            parsed = self.request(base + "/message?" + urllib.parse.urlencode({"order": "desc", "limit": 24}),
+                                  GLANCE_TIMEOUT)
+        except Unavailable as e:
+            return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "id": sid, "error": str(e)}
+        page = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
+        messages = []
+        for m in page if isinstance(page, list) else []:
+            if not isinstance(m, dict):
+                continue
+            text = _message_text(m).strip()
+            if not text:
+                continue
+            times = m.get("time") if isinstance(m.get("time"), dict) else {}
+            messages.append({"role": m.get("type") if m.get("type") in ("user", "assistant", "synthetic", "system")
+                             else "other", "time": _ms(times.get("created")), "chars": len(text),
+                             "text": text[:GLANCE_TEXT] + ("…" if len(text) > GLANCE_TEXT else "")})
+            if len(messages) >= GLANCE_MESSAGES:
+                break
+        times = session.get("time") if isinstance(session.get("time"), dict) else {}
+        cost = session.get("cost")
+        return {"schemaVersion": 1, "backend": "opencode", "status": "complete", "id": sid,
+                "title": _text(session.get("title"), 300) or sid, "busy": busy,
+                "outcome": _text(session.get("outcome"), 40) if isinstance(session.get("outcome"), str) else None,
+                "model": _model(session.get("model")), "agent": _text(session.get("agent"), 80),
+                "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+                "updatedAt": _ms(times.get("updated")), "idleAt": _ms(times.get("idle")),
+                "messages": list(reversed(messages))}

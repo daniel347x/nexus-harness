@@ -1,0 +1,207 @@
+"""Round 7 sidebar: the program tree's edge data from the host's immutable launch labels (ClaudeFacade._lineage),
+OpenCode's program rows and glance (opencode_programs, a scripted fake OpenCode: no live service), and the two
+read-only /api/opencode routes (same-origin GET, bounded, OpenCode down = an honest `unavailable`)."""
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import opencode_programs
+import server
+from claude_live import ClaudeFacade
+from claude_reader import ClaudeReader
+from opencode_programs import OpenCodePrograms, Unavailable, program_rows
+from test_claude_lockout_batch_a import FleetHost, host_record
+
+CORE = 'UHZREM'
+LEAD = 'cc-b5e93288-0040-4e15-8d21-e9b107a3e450'
+COND = 'cc-44b3fc58-2503-4b76-8a39-f6b379756814'
+NOW = 1_792_090_000.0
+
+
+def record(role, labels, program=f'[ap:{CORE}]', **extra):
+    return {'role': role, 'program': program, 'labels': labels, **extra}
+
+
+class Lineage(unittest.TestCase):
+    def test_a_conductor_carries_its_program_number_and_kind(self):
+        got = ClaudeFacade._lineage(record('conductor', {
+            'title': f'[ap:{CORE}]-002 · ⚡ x', 'kind': 'conductor', 'registry_n': 2, 'program_core': CORE,
+            'entry_action': 'resume', 'quick_program': True, 'manager_session': '183'}))
+        self.assertEqual(got, {'program': CORE, 'kind': 'conductor', 'conductorN': 2, 'quickProgram': True,
+                               'entryAction': 'resume', 'managerSession': '183', 'title': f'[ap:{CORE}]-002 · ⚡ x'})
+
+    def test_seats_and_helpers_carry_their_edges_from_labels(self):
+        lead = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'fresh': True, 'conductor_id': COND, 'conductor_n': 1}))
+        self.assertEqual((lead['kind'], lead['conductorN'], lead['conductorId'], lead['seatRole']), ('seat', 1, COND, 'lead'))
+        helper = ClaudeFacade._lineage(record('helper', {'kind': 'helper', 'quick': True, 'parent_seat': LEAD}, parent=LEAD))
+        self.assertEqual((helper['kind'], helper['parentSeat'], helper['quick']), ('helper', LEAD, True))
+        # oc_quick's worker before its Conductor (older launch): no number; the title prefix [ap:CORE] has none either.
+        early = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': True, 'title': f'[ap:{CORE}] ▸ ⚡ quick worker · t'}))
+        self.assertNotIn('conductorN', early)
+        # A number lost from the labels is read from the title prefix, and says so.
+        titled = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'title': f'[ap:{CORE}]-003 ▸ ⚡ quick worker · t'}))
+        self.assertEqual((titled['conductorN'], titled['numberSource']), (3, 'title'))
+
+    def test_malformed_values_drop_out_and_non_program_sessions_have_none(self):
+        got = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'conductor_n': '1', 'conductor_id': 'cc-short',
+                                                       'parent_seat': 'not an id', 'manager_session': '18x',
+                                                       'seat_role': 'boss', 'quick': 'yes'}))
+        self.assertEqual(got, {'program': CORE, 'kind': 'seat'})
+        self.assertIsNone(ClaudeFacade._lineage(record('Manager', {}, program=None)))
+        self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat'}, program='[ap:bad]')))
+        self.assertIsNone(ClaudeFacade._lineage({'role': 'worker', 'labels': 'not a dict'}))
+
+    def test_the_inventory_row_carries_the_lineage(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        seat = host_record('bbbbbbbb-2222-4222-8222-222222222222', role='worker', cwd='/fixture/quick-worker')
+        seat.update(program=f'[ap:{CORE}]', labels={'kind': 'seat', 'quick': True, 'conductor_n': 1, 'manager_session': '184'})
+        manager = host_record('aaaaaaaa-1111-4111-8111-111111111111', cwd='/fixture/manager-sessions')
+        facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': temp.name}]), FleetHost([manager, seat]))
+        rows = {r['uuid'][:8]: r for r in facade.sessions()['sessions']}
+        self.assertEqual(rows['bbbbbbbb']['lineage'], {'program': CORE, 'kind': 'seat', 'conductorN': 1, 'quick': True,
+                                                       'managerSession': '184'})
+        self.assertNotIn('lineage', rows['aaaaaaaa'])
+
+
+def oc_session(sid, title, metadata=None, parent=None, created=NOW - 3600, **extra):
+    s = {'id': sid, 'title': title, 'metadata': metadata, 'agent': 'quick-ds41-flash', 'cost': 0.0123,
+         'model': {'providerID': 'openrouter', 'id': 'deepseek/deepseek-v4.1-flash', 'variant': 'max'},
+         'time': {'created': created * 1000, 'updated': created * 1000, 'idle': created * 1000 + 5000},
+         'outcome': 'succeeded', **extra}
+    if parent:
+        s['parentID'] = parent
+    return s
+
+
+SESSIONS = [
+    oc_session('ses_cond0000001', '[ap:PGBMNF]-021 · Sample Signal Lab'),                    # title-only Conductor
+    oc_session('ses_child000001', 'Build batch (@quick subagent)', parent='ses_cond0000001'),   # its subagent worker
+    oc_session('ses_helper00001', f'[ap:{CORE}]-001 ▸ ⚡ quick helper · [ap:WB93JF]',
+               {'kind': 'helper', 'quick': True, 'program': f'[ap:{CORE}]', 'parent_seat': LEAD,
+                'conductor_sid': COND, 'conductor_n': 1, 'manager_session': '183'}),
+    oc_session('ses_seat0000001', f'[ap:{CORE}]-001 ▸ worker · recheck',
+               {'kind': 'seat', 'fresh': True, 'seat_role': 'worker', 'program': f'[ap:{CORE}]', 'conductor_n': 1}),
+    oc_session('ses_newcond0001', '[ap:NEWPRG]-001 · ⚡ labelled',
+               {'kind': 'conductor', 'program': '[ap:NEWPRG]', 'conductor_n': 1, 'quick_program': True}),
+    oc_session('ses_warm0000001', f'[ap:{CORE}]-001 ▸ warm · parked', {'kind': 'warm', 'program': f'[ap:{CORE}]'}),
+    oc_session('ses_manager0001', 'Manager-Session-180'),                                       # no program: not listed
+    oc_session('ses_old00000001', '[ap:OLDPRG]-001 · ancient', created=NOW - 90 * 86400),       # outside the window
+]
+
+
+class ProgramRows(unittest.TestCase):
+    def test_metadata_first_title_fallback_children_by_parent_and_warm_or_stray_sessions_dropped(self):
+        rows = {r['id']: r for r in program_rows(SESSIONS, {'ses_seat0000001'}, NOW)}
+        self.assertEqual(set(rows), {'ses_cond0000001', 'ses_child000001', 'ses_helper00001', 'ses_seat0000001',
+                                     'ses_newcond0001'})
+        old = rows['ses_cond0000001']
+        self.assertEqual((old['kind'], old['program'], old['conductorN'], old['numberSource']), ('conductor', 'PGBMNF', 21, 'title'))
+        self.assertEqual((rows['ses_child000001']['kind'], rows['ses_child000001']['parentId']), ('subagent', 'ses_cond0000001'))
+        helper = rows['ses_helper00001']
+        self.assertEqual((helper['kind'], helper['parentSeat'], helper['conductorId'], helper['conductorN']), ('helper', LEAD, COND, 1))
+        seat = rows['ses_seat0000001']
+        self.assertEqual((seat['seatRole'], seat['busy'], seat['model'], seat['cost']),
+                         ('worker', True, 'openrouter/deepseek/deepseek-v4.1-flash#max', 0.0123))
+        self.assertEqual(rows['ses_newcond0001']['quickProgram'], True)
+        self.assertEqual(seat['createdAt'], NOW - 3600)        # seconds, like the Claude rows
+        self.assertFalse(any('metadata' in r or 'password' in json.dumps(r) for r in rows.values()))
+
+
+class FakeOpenCode:
+    def __init__(self, sessions=(), busy=(), messages=(), fail=None):
+        self.sessions, self.busy, self.messages, self.fail, self.calls = list(sessions), set(busy), list(messages), fail, []
+
+    def __call__(self, path, timeout):
+        self.calls.append(path)
+        if self.fail:
+            raise Unavailable(self.fail)
+        if path.startswith('/api/session?'):
+            return {'data': self.sessions, 'cursor': {}}
+        if path == '/api/session/active':
+            return {'data': {sid: {'type': 'busy'} for sid in self.busy}}
+        if path.endswith('/message?order=desc&limit=24'):
+            return {'data': self.messages}
+        sid = path.rsplit('/', 1)[1]
+        return {'data': next((s for s in self.sessions if s['id'] == sid), None)}
+
+
+class Reader(unittest.TestCase):
+    def test_programs_are_cached_briefly_and_an_outage_is_unavailable_never_empty(self):
+        clock = [NOW]
+        fake = FakeOpenCode(SESSIONS)
+        reader = OpenCodePrograms(request=fake, clock=lambda: clock[0])
+        first = reader.programs()
+        self.assertEqual((first['status'], len(first['sessions'])), ('complete', 5))
+        reader.programs()
+        self.assertEqual(len([c for c in fake.calls if c.startswith('/api/session?')]), 1)   # cached
+        clock[0] += 9
+        fake.fail = 'OpenCode unreachable: refused'
+        down = reader.programs()
+        self.assertEqual((down['status'], down['error'], down['sessions']), ('unavailable', 'OpenCode unreachable: refused', []))
+
+    def test_a_glance_is_text_only_newest_five_clipped_and_needs_an_exact_id(self):
+        messages = [{'type': 'assistant', 'time': {'created': (NOW - i) * 1000},
+                     'content': [{'type': 'reasoning', 'text': 'secret thinking'}, {'type': 'tool', 'name': 'bash'},
+                                 {'type': 'text', 'text': ('y' * 2000) if i == 0 else f'answer {i}'}]} for i in range(8)]
+        messages.insert(3, {'type': 'user', 'time': {'created': NOW * 1000}, 'text': 'the prompt'})
+        fake = FakeOpenCode(SESSIONS, busy={'ses_seat0000001'}, messages=messages)
+        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
+        self.assertEqual((got['status'], got['busy'], got['outcome']), ('complete', True, 'succeeded'))
+        texts = [m['text'] for m in got['messages']]
+        self.assertEqual(len(texts), 5)
+        self.assertEqual(texts[-1], 'y' * 1200 + '…')                          # newest last, clipped
+        self.assertIn('the prompt', texts)
+        self.assertFalse(any('secret thinking' in t or 'bash' in t for t in texts))
+        self.assertEqual(got['messages'][-1]['chars'], 2000)
+        for bad in ('ses_x', '../api/credential', 'cc-44b3fc58-2503-4b76-8a39-f6b379756814', None):
+            with self.assertRaises(ValueError):
+                OpenCodePrograms(request=fake).glance(bad)
+        fake.fail = 'OpenCode GET /api/session: HTTP 500'
+        self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')['status'], 'unavailable')
+
+
+class Routes(unittest.TestCase):
+    def setUp(self):
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.opencode_programs = OpenCodePrograms(request=FakeOpenCode(SESSIONS), clock=lambda: NOW)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
+
+    def request(self, route, method='GET', headers=None):
+        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
+        connection.request(method, route, headers=headers or {})
+        response = connection.getresponse()
+        reply = json.loads(response.read())
+        connection.close()
+        return response.status, reply
+
+    def test_same_origin_get_only_with_a_validated_id(self):
+        status, reply = self.request('/api/opencode/programs')
+        self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 5))
+        status, reply = self.request('/api/opencode/glance?id=ses_seat0000001')
+        self.assertEqual((status, reply['id']), (200, 'ses_seat0000001'))
+        for route, method, headers, code in (
+                ('/api/opencode/programs', 'GET', {'Origin': 'http://evil.example'}, 403),
+                ('/api/opencode/programs', 'POST', {}, 405),
+                ('/api/opencode/programs?x=1', 'GET', {}, 400),
+                ('/api/opencode/glance?id=../credential', 'GET', {}, 400),
+                ('/api/opencode/glance?id=ses_seat0000001&id=ses_seat0000002', 'GET', {}, 400),
+                ('/api/opencode/credential', 'GET', {}, 404),
+                ('/api/opencode/programs', 'OPTIONS', {}, 403)):
+            status, _ = self.request(route, method, headers)
+            self.assertEqual(status, code, (route, method, headers))
+
+
+if __name__ == '__main__':
+    unittest.main()
