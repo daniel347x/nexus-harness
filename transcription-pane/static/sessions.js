@@ -183,10 +183,18 @@
     // must never override the inventory's host truth (refreshed every 10 s).
     function activeNow(row) {
       if(row?.source!=='host' || ended(row))return false;
-      const fresh=state.session?.sessionRef===row.sessionRef && !!state.liveState && Date.now()-(state.liveStateAt||0)<5000;
-      // Inventory rows carry the host record nested under liveState (refreshed every 10 s).
+      // Two copies of a session's host record: the inventory row's nested liveState (listed every
+      // ~10 s) and, for the selected session, its own poll's liveState. The NEWER one decides the
+      // turn flags; streamed activity additionally needs a fresh poll, so a paused view never spins.
+      const selected=state.session?.sessionRef===row.sessionRef && !!state.liveState;
       const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
-      const live=fresh ? {...listed,...state.liveState} : listed;
+      const polledNewer=selected && (state.liveStateAt||0)>=(state.inventoryAt||0);
+      // Activity is derived from the indexed stream: while a cold re-read is still catching up it
+      // describes an old moment (an hours-old tool call), so it counts only once fully indexed.
+      const progress=state.sourceProgress,caughtUp=!progress || !Number.isSafeInteger(progress.sourceBytes) ||
+        progress.indexedBytes>=progress.sourceBytes;
+      const fresh=selected && caughtUp && Date.now()-(state.liveStateAt||0)<5000;
+      const live=polledNewer ? {...listed,...state.liveState} : listed;
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0) ||
         (fresh && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
     }
@@ -354,7 +362,7 @@
         for(const row of data.sessions) {
           if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
         }
-        state.inventory=data.sessions;inventory();
+        state.inventory=data.sessions;state.inventoryAt=Date.now();inventory();
         message('sessions-status',`${data.status} · ${data.sessions.length} on this page${data.hasMore?' · More sessions available':''}\n`+(data.diagnostics||[]).map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration)message('sessions-status','List unavailable: '+e.message+' · Refresh starts a new scan.',true);}
       state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();
