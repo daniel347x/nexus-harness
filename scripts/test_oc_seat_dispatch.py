@@ -108,9 +108,10 @@ def test_an_opencode_fresh_worker(host, opencode):
     assert c["agent"] == "sol61-xhigh" and "directory" not in c          # the server's own folder: home, ~/AGENTS.md
     assert c["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}
     assert c["title"] == "[ap:PROG]-003 ▸ worker · the unit"
-    assert c["metadata"] == {"kind": "worker", "fresh": True, "program": "[ap:PROG]", "socket": "[ap:SOCK]",
-                             "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol", "manager_session": "183",
-                             "variant": "xhigh", "conductor_sid": "cc-cond", "conductor_n": 3, "context_target": 0.4}
+    assert c["metadata"] == {"kind": "seat", "fresh": True, "seat_role": "worker", "program": "[ap:PROG]",
+                             "socket": "[ap:SOCK]", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol",
+                             "manager_session": "183", "variant": "xhigh", "conductor_sid": "cc-cond", "conductor_n": 3,
+                             "context_target": 0.4}
     assert opencode["validated"] == [({"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}, {})]
     assert opencode["sent"] == [("ses_fresh1", oc_seat.dispatch_prompt(sid="ses_fresh1", socket="[ap:SOCK]",
                                                                          program="[ap:PROG]", lead=False))]
@@ -118,11 +119,20 @@ def test_an_opencode_fresh_worker(host, opencode):
     assert "launch" not in host.methods()
 
 
+def test_a_fresh_seat_is_a_worker_to_the_context_status_plugin():
+    """OpenCode's context_status gives a session the WORKER target (land_by) only when it has a parent or its
+    metadata.kind is seat | helper (plugins/context-status.ts); a top-level fresh seat must therefore say seat, or an
+    ordinary worker would be told to aim at the Conductor's earlier handoff line."""
+    plugin = (oc_seat.REPO / "plugins" / "context-status.ts").read_text(encoding="utf-8")
+    assert 'seatKind === "seat"' in plugin
+
+
 def test_an_opencode_fresh_lead_seat_and_a_level_override(host, opencode):
     sid, out = run(oc_seat.start_dispatch, agent="ds41-flash", socket="[ap:SEAT]", program="[ap:PROG]", lead=True,
                    variant="low")
     (c,) = opencode["created"]
-    assert c["metadata"]["kind"] == "seat" and c["metadata"]["fresh"] is True and c["metadata"]["variant"] == "low"
+    assert (c["metadata"]["kind"], c["metadata"]["seat_role"], c["metadata"]["fresh"]) == ("seat", "lead", True)
+    assert c["metadata"]["variant"] == "low"
     assert c["model"]["variant"] == "low" and c["title"] == "[ap:PROG]-003 ▸ seat · [ap:SEAT]"
     assert opencode["sent"][0][1].startswith(f"You are a LEAD SEAT (session {sid})")
     assert "🚀 LEAD SEAT ses_fresh1" in out
@@ -141,14 +151,16 @@ def test_an_agent_opencode_has_not_installed_refuses_before_any_session(host, op
 def test_the_socket_guard_counts_a_busy_fresh_worker_on_either_backend(host, opencode, monkeypatch):
     monkeypatch.setattr(oc_seat, "oc_status", lambda: (True, {"ses_busy": {}}))
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [
-        {"id": "ses_busy", "title": "fresh worker", "metadata": {"kind": "worker", "fresh": True, "socket": "[ap:S]"}}])
+        {"id": "ses_busy", "title": "fresh worker", "metadata": {"kind": "seat", "fresh": True, "seat_role": "worker",
+                                                                  "socket": "[ap:S]"}}])
     for agent in ("sol61-xhigh", "opus55"):
         with pytest.raises(SystemExit, match="still running") as e:
             oc_seat.start_dispatch(agent=agent, socket="[ap:S]", program="[ap:P]")
         assert "ses_busy" in str(e.value)
     monkeypatch.setattr(oc_seat, "oc_status", lambda: (True, {}))
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
-    busy = live(2, socket="[ap:S]", pending_message_uuids=["m"], labels={"kind": "worker", "fresh": True})
+    busy = live(2, socket="[ap:S]", pending_message_uuids=["m"],
+                labels={"kind": "seat", "fresh": True, "seat_role": "worker"})
     host.records[busy["execution_id"]] = busy
     with pytest.raises(SystemExit, match="still running"):
         oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:S]", program="[ap:P]")
@@ -172,8 +184,8 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
         "[ap:SOCK]", "[ap:PROG]", None, "cc-cond", 0.5)
     labels = p["labels"]
     assert labels["title"] == "[ap:PROG]-003 ▸ worker · spec"
-    assert (labels["kind"], labels["fresh"], labels["manager_session"], labels["variant"], labels["composer"]) == (
-        "worker", True, "183", "high", "cast-worker")
+    assert (labels["kind"], labels["seat_role"], labels["fresh"], labels["manager_session"], labels["variant"],
+            labels["composer"]) == ("seat", "worker", True, "183", "high", "cast-worker")
     assert (labels["conductor_id"], labels["conductor_n"], labels["model_ref"]) == ("cc-cond", 3,
                                                                                     "anthropic/claude-opus-5-5#high")
     assert "quick" not in labels
@@ -186,7 +198,8 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
 def test_a_claude_fresh_lead_seat_at_its_level(host):
     sid, out = run(oc_seat.start_dispatch, agent="opus55-xhigh", socket="[ap:LEAD]", program="[ap:PROG]", lead=True)
     assert host.launched["effort"] == "xhigh" and host.launched["role"] == "worker"
-    assert host.launched["labels"]["kind"] == "seat" and host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD]"
+    assert (host.launched["labels"]["kind"], host.launched["labels"]["seat_role"]) == ("seat", "lead")
+    assert host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD]"
     assert host.sent[-1].startswith(f"You are a LEAD SEAT (session {sid}) in program [ap:PROG], started fresh")
     assert f"🚀 LEAD SEAT {sid}" in out
     run(oc_seat.start_dispatch, agent="opus5", socket="[ap:L2]", program="[ap:PROG]", variant="max")
@@ -235,7 +248,7 @@ def test_dispatch_then_wait_info_and_socket_on_a_claude_seat(host, monkeypatch):
     code, out = cli(monkeypatch, "info", eid)
     assert code == 0 and eid in out
     code, out = cli(monkeypatch, "socket", "[ap:JOB]")
-    assert code == 0 and out.startswith(f"{eid} · idle · worker · fresh · Claude Code")
+    assert code == 0 and out.startswith(f"{eid} · idle · seat · fresh worker · Claude Code")
 
 
 def test_the_cli_requires_agent_socket_and_program():
@@ -268,10 +281,10 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
 
 def test_socket_marks_a_fresh_opencode_session(monkeypatch, host):
     monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [
-        {"id": "ses_w", "title": "w", "time": {"created": 1_000}, "metadata": {"socket": "[ap:J]", "kind": "worker",
-                                                                               "fresh": True}}])
+        {"id": "ses_w", "title": "w", "time": {"created": 1_000}, "metadata": {"socket": "[ap:J]", "kind": "seat",
+                                                                               "fresh": True, "seat_role": "lead"}}])
     code, out = cli(monkeypatch, "socket", "[ap:J]")
-    assert out.startswith("ses_w · idle · worker · fresh · created")
+    assert out.startswith("ses_w · idle · seat · fresh lead · created")
 
 
 # ------------------------------------------------------------------------------------ create / fork stay OpenCode

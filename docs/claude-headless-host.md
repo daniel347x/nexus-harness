@@ -423,10 +423,11 @@ by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast 
 worker, or with `--lead` a lead seat with no seat base, and sends it the one worker line (who it is
 and its id, then *read the Primary Worker Clause, then the socket*). An `anthropic/*` cast agent
 (`opus55*`, `opus5`) runs on Claude Code: the cast prompt below, role `worker`, cwd `$HOME`, labels
-`kind: worker|seat`, `fresh: true`, `title`, `conductor_id`/`_n`, the quota guard and seat cap.
+`kind: seat`, `fresh: true`, `seat_role: worker|lead`, `title`, `conductor_id`/`_n`, the quota guard and seat cap.
 Every other agent runs on OpenCode: a new session for the installed cast agent with its model and
 level, no directory (the server's home folder, so it reads `~/AGENTS.md` as a subagent worker did),
-metadata `kind: worker|seat`, `fresh: true`. Quick agents, the Manager's and the conductor refuse;
+metadata `kind: seat` (OpenCode's `context_status` then gives it the worker's landing target), `fresh: true`,
+`seat_role: worker|lead`. Quick agents, the Manager's and the conductor refuse;
 `--program` is required. `wait`, `info`, `socket`, `resume` (and `cancel`/`resolve` for `cc-`) work
 on what it starts; the socket guard counts it on both backends; `wait` makes no cache claim for it.
 A fresh lead seat's helpers fork from an OpenCode helper base or start quick, `--parent-seat` its id.

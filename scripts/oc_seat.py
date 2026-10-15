@@ -81,9 +81,10 @@ warns and `list` marks it stale.
 
 FRESH SEATS (plan [ap:0OP1FK]; Dan: never a subagent inside a program). `dispatch` starts every program worker and
 every fresh lead seat as a top-level session of its own: no seat base, no fork, no parent. OpenCode: a new session for
-the cast agent in the home folder (so it reads ~/AGENTS.md, as a subagent worker did), metadata kind worker | seat with
-fresh=true. Claude Code: the cast worker prompt (agent body + agents/AGENTS.md, adapted), cwd $HOME, role worker.
-`wait`, `info`, `socket`, `resume` and (Claude) `cancel`/`resolve` work on what it starts; the socket guard counts it.
+the cast agent in the home folder (so it reads ~/AGENTS.md, as a subagent worker did), metadata kind seat (so its
+context_status lands at the worker target), fresh=true, seat_role worker | lead. Claude Code: the cast worker prompt
+(agent body + agents/AGENTS.md, adapted), cwd $HOME, role worker. `wait`, `info`, `socket`, `resume` and (Claude)
+`cancel`/`resolve` work on what it starts; the socket guard counts it.
 
 CLAUDE SEATS (overnight build U1b, plan [ap:0OP1FK]). An agent or --model whose provider is `anthropic` runs on CLAUDE
 CODE (Dan's Max subscription) through the local Claude host, not on OpenCode (oc_backend.backend_for; the emergency
@@ -608,7 +609,7 @@ def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
     for s in oc_sessions():
         md = s.get("metadata") or {}
         on = md.get("socket") or ""
-        if md.get("kind") in ("seat", "helper", "worker") and (ap_core(on) or on) == core and s.get("id") in status:
+        if md.get("kind") in ("seat", "helper") and (ap_core(on) or on) == core and s.get("id") in status:
             hits.append(s)
     return ok, hits + claude_busy_on_socket(socket)
 
@@ -1215,10 +1216,10 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     model_str = f"{model_ref['providerID']}/{model_ref['id']}"
     validate_cast_runtime(model_ref, agent)
     cond = conductor_of(program) if lookup_conductor else None
-    kind = "seat" if lead else "worker"
-    full_title = f"{title_prefix(program, cond)} ▸ {kind} · {title or socket}".strip()
-    meta = {"kind": kind, "fresh": True, "program": program, "socket": socket, "agent": agent, "model": model_str,
-            "manager_session": manager_session()}
+    seat_role = "lead" if lead else "worker"
+    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {title or socket}".strip()
+    meta = {"kind": "seat", "fresh": True, "seat_role": seat_role, "program": program, "socket": socket, "agent": agent,
+            "model": model_str, "manager_session": manager_session()}
     if variant:
         meta["variant"] = variant
     if cond:
@@ -1239,7 +1240,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fresh seat on Claude Code (Dan's Max): model/level from the cast agent (or --model/--variant), the socket guard (both backends), the composed cast prompt, labels mirroring OpenCode metadata (kind worker|seat, fresh), cwd $HOME, then oc_claude.start (quota guard + seat cap, launch, ready, send, acknowledged) → cc-….,
+#   comment=A fresh seat on Claude Code (Dan's Max): model/level from the cast agent (or --model/--variant), the socket guard (both backends), the composed cast prompt, labels mirroring OpenCode metadata (kind seat, fresh, seat_role worker|lead), cwd $HOME, then oc_claude.start (quota guard + seat cap, launch, ready, send, acknowledged) → cc-….,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -1251,10 +1252,10 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
     guard_socket(socket, force)
     composed = compose_cast_prompt(agent)
     cond = conductor_of(program) if lookup_conductor else None
-    kind = "seat" if lead else "worker"
     who = "LEAD SEAT" if lead else "WORKER"
-    full_title = f"{title_prefix(program, cond)} ▸ {kind} · {title or socket}".strip()
-    labels = {"title": full_title, "kind": kind, "fresh": True, "manager_session": manager_session(),
+    full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {title or socket}".strip()
+    labels = {"title": full_title, "kind": "seat", "fresh": True, "seat_role": "lead" if lead else "worker",
+              "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], "composer": composed["kind"],
               "prompt_sha256": composed["prompt_sha256"][:16]}
     if cond:
@@ -1308,13 +1309,15 @@ def cmd_socket(a) -> int:
         on = md.get("socket") or ""
         if on and (ap_core(on) or on) == core:
             flavour = (" · fork" if md.get("fork") else " · quick" if md.get("quick") else
-                       " · fresh" if md.get("fresh") else "")
+                       f" · fresh {md.get('seat_role') or ''}".rstrip() if md.get("fresh") else "")
             state = ("BUSY" if s["id"] in status else "idle") if ok else "?"
             rows.append(((s.get("time") or {}).get("created") or 0, s["id"], state, f"{md.get('kind') or '?'}{flavour}",
                          s.get("title") or ""))
     for c in claude_sessions_on_socket(a.socket):
         created = int(float(c.get("created") or 0) * 1000)          # host records: epoch seconds
-        flavour = " · quick" if c.get("quick") else (" · fresh" if (c.get("labels") or {}).get("fresh") else "")
+        lab = c.get("labels") or {}
+        flavour = " · quick" if c.get("quick") else (f" · fresh {lab.get('seat_role') or ''}".rstrip() if lab.get("fresh")
+                                                    else "")
         rows.append((created, c["id"], "BUSY" if c.get("busy") else "idle",
                      f"{c.get('kind') or '?'}{flavour} · Claude Code", c.get("title") or ""))
     if not ok:
