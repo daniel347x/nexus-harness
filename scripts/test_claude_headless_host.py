@@ -516,6 +516,24 @@ def test_mismatched_echo_background_results_and_exact_large_original(tmp_path):
     asyncio.run(scenario())
 
 
+def test_system_status_frames_never_hold_settlement(tmp_path):
+    """Known status notices and unknown system subtypes are logged; neither sets protocol attention."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            for subtype in ('thinking_tokens', 'vcs_state_changed', 'some_future_notice'):
+                data = (json.dumps({'type': 'system', 'subtype': subtype, 'uuid': str(uuid.uuid4()),
+                                    'session_id': session.sid}) + '\n').encode()
+                offset = host.store.append_bytes(session.sid, 1, 'stdout', data)
+                session.frame(data, offset, len(data))
+            assert not session.record.get('protocol_attention')
+            logged = [e for e in host.store.replay(limit=500)['events'] if e['kind'] == 'unknown_system_subtype']
+            assert [e['detail']['subtype'] for e in logged] == ['some_future_notice']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 def test_secret_safe_endpoint_error_does_not_echo_credentials(tmp_path):
     from claude_headless.launch import _validate_endpoint
     with pytest.raises(ValueError) as error:

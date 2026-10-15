@@ -611,8 +611,11 @@ class NativeSession:
         if typ == 'system' and event.get('subtype') not in (
                 'init', 'status', 'session_state_changed', 'api_retry', 'task_started', 'task_updated',
                 'task_progress', 'task_notification', 'background_tasks_changed', 'permission_denied',
-                'compact_boundary', 'local_command_output', 'turn_duration'):
-            self.update(protocol_attention=True)
+                'compact_boundary', 'local_command_output', 'turn_duration',
+                'thinking_tokens', 'vcs_state_changed'):
+            # A system frame is a status notice: it carries no input, result or effect. An unknown
+            # subtype is retained and logged, never a settlement hold (nothing can be lost by it).
+            self.event('unknown_system_subtype', {'frame_cursor': cursor, 'subtype': event.get('subtype')})
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'permission_denied'):
             if event.get('subtype') == 'permission_denied':
                 self.host.supervisor.incident(self.record, 'permission_denied', source_cursor=cursor,
