@@ -764,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
             reader = reader.history
         if result.get("change") != "append" or not args.get("cursor"):
             return
+        if result.get("status") in ("indexing", "validating") and not result.get("events"):
+            return  # the reader's "nothing new yet" answer while a growing file re-verifies
         with reader.lock:
             identity, start, direction = reader._get(args["cursor"], "event-cursor")[:3]
             if direction != "delta":

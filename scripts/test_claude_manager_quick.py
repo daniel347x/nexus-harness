@@ -157,6 +157,101 @@ def test_agent_background_allows_send_but_blocks_destructive_close(tmp_path):
     asyncio.run(scenario())
 
 
+def test_running_background_agent_never_blocks_send_only_the_own_turn_does(tmp_path):
+    """Observed 2.1.299 order: native session_state stays running after the primary
+    result while a background agent works; only primary init..result is the own turn."""
+    from claude_headless.host import own_turn_busy
+    async def scenario():
+        host, session, _ = await setup(tmp_path)
+        try:
+            state = lambda value: frame(session, {'type':'system','subtype':'session_state_changed','state':value})
+            mid = await held(session)
+            session.update(native_state_required=True)
+            frame(session, {'type':'system','subtype':'init'})
+            state('running')
+            frame(session, {'type':'system','subtype':'task_started','task_id':'agent-id','run_id':'agent-run',
+                'task_type':'local_agent','is_backgrounded':True,'tool_use_id':'agent-call','description':'Bake-off'})
+            frame(session, {'type':'result','uuid':'main-result','subtype':'success','is_error':False,'user_message_uuid':mid})
+            # Child permission prompts flip native state, still not the Manager's turn.
+            state('requires_action')
+            frame(session, {'type':'control_request','request_id':'child-perm','request':{'subtype':'can_use_tool',
+                'tool_name':'Bash','input':{'command':'true'},'tool_use_id':'child-bash','agent_id':'agent-id'}})
+            assert session.record['pending_native_requests']['child-perm']['agent_id'] == 'agent-id'
+            state('running')
+            assert session.record['primary_turn_open'] is False and own_turn_busy(session.record) is None
+            sent = await session.send(str(uuid.uuid4()),'while the child runs','while the child runs')
+            assert sent['durable'] and session.record['background_unsettled']
+            frame(session, {'type':'result','uuid':'second','subtype':'success','is_error':False,'user_message_uuid':sent['message_uuid']})
+            # The child's completion wakes the Manager: an autonomous own turn blocks again.
+            frame(session, {'type':'system','subtype':'init'})
+            with pytest.raises(RuntimeError, match='working on its own turn'):
+                await session.send(str(uuid.uuid4()),'during own turn','during own turn')
+            frame(session, {'type':'result','uuid':'third','subtype':'success','is_error':False,
+                'origin':{'kind':'task-notification'}})
+            assert own_turn_busy(session.record) is None
+            state('unknown')
+            assert 'not known' in own_turn_busy(session.record)
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_pinned_cli_session_state_probe_second_send_while_child_holds(tmp_path):
+    """Isolated loopback probe of the pinned CLI with production's session-state events:
+    native state stayed 'running' after the primary result while the child held, the
+    old gate refused there, the own-turn gate does not; and the effort variant reached
+    the child's requests (output_config.effort max vs the parent's low)."""
+    from claude_headless.host import own_turn_busy
+    fixture = json.loads((Path(__file__).parent/'fixtures/claude-agent-session-state-2.1.299.json').read_text())
+    split = fixture['second_send_before_index']
+    async def scenario():
+        host, session, _ = await setup(tmp_path)
+        try:
+            # The probe ran a synthetic provider; align its model echo with this host's
+            # applied setting so the model witness stays out of the question.
+            model = (session.record.get('controls_effective') or {}).get('model')
+            for event in fixture['events']:
+                if event.get('subtype') == 'init':
+                    event['model'] = model
+                if event.get('type') == 'assistant' and not event.get('parent_tool_use_id'):
+                    event['message']['model'] = model
+            for event in fixture['events'][:split]:
+                frame(session, event)
+            assert session.record['native_session_state'] == 'running'
+            assert session.record['primary_turn_open'] is False and session.record['background_unsettled']
+            assert own_turn_busy(session.record) is None
+            sent = await session.send(str(uuid.uuid4()), 'second while child holds', 'second while child holds')
+            assert sent['durable']
+            for event in fixture['events'][split:]:
+                frame(session, event)
+            assert session.record['native_session_state'] == 'idle' and not session.record['background_unsettled']
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+    assert 'output_config.effort max' in fixture['provenance']['note']
+
+
+def test_effort_variants_share_the_one_doctrine():
+    definitions, evidence = quick_agent.manager_quick_definition()
+    assert set(definitions) == {'manager-quick', 'manager-quick-medium', 'manager-quick-high',
+                                'manager-quick-xhigh', 'manager-quick-max'}
+    assert 'effort' not in definitions['manager-quick']
+    for level in ('medium', 'high', 'xhigh', 'max'):
+        variant = definitions['manager-quick-' + level]
+        assert variant['effort'] == level and variant['prompt'] == definitions['manager-quick']['prompt']
+        assert variant['model'] == 'inherit' and variant['disallowedTools'] == ['Agent'] and 'tools' not in variant
+        assert level in variant['description']
+    assert evidence['effort_variants'][-1] == 'manager-quick-max'
+    assert 'manager-quick-xhigh' in manager.compose_manager_prompt()['text']
+
+
+def test_conservative_gate_before_any_turn_closed():
+    from claude_headless.host import own_turn_busy
+    assert own_turn_busy({'native_session_state':'running'}) == 'the Manager is working on its own turn'
+    assert own_turn_busy({'native_session_state':'requires_action','primary_turn_open':True})
+    assert own_turn_busy({'native_session_state':'idle','native_state_required':True}) is None
+
+
 def test_observed_pinned_cli_agent_lifecycle_fixture(tmp_path):
     fixture = json.loads((Path(__file__).parent/'fixtures/claude-agent-2.1.299.json').read_text())
     proof = fixture['provenance']

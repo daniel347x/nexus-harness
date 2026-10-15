@@ -339,6 +339,27 @@ def _shared_context():
     return shared
 
 
+class LeafPath(list):
+    """A selected main/agent path; ``leaf`` is the walked leaf UUID (its identity), which
+    is not always the last element once parallel-call result side records are absorbed."""
+    leaf = None
+
+
+def leaf_uuid(selected):
+    return getattr(selected, "leaf", None) or (selected[-1].uuid if selected else None)
+
+
+def stamp_seconds(value):
+    """Native ISO-8601 record timestamp -> epoch seconds for display; anything else None."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 @dataclass
 class Record:
     offset: int
@@ -356,6 +377,7 @@ class Record:
     thinking: list = field(default_factory=list)
     replay: int = 0
     content_hash: str | None = None  # exact lexical content witness for conservative host/history overlap
+    time: float | None = None  # display-only: the record's native ISO timestamp as epoch seconds
 
 
 @dataclass
@@ -683,6 +705,7 @@ class ClaudeReader:
             if uuid is not None and not UUID.fullmatch(uuid):
                 raise ValueError("invalid record UUID")
             record.uuid, record.parent = uuid, parent
+            record.time = stamp_seconds(scalar(fields, "timestamp", "string"))
             agent = scalar(fields, "agentId", "string")
             if agent is not None and (not agent or len(agent) > 256):
                 raise ValueError("invalid agent identity")
@@ -1250,15 +1273,49 @@ class ClaudeReader:
         records = {r.uuid: r for r in index.records if r.scope == scope and r.uuid and r.kind != "replay"}
         parents = {r.parent for r in records.values() if r.parent in records}
         leaves = [r for uid, r in records.items() if uid not in parents]
+        # Parallel tool calls: native 2.1.299 writes one assistant record per tool_use
+        # block (chained), parents each tool_result on ITS OWN tool_use record, and the
+        # turn continues from one of those results. The other tool_use/tool_result
+        # records form dead-end "plumbing" side chains hanging off an assistant tool_use
+        # record of the main chain. They are not conversation branches: they never count
+        # as leaves and join the selected path below in file order, so every call shows
+        # its result. Anything else (a re-roll/edit fork) stays an explicit choice.
+        def plumbing(r):
+            return ((r.kind == "user" and r.results and not r.prose_bytes and not r.calls) or
+                    (r.kind == "assistant" and r.calls and not r.prose_bytes))
+        side = {}
+        if len(leaves) > 1:
+            open_leaves = [r for r in leaves if not plumbing(r)]
+            main = open_leaves[0] if len(open_leaves) == 1 else None
+            if not open_leaves:
+                depth = {}
+                for uid, r in records.items():
+                    depth[uid] = depth.get(r.parent, 0) + 1
+                main = max(leaves, key=lambda r: (depth.get(r.uuid, 0), r.offset))
+            if main is not None:
+                chain, at = set(), main
+                while at is not None and at.uuid not in chain:
+                    chain.add(at.uuid)
+                    at = records.get(at.parent)
+                for r in leaves:
+                    if r is main:
+                        continue
+                    at, walked = r, []
+                    while at is not None and at.uuid not in chain and plumbing(at) and at not in walked:
+                        walked.append(at)
+                        at = records.get(at.parent)
+                    if at is not None and at.uuid in chain and at.kind == "assistant" and at.calls and not at.prose_bytes:
+                        side[r.uuid] = (at.uuid, walked)
+        real = [r for r in leaves if r.uuid not in side]
         choices = [{"leafRef": self._ref("leaf", (index.store, index.path, scope, r.uuid, index.epoch)),
-                    "uuid": r.uuid} for r in leaves]
+                    "uuid": r.uuid} for r in real]
         if leafRef:
             sid, path, sc, uid, epoch = self._get(leafRef, "leaf")
             if (sid, path, sc, epoch) != (index.store, index.path, scope, index.epoch) or uid not in records:
                 raise ReaderError(409, "stale-epoch", "leaf identity changed; reselect")
             leaf = records[uid]
-        elif len(leaves) == 1:
-            leaf = leaves[0]
+        elif len(real) == 1:
+            leaf = real[0]
         else:
             return None, choices
         path, seen = [], set()
@@ -1274,7 +1331,17 @@ class ClaudeReader:
                 raise ReaderError(409, "ambiguous", "missing parent linkage")
             at = records.get(at.parent)
         self._stable(index)
-        return list(reversed(path)), choices
+        result = LeafPath(reversed(path))
+        if side:
+            # Absorb the plumbing side chains attached to this path, in file order
+            # (append-only, so later arrivals extend the path, never reorder it).
+            on_path = {r.uuid for r in path}
+            extra = {r.uuid: r for attach, walked in side.values() if attach in on_path
+                     for r in walked if r.uuid not in on_path and (scope, r.uuid) not in index.ambiguous}
+            if extra:
+                result = LeafPath(sorted(path + list(extra.values()), key=lambda r: r.offset))
+        result.leaf = leaf.uuid  # the path's identity: the walked leaf, not a side record
+        return result, choices
 
     def _extension(self, index, scope, selected):
         current, choices = self._path(index, scope)
@@ -1336,10 +1403,26 @@ class ClaudeReader:
                         raise ReaderError(409, "stale-epoch", "cursor scope/epoch changed")
                     leafRef = self._ref("leaf", expected) if expected[3] is not None else None
                 selected, choices = self._path(index, scope, leafRef) if index.status in ("complete", "incomplete-tail", "index-limit") else (None, [])
+                if cursor and selected is None and index.status in ("indexing", "validating"):
+                    # A growing transcript re-verifies its indexed prefix in bounded steps
+                    # (a large running subagent takes a few requests per append). That is
+                    # not an identity change: answer "nothing new yet" with the same cursor
+                    # so the viewer simply asks again, instead of a hard reselect refusal.
+                    expected = self._get(cursor, "event-cursor")[0]
+                    return envelope(sessionRef=self._ref("session", (index.store, index.path)),
+                                    scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", expected),
+                                    fileEpoch=index.epoch, targetRef=self._ref("target", expected)
+                                    if scope == "main" and expected[3] is not None and not self._agent(index.store, index.path) else None,
+                                    events=[], branches=[], traces=[], diagnostics=[], indexRevision=index.revision,
+                                    snapshotRevision=index.revision, status=index.status, hasMore=False,
+                                    change="append", nextCursor=None, deltaCursor=cursor,
+                                    sourceProgress={"indexedBytes": index.offset, "indexedRecords": len(index.records),
+                                                    "sourceBytes": index.signature[2] if index.signature else None,
+                                                    "status": index.status, "kind": "native-transcript"})
             path_status = "index-limit" if index.status == "index-limit" else (
                 "complete" if selected is not None else "ambiguous" if index.status == "complete" else index.status)
             selected = selected or []
-            uid = selected[-1].uuid if selected else None
+            uid = leaf_uuid(selected)
             identity = (index.store, index.path, scope, uid, index.epoch)
             start = 0
             diagnostic_start = 0
@@ -1355,7 +1438,7 @@ class ClaudeReader:
                 snapshot_revision = boundary_revision
                 if direction == "delta":
                     selected, choices = self._extension(index, scope, selected)
-                    uid = selected[-1].uuid if selected else None
+                    uid = leaf_uuid(selected)
                     identity = (index.store, index.path, scope, uid, index.epoch)
                     snapshot_revision = index.revision
             # Incomplete history remains browseable, never a complete context/input
@@ -1434,7 +1517,7 @@ class ClaudeReader:
                     "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
                     "status": record.reason or "metadata", "text": "", "textBytes": 0,
                     "calls": [], "thinking": [], "partial": False,
-                    "orphanResults": [], "replays": record.replay}
+                    "orphanResults": [], "replays": record.replay, "time": record.time}
         text, root = self._read(index, record)
         fields = root.members()
         prose = self._prose(fields, fields["message"].members(), record, main_only=False) if record.kind in ("user", "assistant") else ""
@@ -1458,7 +1541,7 @@ class ClaudeReader:
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
                 "calls": calls, "thinking": thinking, "partial": False,
-                "orphanResults": orphans, "replays": record.replay,
+                "orphanResults": orphans, "replays": record.replay, "time": record.time,
                 # Display-only record facts: a user record that only carries tool
                 # results (already shown under their calls) can be folded away.
                 "toolResults": len(record.results),
@@ -1470,7 +1553,7 @@ class ClaudeReader:
         with self.lock:
             index, scope, selected, _ = self._target(targetRef)
             return envelope(targetRef=targetRef, fileEpoch=index.epoch, scopeRef=self._scope_ref(index, scope),
-                            leafUuid=selected[-1].uuid if selected else None, indexRevision=index.revision, status="valid")
+                            leafUuid=leaf_uuid(selected), indexRevision=index.revision, status="valid")
 
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024):
         if type(budgetBytes) is not int or not 5 * 1024 <= budgetBytes <= 400 * 1024:
@@ -1481,7 +1564,7 @@ class ClaudeReader:
             index, scope, selected, _ = self._target(targetRef)
             if scope != "main":
                 raise ReaderError(409, "ambiguous", "context requires main path")
-            pinned_uid = selected[-1].uuid if selected else None
+            pinned_uid = leaf_uuid(selected)
             blocks, users, diagnostics = [], 0, []
             for record in reversed(selected):
                 if record.kind not in ("user", "assistant"):

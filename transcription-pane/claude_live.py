@@ -130,6 +130,12 @@ class LiveIndex:
     status: str = 'indexing'
     activity: dict = field(default_factory=dict)
     permission_requests: dict = field(default_factory=dict)
+    # (generation, native task_id) -> the primary Agent call ID that owns it: a local_agent's
+    # own lifecycle, and the background tasks its subagent started (owned_by_subagent).
+    agent_tasks: dict = field(default_factory=dict)
+    child_tasks: dict = field(default_factory=dict)
+    # (generation, Agent call ID) -> display label/state of that subagent, in start order.
+    agent_info: dict = field(default_factory=dict)
 
 
 def reader_operation(fn):
@@ -233,7 +239,8 @@ class ClaudeFacade:
                 'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
                 'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
-                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds')
+                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds',
+                'primary_turn_open')
         result, used = {}, 0
         for key in keys:
             if key not in record:
@@ -835,7 +842,10 @@ class ClaudeFacade:
         return 'agent:' + parent if parent else 'main'
 
     def _new_row(self, idx, event, kind, scope, uuid=None):
+        stamp = event.get('time')
         row = {'origin': event['cursor'], 'generation': event['generation'], 'scope': scope,
+               'time': stamp if type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0 else None,
+               'ordinal': len(idx.rows),
                'kind': kind, 'uuid': uuid, 'frame': None, 'calls': [], 'text_parts': [],
                'changed': idx.revision, 'body_changed': idx.revision, 'prose_bytes': 0,
                'origin_uuid': uuid, 'status': 'partial', 'genuine': False,
@@ -891,14 +901,44 @@ class ClaudeFacade:
         subtype = scalar(fields, 'subtype', 'string')
         if typ == 'tool_progress' or (typ == 'system' and subtype in ('task_started', 'task_progress', 'task_notification')):
             scope, gen = self._scope(fields), event['generation']
-            if scalar(fields, 'owned_by_subagent', default=False) is True:
-                return  # Never attribute a child's own nested task to the primary session.
             task = scalar(fields, 'task_id', 'string') or scalar(fields, 'tool_use_id', 'string')
             if not task or len(task) > 256:
                 raise ValueError('invalid native task progress identity')
+            # Subagent attribution from native identities only: a local_agent task names the
+            # primary Agent call (tool_use_id); a task its subagent starts says
+            # owned_by_subagent + parent_task_id (the agent's task_id). Its later
+            # notification carries only task_id, so the mapping is remembered here.
+            if subtype == 'task_started' and scalar(fields, 'task_type', 'string') == 'local_agent':
+                agent_call = scalar(fields, 'tool_use_id', 'string')
+                if agent_call and len(agent_call) <= 256:
+                    idx.agent_tasks[(gen, task)] = agent_call
+                    info = idx.agent_info.setdefault((gen, agent_call), {'index': len(idx.agent_info)})
+                    info.update(agentId=task, state='running', started=event.get('time'),
+                        description=(scalar(fields, 'description', 'string') or '')[:300] or None,
+                        subagentType=(scalar(fields, 'subagent_type', 'string') or '')[:120] or None)
+            if subtype == 'task_notification' and (gen, task) in idx.agent_tasks:
+                info = idx.agent_info.get((gen, idx.agent_tasks[(gen, task)]))
+                status = scalar(fields, 'status', 'string')
+                if info is not None and status in ('completed', 'failed', 'stopped', 'killed'):
+                    info.update(state=status, finished=event.get('time'))
+            if scalar(fields, 'owned_by_subagent', default=False) is True:
+                owner = idx.agent_tasks.get((gen, scalar(fields, 'parent_task_id', 'string')))
+                if not owner:
+                    return  # Never attribute a child's own nested task to the primary session.
+                idx.child_tasks[(gen, task)] = owner
             key = (gen, scope, 'native-task', task)
+            if (gen, task) in idx.child_tasks:
+                scope = 'agent:' + idx.child_tasks[(gen, task)]
+                key = (gen, scope, 'native-task', task)
+            elif (gen, task) in idx.agent_tasks and typ == 'system':
+                # The agent's own start/finish become entries of its activity group; its
+                # per-tool progress repeats the forwarded child calls and is not a row.
+                if subtype == 'task_progress':
+                    return
+                scope = 'agent:' + idx.agent_tasks[(gen, task)]
+                key = (gen, scope, 'native-task', task + ':' + subtype)
             prior = idx.identities.get(key)
-            row = prior[1] if prior else self._new_row(idx, event, 'task', scope, 'task:'+task)
+            row = prior[1] if prior else self._new_row(idx, event, 'task', scope, 'task:'+key[3])
             row.update(frame=event['cursor'], frame_hash=digest(text.encode()),
                        status=subtype or 'tool_progress', origin_hash=row.get('origin_hash') or digest(text.encode()))
             idx.identities[key] = (None, row)
@@ -1424,7 +1464,7 @@ class ClaudeFacade:
                 'text': prose if size is None or size <= BODY_LIMIT else None,
                 'textBytes': size, 'calls': self._calls(idx, row), 'orphanResults': [],
                 'thinking': thinking, 'partial': row['status'] == 'partial',
-                'replays': row.get('replays', 0), 'source': 'host',
+                'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
                 'generation': row['generation'], 'provenance': 'host-durable-feed',
                 'replayGenerations': row.get('replay_generations', []),
                 **({'receipt': receipt} if receipt is not None else {})}
@@ -1703,6 +1743,8 @@ class ClaudeFacade:
                         updates.append(value)
                     used += size
                     summaries.extend(summary)
+            activity, agents = self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
+                max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
             pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
             identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
             diagnostic_end = min(diagnostic_start + 100, len(idx.diagnostics))
@@ -1742,12 +1784,102 @@ class ClaudeFacade:
                     if idx.status == 'indexing' and end == len(rows) else None)
             # The context line rides every page: the figure arrives with the first page
             # (bounded transcript tail read), never after the whole durable feed replays.
+            result['subagentActivity'] = activity
+            result['subagents'] = agents
             result['contextReadout'] = self._host_context_readout(state, generation)
             result['sourceProgress'] = {'indexedBytes': idx.indexed_bytes, 'indexedRecords': len(idx.rows),
                 'sourceBytes': self._host_raw_bytes(state), 'status': idx.status, 'kind': 'host-raw'}
             if target:
                 result['targetInfo'] = self.target_info(result, state)
             return result
+
+    ACTIVITY_LIMIT = 400
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._subagent_activity,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Display-only subagent activity for the Manager view from the host's forwarded child frames (parent_tool_use_id) and attributed native task events: one compact entry per child call/text/background task, anchored to the preceding primary turn; never main rows, leaf, cursor or Refine context.,
+    # ]
+    def _subagent_activity(self, idx, rows, start, end, mode, old_revision, continued, cache, budget=1024 * 1024):
+        """Child rows interleaved with this page's main rows, as compact display entries.
+
+        The window is the stretch of arrival order this page covers (after main row
+        start-1, before main row end, or to the tail); a delta page sends only entries
+        changed since its cursor, wherever they sit, so a running call's status updates
+        in place. ``after`` names the preceding primary turn (Dan's message or an
+        assistant row) so the browser groups per subagent between primary turns."""
+        low = rows[start - 1]['ordinal'] if 0 < start <= len(rows) else -1
+        high = rows[end]['ordinal'] if end < len(rows) else None
+        anchors = [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
+        entries = []
+        for row in idx.rows:
+            if not row['scope'].startswith('agent:'):
+                continue
+            ordinal = row['ordinal']
+            if high is not None and ordinal >= high:
+                break
+            if mode == 'delta' or (continued and ordinal <= low):
+                if row['changed'] <= old_revision:
+                    continue
+            elif ordinal <= low:
+                continue
+            for entry in self._activity_entries(idx, row, cache):
+                after = None
+                for anchor in anchors:
+                    if anchor['ordinal'] < ordinal:
+                        after = anchor
+                    else:
+                        break
+                entry['after'] = self._record_ref(idx, after) if after else None
+                entries.append(entry)
+        # Bounded like any page: the newest entries win (they are where the work is now).
+        kept, used = [], 0
+        for entry in reversed(entries):
+            size = len(json.dumps(entry, ensure_ascii=False).encode())
+            if len(kept) >= self.ACTIVITY_LIMIT or used + size > budget:
+                break
+            kept.append(entry)
+            used += size
+        entries = list(reversed(kept))
+        agents = []
+        for (gen, call), info in idx.agent_info.items():
+            agents.append({'agent': call, 'generation': gen, **{k: info.get(k) for k in (
+                'index', 'agentId', 'description', 'subagentType', 'state', 'started', 'finished')}})
+        return entries, agents
+
+    def _activity_entries(self, idx, row, cache):
+        agent = row['scope'][6:]
+        base = {'agent': agent, 'time': row.get('time'), 'ordinal': row['ordinal'],
+                'generation': row['generation']}
+        record = self._record_ref(idx, row)
+        if row['kind'] == 'task':
+            text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
+            fields = root.members()
+            value = lambda key: (scalar(fields, key, 'string') or '')[:400] or None
+            return [{**base, 'key': record, 'type': 'task', 'status': row['status'],
+                     'taskType': value('task_type'), 'taskStatus': value('status'),
+                     'description': value('description'), 'summary': value('summary')}]
+        if row['kind'] != 'assistant':
+            return []
+        out = []
+        if row['prose_bytes']:
+            try:
+                prose = self._prose(row, cache)
+            except ReaderError:
+                prose = None
+            if prose:
+                out.append({**base, 'key': record + ':text', 'type': 'text',
+                            'text': prose[:400], 'textBytes': len(prose.encode())})
+        for call in self._calls(idx, row):
+            preview = call.get('previewData')
+            if preview is not None and len(json.dumps(preview, ensure_ascii=False).encode()) > 8 * 1024:
+                preview = {'schemaVersion': 1, 'status': 'unavailable', 'reason': 'activity preview limit'}
+            out.append({**base, 'key': record + ':' + str(call['block']) + ':' + call['id'], 'type': 'call',
+                        'name': call['name'], 'id': call['id'], 'block': call['block'], 'callRef': call['callRef'],
+                        'status': call['status'], 'previewData': preview,
+                        'inputBytes': call.get('inputBytes'), 'outputBytes': call.get('outputBytes')})
+        return out
 
     @staticmethod
     def _limit_event(row, size):

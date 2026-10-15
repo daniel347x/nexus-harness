@@ -113,7 +113,7 @@ test('storage quota/corrupt originals/oversize journal refuse before native Send
 });
 test('busy Wait preserves text and sends nothing; explicit Interrupt is separate control, no hidden queue',async()=>{
   const f=setup();f.box.value='waiting draft';f.server.live.pending_message_uuids=['busy'];
-  await f.api.send();assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');assert.match(f.el('status').textContent,/nothing queued/);
+  await f.api.send();assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');assert.match(f.el('status').textContent,/Not sent — the Manager is busy: the Manager is still answering your previous message\. Your draft is kept and nothing was queued\./);
   await f.api.controlClaude('set_model','claude-opus-5-5');assert.equal(controlPosts(f).length,0);
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');
   assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');

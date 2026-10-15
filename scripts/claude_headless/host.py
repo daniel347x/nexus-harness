@@ -83,6 +83,30 @@ async def subscription_preflight():
 
 
 # @beacon[
+#   id=opc@own_turn_busy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Send gate on the Manager's OWN turn only: native running/requires_action blocks unless the primary result already closed the turn (then it is background agents/tasks, which never block Send). Unknown state still withholds.,
+# ]
+def own_turn_busy(record):
+    """Plain-words reason the Manager's own turn blocks a new message, or None.
+
+    Native ``session_state`` stays ``running`` (and flips to ``requires_action`` for a
+    child's auto-answered permission prompts) for as long as background agents or tasks
+    work, even after the primary turn's ``result``. ``primary_turn_open`` (primary
+    ``system/init`` opens a turn, primary ``result`` closes it) is the witness that tells
+    them apart; a generation that has not closed a turn yet keeps the conservative gate."""
+    native = record.get('native_session_state')
+    closed = record.get('primary_turn_open') is False
+    if native in ('running', 'requires_action') and not closed:
+        return ('the Manager is waiting for a permission answer' if native == 'requires_action'
+                else 'the Manager is working on its own turn')
+    if record.get('native_state_required') and native not in ('idle', 'running', 'requires_action'):
+        return "the Manager's current state is not known yet"
+    return None
+
+
+# @beacon[
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
@@ -325,6 +349,14 @@ class NativeSession:
             return
         if typ in ('user', 'assistant', 'command_lifecycle', 'stream_event'):
             self.reset_settlement()
+        # The Manager's OWN turn: every primary turn opens with a primary system/init frame
+        # and closes with its primary result (strictly alternating on 2.1.299). Native
+        # session_state stays 'running' while background agents/tasks work after that
+        # result, so the Send gate needs this witness to tell the two apart.
+        if typ == 'system' and event.get('subtype') == 'init':
+            self.update(primary_turn_open=True, primary_turn_cursor=cursor)
+        elif typ == 'result':
+            self.update(primary_turn_open=False, primary_turn_cursor=cursor)
         if typ == 'system' and event.get('subtype') == 'session_state_changed':
             state = event.get('state')
             if state not in ('idle', 'running', 'requires_action'):
@@ -620,7 +652,9 @@ class NativeSession:
         rid = event.get('request_id')
         self.reset_settlement()
         pending = dict(self.record.get('pending_native_requests') or {})
-        pending[rid or 'unknown'] = {'subtype': request.get('subtype'), 'cursor': cursor}
+        pending[rid or 'unknown'] = {'subtype': request.get('subtype'), 'cursor': cursor,
+            # A subagent's own tool permission (native agent_id) is not the Manager's turn.
+            **({'agent_id': request['agent_id']} if isinstance(request.get('agent_id'), str) else {})}
         self.update(pending_native_requests=pending)
         self.host.supervisor.incident(self.record, 'permission_request', source_cursor=cursor,
             mids=sorted(self.pending), detail={'request_id': rid, 'request_raw': member_raw(text, 'request'),
@@ -742,11 +776,10 @@ class NativeSession:
             if self.record.get('stdout_eof'):
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
             if self.pending:
-                raise RuntimeError('busy: Send is idle-only; wait or explicitly interrupt')
-            if self.record.get('native_session_state') in ('running', 'requires_action'):
-                raise RuntimeError('busy: a native-origin turn or dialog is in progress; wait or explicitly interrupt')
-            if self.record.get('native_state_required') and self.record.get('native_session_state') != 'idle':
-                raise RuntimeError('native current turn state is unverified; Send withheld')
+                raise RuntimeError('busy: the Manager is still answering the previous message; wait or interrupt')
+            busy = own_turn_busy(self.record)
+            if busy:
+                raise RuntimeError('busy: ' + busy + '; wait or interrupt')
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
                 raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld')
             # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the

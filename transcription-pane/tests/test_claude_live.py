@@ -746,5 +746,68 @@ class LiveTests(unittest.TestCase):
                          ('unavailable', 'no completed model call yet in this generation'))
 
 
+
+class SubagentActivityTests(unittest.TestCase):
+    """Round 2: the Manager view shows its subagents' work as compact, attributed entries."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.host = InertHost()
+        self.host.record.update(native_retry_active=False, pending_escalations=[], primary_turn_open=False,
+                                native_session_state='running', background_tasks={'a1': {'task_type': 'local_agent'}})
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def system(self, subtype, **fields):
+        return self.host.add({'type': 'system', 'subtype': subtype, 'session_id': UUID, **fields})
+
+    def test_child_calls_and_background_tasks_are_attributed_activity_not_primary_rows(self):
+        h = self.host
+        h.user('start the bake-off')
+        h.frame('assistant', [{'type': 'tool_use', 'id': 'agent-call', 'name': 'Agent',
+                               'input': {'description': 'Opus UI bake-off', 'prompt': 'socket'}}], 'primary-agent')
+        self.system('task_started', task_id='a1', run_id='r1', tool_use_id='agent-call', task_type='local_agent',
+                    is_backgrounded=True, description='Opus UI bake-off', subagent_type='manager-quick')
+        h.add({'type': 'result', 'uuid': 'res-1', 'session_id': UUID, 'subtype': 'success', 'is_error': False})
+        h.frame('assistant', [{'type': 'tool_use', 'id': 'cb1', 'name': 'Bash', 'input': {'command': 'pytest -q'}}],
+                'child-1', parent_tool_use_id='agent-call', message_id='m-child')
+        self.system('task_started', task_id='b1', run_id='r2', tool_use_id='cb1', task_type='local_bash',
+                    owned_by_subagent=True, parent_task_id='a1', description='cd repo && pytest')
+        self.system('task_notification', task_id='b1', run_id='r2', tool_use_id='cb1', status='completed',
+                    summary='Background command finished')
+        for n, event in enumerate(h.events):
+            event['time'] = 1792000000.0 + n  # the durable store's arrival time column
+        inventory = self.reader.sessions()['sessions'][0]
+        address = {'sessionRef': inventory['sessionRef'], 'scopeRef': inventory['scopes'][0]['scopeRef']}
+        page = self.reader.events(**address)
+        self.assertEqual([e['kind'] for e in page['events']], ['user', 'assistant', 'result'])
+        self.assertIs(page['liveState']['primary_turn_open'], False)
+        self.assertTrue(all(isinstance(e['time'], float) for e in page['events']))
+        activity = page['subagentActivity']
+        self.assertEqual([(a['type'], a['agent']) for a in activity],
+                         [('task', 'agent-call'), ('call', 'agent-call'), ('task', 'agent-call')])
+        call = activity[1]
+        self.assertEqual((call['name'], call['status']), ('Bash', 'pending-or-missing'))
+        self.assertEqual(call['after'], page['events'][1]['recordRef'])  # the primary Agent turn
+        self.assertEqual((activity[2]['taskStatus'], activity[2]['summary']), ('completed', 'Background command finished'))
+        self.assertEqual(page['subagents'][0]['description'], 'Opus UI bake-off')
+        self.assertEqual(page['subagents'][0]['state'], 'running')
+        # The child's result and the agent's completion arrive later: the delta carries only
+        # the changed entries, in place.
+        h.frame('user', [{'type': 'tool_result', 'tool_use_id': 'cb1', 'content': 'ok'}], 'child-2',
+                parent_tool_use_id='agent-call')
+        self.system('task_notification', task_id='a1', run_id='r1', tool_use_id='agent-call', status='completed',
+                    summary='done')
+        delta = self.reader.events(**address, cursor=page['deltaCursor'], fileEpoch=page['fileEpoch'])
+        self.assertEqual(delta['events'], [])
+        changed = {a['key']: a for a in delta['subagentActivity']}
+        self.assertEqual(changed[call['key']]['status'], 'stored')
+        self.assertIn('completed', [a.get('taskStatus') for a in changed.values()])
+        self.assertEqual(delta['subagents'][0]['state'], 'completed')
+        # Never Refine context: the main path holds only Dan's message.
+        self.assertNotIn('pytest', json.dumps(self.reader.context(page['targetRef'], 0)))
+
+
 if __name__ == '__main__':
     unittest.main()

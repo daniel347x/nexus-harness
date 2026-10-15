@@ -2,7 +2,7 @@
 
 Serves the repository on an ephemeral loopback port (fixture files only; no pane server,
 host or credentials) and drives an isolated headless Chrome profile under <repo>/tmp.
-Usage: python3 transcription-pane/tests/capture_pane_shots.py --out tmp/ui-round1/shots
+Usage: python3 transcription-pane/tests/capture_pane_shots.py --out tmp/pane-round2/shots
 """
 import argparse
 import functools
@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-SHOTS = ('collapsed', 'expanded', 'sidebar', 'paused')
+SHOTS = ('collapsed', 'expanded', 'sidebar', 'paused', 'activity', 'folded')
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):

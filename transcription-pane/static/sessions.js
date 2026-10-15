@@ -30,7 +30,8 @@
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
-      follow:true, followPaused:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map() };
+      follow:true, followPaused:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
+      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(), activityHidden:storedFlag('pane_subagent_activity_hidden'), parentLive:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -39,6 +40,14 @@
     function eventIdentity(event) {return typeof event.uuid==='string'&&event.uuid?JSON.stringify([event.scope ?? state.scope.scopeRef,event.uuid]):null;}
     function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
+    function storedFlag(key) { try{return doc.defaultView?.localStorage?.getItem(key)==='true';}catch(_){return false;} }
+    function storeFlag(key,value) { try{doc.defaultView?.localStorage?.setItem(key,String(!!value));}catch(_){/* display preference only */} }
+    // Human-readable time for an epoch-seconds stamp: 21:58:03 today, otherwise Oct 14 21:58.
+    function clock(seconds) {
+      if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return '';
+      const d=new Date(seconds*1000),hms=d.toTimeString().slice(0,8);
+      return d.toDateString()===new Date(Date.now()).toDateString()?hms:d.toLocaleDateString('en-US',{month:'short',day:'numeric'})+' '+hms.slice(0,5);
+    }
     async function json(url, options = {}) {
       const ctrl = new AbortController(), abort = () => ctrl.abort();
       options.signal?.addEventListener('abort',abort,{once:true});
@@ -127,6 +136,9 @@
         // Small forward skew displays zero; a genuinely future timestamp is unknown.
         label+=' · '+(typeof at==='number'&&Number.isFinite(at)&&at>0&&at*1000<=now+5000?'last event '+Math.max(0,Math.floor((now-at*1000)/1000))+' s ago':'last event time unknown');
         if(offline && observed?.state)label+=' · last observed: '+observed.state;
+        // Secondary: native background tasks/subagents still pending (never the Manager's own turn).
+        const background=ended(row)?0:backgroundCount(row);
+        if(background)label+=' · ◌ '+background+' in background';
       }
       text(banner,label+contextText());banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
       banner.dataset.context=state.contextReadout?.state || 'none';
@@ -142,6 +154,18 @@
     function sessionStatus(row) {
       return `${roleLabel(row)} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`;
     }
+    // Working right now (host signals only): the Manager's own turn is open, a Send is
+    // still unanswered, or the live stream says it is thinking/writing/running a tool.
+    function activeNow(row) {
+      if(row?.source!=='host' || ended(row))return false;
+      const live=state.session?.sessionRef===row.sessionRef && state.liveState ? {...row,...state.liveState} : row;
+      return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0) ||
+        (state.session?.sessionRef===row.sessionRef && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
+    }
+    function backgroundCount(row) {
+      const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState : row,tasks=live?.background_tasks;
+      return tasks && typeof tasks==='object' && !Array.isArray(tasks) && !tasks.status ? Object.keys(tasks).length : 0;
+    }
     function childButton(row) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
@@ -149,6 +173,7 @@
       if(desc)button.append(element('span',desc,'child-desc'));
       button.title=(row.title || type)+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
+      if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
     }
     function pressable(node,action) {
@@ -192,11 +217,13 @@
         const workspace=row.cwd || 'unknown';let group=groups.get(workspace);
         if(!group){group=element('div');const heading=element('h3',String(workspace).split('/').filter(Boolean).at(-1) || workspace);heading.title=workspace;group.append(heading);groups.set(workspace,group);fragment.append(group);}
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row;
-        item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));
+        item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
         const open=element('button',undefined,'session-open');open.type='button';
         open.append(element('span',sessionName(row),'session-name'));
         if(row.sessionLabel && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         open.append(element('span',sessionStatus(row),'session-meta'));
+        const background=backgroundCount(row);
+        if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=['UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid?row.title:null,row.cwd].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(state.session?.sessionRef===key));
         open.onclick=()=>void browse(row);item.append(open);
@@ -241,6 +268,11 @@
           Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
       if(Object.hasOwn(data,'liveState'))state.liveState=data.liveState;
+      if(Object.hasOwn(data,'liveState') && state.session?.source==='host' && role(state.session)==='manager')state.parentLive=data.liveState;
+      if(state.session) {
+        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);
+        if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
+      }
       if(Object.hasOwn(data,'contextReadout'))state.contextReadout=readoutField(data.contextReadout);
       if(Object.hasOwn(data,'sourceProgress'))state.sourceProgress=progressField(data.sourceProgress);
       if(Object.hasOwn(data,'incidents')){
@@ -306,6 +338,7 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;
+      state.activity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     async function browse(session, scope=null, leaf=null) {
@@ -363,18 +396,28 @@
       button.title=state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
+      const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
+        agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
       if($('ribbon-session')){text($('ribbon-session'),state.session?sessionName(state.session):'');$('ribbon-session').title=state.session?'UUID '+(state.session.uuid || 'unknown'):'';}
       for(const id of ['nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
     }
     // Jump to the previous/next turn of one kind relative to the top of the view.
+    const LAND=6;
     function jump(kind,direction) {
       const viewport=$('history-viewport'),top=viewport.getBoundingClientRect().top;let target=null;
+      const last=state.lastJump?.kind===kind?state.lastJump:null;
       for(const key of state.order){const row=state.rows.get(key);if(!row?.node.classList.contains(kind))continue;
         const y=row.node.getBoundingClientRect().top-top;
-        if(direction<0 && y<-4)target=row;else if(direction>0 && y>4){target=row;break;}}
+        // A jump lands its target 6px below the top: "next" must look past that spot,
+        // or it finds the same row again (it used to stick on the first one). Near the
+        // bottom the view cannot scroll that far, so the row just jumped to is skipped too.
+        const stuck=last && last.key===key && Math.abs(last.y-y)<2;
+        if(direction<0 && y<-4 && !(stuck && last.direction<0))target=row;
+        else if(direction>0 && y>LAND+4 && !stuck){target=row;break;}}
       if(!target)return;
       if(state.follow)setFollow(false,{byScroll:true});
-      viewport.scrollTop+=target.node.getBoundingClientRect().top-top-6;
+      viewport.scrollTop+=target.node.getBoundingClientRect().top-top-LAND;
+      state.lastJump={kind,direction,key:target.key,y:target.node.getBoundingClientRect().top-top};
     }
     function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
     function selected(node) {
@@ -421,7 +464,10 @@
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
       validateThinking(event);
       const node=row.node;
-      text(row.meta,`${event.kind} · ${event.uuid || event.recordRef} · ${event.status}`);
+      // A readable time where the UUID used to be; the UUID stays on hover only.
+      const when=clock(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
+      text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
+      row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
       const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
       if(result) {
         // Native result.result repeats the final answer. Keep its raw receipt in
@@ -477,7 +523,7 @@
           button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
           call={node:button};
         }
-        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name});
+        const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,name:c.name,status:c.status});
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
@@ -503,7 +549,9 @@
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
       // Facts for the turn classifier; a record with nothing to read becomes a flag.
-      const empty=!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls.length && !thinking.length && !orphans.length;
+      // Native task observations (a background command finished, a task started) are
+      // bookkeeping, not conversation: always a one-line flag.
+      const empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls.length && !thinking.length && !orphans.length);
       row.facts={kind:event.kind,result,empty,partial:event.partial===true,calls:calls.length,thinking:thinking.length,
         text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null};
       if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
@@ -517,11 +565,14 @@
     // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
     function flag(row,event) {
       if(!row.flag){const summary=element('summary');summary.append(element('span','⚑','flag-mark'),element('span'));row.flag=element('details',undefined,'event-flag');row.flag.append(summary,element('dl'));row.node.append(row.flag);}
-      const kind=event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
+      const taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
+      const kind=event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
+        event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
         event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
-      text(row.flag.children[0].children[1],'event · '+kind);
+      text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(clock(event.time)?' · '+clock(event.time):''));
       const list=doc.createDocumentFragment();
-      for(const [name,value] of [['kind',event.kind],['status',event.status],['uuid',event.uuid],['scope',event.scope],['tool results',event.toolResults],
+      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',clock(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',event.toolResults],
+        ['detail',event.kind==='task'?event.text:null],
         ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
         if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
         list.append(element('dt',name),element('dd',String(value)));
@@ -529,6 +580,123 @@
       row.flag.children[1].replaceChildren(list);
     }
     const TURNS=['turn-user','turn-final','turn-mid','turn-tools','turn-thinking'];
+    // ------------------------------------------------------------- subagent activity
+    // One color per subagent, by its index among the Manager's subagents (cycling).
+    const PALETTE=['#e6a23c','#4fc3f7','#ce93d8','#81c784','#ff8a65','#f48fb1','#c5e1a5','#9fa8da','#4db6ac','#fff176'];
+    const RUNNING=['pending-or-missing','not-final-fragment','streaming'];
+    function agentInfo(agent) {return state.agents.get(agent) || null;}
+    function agentColor(agent) {const i=agentInfo(agent)?.index;const n=Number.isSafeInteger(i)?i:[...state.agents.keys()].indexOf(agent);return PALETTE[((n%PALETTE.length)+PALETTE.length)%PALETTE.length];}
+    function agentName(agent) {const info=agentInfo(agent);return info?.description || info?.subagentType || 'subagent';}
+    function turnRow(row) {return !!row && TURNS.some(name=>row.node.classList.contains(name));}
+    // @beacon[
+    //   id=opc-pane@ingestSubagentActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Keeps the server's display-only subagent activity entries and per-agent labels (description, color index, running state) keyed for in-place updates; bounded, reset with the selection.,
+    // ]
+    function ingestActivity(data) {
+      for(const a of listField(data.subagents,'subagents'))if(a && typeof a.agent==='string')state.agents.set(a.agent,a);
+      if(!Array.isArray(data.subagentActivity))return;
+      for(const e of data.subagentActivity)if(e && typeof e.key==='string' && typeof e.agent==='string' && Number.isSafeInteger(e.ordinal))state.activity.set(e.key,e);
+      if(state.activity.size>4000)for(const e of [...state.activity.values()].sort((a,b)=>a.ordinal-b.ordinal).slice(0,state.activity.size-4000))state.activity.delete(e.key);
+    }
+    function fillEntry(item,e,info) {
+      const [time,name,preview]=item.node.children;text(time,clock(e.time));
+      const flat=value=>String(value || '').replace(/\s+/g,' ').trim().slice(0,240);
+      let running=false;
+      if(e.type==='call') {
+        let shown='';try{shown=opcToolPreview.preview(e.previewData,e.name,{descriptor:true});}catch(_){shown='';}
+        text(name,e.name);text(preview,flat(shown));
+        running=RUNNING.includes(e.status) && info?.state==='running';
+        item.node.title=e.name+' · '+(running?'running now':callStatus(e.status))+(clock(e.time)?' · '+clock(e.time):'')+' · click to open it in the tool inspector';
+        if(ref(e.callRef))pressable(item.node,()=>inspect({key:'activity:'+e.key,callRef:e.callRef,fileEpoch:state.epoch}));
+      } else if(e.type==='text') {
+        text(name,'wrote');text(preview,flat(e.text));item.node.title='Subagent text (shortened)';
+      } else {
+        const agentTask=e.taskType==='local_agent';
+        text(name,agentTask?(e.status==='task_started'?'started':(e.taskStatus || 'finished')):'background '+(e.taskStatus==='failed'?'✗':e.taskStatus?'✓':'…'));
+        text(preview,flat(agentTask && e.status==='task_started'?e.description:(e.summary || e.description)));
+        item.node.title=agentTask?'The subagent '+(e.status==='task_started'?'started':'finished'):'A background command the subagent started (run_in_background)';
+      }
+      item.node.classList.toggle('running',running);item.node.classList.toggle('error',e.status==='error' || e.taskStatus==='failed');
+    }
+    function renderGroup(run,after,agent,list) {
+      const key=after+'|'+agent;let g=run.groups.get(agent);
+      if(!g) {
+        const node=element('details',undefined,'subagent-group'),summary=element('summary'),body=element('div',undefined,'sg-entries');
+        summary.append(element('span','⚑','sg-mark'),element('span',undefined,'sg-name'),element('span',undefined,'sg-count'),element('span',undefined,'sg-time'));
+        node.append(summary,body);node.open=!state.activityHidden && !state.groupClosed.has(key);
+        node.addEventListener?.('toggle',()=>{if(state.activityHidden)return;if(node.open)state.groupClosed.delete(key);else state.groupClosed.add(key);});
+        g={node,summary,body,entries:new Map()};run.groups.set(agent,g);
+      }
+      const info=agentInfo(agent),calls=list.filter(e=>e.type==='call').length,first=clock(list[0].time),last=clock(list.at(-1).time);
+      g.node.style.setProperty('--agent-color',agentColor(agent));
+      text(g.summary.children[1],agentName(agent));
+      text(g.summary.children[2],calls+' call'+(calls===1?'':'s')+(list.length>calls?' · '+(list.length-calls)+' other':''));
+      text(g.summary.children[3],first+(last && last!==first?' – '+last:''));
+      g.node.title=(info?.subagentType || 'subagent')+' · '+agentName(agent)+' · '+(info?.state==='running'?'running':info?.state || 'state unknown')+' · subagent activity, display only';
+      g.node.classList.toggle('running',info?.state==='running');
+      const nodes=[];
+      for(const e of list) {
+        let item=g.entries.get(e.key);
+        if(!item){item={node:element('div',undefined,'sg-entry')};item.node.append(element('span',undefined,'sg-etime'),element('span',undefined,'sg-ename'),element('span',undefined,'sg-epreview'));g.entries.set(e.key,item);}
+        const signature=JSON.stringify(e)+'|'+(info?.state || '');if(item.signature!==signature){item.signature=signature;fillEntry(item,e,info);}
+        nodes.push(item.node);
+      }
+      for(const [k,item] of g.entries)if(!nodes.includes(item.node))g.entries.delete(k);
+      if(g.body.children.length!==nodes.length || nodes.some((n,i)=>g.body.children[i]!==n))g.body.replaceChildren(...nodes);
+      return g.node;
+    }
+    // @beacon[
+    //   id=opc-pane@renderSubagentActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Between two primary turns, one tiny colored group per subagent (expanded by default, hidden mode = header only), placed after the turn and its folded records; entries open their call in the inspector. Nodes move only when misplaced.,
+    // ]
+    function renderActivity() {
+      const host=$('history-events');if(!host)return;
+      const runs=new Map();
+      for(const e of state.activity.values()){const k=e.after ?? '';if(!runs.has(k))runs.set(k,[]);runs.get(k).push(e);}
+      const keep=new Set();
+      for(const [after,entries] of runs) {
+        let refNode=null;
+        if(after) {
+          const at=state.order.indexOf(after);if(at<0)continue;
+          let j=at+1;while(j<state.order.length && !turnRow(state.rows.get(state.order[j])))j++;
+          refNode=j<state.order.length?state.rows.get(state.order[j]).node:null;
+        } else {
+          if(!state.order.length || state.pages[0]?.cursor!==null)continue; // the session's start is not resident
+          refNode=state.rows.get(state.order[0]).node;
+        }
+        let run=state.runs.get(after);
+        if(!run){run={after,node:element('div',undefined,'subagent-run'),groups:new Map()};state.runs.set(after,run);}
+        keep.add(after);
+        const byAgent=new Map();
+        for(const e of entries.sort((a,b)=>a.ordinal-b.ordinal)){if(!byAgent.has(e.agent))byAgent.set(e.agent,[]);byAgent.get(e.agent).push(e);}
+        const nodes=[...byAgent].map(([agent,list])=>renderGroup(run,after,agent,list));
+        for(const agent of [...run.groups.keys()])if(!byAgent.has(agent))run.groups.delete(agent);
+        if(run.node.children.length!==nodes.length || nodes.some((n,i)=>run.node.children[i]!==n))run.node.replaceChildren(...nodes);
+        const kids=host.children,at=Array.prototype.indexOf.call(kids,run.node);
+        const placed=at>=0 && (refNode?kids[at+1]===refNode:at===kids.length-1);
+        if(!placed){if(refNode && host.insertBefore)host.insertBefore(run.node,refNode);else host.append(run.node);}
+      }
+      for(const [after,run] of state.runs)if(!keep.has(after)){run.node.remove();state.runs.delete(after);}
+    }
+    function setActivityHidden(hidden) {
+      state.activityHidden=!!hidden;storeFlag('pane_subagent_activity_hidden',state.activityHidden);
+      const saved=anchor();
+      for(const run of state.runs.values())for(const [agent,g] of run.groups)g.node.open=!state.activityHidden && !state.groupClosed.has(run.after+'|'+agent);
+      if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();
+    }
+    // Agent IDs of the selected Manager's (or the watched parent's) running subagents,
+    // from the host's native background-task registry only.
+    function runningAgents() {
+      const ids=new Set(),live=state.parentLive || (state.childParent && state.inventory.find(r=>r.sessionRef===state.childParent.sessionRef));
+      const tasks=live?.background_tasks;
+      if(tasks && typeof tasks==='object' && !tasks.status)for(const [id,t] of Object.entries(tasks))if(!t || t.task_type==='local_agent' || t.task_type===undefined)ids.add(id);
+      return ids;
+    }
+
     // @beacon[
     //   id=opc-pane@classifyClaudeTurns,
     //   slice_labels=opc-pane,
@@ -558,6 +726,29 @@
         for(const name of TURNS)row.node.classList.toggle(name,name===turn);
         row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
         if(row.role)text(row.role,label);
+      }
+      markRunning(child);
+    }
+    // @beacon[
+    //   id=opc-pane@markRunningCalls,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Yellow for the call running right now, from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while the host's task registry says that subagent runs.,
+    // ]
+    function markRunning(child) {
+      const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
+      const busy=host && state.liveState?.activity?.state!=='idle';
+      const childRunning=child && typeof session.agentId==='string' && runningAgents().has(session.agentId);
+      let open=true;
+      for(let i=state.order.length-1;i>=0;i--) {
+        const row=state.rows.get(state.order[i]);if(!row?.facts)continue;
+        if(row.facts.result)open=false;
+        for(const call of row.calls) {
+          const running=RUNNING.includes(call.status) && (child?childRunning:busy && open);
+          call.node.classList.toggle('running',running);
+          const title=call.node.children?.[0];
+          if(title)text(title,call.name+' · '+(running && call.status==='pending-or-missing'?'running now':callStatus(call.status)));
+        }
       }
     }
     function trim(saved,mode) {
@@ -615,7 +806,7 @@
       if(mode==='older')state.order=[...added,...state.order];else state.order.push(...added);
       const host=$('history-events');
       if(mode==='older'){for(const key of [...added].reverse())host.prepend(state.rows.get(key).node);}else for(const key of added)host.append(state.rows.get(key).node);
-      trim(saved,mode);classify();
+      trim(saved,mode);classify();renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=added.length;
       // Follow on: every arrival or change pins the newest turn into view (an explicit
       // text selection still holds it). Follow off: the reading position never moves.
@@ -652,6 +843,7 @@
         for(const b of listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=data.status==='ambiguous'?'':data.leafRef;
         $('history-leaf').disabled=state.scope.label!=='main';
+        ingestActivity(data);
         reconcile(data.events,mode,data.fileEpoch);
         if(data.eventUpdates!==undefined) {
           // This field carries replacement bodies, not cosmetic metadata. Never
@@ -763,7 +955,7 @@
     }
     function renderChildren() {
       const list=$('subagents-list');if(!list)return;
-      const signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title]));
+      const running=runningAgents(),signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title,running.has(row.agentId)]));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(state.session?.sessionRef===state.children[i].sessionRef));
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
@@ -842,6 +1034,7 @@
       $('history-latest').onclick=()=>void latest();
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);restoreAnchor(saved);ribbon();};
       if($('history-follow'))$('history-follow').onclick=()=>setFollow(!state.follow);
+      if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
       if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{
         const open=$('ribbon-thinking').getAttribute('aria-pressed')!=='true';$('ribbon-thinking').setAttribute('aria-pressed',String(open));
@@ -872,7 +1065,7 @@
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify,jump,renderActivity,setActivityHidden,clock};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

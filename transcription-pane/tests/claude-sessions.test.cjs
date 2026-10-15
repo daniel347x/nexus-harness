@@ -295,3 +295,51 @@ test('ownership-unknown, worker and archived history rows gain no reconnect word
   assert.equal(rows.length,3);
   for(const row of rows){assert.doesNotMatch(row,/reconnects on Send|Send reconnects it/);assert.match(row,/history \/ context only/);}
 });
+
+// ---------------------------------------------------------------- round 2: Dan's first real use
+const hostSession={...session,source:'host',role:'Manager',executionId:'cc-native-uuid',generation:1,lifecycle:'live',state:'ready',
+  capabilities:{history:true,nativeInput:true,controls:true,subagents:true},scopes:[{scopeRef:'scope',label:'main'}]};
+const stamp=new Date(100000).setHours(21,58,3)/1000; // today 21:58:03 in the fixture clock
+const turn=(n,kind,text,extra={})=>({recordRef:'r'+n,uuid:'uuid-'+n,kind,status:'stored',text,calls:[],time:stamp+n,...extra});
+const act=(n,agent,after,extra={})=>({key:'a'+n,agent,after,ordinal:100+n,time:stamp+60+n,generation:1,type:'call',name:'mcp__workflowy__node',
+  id:'c'+n,block:0,callRef:'callref'+n,status:'stored',previewData:env({status:'unavailable',reason:'test'}),...extra});
+test('Dan: "next" in You/Answers walks forward through every message, not only the first',async()=>{
+  const f=fixture(()=>page([turn(1,'user','one'),turn(2,'assistant','a'),turn(3,'user','two'),turn(4,'assistant','b'),turn(5,'user','three')]));
+  await f.api.browse(session);f.el('history-viewport').scrollTop=0;
+  const top=()=>f.api.state.order.map(k=>f.api.state.rows.get(k)).find(r=>r.node.getBoundingClientRect().top>=0 && r.node.classList.contains('turn-user'));
+  f.api.jump('turn-user',1);assert.equal(top().key,'r3');
+  f.api.jump('turn-user',1);assert.equal(top().key,'r5');
+  f.api.jump('turn-user',-1);assert.equal(top().key,'r3');
+});
+test('Dan: a readable timestamp replaces the UUID on every turn; the UUID stays on hover',async()=>{
+  const f=fixture(()=>page([turn(1,'user','hello')]));await f.api.browse(session);
+  const meta=f.api.state.rows.get('r1').meta;
+  assert.equal(meta.textContent,'21:58:04');assert.doesNotMatch(meta.textContent,/uuid-1/);assert.match(meta.title,/Record UUID uuid-1/);
+});
+test('Dan: subagent activity groups per subagent between primary turns, colored, expanded, foldable and inspectable',async()=>{
+  const agents=[{agent:'toolA',index:0,description:'Opus UI bake-off (blind clone)',subagentType:'manager-quick',state:'running'},
+                {agent:'toolB',index:1,description:'UI model research',subagentType:'manager-quick',state:'completed'}];
+  const activity=[act(1,'toolA','r1'),act(2,'toolB','r1'),act(3,'toolA','r1',{status:'pending-or-missing'}),act(4,'toolB','r3')];
+  const f=fixture(url=>url.startsWith('/api/claude/events')?page([turn(1,'user','go'),turn(2,'user','',{toolResults:1}),turn(3,'assistant','done')],
+    {subagentActivity:activity,subagents:agents}):undefined);
+  await f.api.browse(hostSession);
+  const runs=f.el('history-events').children.filter(n=>n.className==='subagent-run');
+  assert.equal(runs.length,2);
+  const [first,second]=runs,groups=first.children;
+  assert.equal(groups.length,2,'agent A twice and agent B once => two groups, A first');
+  assert.match(groups[0].textContent,/Opus UI bake-off \(blind clone\)2 calls/);assert.match(groups[1].textContent,/UI model research1 call/);
+  assert.equal(groups[0].open,true);assert.notEqual(groups[0].style.setProperty,undefined);
+  const entries=groups[0].children[1].children;assert.equal(entries.length,2);
+  assert.equal(entries[1].classList.contains('running'),true,'result-less call of a running subagent is yellow');
+  assert.equal(entries[0].classList.contains('running'),false);
+  assert.equal(second.children.length,1);
+  f.el('ribbon-subagents').onclick();assert.equal(groups[0].open,false);assert.equal(f.el('ribbon-subagents').getAttribute('aria-pressed'),'false');
+  f.el('ribbon-subagents').onclick();assert.equal(groups[0].open,true);
+  entries[0].onclick();await f.flush();
+  const post=f.requests.find(([u])=>u==='/api/claude/inspect');assert.ok(post);assert.equal(JSON.parse(post[1].body).callRef,'callref1');
+});
+test('native task observations are one-line flags, never full conversation rows',async()=>{
+  const f=fixture(()=>page([turn(1,'task','Native task observation (not task acceptance or parent context)\ndescription: Run the suites\nstatus: completed',{status:'task_notification'})]));
+  await f.api.browse(session);const row=f.api.state.rows.get('r1');
+  assert.equal(row.node.classList.contains('event-flagged'),true);assert.match(row.flag.textContent,/task · Run the suites · completed/);
+});

@@ -74,6 +74,8 @@ button.mini { padding: 1px 8px; font-size: 12px; }
 .btn-refine { border-color: #6a5acd; }
 .btn-send { border-color: var(--green); }
 .btn-quiet { color: var(--dim); }
+.btn-interrupt { border-color: var(--amber); }
+.btn-interrupt.busy { background: rgba(230,180,40,.18); }
 .btn-cancel { border-color: var(--amber); font-variant-numeric: tabular-nums; }
 details { border-top: 1px solid var(--line); padding-top: 6px; }
 summary { cursor: pointer; color: var(--dim); font-size: 13px; }

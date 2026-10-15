@@ -34,11 +34,17 @@ Conductor or an OpenCode session. The following differences override the doctrin
 """
 
 
+# Thinking-effort variants of the same agent. Pinned 2.1.299's agent-definition schema
+# accepts effort as low|medium|high|xhigh|max or an integer; the CLI silently downgrades a
+# level the chosen model does not support (as for --effort).
+EFFORT_VARIANTS = ('medium', 'high', 'xhigh', 'max')
+
+
 # @beacon[
 #   id=claude-headless@manager_quick_definition,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Generates launch-local native manager-quick from the one quick-worker doctrine with inherited model and MCP tools.,
+#   comment=Generates launch-local native manager-quick plus its -medium/-high/-xhigh/-max effort variants from the one quick-worker doctrine; inherited model and MCP tools, no native grandchildren.,
 # ]
 def manager_quick_definition() -> tuple[dict, dict]:
     raw = SOURCE.read_bytes()
@@ -46,12 +52,18 @@ def manager_quick_definition() -> tuple[dict, dict]:
     if not body.strip():
         raise ValueError('quick-worker doctrine is empty; Manager launch refused')
     # Omit tools deliberately: a built-in-only list would cut off Workflowy MCP.
-    definition = {'manager-quick': {
-        'description': 'Manager-controlled quick work on a socket; read its prompt and write ## Result. Use this agent, never general-purpose, for real quick work.',
+    base = {
+        'description': 'Manager-controlled quick work on a socket; read its prompt and write ## Result. Use this agent, never general-purpose, for real quick work. Thinking effort: the session default.',
         'prompt': PREAMBLE + body,
         'model': 'inherit',
         'disallowedTools': ['Agent'],  # No native grandchildren; MCP inheritance remains intact.
-    }}
+    }
+    definition = {'manager-quick': base}
+    for level in EFFORT_VARIANTS:
+        definition['manager-quick-' + level] = {**base, 'effort': level,
+            'description': base['description'].replace('Thinking effort: the session default.',
+                                                       f'Thinking effort: {level}.')}
     return definition, {'source_path': str(SOURCE),
         'source_sha256': hashlib.sha256(raw).hexdigest(), 'model': 'inherit',
+        'effort_variants': ['manager-quick-' + level for level in EFFORT_VARIANTS],
         'tools': 'inherited shell/file and MCP; only Agent excluded'}

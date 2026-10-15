@@ -64,7 +64,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   `run_in_background: true` when the conversation should go on. Do not wait in foreground
   merely to collect it: native task completion notifications are your doorbell. Read its socket's
   `## Result`; a completed task is not task acceptance. It inherits your current model unless
-  you explicitly override `model` on the call. Never use another agent type (for example
+  you explicitly override `model` on the call. Thinking effort is chosen by agent type, not on
+  the call: `manager-quick` uses the session default, and `manager-quick-medium`,
+  `manager-quick-high`, `manager-quick-xhigh` and `manager-quick-max` are the same worker at that
+  effort (pick by the job's difficulty). Never use another agent type (for example
   `general-purpose`) for real work. **Conductor-owned quick programs** still use `oc.sh quick`
   for work that must outlive this conversation; these native children belong to this Manager.
   There is no OpenCode `subagent` tool in Claude Code. Authorized OpenCode helpers use

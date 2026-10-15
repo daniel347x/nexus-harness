@@ -70,8 +70,13 @@ class ReaderTests(unittest.TestCase):
                 elif shape == "replace":
                     replacement=self.path.with_suffix(".new");replacement.write_bytes(self.path.read_bytes());replacement.replace(self.path)
                 else: self.reader.files.clear()
+                # A same-size rewrite is detected by re-verifying the indexed prefix in
+                # bounded steps; meanwhile the cursor gets "nothing new yet" (no events,
+                # never stale content), then the refusal.
                 with self.assertRaises(cr.ReaderError):
-                    self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"], fileEpoch=first["fileEpoch"], cursor=first["nextCursor"])
+                    for _ in range(40):
+                        waiting = self.reader.events(sessionRef=first["sessionRef"], scopeRef=first["scopeRef"], fileEpoch=first["fileEpoch"], cursor=first["nextCursor"])
+                        self.assertEqual((waiting["events"], waiting["status"]), ([], "validating"))
 
     def test_preview_data_preserves_transport_edges_original_lengths_and_raw(self):
         values = []
@@ -264,6 +269,26 @@ class ReaderTests(unittest.TestCase):
         page = self.events()
         calls = page["events"][0]["calls"]
         self.assertEqual([self.reader.snapshot(c["callRef"], page["fileEpoch"])["output"] for c in calls], ["A", "B"])
+
+    def test_native_parallel_tool_side_chains_are_one_path_not_branches(self):
+        """Observed 2.1.299 shape: one assistant record per tool_use block (chained), each
+        tool_result parented on its own tool_use record, the turn continuing from one of
+        them. Dan's long subagents opened EMPTY ("multiple descendant leaves")."""
+        tool = lambda n, p, i: record(n, p, "assistant", [{"type": "tool_use", "id": i, "name": "Read", "input": {"f": i}}])
+        done = lambda n, p, i: record(n, p, content=[{"type": "tool_result", "tool_use_id": i, "content": "out " + i}])
+        rows = [record(1, content="go", timestamp="2026-10-15T01:02:03.000Z"), tool(2, 1, "a"), tool(3, 2, "b"), tool(4, 3, "c"),
+                done(5, 4, "c"), done(6, 3, "b")]
+        self.write(rows)
+        page = self.events()
+        self.assertEqual(page["status"], "complete")  # mid-batch: only result leaves so far
+        self.assertEqual([e["uuid"] for e in page["events"]], [uid(n) for n in range(1, 7)])
+        self.write(rows + [done(7, 2, "a"), record(8, 7, "assistant", [{"type": "text", "text": "all three read"}])])
+        page = self.events()
+        self.assertEqual((page["status"], len(page["branches"])), ("complete", 1))
+        self.assertEqual([e["uuid"] for e in page["events"]], [uid(n) for n in range(1, 9)])
+        self.assertEqual(sorted(c["status"] for e in page["events"] for c in e["calls"]), ["stored"] * 3)
+        self.assertEqual(page["events"][0]["time"], 1792026123.0)
+        self.assertEqual(self.reader.context(page["targetRef"], 0)["text"], "[USER]\ngo\n\n---\n\n[ASSISTANT]\nall three read")
 
     def test_reused_tool_id_across_branches_not_global_join(self):
         rows = [record(1), record(2, 1, "assistant", [{"type": "tool_use", "id": "same", "name": "tool", "input": "A"}]),

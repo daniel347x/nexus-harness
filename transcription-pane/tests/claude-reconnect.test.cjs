@@ -205,15 +205,32 @@ test('a retarget after the deliberate rebind but before the reply cancels the fi
 });
 
 test('a native-origin turn or unverified native state visibly blocks ordinary Send with no queue',{timeout:20000},async()=>{
-  for(const liveExtra of [{native_session_state:'running'},{native_session_state:'requires_action'},
-                          {native_session_state:'unknown',native_state_required:true},
-                          {native_queued_turns:1},{pending_native_requests:{req:'permission'}}]){
+  for(const [liveExtra,reason] of [[{native_session_state:'running'},'working on its own turn'],
+                          [{native_session_state:'running',primary_turn_open:true},'working on its own turn'],
+                          [{native_session_state:'requires_action'},'waiting for a permission answer'],
+                          [{native_session_state:'unknown',native_state_required:true},'state is not known yet'],
+                          [{native_queued_turns:1},'queued message'],[{pending_native_requests:{req:'permission'}},'waiting for a permission answer']]){
     const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
     f.server.liveExtra=liveExtra;f.box.value='held draft';
     await f.api.send();
     assert.equal(sends(f).length,0,JSON.stringify(liveExtra));
     assert.equal(f.box.value,'held draft');
-    assert.match(f.el('status').textContent,/Manager busy — draft retained.*nothing queued/);
+    assert.match(f.el('status').textContent,new RegExp('Not sent — the Manager is busy: .*'+reason+'.*nothing was queued.*■ Interrupt'));
+  }
+});
+
+test('Dan: a background subagent or task never blocks Send once the Manager\'s own turn closed',{timeout:20000},async()=>{
+  // Observed 2.1.299: native state stays running (and flips to requires_action for the
+  // child's auto-answered permissions) after the primary result while the child works.
+  for(const liveExtra of [{native_session_state:'running',primary_turn_open:false,background_unsettled:true,
+                             background_tasks:{a1:{task_type:'local_agent',description:'Bake-off'}}},
+                          {native_session_state:'requires_action',primary_turn_open:false,native_state_required:true,
+                             pending_native_requests:{child:{subtype:'can_use_tool',agent_id:'a1'}}}]){
+    const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
+    f.server.liveExtra=liveExtra;f.box.value='talk while it runs';
+    await f.api.send();
+    assert.equal(sends(f).length,1,JSON.stringify(liveExtra));
+    assert.equal(sends(f)[0].submitted,'talk while it runs');
   }
 });
 
@@ -313,7 +330,7 @@ test('a busy reconnected Manager keeps the ordinary refusal: draft retained, not
   await f.fireTimers();await settle(f);await sending;
   assert.equal(sends(f).length,0);                                // reconnect happened, no message was queued
   assert.equal(f.box.value,'busy draft');
-  assert.match(f.el('status').textContent,/Manager busy — draft retained.*nothing queued/);
+  assert.match(f.el('status').textContent,/Not sent — the Manager is busy: .*nothing was queued/);
   assert.equal(f.api.state.claudeTarget.generation,2);
 });
 

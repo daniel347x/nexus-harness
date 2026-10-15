@@ -1288,16 +1288,31 @@ function currentClaudeOperation(op) {
   return state.backend === 'claude' && !!state.claudeTarget && !!op?.target &&
     state.claudeTarget.executionId === op.target.executionId && state.claudeTarget.generation === op.target.generation;
 }
+// @beacon[
+//   id=opc-pane@claudeBusy,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Send gate mirrors the host's own-turn rule: background agents/tasks (native running after the primary result) and a subagent's permission prompts never block; the Manager's own turn, retries, recovery and unknown state do, with a plain-words reason.,
+// ]
 function claudeBusy(s) {
-  if (!s) return false;
-  // Background tasks never block Send; a native-origin turn/dialog or unverified
-  // current-turn state does, exactly as the host's idle-only Send gate refuses it.
-  const native = s.native_session_state;
-  return !!(s.pending_message_uuids?.length || s.native_retry_active || s.pending_recovery ||
-    native === 'running' || native === 'requires_action' ||
-    (s.native_state_required === true && native !== 'idle') ||
-    Number(s.native_queued_turns) > 0 ||
-    (s.pending_native_requests && Object.keys(s.pending_native_requests).length > 0));
+  if (!s) return '';
+  // Only the Manager's OWN turn blocks. Native session_state stays 'running' while
+  // background agents/tasks work after the primary result; primary_turn_open === false
+  // (host witness: the primary result closed the turn) tells the two apart. Without that
+  // witness (older host) the conservative rule stays. A subagent's own permission prompt
+  // (agent_id) is not the Manager's dialog.
+  const native = s.native_session_state, closed = s.primary_turn_open === false;
+  const known = native === 'idle' || native === 'running' || native === 'requires_action';
+  const ownPermission = s.pending_native_requests && typeof s.pending_native_requests === 'object' &&
+    Object.values(s.pending_native_requests).some(r => !r || typeof r !== 'object' || typeof r.agent_id !== 'string');
+  return s.pending_message_uuids?.length ? 'the Manager is still answering your previous message' :
+    s.native_retry_active ? 'Claude Code is retrying a failed request' :
+    s.pending_recovery ? 'a crash recovery is pending' :
+    native === 'requires_action' && !closed ? 'the Manager is waiting for a permission answer' :
+    native === 'running' && !closed ? 'the Manager is working on its own turn' :
+    s.native_state_required === true && !known ? 'the Manager’s current state is not known yet' :
+    Number(s.native_queued_turns) > 0 ? 'Claude Code still holds a queued message' :
+    ownPermission ? 'the Manager is waiting for a permission answer' : '';
 }
 // @beacon[
 //   id=opc-pane@renderClaudeManager,
@@ -1328,12 +1343,17 @@ function renderClaudeManager() {
   const observation = $('claude-manager-observation');
   if (observation) observation.textContent = !manager ? '' : observed?.error ? 'Observation unavailable: '+observed.error :
     state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
-    (claudeBusy(s) ? 'Busy · Wait keeps your draft; Interrupt is explicit. ' : '')+
+    (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. Send waits for it; ■ Interrupt stops it. ' : '')+
     (!verified ? 'Settings pending / unverified. ' : '')+(s.pending_escalations?.length ? 'Incident disposition required.' : '');
   const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
   const pendingControl = pendingClaudeControl();
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
   $('claude-interrupt').disabled = blocked || !!pendingControl;
+  // The visible Interrupt beside Send: shown for a live Manager target, lit while its own turn runs.
+  const quick = $('claude-interrupt-now');
+  if (quick) { quick.hidden = !manager; quick.disabled = blocked || !!pendingControl;
+    quick.classList?.toggle('busy', !!(s && claudeBusy(s)));
+    quick.title = s && claudeBusy(s) ? 'Stop the Manager’s current turn ('+claudeBusy(s)+'). Your draft stays.' : 'Stop the Manager’s current turn, if it is working. Your draft stays.'; }
   $('claude-model').disabled = !manager; $('claude-effort').disabled = !manager;
   $('claude-wait').disabled = !manager;
   const op = state.claudeSend, r = op?.receipt;
@@ -1544,7 +1564,8 @@ async function sendClaude() {
     (rebound ? reboundExact : original)();
     const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
     state.claudeManager = data;
-    if (claudeBusy(data.liveState)) { status('Manager busy — draft retained. Choose Wait or explicitly Interrupt; nothing queued.','err'); return; }
+    const busy = claudeBusy(data.liveState);
+    if (busy) { status('Not sent — the Manager is busy: '+busy+'. Your draft is kept and nothing was queued. Press Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.','err'); return; }
     if (!retainOriginal(full,'Claude Send')) return;
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
@@ -1593,14 +1614,14 @@ async function controlClaude(operation,value) {
   if (state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError) return status('native control blocked; draft retained','err');
   if (pendingClaudeControl()) return status('previous control pending/uncertain; refresh its receipt, never repeat','err');
   if (!['set_model','apply_effort','interrupt'].includes(operation)) return;
-  if (operation === 'interrupt' && !confirm('Explicitly interrupt this Manager turn? Partial tool effects are not rolled back. Your draft stays in the box; nothing is sent or queued.')) return;
+  if (operation === 'interrupt' && !confirm('Stop the Manager’s current turn? Anything a tool already did stays done (nothing is rolled back). Your draft stays in the box; nothing is sent.')) return;
   const frozen = freezeRefineTarget(), t = frozen.target;
   let op;
   state.claudeControlSending = true; renderTarget();
   try {
     const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
     if (!sameRefineTarget(frozen)) throw new Error('target changed; control not submitted');
-    if (operation !== 'interrupt' && claudeBusy(data.liveState)) throw new Error('Manager busy; Wait or explicitly Interrupt');
+    if (operation !== 'interrupt' && claudeBusy(data.liveState)) throw new Error('the Manager is busy ('+claudeBusy(data.liveState)+'); try again when it finishes, or press ■ Interrupt');
     if (!globalThis.crypto?.randomUUID) throw new Error('secure control UUID unavailable');
     op = {schemaVersion:1,target:t,requestId:crypto.randomUUID(),operation,...(value ? {value} : {}),settled:false};
     saveClaudeJournal(K.claudeControl,op); state.claudeControl = op;
@@ -1803,6 +1824,7 @@ function wire() {
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   $('claude-interrupt').onclick = () => controlClaude('interrupt');
+  if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
   $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
   $('target-select').onchange = (e) => {
     if (state.backend === 'claude') return;

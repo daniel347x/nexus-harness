@@ -93,7 +93,9 @@ test('every server call status, including not-final-fragment, survives summary u
     await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');
     assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.failures,0);assert.equal(f.el('history-status').dataset.error,'false');assert.equal(f.api.state.rows.size,2);
     assert.equal(f.api.state.rows.get('r1'),row);
-    assert.match(row.calls[0].node.textContent,new RegExp(status==='not-final-fragment'?'streaming.*not-final fragment':status==='future-status'?'unknown':status));
+    assert.match(row.calls[0].node.textContent,new RegExp(status==='not-final-fragment'?'streaming.*not-final fragment':status==='future-status'?'unknown':status==='pending-or-missing'?'running now':status));
+    // A result-less call in the live Manager's open turn is the one running now: yellow.
+    assert.equal(row.calls[0].node.classList.contains('running'),['pending-or-missing','not-final-fragment','streaming'].includes(status));
   }
 });
 test('same uuid+scope is mounted once even when a page or resident update re-keys its recordRef',async()=>{

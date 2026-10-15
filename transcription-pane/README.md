@@ -34,7 +34,22 @@ call before the next user turn) red, prose inside a tool-using round a gentle or
 tool calls a gentle blue. Claude Code stores every tool result as a `user` record whose
 content is already shown under its call; those records fold away. Other records without
 prose (meta messages, attachments, system records) collapse to a one-line flag whose
-disclosure lists their metadata. Event ids/kinds/statuses stay on each row, small and dim. Missing evidence/history/offline is explicitly unknown; silence
+disclosure lists their metadata; native task observations (a background command finished) are such
+one-line flags too. Each turn shows a small, dim **time** (21:58:03 today, otherwise `Oct 14 21:58`)
+where its UUID used to be; the UUID stays on hover. **Next/previous** in You and Answers walk every
+message (next used to stick on the first). **Subagent activity** in a host Manager's view: between two
+primary turns (your message, an assistant message or a Manager tool call) each subagent's work is one
+tiny group in that subagent's own color (index among the Manager's subagents, ten colors cycling):
+a header row (marker, the run's description, number of calls, time span), expanded by default, and one
+row per call (time, tool, one-line preview), text or background command. Clicking a call opens it in
+the tool inspector. The ribbon's **Subagents** chip folds every group to its header row (remembered in
+this browser). The data is the host's own stream: forwarded child frames (`parent_tool_use_id`) and
+native task events attributed by `tool_use_id` / `owned_by_subagent` + `parent_task_id`; never main
+rows, leaf, cursor or Refine context. **Running now** (host signals only): the live Manager's
+result-less call in its still-open turn and a running subagent's result-less calls are yellow; the
+sidebar row of a working Manager (own turn open, Send unanswered, or thinking/writing/tool) and of a
+running subagent (in the Manager's native background-task registry) gets a yellow spinner; pending
+background tasks show as a secondary `◌ N in background` on the row and the banner. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
 rows until their final replacements. Host replay drains 500 raw events per host
 page within a two-second refresh budget; tail-only indexing continuations follow
@@ -109,9 +124,14 @@ Refresh subagents rather than being replaced by the automatic first-page watch.
 Child browsing cannot change the editor's existing Manager target, grant Send or
 controls, or supply Refine context. Parent history/leaf/context and child tool
 snapshots remain file-and-scope isolated, even when native tool IDs are reused.
-The Manager view retains its Agent call and keyed native task-start/progress/
-completion observations; progress summaries are display-only, not parent prose or
-context, and completion is not task acceptance.
+The Manager view retains its Agent call; the subagent's own start/finish, its forwarded calls and
+its background commands appear as that subagent's activity group (above), display-only, not parent
+prose or context, and completion is not task acceptance. Native 2.1.299 writes parallel tool calls
+as one record per call with each result parented on its own call, so a transcript has dead-end
+"plumbing" side chains: they join the conversation path (they are not branches), so long
+subagents no longer open empty. A growing transcript larger than one scan step re-verifies its
+prefix over a few reads; meanwhile the viewer gets "nothing new yet" with the same cursor instead
+of an identity refusal.
 
 The pinned 2.1.299 CLI's native serializer places children at
 `<projects>/<project>/<parentUUID>/subagents/agent-<agentID>.jsonl`, carrying the
@@ -225,9 +245,12 @@ authority. Inventory/target metadata adds `source:"host"`, `role`, `executionId`
 `reconnect`: a registered Manager whose Send may wake the conversation), `lifecycle`
 (`live` / `sleeping` / `ended` / `pending`), and
 `liveState` observations (`close_reason` is the host's durable reason, e.g. `collected`;
-native-origin work — `native_session_state` `running`/`requires_action`, an unverified
-`native_state_required` turn, `native_queued_turns` or `pending_native_requests` — visibly blocks
-an ordinary Send just as the host's idle-only gate does).
+the Manager's **own turn** — `native_session_state` `running`/`requires_action` while
+`primary_turn_open` is not false, an unknown required state, `native_queued_turns` or a Manager
+(not subagent, `agent_id`) permission request — visibly blocks an ordinary Send just as the host's
+gate does, with a plain-words reason. Native state stays `running` after the primary `result` while
+background agents/tasks work; the host's `primary_turn_open` (primary `system/init` opens a turn, its
+`result` closes it) tells them apart, so a background subagent never blocks Send).
 Pages add resident-only `eventUpdates` for stable
 partial→final replacements alongside legacy `summaryUpdates`, and bounded
 incident evidence. Reconnect cursors are opaque server witnesses to the durable
@@ -304,8 +327,9 @@ strict selected-path behavior.
 
 The editor's ordinary Send button/hotkeys dispatch by backend; no native identifier enters
 OpenCode. For a registered Manager, Send first observes state and freezes UUID/generation plus
-target/draft/page revisions. Busy keeps the draft and offers **Wait (keep draft)** or an explicit
-**Interrupt**. Wait never queues/sends, and interrupt never rolls back tool effects. No hidden queue.
+target/draft/page revisions. Busy keeps the draft, says why in plain words and points to **■ Interrupt**,
+shown beside Send for a live Manager (lit while its own turn runs; also under the Manager controls).
+Wait never queues/sends, and interrupt never rolls back tool effects. No hidden queue.
 
 Host Send binds to the registered **executionId + generation, role and current
 capabilities**, not a selection-time history leaf. New records and per-block

@@ -140,14 +140,26 @@ Capture a socket containing the complete bounded task as usual, then use **Agent
 `subagent_type:"manager-quick", prompt:"Your socket is [ap:JOB]; read it in full and follow it.",
 description:"Short job description", run_in_background:true`. The background option is
 `run_in_background`, **not** OpenCode's `background`. Omit `model` to inherit this Manager's
-current model; override only deliberately. Never use `general-purpose` or another agent type
-for real work. Native subagents cannot start subagents. Authorized OpenCode helpers remain
+current model; override only deliberately. Thinking effort is chosen by agent type (the call
+cannot set it): `manager-quick` uses the session default; `manager-quick-medium`, `-high`,
+`-xhigh` and `-max` are the same generated worker with the agent definition's `effort` field
+(pinned 2.1.299 schema: low|medium|high|xhigh|max or an integer; a level the model lacks is
+silently downgraded). An isolated loopback probe confirmed the child's requests carry
+`output_config.effort: max` while the parent's carry its own `low`
+(`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
+another agent type for real work. Native subagents cannot start subagents. Authorized OpenCode helpers remain
 `oc.sh seat quick --helper …`; never supply the native identity as `--parent-seat`.
 
 Native task completion is the doorbell; then read the socket's `## Result` and judge actual
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
 to collect it. After the Manager's launching turn ends, background work does **not** block pane
-Send. Active primary turns/settings/recovery/unknown effects still retain their real safety gates.
+Send. Native `session_state` stays `running` (and flips to `requires_action` for the child's
+auto-answered permission prompts) until the background work settles, so the host gate
+(`host.own_turn_busy`) blocks only the Manager's **own** turn: a primary `system/init` opens it
+(`primary_turn_open`), the primary `result` closes it; before any turn has closed the conservative
+rule stays. The same probe showed native state `running` at the moment the second Send was
+written, and the CLI answered it. Settings/recovery/unknown effects still retain their real
+safety gates. The pane's ■ Interrupt (beside Send) stops the Manager's current turn.
 Background work **does** block intentional stdin close and guarded host restart while the native
 owner is live or unproved, which could lose it. Once exit and drains/ownership are proved settled,
 stale retry/background markers are cleared, with their old values retained as incident evidence;
