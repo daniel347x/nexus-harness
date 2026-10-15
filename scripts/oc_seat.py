@@ -1421,10 +1421,9 @@ def cmd_resume_claude(a) -> int:
                       "its task.")
                 return 3
             return 0
-        res = oc_claude.follow_up(a.sid, follow_up_prompt(a.sid, a.socket), force=a.force)
-        eid = res["execution_id"]
-        print(f"📨 FOLLOW-UP sent to {eid} · socket {a.socket} · clause {FOLLOW_UP_CLAUSE}"
-              + (" · its process had ended: the same conversation was resumed" if res.get("resumed") else ""))
+        eid = claude_parent(a.sid)[0]                    # the exact id: the follow-up message names it
+        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force)   # prints its own 📨 line
+        print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
         if a.no_wait:
             print(f"   --no-wait: `oc_seat wait {eid} --max 540` until it exits 0 (it reports the follow-up's result)")
             return 0

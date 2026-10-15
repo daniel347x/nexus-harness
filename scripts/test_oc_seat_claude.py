@@ -261,9 +261,9 @@ def test_resume_a_claude_seat(host, monkeypatch):
     code, out = cli(monkeypatch, "resume", eid, "--socket", "[ap:SOCK]", "--check-only", "--force")
     assert code == 0
     host.context["target"]["crossed"] = False
-    code, out = cli(monkeypatch, "resume", eid, "--socket", "[ap:SOCK]", "--no-wait")
-    assert code == 0 and "📨 FOLLOW-UP sent to" in out
-    assert host.sent[-1] == oc_seat.follow_up_prompt(eid, "[ap:SOCK]")
+    code, out = cli(monkeypatch, "resume", eid[:16], "--socket", "[ap:SOCK]", "--no-wait")   # a unique prefix
+    assert code == 0 and out.count("📨 FOLLOW-UP sent to") == 1
+    assert host.sent[-1] == oc_seat.follow_up_prompt(eid, "[ap:SOCK]")                    # names the exact id
 
 
 def test_cancel_and_resolve_are_claude_only(host, monkeypatch):
