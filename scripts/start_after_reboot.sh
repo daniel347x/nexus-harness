@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Bring the browser surfaces back after a computer restart: CodeNomad (127.0.0.1:9899) and the
-# transcription pane (127.0.0.1:9911). The OpenCode service (127.0.0.1:4096) starts on its own.
+# Bring the browser surfaces back after a computer restart: CodeNomad (127.0.0.1:9899), the
+# transcription pane (127.0.0.1:9911) and the Claude host behind the pane's Claude Manager view.
+# The OpenCode service (127.0.0.1:4096) starts on its own. Runs from any folder.
 # From PowerShell:
 #   wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/start_after_reboot.sh"
 # Judges each server by its port, not its pid file: after a reboot a stale pid can belong to another process.
@@ -17,5 +18,12 @@ else rm -f "$HOME/.local/codenomad/codenomad.pid"; bash "$HOME/.local/codenomad/
 if up 9911; then echo "Transcription pane: already up (9911)"
 else rm -f "$HOME/.local/state/opencode-companion/transcription-pane.pid"; bash "$HERE/../transcription-pane/start.sh"; fi
 
+# The Claude host behind the pane's Claude Manager view (docs/claude-headless-host.md). Never started at boot;
+# a reboot leaves it absent. Its Manager launches default to the manager-sessions folder on their own.
+host_ok() { printf '{}' | bash "$HERE/claude_host.sh" call health 2>/dev/null | grep -q '"host_pid"'; }
+if host_ok; then echo "Claude host: already up"
+else bash "$HERE/claude_host.sh" start >/dev/null && echo "Claude host: start requested"; fi
+
 sleep 3
 for p in 9899 9911; do up "$p" && echo "  $p responding" || echo "  $p NOT responding"; done
+host_ok && echo "  Claude host healthy" || echo "  Claude host NOT healthy; see ~/.local/state/opencode-companion/claude-headless/service.log"
