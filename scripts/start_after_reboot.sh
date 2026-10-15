@@ -11,10 +11,21 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 
-# The Workflowy MCP daemon (Windows side, port 8766 on the Windows host as WSL sees it). Checked, never started here.
+# The Workflowy MCP daemon (Windows side, port 8766 on the Windows host as WSL sees it). When it is dark, open the
+# Windows MCP connector in its own PowerShell window (it spawns the daemon) and wait for 8766. The connector command
+# carries a private token, so it lives outside git, in ~/.config/opencode-companion/windows_mcp_connector_command
+# (one line, e.g. `npx @typingmind/mcp <token>`). Run this script before Docker Desktop: Docker can take the connector's port.
 WIN_HOST="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
-if [ -n "$WIN_HOST" ] && curl -s -o /dev/null --max-time 3 "http://$WIN_HOST:8766/"; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
-else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766; start it on Windows first (agents have no Workflowy tools without it)"; fi
+daemon_up() { [ -n "$WIN_HOST" ] && curl -s -o /dev/null --max-time 3 "http://$WIN_HOST:8766/"; }
+CONNECTOR_FILE="$HOME/.config/opencode-companion/windows_mcp_connector_command"
+if daemon_up; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
+elif [ -s "$CONNECTOR_FILE" ] && command -v cmd.exe >/dev/null; then
+  echo "Workflowy daemon: dark; opening the MCP connector in a Windows PowerShell window"
+  (cd /mnt/c && cmd.exe /c start "MCP connector" powershell.exe -NoExit -Command "$(head -n1 "$CONNECTOR_FILE")") >/dev/null 2>&1
+  for _ in $(seq 1 45); do daemon_up && break; sleep 2; done
+  if daemon_up; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
+  else echo "Workflowy daemon: still NOT reachable after 90 s; check the connector window (port conflict? Docker?)"; fi
+else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766 and no connector command in $CONNECTOR_FILE; start it on Windows first"; fi
 
 # The payload proxy: every OpenCode provider's baseURL points at it, so without it every OpenCode model call fails.
 # Nothing starts it at boot (the OpenCode restart script restarts it; a reboot does not run that script).
