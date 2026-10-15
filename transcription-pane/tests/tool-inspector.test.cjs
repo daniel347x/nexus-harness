@@ -60,7 +60,7 @@ function fixture() {
   };
   // No production page globals: expose closure state only in this isolated fixture.
   const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
-      prettyJSON, rawMembers, readArtifact,
+      prettyJSON, rawMembers, readArtifact, markdownLike, readingView, numberedNote,
      state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
    vm.runInNewContext(shared, ctx);
    vm.runInNewContext(code, ctx);
@@ -278,6 +278,9 @@ test('full >10k Unicode/object/string/falsy/empty/stub data is safe and not prev
   const full = '<img src=x onerror=alert(1)>\n' + '😀🚀\n'.repeat(6000) + 'LAST';
   f.response(record({ status: 'completed', input: { full, empty: '', zero: 0, false: false, null: null }, output: full }));
   await f.api.pollInspection();
+  // Readable text is ON by default: the multiline value is a reading block, not JSON text.
+  assert.ok(f.el('inspector-input').children.some(node => node.className === 'inspector-document' && node.textContent === full));
+  reading(f, 'input', false); reading(f, 'output', false);
   assert.equal(JSON.parse(f.el('inspector-input').textContent).full, full);
   assert.equal(f.el('inspector-output').textContent, full);
   assert.equal(f.el('inspector-output').innerHTML, undefined);
@@ -636,10 +639,12 @@ test('readable values at any depth preserve structure, duplicate keys, numeric l
   assert.equal(view.pieces.some(piece => piece.document && piece.text === '\nkey'), false);
 });
 
-test('readable controls default OFF, are per-pane/gated by Pretty, restore raw/pretty, keep raw Copy/bytes/identity', async () => {
+test('readable controls default ON, are per-pane/gated by Pretty, restore raw/pretty, keep raw Copy/bytes/identity', async () => {
   const f = fixture(), raw = ' \r\n' + String.raw`{"doc":"a\n\tb😀","n":900719925474099312345}` + '\nTAIL  ';
   f.response(record({ status: 'completed', input: raw, output: raw })); await f.api.pollInspection();
-  assert.equal(f.el('inspector-readable-input').checked, false); assert.equal(f.el('inspector-readable-output').checked, false);
+  assert.equal(f.el('inspector-readable-input').checked, true); assert.equal(f.el('inspector-readable-output').checked, true);
+  assert.ok(f.el('inspector-input').children.some(node => node.className === 'inspector-document'));
+  reading(f, 'input', false); reading(f, 'output', false);
   const selected = f.api.state().selected, count = f.reads.length, label = f.api.state().snapshot.inputLabel;
   const pretty = f.el('inspector-input').textContent;
   reading(f, 'input', true);
@@ -655,7 +660,7 @@ test('readable controls default OFF, are per-pane/gated by Pretty, restore raw/p
   assert.ok(f.el('inspector-input').textContent.includes('a\n\tb😀'));
   reading(f, 'input', false); assert.equal(f.el('inspector-input').textContent, pretty);
   assert.equal(f.api.state().snapshot.inputLabel, label); assert.equal(f.api.state().selected, selected); assert.equal(f.reads.length, count);
-  assert.equal(fixture().el('inspector-readable-input').checked, false);
+  assert.equal(fixture().el('inspector-readable-input').checked, true);
   reading(f, 'output', true);
   f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: '{}', output: raw }, 2)); await f.api.readInspection();
   assert.ok(f.el('inspector-output').textContent.includes('a\n\tb😀'));
@@ -697,4 +702,104 @@ test('captions measure UTF-8 raw snapshots, with known empties vs missing and V2
     assert.equal(f.api.state().snapshot.inputBytes, cases[n][1]); assert.equal(f.api.state().snapshot.outputBytes, cases[n][2]);
   }
   assert.match(f.el('inspector-output-label').title, /Saved stubs count only the stored stub/);
+});
+
+const ANCHOR_READ = [
+  '[name: not editable] [ap:K65F9I] Pane round 4 #sift-programs--expand', '',
+  '## Task', '', 'Three changes to the **transcription pane**, working only in the worktree.', '',
+  '### 1. The cleanup prompt', '', '- Section headings, encouraged.', '- One bounded exception: a thumbs-up.', '',
+  '| Item | State |', '| --- | --- |', '| prompt | done |', '',
+  'See [the README](https://example.com/readme) for `details`.'].join('\n');
+
+test('Markdown detection is conservative: clear Markdown renders, code/logs/diffs/JSON/config/listings refuse', () => {
+  const f = fixture(), like = f.api.markdownLike;
+  for (const [name, text] of [
+    ['Anchor Point read', ANCHOR_READ],
+    ['two headings', '# One\n\nfirst part\n\n## Two\n\nsecond part'],
+    ['table', '| a | b |\n|---|:--:|\n| 1 | 2 |\n| 3 | 4 |'],
+    ['list and bold', 'Notes:\n\n- **first** point\n- second point'],
+    ['fence and list', 'Run this:\n\n```bash\nnpm test;\n```\n\n- then check\n- the receipts'],
+    ['link and heading', '# Links\n\nRead [docs](https://example.com) first.'],
+  ]) assert.equal(like(text), true, name);
+  for (const [name, text] of [
+    ['plain prose', 'Just a sentence.\nAnd another one, nothing more.'],
+    ['one heading only', '# Heading\n\nA paragraph.'],
+    ['lists only', '- a\n- b\n- c\n- d'],
+    ['python with comments', 'import os\n\n# Load rows\n\ndef load():\n    return [1, 2]\n\n# Save rows\n\nclass Saver:\n    pass\n- item\n- item'],
+    ['shell script', '#!/bin/bash\n# Setup\n\nset -e\ncd /tmp\necho "**hi**"\n# Done\n\nfi'],
+    ['JSON', '[{"a": "# x\\n- y"}]'],
+    ['markup', '<div>\n# Heading\n\n## Two\n</div>'],
+    ['diff', 'diff --git a/x b/x\n@@ -1,2 +1,2 @@\n-# Old\n+# New\n\n## Still'],
+    ['log', '2026-10-15 10:00:01 INFO start\n2026-10-15 10:00:02 WARN slow\n# Heading\n\n## Two'],
+    ['traceback', 'Traceback (most recent call last):\n  File "x.py", line 1\n# One\n\n## Two'],
+    ['numbered listing', '     1\t# Title\n     2\t\n     3\t- a\n     4\t- b\n     5\t**bold**'],
+    ['grep hits', 'src/a.py:12:# One\nsrc/b.py:40:## Two\nsrc/c.py:7:- item'],
+    ['config', '# Config\n\nname: pane\nitems:\n  - a\n  - b\nversion: 2'],
+    ['arithmetic is not bold', 'Compute x**2 + y**2 here.\n\n- a\n- b'],
+    ['empty', '   \n  '],
+  ]) assert.equal(like(text), false, name);
+  assert.equal(like('#'.repeat(10) + 'x'.repeat(1024 * 1024)), false, 'over the format limit');
+});
+
+test('reading view renders whole Markdown text, Markdown document values and a Markdown suffix after leading JSON', () => {
+  const f = fixture(), view = (raw) => { const v = f.api.prettyJSON(raw, 8 * 1024 * 1024); return f.api.readingView(v, raw); };
+  const whole = view(ANCHOR_READ);
+  assert.equal(whole.markdown, 1); assert.equal(whole.pieces.length, 1); assert.equal(whole.pieces[0].text, ANCHOR_READ);
+  assert.equal(view('plain output\nline two'), null);
+  const nested = view(JSON.stringify({ note: ANCHOR_READ, other: 'a\nb' }));
+  const docs = nested.pieces.filter(piece => piece.document);
+  assert.equal(docs.map(piece => piece.markdown).join(), 'true,false');
+  const suffix = '\n\n## Result\n\n- one\n- two';
+  const mixed = view('{"ok":true}' + suffix);
+  assert.equal(mixed.markdown, 1); assert.equal(mixed.pieces.at(-1).text, suffix); assert.equal(mixed.pieces.at(-1).markdownOnly, true);
+  assert.equal(mixed.pieces.map(piece => piece.text).join(''), f.api.prettyJSON('{"ok":true}' + suffix, 8 * 1024 * 1024).text);
+  assert.equal(view('{"ok":true}\nplain trailing note'), null);
+});
+
+test('Markdown blocks render through the shared renderer with a per-block Rendered/Source switch; raw Copy unchanged', async () => {
+  const f = fixture(), calls = [];
+  f.ctx.opcMessageMarkdown = { render(node, source, markdown) { calls.push([source, markdown]); node.textContent = 'RENDERED'; } };
+  f.response(record({ status: 'completed', input: { note: ANCHOR_READ }, output: ANCHOR_READ })); await f.api.pollInspection();
+  const output = f.el('inspector-output'), block = output.children[0];
+  assert.equal(block.className, 'inspector-document inspector-markdown');
+  assert.equal(block.attributes['data-view'], 'rendered');
+  assert.deepEqual(calls.at(-1), [ANCHOR_READ, true]);
+  const [modes, rendered, source] = block.children;
+  assert.equal(rendered.hidden, false); assert.equal(source.hidden, true); assert.equal(source.textContent, ANCHOR_READ);
+  assert.match(f.el('inspector-output-label').textContent, /reading view \(Markdown\)/);
+  assert.match(f.el('inspector-input-label').textContent, /reading view \(not JSON\) · Markdown/);
+  modes.children[1].onclick();
+  assert.equal(block.attributes['data-view'], 'source'); assert.equal(rendered.hidden, true); assert.equal(source.hidden, false);
+  assert.equal(modes.children[1].attributes['aria-pressed'], 'true');
+  // A repaint (Readable off and on) keeps the reader's Source choice for this call.
+  reading(f, 'output', false); assert.equal(output.textContent, ANCHOR_READ);
+  reading(f, 'output', true); assert.equal(output.children[0].attributes['data-view'], 'source');
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1), ANCHOR_READ);
+  // A new deliberate Inspect starts rendered again.
+  f.api.selectInspection(mail(2)); f.response(record({ status: 'completed', input: {}, output: ANCHOR_READ }, 2)); await f.api.readInspection();
+  assert.equal(output.children[0].attributes['data-view'], 'rendered');
+  // Without the renderer, Markdown-only text stays ordinary text and claims no Markdown.
+  delete f.ctx.opcMessageMarkdown;
+  f.api.selectInspection(mail(3)); f.response(record({ status: 'completed', input: {}, output: ANCHOR_READ + ' ' }, 3)); await f.api.readInspection();
+  assert.equal(output.textContent, ANCHOR_READ + ' '); assert.doesNotMatch(f.el('inspector-output-label').textContent, /Markdown/);
+});
+
+test('a numbered Workflowy note read renders its body without row numbers; other numbered text stays raw', async () => {
+  const f = fixture(), calls = [];
+  const read = ['[ap:K65F9I] Pane round 4 #sift ▸0 · desc:0', 'path: Root › Session', '', '[note: lines 1-42 of 42]',
+    '  1 | ## Task', '  2 | ', '  3 | Three changes to the **transcription pane**.', '  4 | ',
+    '... | ... 30 lines not shown (5-34); read them with start_line=5', ' 35 | ## Bring back', ' 36 | ', ' 37 | - a', ' 38 | - b'].join('\n') + '\n';
+  const note = f.api.numberedNote(read);
+  assert.equal(note.head, read.split('\n').slice(0, 4).join('\n'));
+  assert.ok(note.body.startsWith('## Task\n\nThree changes')); assert.ok(note.body.includes('… 30 lines not shown'));
+  assert.ok(note.body.endsWith('## Bring back\n\n- a\n- b'));
+  assert.equal(f.api.numberedNote('  1 | a\n  3 | b\n  2 | c'), null, 'rows must ascend');
+  assert.equal(f.api.numberedNote('  1 | a\n  2 | b\nfree text\n  3 | c'), null, 'every row after the header is numbered');
+  assert.equal(f.api.numberedNote('     1\t# Title\n     2\t\n     3\t- a'), null, 'tab listings are not note reads');
+  f.ctx.opcMessageMarkdown = { render(node, source) { calls.push(source); node.textContent = 'RENDERED'; } };
+  f.response(record({ status: 'completed', input: {}, output: read })); await f.api.pollInspection();
+  const block = f.el('inspector-output').children[0], [, rendered, source] = block.children;
+  assert.equal(calls.at(-1), note.body); assert.equal(rendered.children[0].textContent, note.head);
+  assert.equal(source.textContent, read);
+  await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1), read);
 });

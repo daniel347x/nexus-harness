@@ -65,8 +65,8 @@ User messages and final assistant reply text render as Markdown by default:
 headings, emphasis, lists, tables, code, links and blockquotes. Streaming replies
 stay complete plain text until final. Locally vendored Marked + DOMPurify escape
 source HTML and sanitize rendered markup; images stay text and links open in a
-new tab with noopener/noreferrer. Thinking, tool previews and the inspector are
-unchanged. Display formatting never changes stored text or Refine context.
+new tab with noopener/noreferrer. Thinking and tool previews are unchanged; the
+inspector's own Markdown reading view is described with Readable text below. Display formatting never changes stored text or Refine context.
 Unchanged prose is not reparsed on polling/metadata updates. Activate with a pane
 page reload only (save unsaved dictation first); no pane/Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
@@ -474,13 +474,29 @@ after each page reload; preferences are page-local and survive new selections. O
 text. **copy raw input/output** always copies that original snapshot, not display formatting (even while a
 text selection defers repaint). Manual browser selection/copy uses the displayed text.
 
-Input/output also have independent **Readable text** checkboxes, default OFF after reload and enabled only
-while that region's **Pretty JSON** is ON. Clear multiline/tabbed JSON string **values** become bordered,
+Input/output also have independent **Readable text** checkboxes, default ON after every reload (page-local,
+never saved) and enabled only while that region's **Pretty JSON** is ON. Clear multiline/tabbed JSON string **values** become bordered,
 lightly shaded, pre-wrapped plain-text document blocks at any nesting depth, with array indexes shown.
 All keys, structure, duplicate keys, ordinary scalars, numeric lexemes and exact trailing prose remain;
 keys/simple strings are not decoded. Exactly one string layer is decoded: an intentional literal `\\n` after
-decoding stays literal. The caption visibly says **reading view (not JSON)**. No Markdown/HTML execution;
-raw snapshots/Copy never change. Toggling either option restores pretty/raw without fetching or retargeting.
+decoding stays literal. The caption visibly says **reading view (not JSON)**. Empty or unavailable text gets
+no reading caption. Raw snapshots/Copy never change. Toggling either option restores pretty/raw without
+fetching or retargeting.
+
+Readable text also renders **Markdown**, display only, through the same local Marked + DOMPurify path as the
+history viewer (source HTML escaped, images as text, safe links). Three places qualify: a decoded JSON string
+value, the prose suffix after a leading JSON value, and a whole non-JSON input/output (e.g. a Workflowy node
+read or Dock render). A Workflowy read with numbered rows (`  12 | text`, `... | ...` elisions) qualifies when
+every row after its header has that form: the header stays plain text and the body renders without row
+numbers. Detection is conservative: it needs two kinds of Markdown signal (a heading followed by a blank
+line/list/table, two or more list lines, a closed ``` fence, `**bold**`, a link) or two such headings or a
+pipe table with its delimiter row, and refuses text that starts with `{`/`<` or is JSON, contains diff or
+traceback markers, or has a real share of code, log/timestamp, `path:line:` hit, tab/arrow-numbered listing or
+`key:` config lines. Captions say **reading view (Markdown)** or add **· Markdown**. Every rendered block has
+a small **Rendered / Source** switch (Rendered by default); Source shows the block's exact text and the choice
+survives repaints until the next deliberate Inspect. Rendered prose always wraps (code blocks scroll); Word wrap
+governs Source. Rendering is bounded (1 MiB per text, 200 blocks / 1 MiB per region) and falls back to plain
+text if the renderer is unavailable.
 
 Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections,
 collapse/close and refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
@@ -605,10 +621,18 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 ## Refine
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
-the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, copied verbatim by
-`tools/extract_refine_defaults.py`), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
+the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, first copied verbatim by
+`tools/extract_refine_defaults.py`; the pane's defaults now add their own guidance, so re-running that extractor
+would drop it), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
 levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
 1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind).
+
+The default system prompt also encourages **section headings** for a long narration, brain dump, brainstorm,
+long list or discussion when topics separate cleanly (organization only, never changing what was said, and
+not for short text), and allows **one bounded exception** to the anti-injection rule: when the speaker directly
+asks the cleanup for a thumbs-up, a single final 👍 line after the unchanged cleaned text. The final fence names
+that same exception. A saved override of a prompt part (Prompt editor, shown as "your override") keeps
+replacing that part's default; **restore default** picks up the new text.
 
 What changed: the **context** is read from OpenCode instead of hand-copied into ten slots: the newest messages
 first, up to a budget (default 50 KB), Dan's messages and the assistant's prose only. **Tool calls are never
