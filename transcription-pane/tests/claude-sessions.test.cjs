@@ -196,7 +196,7 @@ test('Dan: ended Manager explicitly identifies and links its live replacement; a
 test('Dan: inventory follows fresh launches on its modest automatic cadence without retargeting existing editor intent',async()=>{
   let launched=false,lists=0;const fresh={...session,sessionRef:'new',title:'Fresh Manager',source:'host',role:'Manager',state:'ready',capabilities:{nativeInput:true,controls:true}};
   const f=fixture(url=>{if(url.startsWith('/api/claude/sessions')){lists++;return env({sessions:launched?[session,fresh]:[session],status:'complete',hasMore:false});}return page([]);});await f.api.list();launched=true;
-  for(let i=0;i<4;i++)f.advance();await f.api.poll();assert.equal(lists,2);assert.match(f.el('sessions-list').children[0].children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
+  for(let i=0;i<4;i++)f.advance();await f.api.poll();await f.flush();assert.equal(lists,2);assert.match(f.el('sessions-list').children[0].children[1].textContent,/Fresh Manager.*live/);assert.equal(f.messages.length,0);
 });
 test('ended Manager successor link works even when the live row is outside the mounted inventory page',async()=>{
   const live={...session,sessionRef:'live-session',uuid:'live-uuid',title:'Live outside this page',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-live',targetRef:'N'.repeat(32),scopes:[{label:'main',scopeRef:'live-scope'}],capabilities:{nativeInput:true,controls:true}},old={...session,source:'host',role:'Manager',state:'exited',lifecycle:'ended',successor:live};
@@ -211,11 +211,15 @@ test('accepted exact identity survives actual viewport eviction and older-page r
   f.el('history-viewport').scrollTop=250;f.api.reconcile(Array.from({length:201},(_,i)=>event(i+10)),'forward','epoch');assert.equal(f.api.state.rows.has('r1'),false);assert.equal(f.api.state.accepted.key,held);
   const posts=f.requests.filter(([u])=>u==='/api/claude/inspect').length;f.api.reconcile([callEvent(1)],'older','epoch');assert.equal(f.api.state.rows.get('r1').calls[0].node.attributes['aria-pressed'],'true');assert.equal(f.requests.filter(([u])=>u==='/api/claude/inspect').length,posts);
 });
-test('session inventory exhausts >100 with only one page resident; list refresh leaves browsing and target alone',async()=>{
-  const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:'discovering',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
+test('one list read gathers the whole inventory (>100 rows over 17 server pages) into its group, with a show-more at the group bottom; browsing and target untouched',async()=>{
+  const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:n<16?'discovering':'complete',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
   await f.api.browse(session);const generation=f.api.state.generation,target=f.api.state.target;
-  await f.api.list();let count=8;while(f.api.state.listNext){await f.api.list(f.api.state.listNext);count+=8;}
-  assert.equal(count,136);assert.equal(f.el('sessions-list').children[0].children.length,9);assert.equal(f.api.state.generation,generation);assert.equal(f.api.state.target,target);assert.equal(f.messages.length,0);
+  await f.api.list();assert.equal(f.api.state.inventory.length,136);assert.equal(f.requests.filter(([u])=>u.startsWith('/api/claude/sessions')).length,17);
+  const group=f.el('sessions-list').children[0];assert.match(group.children[0].textContent,/unknown · 136/);
+  assert.equal(group.children.length,1+30+1); // heading, the newest 30, the group's own foot
+  const foot=group.children.at(-1);assert.match(foot.textContent,/Show 30 more of 106 older in this group/);foot.children[0].onclick();
+  assert.equal(f.el('sessions-list').children[0].children.length,1+60+1);assert.match(f.el('sessions-list').children[0].children.at(-1).textContent,/Show only the newest 30/);
+  assert.equal(f.api.state.generation,generation);assert.equal(f.api.state.target,target);assert.equal(f.messages.length,0);
 });
 test('transient outage is bounded backoff with no overlap; oversized client response is loud and never a prefix',async()=>{
   let failure=false;const f=fixture(()=>failure?new Response(JSON.stringify({error:'offline'}),{status:502}):page([event(1)]));await f.api.browse(session);failure=true;
@@ -291,7 +295,7 @@ test('ownership-unknown, worker and archived history rows gain no reconnect word
   const worker={...session,source:'host',role:'worker',state:'exited',lifecycle:'ended',executionId:'cc-worker',uuid:'worker-uuid',title:'Worker row',capabilities:{nativeInput:false,controls:false,reconnect:false}};
   const history={...session,title:'Archived history',state:'unmanaged-history'};
   const f=fixture(()=>env({sessions:[unknown,worker,history],status:'complete',hasMore:false}));await f.api.list();
-  const rows=f.el('sessions-list').children[0].children.slice(1).map(n=>n.textContent);
+  const rows=f.el('sessions-list').children.flatMap(group=>group.children.slice(1)).map(n=>n.textContent);
   assert.equal(rows.length,3);
   for(const row of rows){assert.doesNotMatch(row,/reconnects on Send|Send reconnects it/);assert.match(row,/history \/ context only/);}
 });
@@ -364,4 +368,43 @@ test('native task observations are one-line flags, never full conversation rows'
   const f=fixture(()=>page([turn(1,'task','Native task observation (not task acceptance or parent context)\ndescription: Run the suites\nstatus: completed',{status:'task_notification'})]));
   await f.api.browse(session);const row=f.api.state.rows.get('r1');
   assert.equal(row.node.classList.contains('event-flagged'),true);assert.match(row.flag.textContent,/task · Run the suites · completed/);
+});
+
+// ---------------------------------------------------------------- round 6: reach the first message
+// Five pages of 100 records; each page opens with one of Dan's messages (r0 is the session's first).
+const longSession=()=>fixture(url=>{
+  if(!url.startsWith('/api/claude/events'))return undefined;
+  const q=new URLSearchParams(url.split('?')[1]),k=q.get('cursor')?Number(q.get('cursor').slice(1)):0;
+  const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return i===0?{...event(n,'you '+n),kind:'user'}:event(n);});
+  return page(events,{hasMore:k<4,nextCursor:k<4?'c'+(k+1):null});
+});
+const firstUser=f=>f.api.state.order.find(key=>f.api.state.rows.get(key).node.classList.contains('turn-user'));
+test('↑ on You walks back across pages it loads on demand until Dan\'s first message, then stops at the session start',async()=>{
+  const f=longSession();await f.api.browse(session);await f.api.latest();
+  assert.equal(f.api.state.order.length,200);assert.equal(f.api.state.order[0],'r300');assert.equal(f.api.atStart(),false);
+  const landed=[];
+  for(let i=0;i<5;i++){assert.equal(await f.api.jumpLoading('turn-user',-1),true);landed.push(f.api.state.lastJump.key);}
+  assert.deepEqual(landed,['r400','r300','r200','r100','r0']);assert.equal(f.api.atStart(),true);assert.equal(f.api.state.follow,false);
+  assert.equal(await f.api.jumpLoading('turn-user',-1),false); // the start: nothing earlier to load
+  assert.ok(f.api.state.order.length<=200);
+});
+test('five quick ↑ clicks are queued, not dropped: five moves, in order',async()=>{
+  const f=longSession();await f.api.browse(session);await f.api.latest();
+  for(let i=0;i<5;i++)f.el('nav-user-prev').onclick();
+  await f.api.state.navQueue;assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.navPending,0);
+});
+test('⤒ First reopens the conversation at its start (also when its checkpoint is gone) and lands on the first message, paused; scrolling on loads later pages',async()=>{
+  const f=longSession();await f.api.browse(session);await f.api.latest();
+  f.api.state.pages.splice(0,2); // as if the start's checkpoints were evicted
+  await f.api.toFirst();assert.equal(f.api.state.order[0],'r0');assert.equal(firstUser(f),'r0');assert.equal(f.api.atStart(),true);
+  assert.equal(f.api.state.follow,false);assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.next,'c1');
+  assert.equal(await f.api.loadNewer(),100);assert.equal(f.api.state.order.at(-1),'r199');assert.equal(f.api.state.next,'c2');
+  f.el('history-older').disabled=false;f.api.controls();assert.equal(f.el('history-older').disabled,true); // the start is on screen
+});
+test('Load earlier messages is the same mechanism: older pages prepend above a stable reading position, newest rows evicted',async()=>{
+  const f=longSession();await f.api.browse(session);await f.api.latest();f.api.setFollow(false,{byScroll:true});
+  f.el('history-viewport').scrollTop=5000;const anchorKey='r350',before=f.api.state.rows.get(anchorKey).node.getBoundingClientRect().top;
+  f.el('history-older').onclick();await f.api.state.navQueue;
+  assert.equal(f.api.state.order[0],'r200');assert.equal(f.api.state.order.at(-1),'r399');
+  assert.equal(f.api.state.rows.get(anchorKey).node.getBoundingClientRect().top,before);
 });

@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import struct
@@ -457,11 +458,43 @@ class ClaudeFacade:
             a.update(state=state, tool=tool if state == 'tool' else None,
                      attempt=a.get('attempt') if state == 'retrying' else None)
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._display_role,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Sidebar role badge and grouping from the host registry role refined by the oc_* seat labels (quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
+    # ]
+    @staticmethod
+    def _display_role(record):
+        """The session's real role for the sidebar badge and grouping (display only, never authority).
+
+        The host registry's role, refined by the labels the oc_* scripts stamp on a seat: a quick
+        seat is a quick worker, a helper is a helper. A name or first message that mentions a
+        Manager Session never makes a session a Manager."""
+        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+        role = str(record.get('role') or '').lower()
+        if role == 'manager':
+            return 'manager'
+        if role == 'conductor' or labels.get('kind') == 'conductor':
+            return 'conductor'
+        if role == 'helper' or labels.get('kind') == 'helper':
+            return 'helper'
+        if role == 'worker':
+            return 'quick-worker' if labels.get('quick') is True else 'worker'
+        return 'base' if role == 'base' else 'unknown'
+
     def _inventory_record(self, record, successor=None):
         summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'createdAt') if k in record}
         summary['title'] = self._label(record)
+        labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
+        summary['displayRole'] = self._display_role(record)
+        if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
+            summary['managerSession'] = labels['manager_session']  # the Manager Session it was started under
         if isinstance(record.get('label'), str) and record['label'].strip():
             summary['sessionLabel'] = summary['title']  # the name chosen at launch wins in the sidebar
+        elif (summary['title'] == record.get('native_uuid') and isinstance(labels.get('title'), str)
+                and labels['title'].strip() and len(labels['title'].encode()) <= 4096):
+            summary['title'] = labels['title'].strip()  # a seat's own title beats a bare UUID
         if not isinstance(summary.get('cwd'), str) or len(summary['cwd'].encode()) > 4096:
             summary['cwd'] = 'unknown/label-limit'
         summary.update(self._live_state(record))
@@ -536,6 +569,10 @@ class ClaudeFacade:
                         'lifecycle': record.get('lifecycle', self._lifecycle(record)),
                         'historySeam': {'policy': 'independent-provenance',
                             'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
+                    if record.get('displayRole'):
+                        row['displayRole'], row['roleSource'] = record['displayRole'], 'host'
+                    if record.get('managerSession'):
+                        row['managerSession'] = record['managerSession']
                     if 'successor' in record:
                         row['successor'] = record['successor']
                     if record.get('reconnectBlocked'):
@@ -589,6 +626,11 @@ class ClaudeFacade:
                     if exact_mirror:
                         continue
                     row['title'] = 'Native history boundary · ' + row['title']
+                    # The same conversation's native transcript: it takes its host row's real role
+                    # and the sidebar shows it under that row rather than as a second session.
+                    if owner.get('displayRole'):
+                        row['displayRole'], row['roleSource'] = owner['displayRole'], 'host-twin'
+                    row['hostTwin'] = True
                     row['historySeam'] = {'executionId': owner['execution_id'],
                         'policy': 'independent-provenance', 'overlap': 'unmerged',
                         'message': 'Separate native history of this host UUID; not the live target.'}

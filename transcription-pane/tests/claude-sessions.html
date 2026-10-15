@@ -40,7 +40,7 @@
       el('sessions-list').textContent.includes('Collected Manager')&&
       el('sessions-list').textContent.includes('sleeping (reconnects on Send) · Send reconnects it'));
     check('list does not automatically browse/target/inspect',api.state.session===null&&w.fixture.messages.length===0&&w.fixture.requests.length===1);
-    el('sessions-list').querySelector('button').click();await sleep(50);
+    [...el('sessions-list').querySelectorAll('.session-open')].find(b=>!b.textContent.includes('Collected Manager')).click();await sleep(50);
     check('full >200K safe prose and physical whitespace',el('history-events').textContent.endsWith('🌈'.repeat(100001))&&el('history-events').querySelector('.event-prose').nextSibling!==null);
     check('HTML-looking prose stays text',!el('history-events').querySelector('img')&&el('history-events').textContent.includes('<img'));
     check('shared production preview consumer invoked',w.fixture.previewCalls===1);

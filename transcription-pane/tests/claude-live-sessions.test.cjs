@@ -36,12 +36,15 @@ function fixture(transport) {
   const api=context.opcClaudeHistory.create(doc);
   return {api,doc,el,requests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
-test('explicit host Manager/Conductor/worker/history filters are page-local and browsing never grants input',async()=>{
-  const rows=[host,{...host,sessionRef:'conductor',role:'Conductor'},{...host,sessionRef:'worker',role:'worker'},{...host,sessionRef:'history',source:'linux-history',role:'manager'},{...host,sessionRef:'other',role:'mystery'}];
-  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:true,nextCursor:'more'}):undefined);
-  await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager.*Conductor.*Worker.*History.*Unknown host role/s);
-  for(const [role,count] of [['manager',1],['conductor',1],['worker',1],['history',1],['unknown',1],['all',5]]){f.el('sessions-role').value=role;f.el('sessions-role').onchange();assert.equal(f.el('sessions-list').children[0].children.length,count+1);}
-  const reads=f.requests.length;f.el('sessions-role').value='history';f.el('sessions-role').onchange();assert.equal(f.requests.length,reads);assert.equal(f.api.state.listNext,'more');assert.match(f.el('sessions-filter-status').textContent,/do not search unloaded/);
+// Every session row in the sidebar, across its groups.
+const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found;};
+test('the whole list is grouped (true Managers first, then by folder) with a real-role badge; filters cover the whole list and browsing never grants input',async()=>{
+  const rows=[host,{...host,sessionRef:'conductor',uuid:'c-uuid',role:'Conductor'},{...host,sessionRef:'worker',uuid:'w-uuid',role:'worker'},{...host,sessionRef:'history',uuid:'h-uuid',source:'linux-history',role:'manager'},{...host,sessionRef:'other',uuid:'o-uuid',role:'mystery'}];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager Sessions · 1.*Manager.*fixture · 4.*Conductor.*Worker.*History.*Unknown host role/s);
+  assert.equal(f.el('sessions-list').children[0].children.length,2); // heading + the one Manager
+  for(const [role,count] of [['manager',1],['conductor',1],['worker',1],['history',1],['unknown',1],['all',5]]){f.el('sessions-role').value=role;f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,count);}
+  const reads=f.requests.length;f.el('sessions-role').value='history';f.el('sessions-role').onchange();assert.equal(f.requests.length,reads);assert.match(f.el('sessions-filter-status').textContent,/1 shown · 1 match the filter · 5 in the whole inventory/);
   await f.api.browse(host);assert.match(f.el('history-capabilities').textContent,/Connecting/);assert.match(f.el('history-capabilities').textContent,/readiness is checked automatically/);assert.match(f.el('history-source').textContent,/cc-native-uuid.*generation 2/);
   assert.equal(f.messages.length,0);assert.equal(f.api.state.accepted,null);
 });
@@ -233,7 +236,8 @@ test('a newly projected earlier tool block inserts ahead of existing tools witho
   const final={...initial,calls:[{...tool(2).calls[0],block:0},initial.calls[0]]};f.api.reconcile([final],'delta','epoch');assert.equal(row.node.children[2],row.calls[0].node);assert.equal(row.node.children[3],button);assert.equal(f.doc.activeElement,button);
 });
 test('markup defaults compact tools-only with full messages/3-or-5 lines, roles, evidence and no mutation controls',()=>{
-  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');assert.match(html,/id="history-tools">/);assert.doesNotMatch(html,/id="history-tools" checked/);assert.match(html,/value="3".*value="5"/);assert.match(html,/id="sessions-role"/);assert.match(html,/id="history-live"/);assert.doesNotMatch(html,/id=".*(?:send|interrupt|model|effort).*"|textarea/);
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');assert.match(html,/id="history-tools">/);assert.doesNotMatch(html,/id="history-tools" checked/);assert.match(html,/value="3".*value="5"/);assert.match(html,/id="sessions-role"/);assert.match(html,/id="history-live"/);assert.doesNotMatch(html.replace(/id="claude-new-[a-z-]+"/g,''),/id=".*(?:send|interrupt|model|effort).*"|textarea/);
+  assert.match(html,/id="claude-new-manager-row"[^>]*hidden/); // New Manager: shown only by the integrated editor, never in standalone /sessions
 });
 const thinking=(text,streaming=true,availability='stored',blockIndex=0)=>({blockIndex,text,streaming,availability});
 test('keyed streaming thinking is safe separate text, expanded live/collapsed history, and final replaces without duplicates',async()=>{
@@ -433,4 +437,48 @@ test('a pane-server restart (every handle re-issued) never lists the watched par
   for(const _ of [1,2]){toggle().onclick();await f.flush();await f.flush();seen.push(count());}
   assert.ok(seen.every(n=>n<=1),'never twice (nested AND in a detached block): '+seen);
   assert.ok(seen.includes(1),'shown once when open: '+seen);
+});
+
+// ---------------------------------------------------------------- round 6: one-page groups, real roles, rename
+const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+test('real roles: a worker or Conductor named after a Manager Session never joins the Manager group; a host twin transcript sits under its host row',async()=>{
+  const manager={...host,sessionRef:'m',uuid:U(1),role:'Manager',displayRole:'manager',roleSource:'host',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50};
+  const quick={...host,sessionRef:'q',uuid:U(2),role:'worker',displayRole:'quick-worker',roleSource:'host',managerSession:'183',title:'[ap:X] ▸ ⚡ quick worker · task',cwd:'/r/quick-worker',createdAt:40};
+  const conductor={...host,sessionRef:'c',uuid:U(3),role:'conductor',displayRole:'conductor',roleSource:'host',title:'[ap:X]-001 · program',cwd:'/home/dan',createdAt:30};
+  const twin={...host,sessionRef:'t',uuid:U(1),source:'native',role:'history',displayRole:'manager',roleSource:'host-twin',hostTwin:true,title:'Native history boundary · x',cwd:'/r/manager-sessions',createdAt:50};
+  const older={...host,sessionRef:'o',uuid:U(4),source:'native',role:'history',displayRole:'manager',roleSource:'folder',sessionLabel:'Manager-Session-170',cwd:'/r/manager-sessions',createdAt:10};
+  const probe={...host,sessionRef:'p',uuid:U(5),source:'native',role:'history',title:'Exact reply request',cwd:'/r/manager-sessions',createdAt:20};
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[probe,twin,quick,older,conductor,manager],status:'complete',hasMore:false}):undefined);
+  await f.api.list();
+  const groups=f.el('sessions-list').children.map(g=>g.children[0].textContent);
+  assert.deepEqual(groups,['Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','Home folder · dan · 1','manager-sessions folder · not Managers · 1']);
+  const managers=f.el('sessions-list').children[0].textContent;assert.match(managers,/Manager-Session-184.*its native transcript.*Manager-Session-170/s);assert.doesNotMatch(managers,/quick worker|Native history boundary/);
+  const badges=[];const walk=n=>{if(n.className==='role-badge')badges.push([n.textContent,n.dataset.role,n.title]);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
+  assert.deepEqual(badges.map(b=>b[0]),['Manager','Manager','Quick worker','Conductor','History']);
+  assert.match(badges[2][2],/host registry/);assert.match(badges[1][2],/working folder/);
+  assert.match(f.el('sessions-list').children[1].textContent,/for Manager-Session-183/);
+  const link=[];const find=n=>{if(n.className==='session-twin')link.push(n);for(const c of n.children||[])find(c);};find(f.el('sessions-list'));
+  assert.equal(link.length,1);link[0].onclick({stopPropagation(){}});await f.flush();assert.equal(f.api.state.session.sessionRef,'t');
+  f.el('sessions-role').value='manager';f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,2); // the twin stays under its host row
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,1);
+});
+test('rename from the sidebar: the pencil turns the name into an input; Enter writes the shared name store, Escape changes nothing, empty restores the automatic name',async()=>{
+  const row={...host,sessionRef:'b',uuid:U(9),role:'Manager',displayRole:'manager',title:U(9),cwd:'/r/manager-sessions'};
+  const posts=[];
+  const f=fixture((url,opts)=>{if(url==='/api/claude/rename'){const body=JSON.parse(opts.body);posts.push(body);return env({uuid:body.uuid,name:body.name.trim()||null});}
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:[row],status:'complete',hasMore:false});});
+  await f.api.list();assert.match(f.el('sessions-list').textContent,/Session 00000009/);
+  const findClass=cls=>{const found=[];const walk=n=>{if(n.className===cls)found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found;};
+  const key=(k)=>({key:k,preventDefault(){},stopPropagation(){}});
+  findClass('session-rename')[0].onclick({stopPropagation(){}});
+  let input=findClass('session-rename-input')[0];assert.ok(input);assert.equal(input.value,'');assert.equal(findClass('session-open')[0].hidden,true);
+  f.api.inventory();assert.ok(findClass('session-rename-input')[0],'a refresh never wipes a rename in progress');
+  input.value='Manager-Session-185';input.onkeydown(key('Enter'));await f.flush();await f.flush();
+  assert.deepEqual(posts,[{schemaVersion:1,backend:'claude',uuid:U(9),name:'Manager-Session-185'}]);
+  assert.match(f.el('sessions-list').textContent,/Manager-Session-185/);assert.equal(findClass('session-rename-input').length,0);assert.match(f.el('sessions-notice').textContent,/Renamed: Manager-Session-185/);
+  findClass('session-rename')[0].onclick({stopPropagation(){}});input=findClass('session-rename-input')[0];assert.equal(input.value,'Manager-Session-185');
+  input.value='something else';input.onkeydown(key('Escape'));await f.flush();assert.equal(posts.length,1);assert.match(f.el('sessions-list').textContent,/Manager-Session-185/);
+  findClass('session-rename')[0].onclick({stopPropagation(){}});input=findClass('session-rename-input')[0];input.value='  ';input.onkeydown(key('Enter'));await f.flush();await f.flush();
+  assert.equal(posts[1].name,'');assert.match(f.el('sessions-list').textContent,/Session 00000009/);assert.match(f.el('sessions-notice').textContent,/automatic name/);
+  assert.equal(f.messages.length,0);
 });

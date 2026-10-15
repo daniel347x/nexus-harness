@@ -112,12 +112,12 @@
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
      const shown=id=>el(id).getBoundingClientRect().width>0;
-     check('round 5: the always-visible controls show; receipts, status, Wait/Refresh and New Manager are folded away by default',
+     check('round 5: the always-visible controls show; receipts, status and Wait/Refresh are folded away by default',
        ['backend-select','target-select','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','ctx-info','ctx-refresh','ctx-view','claude-fold','send-btn','claude-interrupt-now'].every(shown)&&
-       !['claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','claude-settings-recheck','claude-new-manager','backend-status','claude-manager-observation'].some(shown)&&
+       !['claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','claude-settings-recheck','backend-status','claude-manager-observation'].some(shown)&&
        !el('claude-interrupt')&&getComputedStyle(el('claude-effective')).fontSize==='12.5px');
      el('claude-fold').click();await sleep(20);
-     check('New Manager control is visible in Claude mode once details are open, its form closed until opened',!el('claude-new-manager-row').hidden&&el('claude-new-manager-form').hidden&&!el('claude-new-manager').disabled&&el('claude-new-manager').getBoundingClientRect().width>0&&shown('claude-send-receipt'));
+     check('round 6: New Manager has left the details fold (it sits at the top of the conversation view); details open the receipts',!el('claude-new-manager')&&!el('claude-new-manager-row')&&shown('claude-send-receipt'));
      check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();

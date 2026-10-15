@@ -25,7 +25,7 @@
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0};addEventListener('error',e=>fixture.errors.push(e.message));
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       fixture.host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,source:'host',role:'manager',title:'Manager',cwd:'fixture',state:{owner:'owned'},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
-      fixture.sessions=[fixture.host,{...fixture.host,sessionRef:'conductor',role:'conductor',title:'Conductor'},{...fixture.host,sessionRef:'worker',role:'worker',title:'Worker'},{...fixture.host,sessionRef:'history',source:'linux-history',title:'History'}];
+      fixture.sessions=[fixture.host,{...fixture.host,sessionRef:'conductor',role:'conductor',title:'Conductor'},{...fixture.host,sessionRef:'worker',role:'worker',title:'Worker'},{...fixture.host,sessionRef:'history',uuid:'history-uuid',source:'linux-history',title:'History'}];
       fixture.descriptor=v=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(v).length,jsonCharacters:Array.from(JSON.stringify(v)).length,head:Array.from(v).slice(0,128).join(''),tail:Array.from(v).slice(-128).join('')}});
       fixture.event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'streaming',text,calls:[]});
       fixture.tool=(n,status='streaming',value='partial '+n+' 🌈')=>({...fixture.event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:fixture.descriptor(value),inputBytes:new TextEncoder().encode(value).length,outputBytes:null}]});
@@ -46,7 +46,7 @@
     check('actual scripts initialize without errors',w.fixture.errors.length===0&&liveFixture.errors.length===0);
     check('explicit Manager/Conductor/worker/history roles',/Manager.*Conductor.*Worker.*History/s.test(el('sessions-list').textContent));
     el('sessions-role').value='worker';el('sessions-role').dispatchEvent(new w.Event('change'));
-    check('page-local role filter performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.length===1);
+    check('role filter over the whole list performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.length===1);
     el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));el('sessions-list').querySelector('button').click();await sleep(50);
     check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.length===2&&w.fixture.previewCalls===40);
     check('shared long Unicode preview includes exact distinct tail',el('history-events').querySelector('.tool-preview').textContent.includes('TAIL-A'));

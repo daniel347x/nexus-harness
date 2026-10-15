@@ -59,6 +59,11 @@
   --side-fs:13px; --side-item-bg:transparent; --side-item-hover:#20262f; --side-item-selected:#283245;
   --side-selected-border:#7fb2ff; --side-label:#e6eaf0; --side-meta:#7d8594; --side-live:#4fd98a; --side-group:#7d8594;
   --side-child-label:#c9cfd8; --side-selected-outline:rgba(169,201,255,.75);
+  /* sidebar role badges: the session's real role, whatever its name says */
+  --badge-fs:10px; --badge-manager:#3fcf7a; --badge-conductor:#b78cff; --badge-quick:#7fb2ff; --badge-helper:#4db6ac;
+  --badge-worker:#a6adb9; --badge-other:#6f7785;
+  /* ＋ New Manager at the top of the session list */
+  --new-manager-bg:#173326; --new-manager-border:#3f9e6a; --new-manager-text:#9fe3bb;
 }
 
 /* ------------------------------------------------------------------ page */
@@ -78,6 +83,21 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 [role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:var(--error-text); }
 
 /* ------------------------------------------------------------------ sidebar */
+/* New Manager and the list controls stay in view while the list scrolls under them */
+.side-top { position:sticky; top:0; z-index:3; background:var(--bg); padding-bottom:2px; }
+.new-manager { margin-bottom:6px; }
+#claude-new-manager { width:100%; font-weight:650; background:var(--new-manager-bg); border-color:var(--new-manager-border); color:var(--new-manager-text); }
+#claude-new-manager:hover:not(:disabled) { filter:brightness(1.2); }
+#claude-new-manager-form { display:grid; gap:4px; margin-top:5px; padding:6px; border:1px solid var(--line); border-radius:4px; background:var(--surface); font-size:12px; color:var(--text-2); }
+#claude-new-manager-form[hidden] { display:none; }
+#claude-new-manager-form label { display:grid; gap:2px; }
+#claude-new-manager-form input,#claude-new-manager-form select { width:100%; font:inherit; font-size:12.5px; background:var(--surface-3); color:var(--text); border:1px solid var(--line-strong); border-radius:4px; padding:3px 6px; }
+.new-manager-actions { display:flex; gap:6px; flex-wrap:wrap; }
+#claude-new-status { font-size:var(--fs-micro); color:var(--text-2); margin-top:3px; overflow-wrap:anywhere; }
+#claude-new-status:empty { display:none; }
+#claude-new-status[data-state=error] { color:var(--error-text); }
+#sessions-notice { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
+#sessions-notice[hidden] { display:none; }
 .side-bar { display:flex; gap:4px; align-items:center; margin-bottom:4px; }
 .side-bar select { flex:1; min-width:0; font-size:12px; padding:3px 4px; }
 button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
@@ -89,7 +109,21 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .session-item { position:relative; border-left:2px solid transparent; border-radius:4px; margin:1px 0; }
 .session-item:hover { background:var(--side-item-hover); }
 .session-item.selected { background:var(--side-item-selected); border-left-color:var(--side-selected-border); }
-.session-item > .session-open { display:block; width:100%; text-align:left; background:transparent; border:0; padding:4px 26px 4px 20px; border-radius:4px; }
+.session-item > .session-open { display:block; width:100%; text-align:left; background:transparent; border:0; padding:4px 42px 4px 20px; border-radius:4px; }
+.session-item > .session-open[hidden] { display:none; }
+#sessions-list h3 .group-count { font-weight:400; letter-spacing:0; text-transform:none; }
+.group-foot { display:flex; flex-wrap:wrap; gap:10px; padding:2px 6px 6px 20px; }
+.role-badge { display:inline-block; margin-right:5px; padding:0 5px; border:1px solid currentColor; border-radius:8px; font-size:var(--badge-fs); font-weight:650; line-height:14px; color:var(--badge-other); vertical-align:1px; }
+.role-badge[data-role=manager] { color:var(--badge-manager); } .role-badge[data-role=conductor] { color:var(--badge-conductor); }
+.role-badge[data-role=quick-worker] { color:var(--badge-quick); } .role-badge[data-role=helper] { color:var(--badge-helper); }
+.role-badge[data-role=worker] { color:var(--badge-worker); }
+.session-rename { position:absolute; top:4px; right:22px; cursor:pointer; user-select:none; font-size:12px; line-height:18px; width:16px; text-align:center; border-radius:3px; color:var(--side-meta); opacity:0; }
+.session-item:hover .session-rename,.session-item.selected .session-rename,.session-rename:focus-visible { opacity:1; }
+.session-rename:hover { color:var(--text); background:var(--surface-3); }
+.session-rename-input { display:block; width:calc(100% - 44px); margin:3px 0 3px 20px; font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
+.session-twin { display:block; margin:0 0 3px 20px; width:max-content; max-width:calc(100% - 20px); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
+.session-twin:hover,.session-twin:focus-visible { opacity:1; background:var(--surface-3); }
+.session-twin[aria-pressed=true] { opacity:1; outline:1px solid var(--side-selected-outline); }
 .session-item .session-name { display:block; color:var(--side-label); font-weight:600; overflow-wrap:anywhere; }
 .session-item .session-meta { display:block; color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }

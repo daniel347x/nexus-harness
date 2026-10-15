@@ -17,8 +17,9 @@ its own full-height column right of the transcription column while a call is hel
 output; collapse shrinks it to its header) and moves back under dictation in OpenCode mode,
 keeping its reading position. Above the edit area only the backend, session, model/thinking
 pill, Manager model/thinking/Apply and the context line stay visible, in smaller type; receipts,
-status lines, Refresh/Wait/Re-check settings, Refine-without-context and ＋ New Manager sit
-behind one **▸ details** toggle (collapsed by default, remembered). The only Interrupt is the
+status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
+**▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
+conversation view's session list, always visible (round 6). The only Interrupt is the
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
 closes it (native dialog). A status line set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
@@ -37,8 +38,14 @@ last-event age and the context figure. It is the only status line always shown: 
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). A thin ribbon above the conversation holds
-the **Following / Paused** toggle, jumps between your messages and between final
-answers, a thinking open/close switch and Tools only. **Following lit always means pinned to
+the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
+between your messages and between final answers, a thinking open/close switch and Tools only.
+"Earlier" is one mechanism (round 6): scrolling to the top, ↑ past the oldest message on screen and
+**Load earlier messages** all load the page before the oldest one shown, above a stable reading
+position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
+the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
+five quick clicks are five moves, in order. ⤒ First reopens the conversation at its first page
+(paused) and lands on its first message; Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
@@ -83,7 +90,7 @@ page within a two-second refresh budget; tail-only indexing continuations follow
 back to back with UI yields and a neutral loading/event-count label. They automatically
 finish scanning the indexed tail, including an already-completed last reply on
 first opening; later pages carry replacements for earlier streaming rows too.
-While paused, unloaded conversation history still requires More/Jump to latest. Thinking summaries are separate safe-text
+While paused, later history loads as you scroll down (or with ↓ / Jump to latest). Thinking summaries are separate safe-text
 disclosures above the reply, initially expanded while streaming and collapsed for
 stored history; updates retain your disclosure state, selection and viewport.
 Omitted/redacted/body-limit summaries are a small dim parenthetical on the header, not reconstructed. Summaries are
@@ -202,16 +209,29 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 ### History page and API
 
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
-embedded and standalone views. Role filters distinguish Manager, Conductor,
-workers and unmanaged history. Live writable Managers lead the inventory, then every
-other session newest created first (`createdAt`: the transcript's first record, else the
-generation start; never the name), with `live`/`sleeping (reconnects on Send)`/`ended` labels. A session is named by the
-`Manager-Session-NNN` (or `-NNN-a`) token in its first human messages when one exists
-(a display-only bounded head read of its transcript), otherwise its recorded title, otherwise
-a short UUID; the full UUID is on hover and behind a small copy button. A thin outline
-marks the entry (session or subagent) whose conversation is on screen.
-The first inventory page refreshes every ten seconds while visible, and after an observed
-launch/readiness transition; deliberate later-page browsing stays put until Refresh list.
+embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOLE inventory
+(the server's bounded pages back to back; a refresh swaps the finished list at once, a refused
+one keeps the last list) and groups it: **Manager Sessions** first (true Managers only), then one
+group per working folder (quick-worker, the home folder, …), each listing every session of the
+group, live writable Managers first, then newest created first (`createdAt`: the transcript's first
+record, else the generation start; never the name), 30 at a time behind a **Show N more** at the
+bottom of that group. Each row carries a **role badge** with the session's real role
+(`displayRole`: Manager · Conductor · Quick worker · Helper · Worker; the host registry role,
+refined by the oc_* seat labels — `labels.quick` → quick worker, `kind`/role helper → helper; a host
+session's native transcript takes its host row's role and is shown as **↳ its native transcript**
+under that row; a transcript with no host record: quick-worker folder → quick worker,
+manager-sessions folder + a Manager-Session label → Manager, otherwise History). A name that
+mentions a Manager Session never makes a session a Manager; a worker or Conductor shows its seat
+title and "for Manager-Session-NNN". The **Show** filter covers the whole list. `live`/`sleeping
+(reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
+sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
+(Managers and unknown-role history only; a display-only bounded head read of its transcript),
+otherwise its recorded or seat title, otherwise a short UUID; the full UUID is on hover and behind a
+small copy button. **✎ Rename** (on hover and on the selected row) turns the name into an input:
+Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
+same display-only `session-names.json` as New Manager. A thin outline marks the entry (session or
+subagent) whose conversation is on screen. The whole list refreshes every ten seconds while visible,
+and after an observed launch/readiness transition.
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
 sleeping one says nothing is lost: Send reconnects it. Selecting a live or initializing Manager targets only the integrated panel's actual parent;
 history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
@@ -223,16 +243,16 @@ Otherwise the plain confirmation is **Ready: sending to …**. A standalone `/se
 view explicitly refuses targeting. Absent parent says not applied; timeout
 withholds an applied claim. Manual target actions do not retry automatically; automatic live-row
 selection retries only validation of that same deliberate choice, neutrally, never Send/control.
-While connecting, the old destination cannot receive a hotkey Send. Paging: the inventory pages to exhaustion (More/Previous); history
-starts chronologically (Load later page continues its cursor, Jump to latest
-exhausts later pages, Load older reloads a checkpoint/prepends while preserving an
-event/pixel anchor); a unique append while scrolled up retains the viewport. A
+While connecting, the old destination cannot receive a hotkey Send. Paging: history
+starts chronologically (later pages continue their cursor, Jump to latest
+exhausts later pages, earlier pages reload a checkpoint/prepend while preserving an
+event/pixel anchor, and the start is always page one); a unique append while scrolled up retains the viewport. A
 unique append may update earlier tool status/counts through reader-owned
 `summaryUpdates` metadata only — no body/snapshot fetch to update a bar.
 
 Viewport limits: 200 whole events / 16 MiB view accounting, 256 page checkpoints,
-256 inventory-back checkpoints, pages ≤8 MiB/100 events, 12 s read deadline, no
-overlapping reads, 3–15 s transient backoff. Only one inventory page is mounted.
+pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
+The sidebar reads at most 1024 inventory pages per refresh.
 Whole far-edge events are evicted; earlier history stays reachable by checkpoint
 reload or an explicit forward traversal. Branch/FileEpoch/stale/unsupported
 boundaries are visible and require Reload/reselect, never spliced offsets.
@@ -241,7 +261,11 @@ Endpoints (fixed listener-port loopback/same-origin only; strict query/method
 handling; no cross-origin OPTIONS grant; no-store):
 
 - `GET /api/claude/sessions` — `cursor`, `storeRef`, `workspace`; whole inventory
-  paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff.
+  paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
+  `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
+- `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
+  `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
+  display-only name store, never identity, Send or a process.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
   `cursor`; parent-scoped discovery independent of the main inventory's cursors.
   Eight child summaries/index refreshes and 1000 directory entries per page, up to
@@ -443,7 +467,8 @@ current behavior only.
 
 ### New Manager, way-out controls and honest refusals (guard sweep)
 
-* **＋ New Manager** (Claude mode, under the target line): name (default one above the highest
+* **＋ New Manager** (Claude mode, at the top of the conversation view's session list, always
+  visible; the editor drives its form in the same-origin frame): name (default one above the highest
   `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
   labels), model and thinking (default Opus 5.5 / high). **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;

@@ -67,6 +67,20 @@ def envelope(**values):
     return {"schemaVersion": 1, "backend": "claude", **values}
 
 
+def folder_role(cwd, manager_label=False):
+    """A transcript with no host record: its role from its working folder (display only).
+
+    The quick-worker folder holds quick workers and helpers. The manager-sessions folder also
+    holds probes and smokes, so only a transcript whose first messages carry a Manager-Session
+    label counts as a Manager there. Anything else stays unknown-role history."""
+    leaf = re.split(r"[\\/]", str(cwd or "").rstrip("/\\"))[-1].lower()
+    if leaf == "quick-worker":
+        return "quick-worker"
+    if leaf == "manager-sessions" and manager_label:
+        return "manager"
+    return None
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -1081,10 +1095,16 @@ class ClaudeReader:
                         created = self.transcript_created(sid, path)
                         if created is not None:
                             row["createdAt"] = created
-                    if not row.get("sessionLabel"):  # a launch name already wins
-                        label = self.session_label(sid, path)
+                    # A worker's or Conductor's first message often names the Manager Session it
+                    # serves: that token names Managers (and unknown-role history) only.
+                    if not row.get("sessionLabel") and row.get("displayRole") in (None, "manager", "unknown"):
+                        label = self.session_label(sid, path)  # a launch name already wins
                         if label:
                             row["sessionLabel"] = label
+                    if row.get("displayRole") is None:
+                        role = folder_role(row.get("cwd"), bool(row.get("sessionLabel")))
+                        if role:
+                            row["displayRole"], row["roleSource"] = role, "folder"
                 except (ReaderError, OSError, KeyError, TypeError):
                     continue  # a name is cosmetic: never fail the inventory page for it
             return rows

@@ -97,16 +97,29 @@ class SessionNames:
             return dict(self._read())
 
     def set(self, native_uuid, name):
+        """Name a session (New Manager launch or a sidebar rename)."""
         name = valid_name(name)
         if name is None or str(uuid_module.UUID(native_uuid)) != native_uuid:
             raise ValueError('a canonical native UUID and a printable name of at most 80 characters are required')
+        return self._write(native_uuid, name)
+
+    def forget(self, native_uuid):
+        """Drop a session's chosen name: the sidebar falls back to its automatic name."""
+        if str(uuid_module.UUID(native_uuid)) != native_uuid:
+            raise ValueError('a canonical native UUID is required')
+        self._write(native_uuid, None)
+
+    def _write(self, native_uuid, name):
         with self.lock:
             try:
                 data = json.loads(self.path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 data = {}
             names = data.get('names') if isinstance(data, dict) and isinstance(data.get('names'), dict) else {}
-            names[native_uuid] = {'name': name, 'named_at': time.time()}
+            if name is None:
+                names.pop(native_uuid, None)
+            else:
+                names[native_uuid] = {'name': name, 'named_at': time.time()}
             while len(names) > NAMES_LIMIT:
                 names.pop(min(names, key=lambda k: names[k].get('named_at') or 0))
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -121,6 +134,19 @@ class SessionNames:
             os.replace(temp, self.path)
             self._stamp = None
             return name
+
+
+def apply_names(rows, names):
+    """Show each primary inventory row by its chosen name, when it has one (display only).
+
+    A chosen name (New Manager launch or sidebar rename) wins over the transcript's
+    Manager-Session token and the host title; it never changes identity or authority."""
+    for row in rows:
+        if isinstance(row, dict) and not row.get('parentUuid') and row.get('role') != 'subagent':
+            name = names.get(row.get('uuid'))
+            if name:
+                row['sessionLabel'], row['nameSource'] = name, 'chosen'
+    return rows
 
 
 def next_session_name(names=(), labels=(), config_path=OC_CONFIG):

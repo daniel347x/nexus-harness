@@ -2,6 +2,12 @@
 (() => {
   'use strict';
   const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 200, BOOKMARKS = 256;
+  // Sidebar: the whole inventory is read (bounded server pages) and each group lists all of its
+  // sessions, GROUP_PAGE at a time behind its own "show more".
+  const GROUP_PAGE = 30, INVENTORY_PAGES = 1024;
+  // Conversation: ▲/▼ clicks queue up to NAV_QUEUE moves; a move loads at most JUMP_PAGES pages;
+  // scrolling within EDGE_PX of either end loads the next batch that way.
+  const NAV_QUEUE = 20, JUMP_PAGES = 300, EDGE_PX = 160;
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
@@ -25,7 +31,7 @@
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
-      listCursor:null, listBack:[], listNext:null, listAbort:null, abort:null, loading:false,
+      listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false,
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
@@ -84,8 +90,23 @@
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
     function envelope(data) { if(!data || data.schemaVersion!==1 || data.backend!=='claude')throw new Error('wrong history schema/backend'); }
+    // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
-    function roleLabel(row) { const r=role(row); return r==='history'?'History':r==='unknown'?'Unknown host role':r[0].toUpperCase()+r.slice(1); }
+    const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
+    // The real role for the sidebar badge, filter and the Manager group (display only): the
+    // server's displayRole (host registry role refined by seat labels; a host twin's role for its
+    // native transcript; else the working folder), never a name. Older rows fall back to role().
+    function realRole(row) {
+      const plain=role(row);
+      return plain!=='subagent' && Object.hasOwn(ROLE_BADGE,row?.displayRole) && row.displayRole!=='subagent' ? row.displayRole : plain;
+    }
+    function roleLabel(row) { return ROLE_BADGE[realRole(row)]; }
+    function roleSource(row) {
+      return {host:'role from the host registry',
+        'host-twin':'the native transcript of a host session; role from its host record',
+        folder:'role from its working folder (no host record)'}[row?.roleSource] ||
+        (role(row)==='subagent'?'native subagent of a listed session':row?.source==='host'?'role from the host registry':'no host record: role unknown');
+    }
     function writable(row) { return row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
     function ended(row) { return row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session; }
     // A collected conversation sleeps, not ended: nothing is lost and the next Send
@@ -191,8 +212,19 @@
       if(typeof row?.title==='string' && row.title && row.title!==row.uuid)return row.title;
       return 'Session '+String(row?.uuid || 'unknown').slice(0,8);
     }
+    // The row's second line after its role badge (the badge carries the role).
     function sessionStatus(row) {
-      return `${roleLabel(row)} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`;
+      return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
+        (typeof row.managerSession==='string' && realRole(row)!=='manager'?' · for Manager-Session-'+row.managerSession:'');
+    }
+    // Sidebar groups: every true Manager in one group; everything else by working folder.
+    function groupOf(row) {
+      if(realRole(row)==='manager')return {key:'managers',label:'Manager Sessions',
+        title:'Every Manager conversation, newest first: the host registry says Manager (or, for an older transcript with no host record, it sits in manager-sessions and opens with a Manager-Session label). A name alone never makes a session a Manager.'};
+      const cwd=String(row.cwd || 'unknown'),leaf=cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
+      const home=/^(\/home\/[^/]+|\/root|[A-Za-z]:\\Users\\[^\\]+)$/.test(cwd.replace(/[\\/]+$/,''));
+      const label=leaf==='quick-worker'?'Quick workers and helpers · quick-worker':leaf==='manager-sessions'?'manager-sessions folder · not Managers':home?'Home folder · '+leaf:leaf;
+      return {key:'folder:'+leaf.toLowerCase(),label,title:'Sessions whose working folder is '+cwd};
     }
     // @beacon[
     //   id=opc-pane@activeNow,
@@ -256,38 +288,60 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar inventory: Manager-Session names with the UUID on hover/copy, and native subagents nested under their parent with a per-session expand toggle (the watched parent's live list re-parented, others read once on expand).,
+    //   comment=Sidebar inventory over the WHOLE list: one Manager Sessions group (true Managers only) then one group per working folder, each newest first with its own show-more at its bottom; a real-role badge per row, a rename pencil, a host session's native transcript under its row, and native subagents nested under their parent.,
     // ]
     function inventory() {
-      const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
+      if(state.renaming){state.inventoryDirty=true;return;} // never rebuild under a rename in progress
+      state.inventoryDirty=false;
+      const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
       const rows=[...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
       if(filter==='all')for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
+      // A host session's own native transcript ("Native history boundary") is the same
+      // conversation: it is offered under its host row, never listed as a second session.
+      const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
+      for(const row of primaries)if(row.source!=='host' && row.uuid && hostUuids.has(row.uuid) && !twins.has(row.uuid))twins.set(row.uuid,row);
       // By handle, else by UUID: a pane-server restart re-issues every handle, and a watched parent
       // matched by neither shows its children twice (nested AND in the detached block).
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
         primaries.find(p=>p.sessionRef===watched.sessionRef) || primaries.find(p=>p.uuid && p.uuid===watched.uuid) || null;
       const block=$('subagents-block');let placed=false;
       for(const row of rows) {
-        if(filter!=='all' && role(row)!==filter)continue;
+        if(filter!=='all' && realRole(row)!==filter)continue;
         if(filter==='all' && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
-        const workspace=row.cwd || 'unknown';let group=groups.get(workspace);
-        if(!group){group=element('div');const heading=element('h3',String(workspace).split('/').filter(Boolean).at(-1) || workspace);heading.title=workspace;group.append(heading);groups.set(workspace,group);fragment.append(group);}
-        const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row;
+        if(twins.get(row.uuid)===row)continue; // shown under its host row
+        const g=groupOf(row);let group=groups.get(g.key);
+        if(!group){group={...g,rows:[],newest:0};groups.set(g.key,group);}
+        group.rows.push(row);group.newest=Math.max(group.newest,created(row));matching++;
+      }
+      const ordered=[...groups.values()].sort((a,b)=>Number(b.key==='managers')-Number(a.key==='managers') || b.newest-a.newest);
+      function item(row) {
+        const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
         const open=element('button',undefined,'session-open');open.type='button';
         open.append(element('span',sessionName(row),'session-name'));
         if(row.sessionLabel && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
-        open.append(element('span',sessionStatus(row),'session-meta'));
+        // The real role leads the status line, so a session NAMED after a Manager Session never reads as one.
+        const meta=element('span',undefined,'session-meta'),badge=element('span',roleLabel(row),'role-badge');
+        badge.dataset.role=realRole(row);badge.title=roleLabel(row)+' · '+roleSource(row);
+        meta.append(badge,element('span',' '+sessionStatus(row)));open.append(meta);
         const background=backgroundCount(row);
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=['UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid?row.title:null,row.cwd].filter(Boolean).join('\n');
+        open.title=['UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row)].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(state.session?.sessionRef===key));
         open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
+        if(role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
+          const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
+          pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));item.append(pencil);
+        }
+        if(twin) {
+          const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
+          link.setAttribute('aria-pressed',String(state.session?.sessionRef===twin.sessionRef));pressable(link,()=>void browse(twin));item.append(link);
+        }
         const kids=nested.get(key) || [],cached=state.childCache.get(key);
         if(role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched)) {
           const expanded=isWatched?!state.collapsed.has(key):state.expanded.has(key);
@@ -308,11 +362,68 @@
             box.append(list,foot);item.append(box);
           }
         }
-        group.append(item);shown++;
+        return item;
+      }
+      for(const group of ordered) {
+        const box=element('div',undefined,'session-group'),heading=element('h3');
+        heading.append(element('span',group.label),element('span',' · '+group.rows.length,'group-count'));heading.title=group.title;box.append(heading);
+        const limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
+        // The session on screen stays listed even beyond its group's limit.
+        group.rows.forEach((row,i)=>{if(i<limit || state.session?.sessionRef===row.sessionRef){box.append(item(row));shown++;}});
+        if(group.rows.length>limit || limit>GROUP_PAGE) {
+          const foot=element('div',undefined,'group-foot'),hidden=Math.max(0,group.rows.length-limit);
+          if(hidden){const more=element('button','Show '+Math.min(GROUP_PAGE,hidden)+' more of '+hidden+' older in this group','link');more.type='button';
+            more.onclick=()=>{state.groupShown.set(group.key,limit+GROUP_PAGE);inventory();};foot.append(more);}
+          if(limit>GROUP_PAGE){const fewer=element('button','Show only the newest '+GROUP_PAGE,'link');fewer.type='button';
+            fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};foot.append(fewer);}
+          box.append(foot);
+        }
+        fragment.append(box);
       }
       $('sessions-list').replaceChildren(fragment);
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
-      $('sessions-filter-status').textContent=`${shown} of ${state.inventory.length} on this inventory page · filters do not search unloaded pages; More sessions remains available.`;
+      $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''}`;
+    }
+    // @beacon[
+    //   id=opc-pane@renameSession,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Sidebar rename: the row's name turns into an input (Enter or leaving saves, Escape cancels, empty restores the automatic name) and writes the same display-only name store New Manager writes; never identity or Send authority.,
+    // ]
+    function startRename(row,open) {
+      if(state.renaming || !open.parentNode)return;
+      const current=sessionName(row),automatic=current===row.uuid || /^Session [0-9a-f]{8}$/.test(current);
+      const input=element('input',undefined,'session-rename-input');input.type='text';input.maxLength=80;input.spellcheck=false;
+      input.value=automatic?'':current;input.placeholder='Manager-Session-NNN';input.setAttribute('aria-label','New name for '+current);
+      state.renaming={uuid:row.uuid};open.parentNode.insertBefore(input,open);open.hidden=true; // an input inside a button would not type
+      let done=false;
+      const finish=async save=>{
+        if(done)return;done=true;
+        const value=input.value.trim();
+        if(save && value!==(automatic?'':current)) {
+          notice('Renaming …');
+          try {
+            const data=await json('/api/claude/rename',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({schemaVersion:1,backend:'claude',uuid:row.uuid,name:value})});envelope(data);
+            for(const r of [...state.inventory,state.session,state.childParent])if(r && r.uuid===row.uuid && role(r)!=='subagent'){
+              if(data.name){r.sessionLabel=data.name;r.nameSource='chosen';}else if(r.nameSource==='chosen'){delete r.sessionLabel;delete r.nameSource;}}
+            notice(data.name?'Renamed: '+data.name+' (display name only)':'Name cleared: the automatic name returns with the next list refresh');
+            state.inventoryNextPoll=0;
+          } catch(e) {notice('Rename failed: '+e.message+' · the name is unchanged',true);}
+        }
+        state.renaming=null;inventory();
+        if(state.session?.uuid===row.uuid){$('history-title').textContent=sessionName(state.session)+(state.session.uuid?' · '+state.session.uuid:'');ribbon();}
+      };
+      input.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault?.();void finish(true);}else if(event.key==='Escape'){event.preventDefault?.();void finish(false);}event.stopPropagation?.();};
+      input.onblur=()=>void finish(true);
+      input.onclick=event=>event.stopPropagation?.();
+      input.focus?.();input.select?.();
+    }
+    // A short visible line under the list controls (rename results); it fades after a while.
+    function notice(text,error=false) {
+      const node=$('sessions-notice');if(!node)return;
+      clearTimeout(state.noticeTimer);node.hidden=!text;message('sessions-notice',text,error);
+      if(text && !/…$/.test(text))state.noticeTimer=setTimeout(()=>{node.hidden=true;},error?15000:6000);
     }
     function readoutField(value) {
       if(!value || typeof value!=='object' || typeof value.state!=='string')return null;
@@ -363,37 +474,54 @@
       $('history-target').disabled=!state.target || state.blocked;
       $('history-reload').disabled=!state.session;
       $('history-more').disabled=!state.next || state.loading || state.blocked;
-      $('history-older').disabled=state.pageAt<=0 || state.loading || state.blocked;
+      $('history-older').disabled=!state.session || atStart() || state.blocked;
       $('history-latest').disabled=!state.session || state.loading || state.blocked;
-      $('sessions-more').disabled=!state.listNext; $('sessions-prev').disabled=!state.listBack.length;ribbon();
+      ribbon();
       // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
       // mounted row's signature, bounded at 16 MiB) — not the session's context.
       const source=sourceText();
-      $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded ${WINDOW_EVENTS} events / 16 MiB. ${state.pages[0]?.cursor ? 'Older checkpoints evicted: Reload then page forward to reach earlier history. ' : ''}Older/later pages remain available; eviction never changes the held call.`;
+      $('history-window').textContent=`${state.order.length} resident events · viewer memory ${state.used} bytes (resident rows, not context)${source?' · viewer source '+source:''} · bounded ${WINDOW_EVENTS} events / 16 MiB. ${atStart()?'The conversation’s first message is loaded. ':'Scroll up (or ↑ / Load earlier messages) for earlier messages; ⤒ First opens the very start. '}Eviction never changes the held call.`;
     }
-    async function list(cursor=null, back=false) {
+    // @beacon[
+    //   id=opc-pane@listClaudeInventory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Reads the WHOLE session inventory (the server's bounded pages, back to back) so every group in the sidebar is complete; the first scan fills in as it arrives, a refresh swaps the finished list at once and a failed one keeps the last complete list.,
+    // ]
+    async function list() {
       state.inventoryBusy=true;
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
+      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length;let cursor=null,pages=0,status='';
       try {
-        const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
-        if(generation!==state.listGeneration)return; envelope(data);
-        if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
-        if(cursor && data.hasMore && data.nextCursor===cursor)throw new Error('inventory cursor did not advance; refresh scan');
-        if(!back && cursor)state.listBack.push(state.listCursor); else if(!cursor && !back)state.listBack=[];
-        if(state.listBack.length>BOOKMARKS)state.listBack.shift();
-        state.listCursor=cursor;state.listNext=data.hasMore?data.nextCursor:null;
-        for(const row of data.sessions) {
-          if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
-        }
-        state.inventory=data.sessions;state.inventoryAt=Date.now();inventory();
-        message('sessions-status',`${data.status} · ${data.sessions.length} on this page${data.hasMore?' · More sessions available':''}\n`+(data.diagnostics||[]).map(x=>x.status||x.error).join('\n'));
-      } catch(e) {if(generation===state.listGeneration)message('sessions-status','List unavailable: '+e.message+' · Refresh starts a new scan.',true);}
-      state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+10000;controls();
+        do {
+          const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
+          if(generation!==state.listGeneration)return; envelope(data);
+          if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
+          if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance; refresh scan');
+          for(const row of data.sessions) {
+            if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
+          }
+          rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
+          cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+          if(++pages>=INVENTORY_PAGES && cursor)throw new Error('inventory longer than '+INVENTORY_PAGES+' server pages; showing what was read');
+          // The first scan fills the list as it arrives; a refresh replaces it only when complete.
+          if(first && cursor){state.inventory=rows.slice();state.listPartial=true;inventory();}
+          if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
+        } while(cursor);
+        state.inventory=rows;state.listPartial=false;state.listRetry=0;state.inventoryAt=Date.now();inventory();
+        message('sessions-status',`${status} · ${rows.length} sessions · the whole inventory (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
+      } catch(e) {if(generation===state.listGeneration){
+        if(first && rows.length){state.inventory=rows;inventory();}
+        // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
+        if(e.code===409)state.listRetry=(state.listRetry || 0)+1;
+        message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}
+      if(generation===state.listGeneration){
+        state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+(state.listRetry>0 && state.listRetry<4?500:10000);controls();}
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
       state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
-      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
+      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;state.startKey=undefined;
       state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
@@ -431,7 +559,7 @@
     async function browseUuid(uuid) {
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
-      if(!row && !state.listCursor){await list();row=find();}
+      if(!row){await list();row=find();}
       if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
     }
     function address(cursor) {
@@ -497,14 +625,15 @@
       const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
         agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
       if($('ribbon-session')){text($('ribbon-session'),state.session?sessionName(state.session):'');$('ribbon-session').title=state.session?'UUID '+(state.session.uuid || 'unknown'):'';}
-      for(const id of ['nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
+      for(const id of ['nav-start','nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
     }
     // Jump to the previous/next turn of one kind relative to the top of the view.
     const LAND=6;
+    // Answers whether it moved; navigate() loads more history when it did not.
     function jump(kind,direction) {
       const viewport=$('history-viewport'),top=viewport.getBoundingClientRect().top;let target=null;
       const last=state.lastJump?.kind===kind?state.lastJump:null;
-      for(const key of state.order){const row=state.rows.get(key);if(!row?.node.classList.contains(kind))continue;
+      for(const key of state.order){const row=state.rows.get(key);if(!row?.node.classList.contains(kind) || row.node.offsetParent===null)continue;
         const y=row.node.getBoundingClientRect().top-top;
         // A jump lands its target 6px below the top: "next" must look past that spot,
         // or it finds the same row again (it used to stick on the first one). Near the
@@ -512,10 +641,11 @@
         const stuck=last && last.key===key && Math.abs(last.y-y)<2;
         if(direction<0 && y<-4 && !(stuck && last.direction<0))target=row;
         else if(direction>0 && y>LAND+4 && !stuck){target=row;break;}}
-      if(!target)return;
+      if(!target)return false;
       if(state.follow)setFollow(false,{byScroll:true});
       viewport.scrollTop+=target.node.getBoundingClientRect().top-top-LAND;
       state.lastJump={kind,direction,key:target.key,y:target.node.getBoundingClientRect().top-top};
+      return true;
     }
     function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
     function selected(node) {
@@ -794,7 +924,7 @@
           let j=at+1;while(j<state.order.length && !turnRow(state.rows.get(state.order[j])))j++;
           refNode=j<state.order.length?state.rows.get(state.order[j]).node:null;
         } else {
-          if(!state.order.length || state.pages[0]?.cursor!==null)continue; // the session's start is not resident
+          if(!state.order.length || !atStart())continue; // the session's start is not resident
           refNode=state.rows.get(state.order[0]).node;
         }
         let run=state.runs.get(after);
@@ -910,7 +1040,7 @@
     //   kind=ast,
     //   comment=Reconcile record and UUID-scope keys without duplicate mounts, defer selected partial-final text and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
     // ]
-    function reconcile(events, mode, epoch) {
+    function reconcile(events, mode, epoch, checkpoint=null) {
       const saved=anchor(), added=[];let updated=0;
       for(const event of events) {
         if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
@@ -930,6 +1060,7 @@
         // carried a synthetic one. The unchanged record witness owns that swap.
         if(old?.identity && old.identity!==identity)state.identities.delete(old.identity);
         row.signature=signature;row.size=size;row.key=key;row.identity=identity;
+        if(checkpoint && !row.page)row.page=checkpoint; // the page this row is read from (older-page lookup)
         if(identity)state.identities.set(identity,key);
         state.rows.set(key,row);state.used+=row.size;
       }
@@ -945,6 +1076,7 @@
       // an older page filled in above a following view keeps it on the newest pixel too.
       if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
       mark(); controls();
+      return added.length;
     }
     function summaryUpdates(updates) {
       const events=[];
@@ -962,11 +1094,15 @@
       }
       if(events.length)reconcile(events,'summary',state.epoch);
     }
+    // Reads one history page; answers the number of rows it added, or null when another read is
+    // still in flight (the caller may wait and ask again).
     async function page(cursor=null,mode='forward',bookmark=null) {
-      if(state.loading || !state.session || !state.scope || state.blocked)return;
+      if(!state.session || !state.scope || state.blocked)return 0;
+      if(state.loading)return null;
       const generation=state.generation,readStartedAt=Date.now();state.loading=true;state.abort=new AbortController();controls();
+      let added=0;
       try {
-        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return;envelope(data);
+        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data);
         if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) ||
           (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409});
         state.epoch=data.fileEpoch;state.leaf=data.leafRef;state.target=state.scope.label==='main'?data.targetRef:null;
@@ -976,7 +1112,16 @@
         $('history-leaf').replaceChildren(branches);$('history-leaf').value=data.status==='ambiguous'?'':data.leafRef;
         $('history-leaf').disabled=state.scope.label!=='main';
         ingestActivity(data);
-        reconcile(data.events,mode,data.fileEpoch);
+        const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
+        // Rows remember the page they came from, so "older" can always find the page before them.
+        const tag=mode==='delta'?null:bookmark!==null?(state.pages[bookmark] || checkpoint):checkpoint;
+        if(mode!=='delta' && mode!=='older' && !data.hasMore)state.tailEvicted=false; // the newest page is resident again
+        added=reconcile(data.events,mode,data.fileEpoch,tag);
+        if(!cursor && mode!=='delta') {
+          // The session's very first record (or none at all yet): atStart() compares against it.
+          const first=data.events.length?resident(data.events[0]):null;
+          state.startKey=first?first.key:data.events.length?state.startKey:'';
+        }
         if(data.eventUpdates!==undefined) {
           // This field carries replacement bodies, not cosmetic metadata. Never
           // advance the cursor after ignoring a malformed replacement envelope.
@@ -985,7 +1130,6 @@
           reconcile(data.eventUpdates.filter(event=>resident(event)),'summary',data.fileEpoch);
         }
         summaryUpdates(data.summaryUpdates);
-        const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
         if(mode!=='delta') {
           if(bookmark!==null)state.pageAt=bookmark;else {state.pages.splice(state.pageAt+1);state.pages.push(checkpoint);state.pageAt=state.pages.length-1;}
           if(state.pages.length>BOOKMARKS){state.pages.shift();state.pageAt--;}
@@ -1007,6 +1151,7 @@
         state.nextPoll=Date.now()+Math.min(indexing?3000:15000,3000*++state.failures);
         message('history-status',indexing?`Loading history … ${state.order.length} events · Retry in 3 s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!indexing);
       }} finally {if(generation===state.generation){state.loading=false;controls();}}
+      return added;
     }
     async function latest() {
       // A protected range can force newer views off the window. A deliberate jump
@@ -1016,9 +1161,101 @@
       }
       const generation=state.generation;state.newCount=0;
       // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
-      while(state.next && !state.blocked && generation===state.generation){const next=state.next;await page(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
+      while(state.next && !state.blocked && generation===state.generation){const next=state.next;await pageWhenIdle(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
       if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;
         $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
+    }
+    // ---------------------------------------------------------- earlier / later history
+    // The session's very first record is on screen (or the session has none yet).
+    function atStart() {
+      if(!state.session || state.startKey===undefined)return false;
+      return state.startKey==='' || state.order[0]===state.startKey;
+    }
+    // The checkpoint index of the page holding the oldest resident row.
+    function oldestPage() {
+      for(const key of state.order){const at=state.pages.indexOf(state.rows.get(key)?.page);if(at>=0)return at;}
+      return state.pageAt;
+    }
+    // One page read, waiting (bounded) for a read already in flight (the poll's, an edge load's).
+    async function pageWhenIdle(cursor,mode,bookmark=null) {
+      const session=state.session;
+      for(let i=0;i<400;i++) {
+        const added=await page(cursor,mode,bookmark);
+        if(added!==null || state.session!==session)return added ?? 0;
+        await new Promise(resolve=>setTimeout(resolve,i<20?0:25));
+      }
+      return 0;
+    }
+    // @beacon[
+    //   id=opc-pane@loadOlderHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The ONE "earlier messages" mechanism shared by scrolling to the top, ↑ past the oldest message on screen and Load earlier: rereads the page holding the oldest resident row, else the one before it, from the reader's checkpoints, above a stable reading position; when the start's checkpoint was evicted it reopens the conversation at its first page.,
+    // ]
+    async function loadOlder() {
+      if(!state.session || state.blocked || atStart() || !state.pages.length)return 0;
+      const session=state.session;
+      for(let at=oldestPage();at>=0;at--) {
+        const added=await pageWhenIdle(state.pages[at].cursor,'older',at);
+        if(state.session!==session || state.blocked)return 0;
+        if(added || atStart())return added;
+      }
+      // Checkpoints only reach back BOOKMARKS pages: the start itself is always page one.
+      return state.pages[0]?.cursor!==null ? fromStart() : 0;
+    }
+    // The same mechanism forward: Load later, scrolling to the bottom and ↓ past the newest row.
+    async function loadNewer() {
+      const session=state.session;let added=0;
+      for(let i=0;i<JUMP_PAGES && !added && state.next && state.session===session && !state.blocked;i++) {
+        const next=state.next;added=await pageWhenIdle(next,'forward');
+        if(state.next===next)break;
+      }
+      return added;
+    }
+    // Reopens the conversation at its first page, paused (the reading position never moves on its own).
+    async function fromStart() {
+      if(!state.session || !state.scope)return 0;
+      const session=state.session,scope=state.scope,leaf=state.leaf;
+      state.follow=false;state.followPaused=true;state.selectionPause=false;
+      reset();state.session=session;state.scope=scope;disclosure();ribbon();
+      state.leaf=leaf;const added=await pageWhenIdle(null,'initial');
+      $('history-viewport').scrollTop=0;return added;
+    }
+    // @beacon[
+    //   id=opc-pane@navigateHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Ribbon ↑/↓ and ⤒ First as one queue: each click is a move done in order (five quick clicks = five moves), and a move past the loaded window loads earlier/later pages until it finds the message or reaches the session's real start or end.,
+    // ]
+    function navigate(task) {
+      if(!state.session || state.navPending>=NAV_QUEUE)return state.navQueue;
+      const session=state.session;state.navPending++;
+      state.navQueue=state.navQueue.then(async()=>{if(state.session===session)await task();})
+        .catch(e=>globalThis.console?.warn?.('History navigation: '+e.message)).finally(()=>{state.navPending--;});
+      return state.navQueue;
+    }
+    async function jumpLoading(kind,direction) {
+      const session=state.session;
+      for(let i=0;i<JUMP_PAGES && state.session===session;i++) {
+        if(jump(kind,direction))return true;
+        if(direction<0 && state.follow)setFollow(false,{byScroll:true}); // loading earlier pages must not re-pin the bottom
+        if(!(direction<0?await loadOlder():await loadNewer()))return jump(kind,direction);
+      }
+      return false;
+    }
+    async function toFirst() {
+      if(!atStart())await fromStart();
+      // Land on the conversation's first message (Dan's, or a subagent's prompt), else the very top.
+      const first=state.order.map(key=>state.rows.get(key)).find(row=>row?.node.classList.contains('turn-user'));
+      const viewport=$('history-viewport');
+      if(state.follow)setFollow(false,{byScroll:true});
+      viewport.scrollTop=first?viewport.scrollTop+first.node.getBoundingClientRect().top-viewport.getBoundingClientRect().top-LAND:0;
+      state.lastJump=first?{kind:'turn-user',direction:-1,key:first.key,y:LAND}:null;
+    }
+    // Scrolling near either end loads the next batch that way (one at a time).
+    async function edgeLoad(direction) {
+      if(state.edgeBusy || state.navPending)return;state.edgeBusy=true;
+      try{if(direction<0)await loadOlder();else await loadNewer();}finally{state.edgeBusy=false;}
     }
     async function mailbox() {
       const data=await json('/api/tool-selection');
@@ -1130,7 +1367,8 @@
       flushRepaints();
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
-        if(!state.inventoryBusy && !state.listCursor && Date.now()>=state.inventoryNextPoll)await list();
+        // The whole-list refresh runs beside the conversation poll, never in front of it.
+        if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
@@ -1155,14 +1393,15 @@
     function wire() {
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
-      $('sessions-refresh').onclick=()=>void list();$('sessions-more').onclick=()=>void list(state.listNext);
-      $('sessions-prev').onclick=()=>void list(state.listBack.pop() ?? null,true);
+      $('sessions-refresh').onclick=()=>void list();
       $('sessions-role').onchange=inventory;
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
-      $('history-reload').onclick=()=>void browse(state.session,state.scope);$('history-target').onclick=()=>useTarget();
-      $('history-more').onclick=()=>void page(state.next);
-      $('history-older').onclick=()=>{const at=state.pageAt-1;if(at>=0)void page(state.pages[at].cursor,'older',at);};
+      // Reload reads the conversation again and lands on its newest turn, Following.
+      $('history-reload').onclick=()=>{state.follow=true;state.followPaused=false;state.selectionPause=false;void browse(state.session,state.scope);};
+      $('history-target').onclick=()=>useTarget();
+      $('history-more').onclick=()=>void navigate(loadNewer);
+      $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       if($('history-follow'))$('history-follow').onclick=()=>setFollow(!state.follow);
@@ -1174,7 +1413,8 @@
         if(state.follow)stickToLatest();else restoreAnchor(saved);
       };
       for(const [id,kind,direction] of [['nav-user-prev','turn-user',-1],['nav-user-next','turn-user',1],['nav-final-prev','turn-final',-1],['nav-final-next','turn-final',1]])
-        if($(id))$(id).onclick=()=>jump(kind,direction);
+        if($(id))$(id).onclick=()=>void navigate(()=>jumpLoading(kind,direction));
+      if($('nav-start'))$('nav-start').onclick=()=>void navigate(toFirst);
       // Only a deliberate user scroll (wheel, touch, keys, scrollbar drag) pauses or resumes
       // following; the viewer's own scroll writes never do.
       const viewport=$('history-viewport'),intent=()=>{state.scrollIntent=Date.now();};
@@ -1190,7 +1430,11 @@
         const at=atLatest();
         if(state.follow && !at)setFollow(false,{byScroll:true});
         else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
-        else if(!state.follow && state.followPaused && at)setFollow(true,{byScroll:true});
+        else if(!state.follow && state.followPaused && at && !state.next)setFollow(true,{byScroll:true});
+        // Like any long page: near the top the earlier messages load, near the bottom the later
+        // ones (when the newest are not loaded), keeping the reading position where it is.
+        if(viewport.scrollTop<EDGE_PX && !atStart())void edgeLoad(-1);
+        else if(!state.follow && state.next && viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<EDGE_PX)void edgeLoad(1);
       });
       doc.addEventListener?.('selectionchange',selectionChanged);
       view?.addEventListener?.('blur',leftConversation);
@@ -1215,7 +1459,8 @@
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       },2000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

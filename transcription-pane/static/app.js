@@ -1274,8 +1274,30 @@ function endedManagerText(t) {
   return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
 // ---------------------------------------------------------------- New Manager (the escape hatch)
+// ＋ New Manager sits at the top of the conversation view's session list, always visible: its
+// controls are the same-origin sessions frame's DOM, driven from here like the rest of the editor.
+function nm(id) {
+  const own = $(id); if (own) return own;
+  try { return $('claude-sessions-frame')?.contentDocument?.getElementById?.(id) || null; } catch (_) { return null; }
+}
+// @beacon[
+//   id=opc-pane@wireNewManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Wires the New Manager button/form wherever it lives (the sessions frame, rewired on each frame load); the launch and adoption logic stays in the editor.,
+// ]
+function wireNewManager() {
+  const button = nm('claude-new-manager'); if (!button || button.dataset?.wired === '1') return;
+  if (button.dataset) button.dataset.wired = '1';
+  button.onclick = () => void openNewManager();
+  if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
+  if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => { nm('claude-new-manager-form').hidden = true; };
+  for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
+  if (nm('claude-new-name')) nm('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
+  renderNewManager();
+}
 function newManagerStatus(text, error = false) {
-  const node = $('claude-new-status'); if (!node) return;
+  const node = nm('claude-new-status'); if (!node) return;
   node.textContent = text || ''; if (node.dataset) node.dataset.state = error ? 'error' : 'info';
 }
 function saveLaunch(launch) {
@@ -1296,25 +1318,25 @@ function notifySessions(message) {
   catch (_) { /* the list also refreshes on its own cadence */ }
 }
 function renderNewManager() {
-  const row = $('claude-new-manager-row'); if (!row) return;
+  const row = nm('claude-new-manager-row'); if (!row) return;
   row.hidden = state.backend !== 'claude';
   const launching = state.claudeLaunch?.phase === 'launching';
-  if ($('claude-new-manager')) $('claude-new-manager').disabled = launching;
-  if ($('claude-new-launch')) $('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
+  if (nm('claude-new-manager')) nm('claude-new-manager').disabled = launching;
+  if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
 }
 async function openNewManager() {
-  const form = $('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
+  const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
   form.hidden = false;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
     'A fresh conversation with today’s Manager prompt. The current Manager keeps running untouched; nothing is sent.');
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
-    if (!$('claude-new-name').value) $('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
-    if (typeof d.model === 'string' && !$('claude-new-model').dataset?.chosen) $('claude-new-model').value = d.model;
-    if (typeof d.effort === 'string' && !$('claude-new-effort').dataset?.chosen) $('claude-new-effort').value = d.effort;
-  } catch (e) { if (!$('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
-  $('claude-new-name').focus?.();
+    if (!nm('claude-new-name').value) nm('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
+    if (typeof d.model === 'string' && !nm('claude-new-model').dataset?.chosen) nm('claude-new-model').value = d.model;
+    if (typeof d.effort === 'string' && !nm('claude-new-effort').dataset?.chosen) nm('claude-new-effort').value = d.effort;
+  } catch (e) { if (!nm('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
+  nm('claude-new-name').focus?.();
 }
 // @beacon[
 //   id=opc-pane@launchNewManager,
@@ -1324,8 +1346,8 @@ async function openNewManager() {
 // ]
 async function launchNewManager() {
   if (state.claudeLaunch?.phase === 'launching') return;
-  const name = String($('claude-new-name').value || '').trim(), model = $('claude-new-model').value || 'claude-opus-5-5',
-    effort = $('claude-new-effort').value || 'high';
+  const name = String(nm('claude-new-name').value || '').trim(), model = nm('claude-new-model').value || 'claude-opus-5-5',
+    effort = nm('claude-new-effort').value || 'high';
   if (!name) return newManagerStatus('Type a name first, e.g. Manager-Session-183.', true);
   if (!globalThis.crypto?.randomUUID) return newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true);
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
@@ -1402,8 +1424,8 @@ async function adoptLaunchedManager() {
     state.claudeLaunch = null; saveLaunch(null);
     status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
     newManagerStatus(launch.name+' is ready and selected for Send.');
-    if ($('claude-new-manager-form')) $('claude-new-manager-form').hidden = true;
-    if ($('claude-new-name')) $('claude-new-name').value = '';
+    if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
+    if (nm('claude-new-name')) nm('claude-new-name').value = '';
     notifySessions({type:'browse-session', uuid:launch.uuid});
   } catch (e) { launch.lastError = e.message; /* the next poll tries again; nothing launched or sent */ }
   finally { launch.adopting = false; renderTarget(); }
@@ -2092,11 +2114,7 @@ function wire() {
   $('claude-state-refresh').onclick = pollClaudeManager;
   if ($('claude-settings-recheck')) $('claude-settings-recheck').onclick = () => void recheckClaudeSettings();
   $('claude-reselect').onclick = reselectCurrentManager;
-  if ($('claude-new-manager')) $('claude-new-manager').onclick = () => void openNewManager();
-  if ($('claude-new-launch')) $('claude-new-launch').onclick = () => void launchNewManager();
-  if ($('claude-new-cancel')) $('claude-new-cancel').onclick = () => { $('claude-new-manager-form').hidden = true; };
-  for (const id of ['claude-new-model','claude-new-effort']) if ($(id)) $(id).onchange = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
-  if ($('claude-new-name')) $('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
+  wireNewManager(); $('claude-sessions-frame')?.addEventListener?.('load', wireNewManager);
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');

@@ -798,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
-            if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults'):
+            if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults', '/api/claude/rename'):
                 return self._claude_launch_route(path, query)
             if path == "/api/claude/inspect":
                 if self.command != "POST":
@@ -843,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         if hasattr(native_reader, "label_sessions"):
                             native_reader.label_sessions(result["sessions"])
+                        if getattr(reader, "names", None) is not None:
+                            claude_launch.apply_names(result["sessions"], reader.names.all())
                     except Exception:  # noqa: BLE001
                         pass
                 if path == "/api/claude/events":
@@ -953,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_launch_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=New Manager routes: GET defaults (next Manager-Session name, model, thinking) and POST one named launch with a browser-allocated UUID through the operator launcher; no paths, prompt or argv from the browser.,
+    #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, model, thinking), POST one named launch with a browser-allocated UUID through the operator launcher, POST a sidebar rename into the same display-only name store; no paths, prompt or argv from the browser.,
     # ]
     def _claude_launch_route(self, path, query):
         reader = getattr(self.server, 'claude_reader', _claude_reader)
@@ -970,6 +972,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
             raise ReaderError(403, 'origin', 'same-origin JSON New Manager request only')
         args = self._bounded_json(64 * 1024)
+        if path == '/api/claude/rename':
+            # A sidebar rename writes the same display-only store New Manager writes; an empty
+            # name forgets the chosen one. Names never touch identity, Send or any process.
+            if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                    or args.get('backend') != 'claude' or set(args) != {'schemaVersion', 'backend', 'uuid', 'name'}
+                    or not isinstance(args['uuid'], str) or not isinstance(args['name'], str) or len(args['name']) > 256):
+                raise ReaderError(400, 'schema', 'rename needs exactly schemaVersion, backend, uuid, name')
+            try:
+                if args['name'].strip():
+                    name = names.set(args['uuid'], args['name'])
+                else:
+                    name = None
+                    names.forget(args['uuid'])
+            except (ValueError, AttributeError) as error:
+                raise ReaderError(400, 'schema', 'a canonical session UUID and a printable name of at most '
+                                  f'{claude_launch.NAME_LIMIT} characters are required') from error
+            return self._json(200, envelope(uuid=args['uuid'], name=name))
         if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
                 or args.get('backend') != 'claude'
                 or set(args) != {'schemaVersion', 'backend', 'nativeUuid', 'name', 'model', 'effort'}
