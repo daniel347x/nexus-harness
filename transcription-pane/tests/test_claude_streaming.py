@@ -339,6 +339,26 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, 'read-failure')
         self.assertFalse(any(m not in cl.PaneHostClient.METHODS for m, _ in self.host.calls))
 
+    def test_notification_started_turn_closes_idle_while_a_background_subagent_runs(self):
+        # 183 (cc-50a5f467 g2, real shape): a background task's completion starts the Manager's
+        # own turn with a primary system/init and no human message, and closes it with a primary
+        # result whose origin is task-notification. The subagent keeps running; the Manager is idle.
+        self.add({'type': 'system', 'subtype': 'task_started', 'task_id': 'a1', 'tool_use_id': 'agent-call',
+                  'task_type': 'local_agent', 'is_backgrounded': True, 'session_id': UUID})
+        self.add({'type': 'system', 'subtype': 'init', 'session_id': UUID})
+        self.add({'type': 'stream_event', 'session_id': UUID, 'parent_tool_use_id': None,
+                  'event': {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}}})
+        previous = self.page()
+        self.assertEqual(previous['liveState']['activity']['state'], 'writing')
+        self.add({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': UUID,
+                  'origin': {'kind': 'task-notification', 'producer': 'session-task', 'runId': 'r1'}})
+        # The subagent's own permission prompt and session-state flips are not the Manager's turn.
+        self.add({'type': 'system', 'subtype': 'session_state_changed', 'state': 'requires_action', 'session_id': UUID})
+        self.add({'type': 'control_request', 'request_id': 'child-p',
+                  'request': {'subtype': 'can_use_tool', 'tool_name': 'Bash', 'agent_id': 'a1'}})
+        self.add({'type': 'system', 'subtype': 'session_state_changed', 'state': 'running', 'session_id': UUID})
+        self.assertEqual(self.page(previous)['liveState']['activity']['state'], 'idle')
+
     def test_fresh_verified_host_is_idle_but_missing_or_pending_fields_are_not(self):
         self.host.record.update(initialized=True, pending_message_uuids=[],
             setting_control_state='applied', setting_control_pending=False, last_activity_at=1800000000)

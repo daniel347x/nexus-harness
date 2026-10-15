@@ -198,29 +198,23 @@
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar spinner from host signals only (own turn open, Send unanswered) plus the selected view's live activity while that view's own poll keeps it fresh; a paused or stalled view can never freeze a spinner on an idle Manager.,
+    //   comment=Sidebar spinner = the Manager's OWN turn is running (host primary_turn_open, or a Send still unanswered), from the newer of the listed and polled host records; streamed activity and background subagents never light it, so selected and listed rows always agree.,
     // ]
-    // Working right now (host signals only): the Manager's own turn is open, a Send is
-    // still unanswered, or the live stream says it is thinking/writing/running a tool.
-    // The selected view's liveState counts only while its own poll keeps it fresh: a view
-    // paused on an older page (or backing off) stops refreshing it, and a stale snapshot
-    // must never override the inventory's host truth (refreshed every 10 s).
+    // One rule: the Manager's own turn is running, however it started (Dan's Send or a
+    // background-task notification), or a Send is still unanswered. The host's
+    // primary_turn_open (primary system/init opens a turn, its primary result closes it) is the
+    // only turn signal. Streamed activity is not: only the selected view has it, and a stream
+    // shape it does not model leaves it stale (183: a notification-started turn ended with
+    // 'writing' still showing while a subagent ran), so selected and listed rows disagreed.
     function activeNow(row) {
       if(row?.source!=='host' || ended(row))return false;
       // Two copies of a session's host record: the inventory row's nested liveState (listed every
-      // ~10 s) and, for the selected session, its own poll's liveState. The NEWER one decides the
-      // turn flags; streamed activity additionally needs a fresh poll, so a paused view never spins.
+      // ~10 s) and, for the selected session, its own poll's liveState. The NEWER one decides.
       const selected=state.session?.sessionRef===row.sessionRef && !!state.liveState;
       const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
       const polledNewer=selected && (state.liveStateAt||0)>=(state.inventoryAt||0);
-      // Activity is derived from the indexed stream: while a cold re-read is still catching up it
-      // describes an old moment (an hours-old tool call), so it counts only once fully indexed.
-      const progress=state.sourceProgress,caughtUp=!progress || !Number.isSafeInteger(progress.sourceBytes) ||
-        progress.indexedBytes>=progress.sourceBytes;
-      const fresh=selected && caughtUp && Date.now()-(state.liveStateAt||0)<5000;
       const live=polledNewer ? {...listed,...state.liveState} : listed;
-      return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0) ||
-        (fresh && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
+      return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0);
     }
     function backgroundCount(row) {
       const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState : row,tasks=live?.background_tasks;
@@ -272,8 +266,10 @@
       const rows=[...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
       if(filter==='all')for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
+      // By handle, else by UUID: a pane-server restart re-issues every handle, and a watched parent
+      // matched by neither shows its children twice (nested AND in the detached block).
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
-        primaries.find(p=>p.sessionRef===watched.sessionRef) || null;
+        primaries.find(p=>p.sessionRef===watched.sessionRef) || primaries.find(p=>p.uuid && p.uuid===watched.uuid) || null;
       const block=$('subagents-block');let placed=false;
       for(const row of rows) {
         if(filter!=='all' && role(row)!==filter)continue;

@@ -371,7 +371,66 @@ test('guard sweep: a stale live-state snapshot never freezes the sidebar spinner
   });
   f.setNow(1_000_000);await f.api.list();await f.api.browse(live);await f.flush();
   const item=()=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found[0];};
-  assert.equal(item().classList.contains('active'),true);          // fresh observation: shown
+  assert.equal(item().classList.contains('active'),false);         // streamed activity never lights it (183)
   f.setNow(1_000_000+20_000);await f.api.list();                    // the view went quiet; inventory refreshed
   assert.equal(item().classList.contains('active'),false);         // host truth: idle, no spinner
+});
+test("183: the Manager's spinner is its own turn only, the same selected or not, never a background subagent",async()=>{
+  // Real host data (cc-50a5f467, g2): a notification-started turn (primary system/init, no human
+  // message) ended with a task-notification result while a background subagent kept running.
+  // primary_turn_open went false, but the selected view's streamed activity stayed 'writing', so
+  // the selected row spun and the listed row did not.
+  const bg={a1:{task_id:'a1',task_type:'local_agent',subagent_type:'manager-quick-xhigh'}};
+  let turn=false;
+  const hostState=()=>({state:'ready',native_session_state:'running',primary_turn_open:turn,pending_message_uuids:[],background_tasks:bg});
+  const manager=()=>({...host,sessionRef:'m183',uuid:'uuid-183',sessionLabel:'Manager-Session-183',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:2,liveState:hostState()});
+  const other={...host,sessionRef:'m182',uuid:'uuid-182',sessionLabel:'Manager-Session-182',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:1,
+    liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[]}};
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:[manager(),other],status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/events'))return page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef'),
+      liveState:{...hostState(),activity:{state:turn?'thinking':'writing'}}});
+  });
+  const spinning=label=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
+    return found.find(n=>n.textContent.includes(label)).classList.contains('active');};
+  f.setNow(1_000_000);await f.api.list();
+  await f.api.browse(manager());await f.flush();
+  assert.equal(spinning('Manager-Session-183'),false,'selected: a stale streamed activity and a running subagent are not its turn');
+  await f.api.browse(other);await f.flush();await f.api.list();
+  assert.equal(spinning('Manager-Session-183'),false,'unselected agrees');
+  turn=true;f.setNow(1_000_000+11_000);await f.api.list();          // a notification-started turn opens
+  assert.equal(spinning('Manager-Session-183'),true,'unselected: its own turn, however it started');
+  await f.api.browse(manager());await f.flush();
+  assert.equal(spinning('Manager-Session-183'),true,'selected agrees');
+  turn=false;f.setNow(1_000_000+22_000);await f.api.page('delta','delta');await f.flush();
+  assert.equal(spinning('Manager-Session-183'),false,'its turn closed: the newer polled record clears it while the subagent still runs');
+});
+test('a pane-server restart (every handle re-issued) never lists the watched parent\'s subagents twice',async()=>{
+  const parent=ref=>({...host,sessionRef:ref,uuid:'uuid-183',capabilities:{nativeInput:true,controls:true,subagents:true},lifecycle:'live',state:'ready'});
+  const child=ref=>({...host,source:'native',role:'subagent',parentUuid:'uuid-183',sessionRef:ref,uuid:'uuid-183',title:'Manager-Session-183 ▸ manager-quick-xhigh · fixture task',
+    agentId:'a1',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a1',scopeRef:'child-scope'}]});
+  let restarted=false;
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:restarted?[parent('new-parent'),child('new-child')]:[parent('old-parent'),child('old-child')],status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/subagents')){
+      const asked=new URLSearchParams(url.split('?')[1]).get('sessionRef');
+      if(restarted && asked==='old-parent')throw new Error('host handle expired; reselect');
+      return env({sessions:[child(restarted?'new-child':'old-child')],hasMore:false,status:'complete'});}
+    if(url.startsWith('/api/claude/events'))return page([event(1)]);
+  });
+  await f.api.list();await f.api.browse(parent('old-parent'));await f.api.children();
+  // Rows nested under the parent in the list, plus the watched-children block's list while it shows.
+  const count=()=>(f.el('sessions-list').textContent.match(/fixture task/g) || []).length+
+    (f.el('subagents-block').hidden ? 0 : (f.el('subagents-list').textContent.match(/fixture task/g) || []).length);
+  assert.equal(count(),1);
+  restarted=true;await f.api.list();await f.api.children();
+  assert.match(f.el('subagents-status').textContent,/handle expired/);
+  assert.equal(count(),1,'still once after the restart');
+  // Dan opens the parent's subagent toggle (re-issued handle): the children must not also stay
+  // in a detached "subagents of the selected session" block.
+  const toggle=()=>{const found=[];const walk=n=>{if(n.className==='session-toggle')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found[0];};
+  const seen=[];
+  for(const _ of [1,2]){toggle().onclick();await f.flush();await f.flush();seen.push(count());}
+  assert.ok(seen.every(n=>n<=1),'never twice (nested AND in a detached block): '+seen);
+  assert.ok(seen.includes(1),'shown once when open: '+seen);
 });
