@@ -413,7 +413,23 @@ host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
 `oc_quick --worker quick-opus55-‹level›` admits the worker against the host and the quota guard
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
-quota). `create`/`fork` and `--fork-from` stay OpenCode (a `cc-` fork source refuses).
+quota). `create`/`fork` and `--fork-from` stay OpenCode: a `cc-` fork source refuses, and so does an
+`anthropic/*` agent or seat base (forked in OpenCode it would bill the API; a Claude conversation
+cannot be parked and forked).
+
+**Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
+by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket
+"[ap:S]" --program "[ap:PROG]" [--lead] [--variant V] [--target F] [--no-wait]` starts one program
+worker, or with `--lead` a lead seat with no seat base, and sends it the one worker line (who it is
+and its id, then *read the Primary Worker Clause, then the socket*). An `anthropic/*` cast agent
+(`opus55*`, `opus5`) runs on Claude Code: the cast prompt below, role `worker`, cwd `$HOME`, labels
+`kind: worker|seat`, `fresh: true`, `title`, `conductor_id`/`_n`, the quota guard and seat cap.
+Every other agent runs on OpenCode: a new session for the installed cast agent with its model and
+level, no directory (the server's home folder, so it reads `~/AGENTS.md` as a subagent worker did),
+metadata `kind: worker|seat`, `fresh: true`. Quick agents, the Manager's and the conductor refuse;
+`--program` is required. `wait`, `info`, `socket`, `resume` (and `cancel`/`resolve` for `cc-`) work
+on what it starts; the socket guard counts it on both backends; `wait` makes no cache claim for it.
+A fresh lead seat's helpers fork from an OpenCode helper base or start quick, `--parent-seat` its id.
 
 **The Claude Conductor (`oc_launch`, callers unchanged).** `oc.sh launch "[ap:PROG]" --seeded|--resume
 --model anthropic/claude-opus-5-5 --variant ‹level› --authority …` (and `oc.sh quick --model
@@ -432,8 +448,9 @@ target back (comment, else the host record) and seats a new Claude Conductor und
 and a new id; a crash is the host's own same-id recovery, and the row stays bound. A busy, recovering,
 background-waiting or ownership-unknown Claude Conductor, or one whose host does not answer, refuses
 a second launch on either backend (`--force` overrides); title clashes are checked on the host's
-labels too. The runtime tells the Conductor to dispatch every worker by script (`oc_seat.sh quick`,
-either backend; OpenCode seat bases; no `subagent`), to wait with background `oc_seat.sh wait … --max
+labels too. The runtime tells the Conductor to dispatch every worker by script (`oc_seat.sh dispatch`
+for ordinary workers and fresh lead seats, `quick`, OpenCode seat bases; no `subagent`), to wait with
+background `oc_seat.sh wait … --max
 3000` (Bash `run_in_background`, timeout one hour), confirm a waiter for every in-flight worker and end
 its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended and no
 background wait remains, and prints its last word from a background wake-up (a host
@@ -443,13 +460,17 @@ Conductor (U2b wires it); `oc_seal` and `oc_preflight` ask the host about a Clau
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`
-and the cast-worker prompt (for fresh seats) the agent body and `agents/AGENTS.md`, each with its
-OpenCode-only passages replaced by exact anchors (a drifted anchor refuses the start), then the
-native seat runtime (the `cc-` id rule, tool names, Bash, background waits, never `cmd &`) and the
-context binding. The seat's own id is only in its first message, so seats of one agent share one
+and the fresh-seat prompt (`compose_cast_worker_prompt`) a short preamble, the cast agent body and
+`agents/AGENTS.md`, each with its OpenCode-only passages replaced by exact anchors (a drifted anchor
+refuses the start), then the native runtime (the `cc-` id rule, helpers, tool names, Bash, background
+waits, never `cmd &`; a fresh seat's names `fork --base … --parent-seat cc-…` and quick helpers) and
+the context binding. The seat's own id is only in its first message, so seats of one agent share one
 system prompt. **D6:** agent files marked `backend: claude-code` are never installed into OpenCode
 (`opencode_server.claude_code_only`; an installed copy is removed) and the config check does not
-expect them.
+expect them: every `anthropic/*` agent file carries it (the cast's `opus55`, `opus55-xhigh`,
+`opus55-max`, `opus5`, `fable51` and the quick `quick-opus55-*`; not the `-or` twins), so a stray
+`subagent(opus55)` in OpenCode fails ("agent not found") instead of billing the Anthropic API.
+`fable51` therefore runs nowhere until Fable is admitted on Max (`fable51-or` does).
 
 Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
 attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN

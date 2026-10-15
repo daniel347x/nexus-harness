@@ -1,7 +1,8 @@
 ---
-description: 'Claude Opus 5 via Anthropic DIRECT — 1M window, 128K output. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Verified 12x caching on this route.'
+description: 'Claude Opus 5 on CLAUDE CODE on Dan''s Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output. Heavyweight: spec authorship, hard audits, adjudication-grade judgment.'
 mode: subagent
 model: anthropic/claude-opus-5#high
+backend: claude-code
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

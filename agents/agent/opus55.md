@@ -1,7 +1,8 @@
 ---
-description: '[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Opus 5.5 via Anthropic DIRECT — 1M window, 128K output, released 2026-09-22. $4 in / $20 out per M (cache read $0.20, write $5) — cheaper than opus5. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Reasoning effort pinned high per Dan (added Manager-Session-035).'
+description: '[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Opus 5.5 on CLAUDE CODE on Dan''s Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin) — 1M window, 128K output, released 2026-09-22. Heavyweight: spec authorship, hard audits, adjudication-grade judgment. Reasoning effort pinned high per Dan (added Manager-Session-035).'
 mode: subagent
 model: anthropic/claude-opus-5-5#high
+backend: claude-code
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

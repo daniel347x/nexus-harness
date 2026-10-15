@@ -90,7 +90,7 @@ Nightly only test the routes the job will use; the larger matrix below is rollou
 |---|---|---|
 | Manager | Attended bounded assignment / `manager-sessions` | Native + SSH markers, question denied, search works without first-use Form |
 | Fresh conductor | `oc.sh launch` in an approved scratch program / home | Read back conductor agent/model/Location; execute shared payload |
-| Native worker | Normal conductor `subagent` / inherited Location | ParentID + agent + inherited session policy; execute payload |
+| Program worker / fresh lead seat | `oc_seat.sh dispatch` (never `subagent`) / home | Top-level, no ParentID: agent + model/level + `fresh` metadata; execute payload |
 | Fresh quick worker / quick helper | `oc_seat.sh quick`, helper with real `--parent-seat` / quick-worker | Both fresh top-level routes, connected MCPs before tool turn; execute payload |
 | Lead / ordinary helper seat | Normal manifested `seat create` + `seat fork` / home | Inspect parked base and fork policy; execute new, not inherited, records |
 | Manager-fork quick worker | `seat quick --fork-from` / inherited Manager Location | Inspect source/fork policy; no assumption of quick-worker folder or Yolo inheritance |

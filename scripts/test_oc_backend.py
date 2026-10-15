@@ -42,12 +42,15 @@ def test_anthropic_routes_to_claude_everything_else_to_opencode():
 def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
     B._announced.clear()
     s = S({"claude_backend": "opencode"})
-    assert B.backend_for("opus55", settings=s) == "opencode"
+    opus = "anthropic/claude-opus-5-5#high"                              # e.g. a Conductor's --model
+    assert B.backend_for(opus, settings=s) == "opencode"
     err = capsys.readouterr().err
     assert "CLAUDE BACKEND SWITCH" in err and "API billing" in err and "claude_backend" in err
-    assert B.backend_for("opus55", settings=s) == "opencode"
+    assert B.backend_for(opus, settings=s) == "opencode"
     assert capsys.readouterr().err == ""                                 # once per process and route
     assert B.backend_for("quick-sol61-high", settings=s) == "opencode"
+    with pytest.raises(SeatError, match="exists only in Claude Code"):   # the cast's anthropic files are D6-marked
+        B.backend_for("opus55", settings=s)
     assert B.backend_for("opus55", settings=S({"claude_backend": "opencode"}, OC_CLAUDE_BACKEND="claude-code")) == "claude"
     assert S(OC_CLAUDE_BACKEND="opencode")["claude_backend_source"] == "env OC_CLAUDE_BACKEND"
     assert S()["claude_backend"] == "claude" and S()["claude_backend_source"] is None

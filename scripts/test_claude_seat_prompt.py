@@ -45,9 +45,9 @@ def test_cast_doctrine_is_the_source_with_only_the_declared_overrides():
     r = sp.compose_cast_worker_prompt("opus55")
     text = r["text"]
     assert "mode: subagent" not in text and "permissions:" not in text            # frontmatter stripped
-    assert text.startswith(sp.agent_body("opus55")[0])
+    assert text.startswith(sp.CAST_PREAMBLE.strip() + sp.SEPARATOR + sp.agent_body("opus55")[0])
     start = text.index("# Global Agent Instructions")
-    end = text.index(sp.SEPARATOR + sp.NATIVE_SEAT_RUNTIME.strip())
+    end = text.index(sp.SEPARATOR + sp.NATIVE_CAST_RUNTIME.strip())
     assert undo(text[start:end], sp.CAST_OVERRIDES) == sp.CAST_SOURCE.read_text(encoding="utf-8").strip()
     assert r["overrides"] == [name for name, _, _ in sp.CAST_OVERRIDES] and r["warnings"] == []
     assert text.endswith(RUNTIME) and r["kind"] == "cast-worker"
@@ -149,12 +149,14 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "--max 3000", "never above 3300", "confirm that a background waiter is registered for every in-flight",
                  "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
                  f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
-                 "no Edit or Write tool", "between turns", "cannot dispatch that worker yet",
-                 "execution: {backend: claude"):
+                 "no Edit or Write tool", "between turns", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
+                 "the same command with `--lead`", "A Claude agent's lead seat is always fresh",
+                 f"bash {sp.OC_SEAT} resume ‹id›", "execution: {backend: claude"):
         assert rule in text, rule
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
                           "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool"):
         assert opencode_only not in text, opencode_only
+    assert "cannot dispatch that worker yet" not in text                    # fresh seats: every worker has a script
     assert "cc-0" not in text and sp.compose_conductor_prompt() == sp.compose_conductor_prompt()   # no id; deterministic
 
 

@@ -1,7 +1,8 @@
 ---
-description: Claude Fable 5.1 via Anthropic DIRECT — 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable).
+description: 'Claude Fable 5.1 for CLAUDE CODE on Dan''s Max subscription, NOT YET ADMITTED: Fable is refused on Max until it has been checked there, and this file is never installed into OpenCode, so use fable51-or for now. 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable).'
 mode: subagent
 model: anthropic/claude-fable-5-1#high
+backend: claude-code
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

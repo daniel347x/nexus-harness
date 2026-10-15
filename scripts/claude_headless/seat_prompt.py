@@ -8,9 +8,11 @@ OpenCode-only mechanics replaced by native ones:
 - **quick worker / quick helper** (:func:`compose_quick_worker_prompt`): a short top-level preamble,
   the quick agent file's body, the quick-worker folder's ``AGENTS.md`` (the quick workers' whole
   doctrine), the shared native seat runtime and the native context binding;
-- **cast worker** (:func:`compose_cast_worker_prompt`, for the fresh-seats unit): the cast agent
-  file's body, ``agents/AGENTS.md`` (the worker instructions OpenCode reads from ``~/AGENTS.md``),
-  the same runtime and binding.
+- **dispatched worker or fresh lead seat** (:func:`compose_cast_worker_prompt`, ``oc_seat
+  dispatch``): a short top-level preamble, the cast agent file's body, ``agents/AGENTS.md`` (the
+  worker instructions OpenCode reads from ``~/AGENTS.md``), the native cast runtime (the shared seat
+  bullets plus helpers forked from a seat base or started quick, ``--parent-seat cc-…``) and the
+  binding.
 - **Conductor** (:func:`compose_conductor_prompt`, U2a, for ``oc_launch``): the ``conductor`` agent
   body, the same adapted ``agents/AGENTS.md`` (an OpenCode Conductor reads it too) and the native
   CONDUCTOR runtime: dispatch by script only, wait in background Bash and end the turn. Role policy
@@ -55,6 +57,27 @@ instructions below were written for OpenCode; the runtime section at the end of 
 them, and where the two differ, the runtime section wins.
 """
 
+_SEAT_TOOLS_BASH_WAIT = """\
+- **Tools:** Bash, Read, Edit, Write, Grep, Glob and TaskStop, plus MCP tools. The Workflowy tools
+  your instructions write as `node(…)`, `anchor(…)`, `glimpse(…)`, `beacon(…)`, `tag(…)`,
+  `slice_group(…)`, `lightning_rod(…)` and `system(…)` are `mcp__workflowy__node`,
+  `mcp__workflowy__anchor`, `mcp__workflowy__glimpse` and so on (the same prefix for each), with
+  the same `{verb, params}` form; use each family's `describe` before guessing a nested payload.
+  There is no web tool and no OpenCode `subagent`, `shell`, `read`, `grep` or `glob` tool. If the
+  Workflowy or context tools are missing, say so in one line and stop; never substitute another
+  tool's result.
+- **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
+  `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
+  `timeout`.
+- **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
+  `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
+  `run_in_background: true`; its completion notification wakes you, with the path of its output.
+  There is no Monitor tool and no sleep loop: `oc_seat.sh wait` is the way to wait.
+  **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
+  your session may be closed while it runs.
+"""
+"""The runtime bullets every Claude seat shares (quick workers and helpers, dispatched workers and lead seats)."""
+
 NATIVE_SEAT_RUNTIME = f"""\
 # RUNTIME: TOP-LEVEL CLAUDE CODE SEAT (overrides the OpenCode assumptions above)
 
@@ -70,24 +93,40 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   (`quick-ds41-flash`, `quick-sol61-…`) or on Claude Code (`quick-opus55-‹level›`); the start command
   prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
   start a native subagent.
-- **Tools:** Bash, Read, Edit, Write, Grep, Glob and TaskStop, plus MCP tools. The Workflowy tools
-  your instructions write as `node(…)`, `anchor(…)`, `glimpse(…)`, `beacon(…)`, `tag(…)`,
-  `slice_group(…)`, `lightning_rod(…)` and `system(…)` are `mcp__workflowy__node`,
-  `mcp__workflowy__anchor`, `mcp__workflowy__glimpse` and so on (the same prefix for each), with
-  the same `{{verb, params}}` form; use each family's `describe` before guessing a nested payload.
-  There is no web tool and no OpenCode `subagent`, `shell`, `read`, `grep` or `glob` tool. If the
-  Workflowy or context tools are missing, say so in one line and stop; never substitute another
-  tool's result.
-- **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
-  `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
-  `timeout`.
-- **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
-  `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
-  `run_in_background: true`; its completion notification wakes you, with the path of its output.
-  There is no Monitor tool and no sleep loop: `oc_seat.sh wait` is the way to wait.
-  **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
-  your session may be closed while it runs.
+""" + _SEAT_TOOLS_BASH_WAIT
+
+CAST_PREAMBLE = """\
+# You are a top-level Claude Code session started by `oc_seat.sh dispatch`
+
+You are a **worker** in a program, or a **LEAD SEAT** when your first message says so, running in
+the official Claude Code CLI on Dan's Max subscription: a session of your own, not an OpenCode
+session and not anyone's subagent. Your session id is the `cc-…` id in your first message. Your
+agent paragraph and the worker instructions below were written for OpenCode; the runtime section at
+the end of this prompt adapts them, and where the two differ, the runtime section wins.
 """
+
+NATIVE_CAST_RUNTIME = f"""\
+# RUNTIME: TOP-LEVEL CLAUDE CODE WORKER (overrides the OpenCode assumptions above)
+
+You run in the official Claude Code CLI on WSL/Linux as a top-level session that Dan's local
+Claude host launched for `oc_seat.sh dispatch`, on Dan's Max subscription: a program's worker, or
+a lead seat started fresh (no seat base: nothing came before your first message). Everything above
+about your role, Workflowy and the work applies unchanged; this section adapts the harness.
+
+- **Your session id is the `cc-…` id your first message names.** Wherever your instructions say
+  "your session id" or "your own id" (a helper's `--parent-seat`, for example), pass exactly that
+  id, copied, never retyped. `bash {OC_SEAT}` routes `cc-` ids to the Claude host (`fork` and
+  `quick --parent-seat`, `wait`, `info`, `socket`, `resume`); never give one to any other OpenCode
+  tool, API or resolver.
+- **Helpers, only when your dispatch gives you some** (a lead seat's `helpers:` field; your seat
+  clause says how): start each as your instructions say, with your own `cc-…` id as
+  `--parent-seat`: forked from the helper seat base your dispatch names (`bash {OC_SEAT} fork --base
+  sb-… --socket "[ap:H]" --parent-seat ‹your cc-… id› --no-wait`; seat bases and their helpers run
+  on OpenCode), or as a quick helper when your dispatch says so (`bash {OC_SEAT} quick --agent
+  ‹quick agent› --socket "[ap:H]" --parent-seat ‹your cc-… id› --no-wait`). The start command
+  prints the helper's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to start a
+  native subagent; no in-harness subagent of any kind is used inside a program.
+""" + _SEAT_TOOLS_BASH_WAIT
 
 QUICK_OVERRIDES = (
     (
@@ -240,20 +279,24 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
   `timeout`; one call runs at most an hour (`timeout: 3600000`).
 - **Every worker is started by a script, never a subagent.** No in-harness subagent of any kind is
-  ever used inside a program. Wherever your instructions dispatch a worker with OpenCode's `subagent`
-  tool, or resume one by passing its session id back to it, that route does not exist for you.
-  The scripts start, today:
-  - **quick workers and quick helpers** on either backend:
+  ever used inside a program. Wherever anything you read says to dispatch a worker with OpenCode's
+  `subagent` tool, or to resume one by passing its session id back to it, that route does not exist
+  for you: use the scripts below. Each prints the new session's id, `ses_…` or `cc-…` (a cast row
+  whose model is `anthropic/*` runs on Claude Code on Max): copy it into your state, never retype it.
+  - **An ordinary worker**, on either backend, by its cast agent, after its socket's dispatch is
+    written: `bash {OC_SEAT} dispatch --agent ‹cast agent› --socket "[ap:S]" --program "[ap:PROG]"
+    --no-wait`. It sends the worker its one line (read the Primary Worker Clause, then the socket)
+    itself.
+  - **A lead seat:** the same command with `--lead` starts it fresh, with no seat base
+    (`--variant ‹level›` and `--target 0.40` as your instructions give them for a fork); or fork
+    it from an OpenCode seat base with `bash {OC_SEAT} create …` and `fork …`, exactly as your
+    instructions describe. A Claude agent's lead seat is always fresh.
+  - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
-    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`). It
-    prints the new session's id, `ses_…` or `cc-…`: copy it into your state, never retype it. A
-    follow-up to an idle script-started worker is `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.
-  - **lead seats and seat helpers** from an OpenCode seat base: `bash {OC_SEAT} create …` and
-    `fork …`, exactly as your instructions describe them (seat bases are OpenCode-only today).
-  - **An ordinary full-program worker** (one your instructions would dispatch with `subagent`) has
-    no script yet. Run that role as a quick worker when the Brief makes it quick or leaves the
-    choice to you (INIT §6, ⚡ Quick workers); otherwise HALT and tell Dan plainly that a Claude
-    Conductor cannot dispatch that worker yet.
+    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`).
+  - **A follow-up** to an idle script-started worker, in its own session (a second job, or a retry
+    after a transient failure, with a continuation written at the bottom of its socket):
+    `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.
 - **Waiting: in the background, then end your turn.**
   1. Record the dispatch first, as your instructions require (ConductorState `in_flight`, or a
      quick program's `quick_state`): write-ahead, before you wait.
@@ -400,17 +443,17 @@ def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Pat
 #   id=seat-prompt@compose_cast_worker_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude cast-worker system prompt (for fresh seats): the cast agent's body · agents/AGENTS.md with its OpenCode-only passages replaced · the native seat runtime · the context binding. Fail-closed on doctrine drift.,
+#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Fail-closed on doctrine drift.,
 # ]
 def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
-    """The system prompt appended to Claude Code's own for a dispatched cast worker, lead seat or seat helper
-    (the OpenCode equivalent: the agent body plus ``~/AGENTS.md``). Same record and refusals as
-    :func:`compose_quick_worker_prompt`."""
+    """The system prompt appended to Claude Code's own for a dispatched cast worker or a fresh lead seat
+    (``oc_seat dispatch``; the OpenCode equivalent: the agent body plus ``~/AGENTS.md``). Workers and lead seats share
+    it: the first message says which. Same record and refusals as :func:`compose_quick_worker_prompt`."""
     body, body_sha, body_path = agent_body(agent)
     path = Path(source) if source else CAST_SOURCE
     doctrine, applied, doctrine_sha = adapt(path, CAST_OVERRIDES, what='worker')
-    return assemble(kind='cast-worker', agent=agent, parts=[body, doctrine], runtime=NATIVE_SEAT_RUNTIME,
-                    overrides=applied, strict=strict,
+    return assemble(kind='cast-worker', agent=agent, parts=[CAST_PREAMBLE, body, doctrine],
+                    runtime=NATIVE_CAST_RUNTIME, overrides=applied, strict=strict,
                     sources=[{'path': str(body_path), 'sha256': body_sha},
                              {'path': str(path), 'sha256': doctrine_sha}])
 
