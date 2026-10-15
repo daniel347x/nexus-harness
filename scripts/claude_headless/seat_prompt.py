@@ -77,6 +77,7 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
 - **Waiting on a script:** one `oc_seat.sh wait … --max 540` fits a foreground Bash call with
   `timeout: 600000`. To wait on several sessions at once, run each `wait` with Bash
   `run_in_background: true`; its completion notification wakes you, with the path of its output.
+  There is no Monitor tool and no sleep loop: `oc_seat.sh wait` is the way to wait.
   **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
   your session may be closed while it runs.
 """
