@@ -41,6 +41,27 @@ class InstallTests(unittest.TestCase):
             self.assertEqual((home / 'plugins/kept.ts').read_text(), 'installed by hand')   # never deleted
             self.assertTrue((home / 'plugins/p1.ts').is_file())
 
+    def test_claude_code_only_agent_files_are_never_installed_and_an_installed_copy_is_removed(self):
+        """D6: an agent file marked `backend: claude-code` exists only in Claude Code, so OpenCode can never bill the
+        Anthropic API for it; the config check does not expect it either."""
+        with tempfile.TemporaryDirectory() as temp:
+            repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
+            user.mkdir()
+            for d in ('config', 'agents/agent', 'plugins'):
+                (repo / d).mkdir(parents=True)
+            (repo / 'config/opencode.json').write_text('{}')
+            (repo / 'agents/agent/a1.md').write_text('---\nmodel: p/m#high\n---\n')
+            (repo / 'agents/agent/c1.md').write_text('---\nmodel: anthropic/m#high\nbackend: claude-code\n---\nbody\n')
+            (repo / 'agents/agent/c2.md').write_text("---\nmodel: anthropic/m#max\nbackend: 'claude-code'\n---\n")
+            (repo / 'agents/agent/n1.md').write_text('---\nmodel: anthropic/m#high\n---\nbackend: claude-code\n')
+            (home / 'agents').mkdir(parents=True)
+            (home / 'agents/c2.md').write_text('installed before it was marked')
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user):
+                self.assertEqual(s.repo_agents(), ['a1', 'n1'])          # a body line is not front matter
+                self.assertEqual([p.name for p in s.claude_only_agent_files()], ['c1.md', 'c2.md'])
+                s.install_files()
+            self.assertEqual(sorted(p.name for p in (home / 'agents').iterdir()), ['a1.md', 'n1.md'])
+
 
 class ProbeLogTests(unittest.TestCase):
     def test_config_diagnostics_and_failed_plugins_fail_the_check_but_mcp_trouble_does_not(self):

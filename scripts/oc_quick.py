@@ -14,6 +14,10 @@ Everything is checked before the first write:
            the Board and (when given) the Project Map resolve · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is optional: omitted, the policy records `map: null`.
+           A Claude worker (--worker quick-opus55-medium|high|xhigh|max: Claude Code on Dan's Max subscription, id
+           cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
+           prompt, a usable host and the Max quota guard and seat cap. The Conductor stays on OpenCode: an anthropic/*
+           --model refuses (no Claude Conductor yet; through OpenCode it would bill the API).
 Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
@@ -41,6 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live there
+import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
 from oc_client import parse_model_ref  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
                        resolve_sid, today)
@@ -181,6 +186,43 @@ def reply_ap(j: dict) -> str | None:
     return as_ap(j.get("ap_id") or (j.get("detail") or {}).get("ap_id"))
 
 
+# @beacon[
+#   id=oc-quick@check_runtimes,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Before any write: the worker on its own backend (OpenCode catalog + installed agent, or a Claude quick agent against the Claude host and the Max quota guard) and the Conductor on OpenCode; an anthropic/* Conductor model refuses (no Claude Conductor yet; it would bill the API).,
+# ]
+def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False) -> str:
+    """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
+    (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
+    OpenCode's live catalog and installed agents. The Conductor runs on OpenCode: an anthropic/* --model refuses, since
+    oc_launch has no Claude path yet and through OpenCode it would bill the Anthropic API (the switch
+    OC_CLAUDE_BACKEND=opencode keeps that deliberate route). Raises SystemExit, with the Claude exit code on that side."""
+    try:
+        backend = oc_seat.seat_backend(worker, None)
+        if backend == "claude":
+            oc_seat.validate_claude_quick(worker, dry_run=dry_run)
+        if oc_backend.backend_for(model) == "claude":
+            raise SystemExit(f"❌ --model {model}: a Claude Conductor is not available yet (oc_launch has no Claude path), "
+                             "and through OpenCode it would bill the Anthropic API. Use a Sol Conductor (the default); "
+                             "set OC_CLAUDE_BACKEND=opencode only to run it on the API deliberately.")
+    except oc_backend.SeatError as e:
+        raise SystemExit(oc_backend.report(e)) from None
+    if backend != "claude":
+        worker_ref = parse_model_ref(oc_seat.agent_model(worker))
+        if worker_level := oc_seat.agent_variant(worker):
+            worker_ref["variant"] = worker_level
+        oc_seat.validate_quick_runtime(worker_ref, agent=worker, dry_run=dry_run)
+    oc_seat.validate_quick_runtime(parse_model_ref(f"{model}#{variant}"))
+    return backend
+
+
+def printed_sid(out: str) -> str | None:
+    """The Conductor's id from oc_launch's output (`sid: ses_…`, or `sid: cc-…` for a Claude Conductor)."""
+    m = re.search(r"^\s*sid:\s*(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
+    return m.group(1) if m else None
+
+
 # ----------------------------------------------------------------------------- Workflowy
 
 
@@ -315,11 +357,7 @@ def main() -> int:
     if a.continuations < 0:
         raise SystemExit("❌ --continuations must be 0 or more")
     # No home, Board row or session may be written for an unavailable model / unknown agent.
-    worker_ref = parse_model_ref(oc_seat.agent_model(a.worker))
-    if worker_level := oc_seat.agent_variant(a.worker):
-        worker_ref["variant"] = worker_level
-    oc_seat.validate_quick_runtime(worker_ref, agent=a.worker, dry_run=a.dry_run)
-    oc_seat.validate_quick_runtime(parse_model_ref(f"{a.model}#{a.variant}"))
+    check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run)
     if a.session:
         try:
             a.session = normalize_session_id(a.session)
@@ -332,6 +370,7 @@ def main() -> int:
     # ---- the fork boundary
     fork_from, before = None, None
     if a.route == "fork":
+        oc_seat.refuse_claude_fork(a.fork_from)
         fork_from = resolve_sid(a.fork_from)
         msgs = oc_messages(fork_from)
         if a.before:
@@ -387,7 +426,7 @@ def main() -> int:
                 worker_sid = oc_seat.start_quick(agent=a.worker, socket=job, program=root, title=a.title,
                                                  lookup_conductor=False)
             state = "running"
-        except SystemExit as e:
+        except (SystemExit, oc_backend.SeatError) as e:
             record = f"worker start failed at launch: {str(e)[:300]}"
             print(f"⚠️  {record}: the Conductor will start it (state seeded)")
 
@@ -405,8 +444,7 @@ def main() -> int:
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
     print(out.rstrip())
-    m = re.search(r"^\s*sid:\s*(ses_\S+)", out, flags=re.M)
-    conductor = m.group(1) if m else None
+    conductor = printed_sid(out)
 
     print(RULE)
     print(f"QUICK PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else

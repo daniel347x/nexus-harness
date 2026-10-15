@@ -11,6 +11,8 @@
 #   bash …/oc_seat.sh wait ses_… --max 540          # exit 0 done · 2 still running
 #   bash …/oc_seat.sh resume ses_… --socket "[ap:S]"   # a FOLLOW-UP to an idle seat (context checked first; exit 3 = too full)
 #   bash …/oc_seat.sh list --program "[ap:PROG]"
+#   bash …/oc_seat.sh quick --agent quick-opus55-high --socket "[ap:S]" --no-wait   # a Claude Code quick worker on Max:
+#        prints cc-…, which wait / info / socket / resume / cancel / resolve and --parent-seat take (exit codes 4–8: oc_seat.py)
 #
 # An unknown handle is refused: run the same `create` again and use the new handle. Nothing is kept warm.
 # Pass the bash tool an explicit timeout (≥ 600000 ms; create renders and warms, which may take a few minutes).

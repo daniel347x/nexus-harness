@@ -218,24 +218,24 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
 
 
 def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
-    busy = [rec(i, owner="host", state="ready", pending_message_uuids=["m"]) for i in range(3)]
+    busy = [rec(i, owner="host", state="ready", pending_message_uuids=["m"]) for i in range(5)]   # the default cap: 5
     others = [rec(10, role="Manager", owner="host", state="ready", native_session_state="running"),
               rec(11, role="conductor", owner="host", state="ready", background_tasks={"wait": {}}),
               rec(12, owner="host", state="ready", native_session_state="idle")]
     with pytest.raises(SeatError) as e:
         B.quota_guard(None, role="helper", settings=S(), records=busy + others, out=lambda _: None)
-    assert e.value.exit_code == B.EXIT_CAP and "cap 3" in str(e.value) and "cc-0" in str(e.value)
-    assert B.quota_guard(None, role="conductor", settings=S(), records=busy + others, out=lambda _: None)["busy_seats"] == 3
+    assert e.value.exit_code == B.EXIT_CAP and "cap 5" in str(e.value) and "cc-0" in str(e.value)
+    assert B.quota_guard(None, role="conductor", settings=S(), records=busy + others, out=lambda _: None)["busy_seats"] == 5
     assert B.quota_guard(None, role="worker", settings=S(), records=busy + others, exclude="cc-0",
-                         out=lambda _: None)["busy_seats"] == 2
-    assert B.quota_guard(None, role="worker", settings=S(OC_CLAUDE_MAX_SEATS="4"), records=busy,
-                         out=lambda _: None)["cap"] == 4
+                         out=lambda _: None)["busy_seats"] == 4
+    assert B.quota_guard(None, role="worker", settings=S(OC_CLAUDE_MAX_SEATS="6"), records=busy,
+                         out=lambda _: None)["cap"] == 6
     with pytest.raises(SeatError):
         B.quota_guard(None, role="worker", settings=S({"claude_max_seats": 0}), records=[], out=lambda _: None)
 
 
 def test_settings_validation():
-    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .85, "claude_max_seats": 3,
+    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .85, "claude_max_seats": 5,
                    "claude_backend": "claude", "claude_backend_source": None}
     assert S({"claude_quota_seven_day": .9})["claude_quota_seven_day"] == .9
     for bad in ({"claude_quota_five_hour": 0}, {"claude_quota_five_hour": 1.5}, {"claude_max_seats": -1},

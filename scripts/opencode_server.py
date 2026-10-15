@@ -12,7 +12,9 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
                          outside home, such as the Manager's in manager-sessions on /mnt/e (Manager-Session-149,
                          [ap:1UAPGC]). The Manager's own prompt is the body of agents/agent/manager.md.
   plugins/*.ts         → plugins/ (discovered by OpenCode itself; copy-only, never deletes an installed file)
-  agents/agent/*.md    → agents/ (the cast; copy-only)
+  agents/agent/*.md    → agents/ (the cast; copy-only), except a file whose front matter says `backend: claude-code`:
+                         it runs only in Claude Code on Max, so it is never installed (an installed copy is
+                         removed) and the config check does not expect it (decision D6, [ap:0OP1FK])
 
 Nothing is installed, and the running service is not touched, unless:
   · the Workflowy MCP daemon the config dials is reachable,
@@ -108,8 +110,34 @@ def workflowy_gate(cfg: dict) -> tuple[str, int, str] | None:
     return host, port, label
 
 
+# @beacon[
+#   id=oc-server@claude_code_only,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=D6: an agent file whose front matter says backend: claude-code runs only in Claude Code on Max; the installer and the config check skip it (and remove an installed copy), so OpenCode can never bill the Anthropic API for it.,
+# ]
+def claude_code_only(path: Path) -> bool:
+    """True for an agent file whose front matter says `backend: claude-code` (decision D6, [ap:0OP1FK]): it runs only
+    in Claude Code on Dan's Max subscription (oc_backend routes it there) and never exists inside OpenCode, so a stray
+    `subagent` call by its name fails loudly instead of billing the Anthropic API."""
+    text = path.read_text(encoding='utf-8')
+    if not text.startswith('---'):
+        return False
+    m = re.search(r'^backend:\s*(\S+)\s*$', text.split('\n---', 1)[0], re.M)
+    return bool(m) and m.group(1).strip('\'"').lower() in ('claude-code', 'claude')
+
+
+def opencode_agent_files() -> list[Path]:
+    """The repo's agent files OpenCode loads: every agents/agent/*.md except the Claude-Code-only ones."""
+    return [p for p in sorted((REPO / 'agents/agent').glob('*.md')) if not claude_code_only(p)]
+
+
+def claude_only_agent_files() -> list[Path]:
+    return [p for p in sorted((REPO / 'agents/agent').glob('*.md')) if claude_code_only(p)]
+
+
 def repo_agents() -> list[str]:
-    return sorted(p.stem for p in (REPO / 'agents/agent').glob('*.md'))
+    return [p.stem for p in opencode_agent_files()]
 
 
 def probe_failures(log_text: str, staged: Path) -> list[str]:
@@ -153,7 +181,9 @@ def probe_candidate_config() -> str | None:
                 shutil.copytree(CONFIG_HOME / sub, cfg / sub)
         overlay = [(REPO / 'config/opencode.json', cfg / 'opencode.json')]
         overlay += [(p, cfg / 'plugins' / p.name) for p in sorted((REPO / 'plugins').glob('*.ts'))]
-        overlay += [(p, cfg / 'agents' / p.name) for p in sorted((REPO / 'agents/agent').glob('*.md'))]
+        overlay += [(p, cfg / 'agents' / p.name) for p in opencode_agent_files()]
+        for p in claude_only_agent_files():              # never staged, as never installed (D6)
+            (cfg / 'agents' / p.name).unlink(missing_ok=True)
         for s, d in overlay:
             if s.is_file():
                 d.parent.mkdir(parents=True, exist_ok=True)
@@ -231,11 +261,12 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
 #   role=install_files,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Install the repo's config, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync), and the worker instructions agents/AGENTS.md into ~/AGENTS.md (removing any global copy, so it never reaches the Manager in manager-sessions). Runs only after the config check and the idle check.,
+#   comment=Install the repo's config, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync; Claude-Code-only agent files never installed, D6), and the worker instructions agents/AGENTS.md into ~/AGENTS.md (removing any global copy, so it never reaches the Manager in manager-sessions). Runs only after the config check and the idle check.,
 # ]
 def install_files() -> None:
     """The repo's files into ~/.config/opencode, and the worker instructions into ~/AGENTS.md. Copy-only: never
-    deletes an installed file, except a global ~/.config/opencode/AGENTS.md, which would reach every session."""
+    deletes an installed file, except a global ~/.config/opencode/AGENTS.md, which would reach every session, and an
+    installed copy of a Claude-Code-only agent file (claude_code_only), which OpenCode must never run."""
     dest = CONFIG_HOME / 'opencode.json'
     data = (REPO / 'config/opencode.json').read_bytes()
     if dest.is_file() and dest.read_bytes() == data:
@@ -253,9 +284,20 @@ def install_files() -> None:
     if stale.is_file():
         stale.unlink()
         print('Removed the global ~/.config/opencode/AGENTS.md (it would reach every session, the Manager\'s included).', flush=True)
-    for label, pattern, sub in (('plugins', 'plugins/*.ts', 'plugins'), ('agents', 'agents/agent/*.md', 'agents')):
-        changed = [p.name for p in sorted(REPO.glob(pattern)) if copy_if_changed(p, CONFIG_HOME / sub / p.name)]
+    for label, files, sub in (('plugins', sorted(REPO.glob('plugins/*.ts')), 'plugins'),
+                              ('agents', opencode_agent_files(), 'agents')):
+        changed = [p.name for p in files if copy_if_changed(p, CONFIG_HOME / sub / p.name)]
         print(f"Installed {label}: {', '.join(changed) if changed else 'already current'}.", flush=True)
+    claude_only = claude_only_agent_files()
+    if claude_only:
+        removed = []
+        for p in claude_only:
+            installed = CONFIG_HOME / 'agents' / p.name
+            if installed.is_file():
+                installed.unlink()
+                removed.append(p.name)
+        print(f"Not installed (Claude Code only, `backend: claude-code`): {', '.join(p.name for p in claude_only)}"
+              + (f"; removed the installed copies of {', '.join(removed)}" if removed else "") + ".", flush=True)
 
 
 def ensure_service_settings() -> None:

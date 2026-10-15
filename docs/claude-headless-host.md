@@ -377,7 +377,7 @@ then end that host using its verified PID/start witness. There is no automatic s
 or safe "kill everything" command. Stopping a host with live CLI processes can leave uncertain
 ownership/effects; never treat a disappearing pane/socket/PID alone as permission to replace them.
 
-## Seats through the oc_* scripts (U1a)
+## Seats through the oc_* scripts
 
 Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
 `helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
@@ -393,7 +393,7 @@ lives in `oc_client.py`. Two modules:
   default socket; an absent host or one without `seat_interface` refuses (exit 8); it never starts
   a host. **Quota guard** `quota_guard` before every new seat or Conductor: the freshest native
   rate-limit frame across records must show five-hour < 0.80 and seven-day < 0.85 (a window past
-  its reset counts as reset), else exit 6; at most 3 busy seats (worker/helper/base), else exit 7.
+  its reset counts as reset), else exit 6; at most 5 busy seats (worker/helper/base), else exit 7.
   Thresholds: `claude_quota_five_hour`, `claude_quota_seven_day`, `claude_max_seats` in
   `.oc_config.json`, or `OC_CLAUDE_QUOTA_FIVE_HOUR`, `OC_CLAUDE_QUOTA_SEVEN_DAY`, `OC_CLAUDE_MAX_SEATS`.
 * `scripts/oc_claude.py` (`oc.sh claude …`): `start` (guard under a cross-process lock → `launch`
@@ -401,6 +401,29 @@ lives in `oc_client.py`. Two modules:
   `status`, `wait`, `info`, `follow-up` (idle only; context check first; host `resume` of the same
   UUID when the process ended), `socket`, `cancel` (cancel a still-scheduled recovery, then
   `close_input`; a busy seat is refused), `resolve` (an escalation or recovery), `quota`, `route`.
+
+**`oc_seat` and `oc_quick` on top (callers unchanged).** `oc_seat quick --agent quick-opus55-‹level›`
+(medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
+worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
+metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
+`variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. `--parent-seat`
+takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `wait`, `info`, `socket`,
+`resume` (`--variant`/`--window`/`--land-by` refuse: effort is fixed at launch, the target is the
+host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
+both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
+`oc_quick --worker quick-opus55-‹level›` admits the worker against the host and the quota guard
+before any write; an `anthropic/*` Conductor `--model` refuses until a Claude Conductor exists.
+`create`/`fork` and `--fork-from` stay OpenCode (a `cc-` fork source refuses).
+
+**Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
+worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`
+and the cast-worker prompt (for fresh seats) the agent body and `agents/AGENTS.md`, each with its
+OpenCode-only passages replaced by exact anchors (a drifted anchor refuses the start), then the
+native seat runtime (the `cc-` id rule, tool names, Bash, background waits, never `cmd &`) and the
+context binding. The seat's own id is only in its first message, so seats of one agent share one
+system prompt. **D6:** agent files marked `backend: claude-code` are never installed into OpenCode
+(`opencode_server.claude_code_only`; an installed copy is removed) and the config check does not
+expect them.
 
 Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
 attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN

@@ -21,7 +21,7 @@ is absent (exit 8) or predates the seat interface (it needs Dan's guarded host r
 QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
 freshest native rate-limit frame across the host's records must show five-hour utilization below 0.80 and seven-day
 below 0.85 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". At most
-3 seats (roles worker · helper · base) may be busy at once, else exit 7. Thresholds: .oc_config.json
+5 seats (roles worker · helper · base) may be busy at once (Dan's ruling), else exit 7. Thresholds: .oc_config.json
 `claude_quota_five_hour` · `claude_quota_seven_day` · `claude_max_seats`, or env OC_CLAUDE_QUOTA_FIVE_HOUR ·
 OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
 
@@ -31,7 +31,6 @@ seat's context target · 4 needs attention (an escalation, a failed recovery, a 
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -59,7 +58,7 @@ HOST_START = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
 EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_QUOTA, EXIT_CAP, EXIT_NO_HOST = 4, 5, 6, 7, 8
 
-DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.85, "claude_max_seats": 3}
+DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.85, "claude_max_seats": 5}
 THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
                  "claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
                  "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
@@ -182,8 +181,8 @@ _announced: set = set()
 def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, announce: bool = True,
                 stream=None) -> str:
     """'claude' or 'opencode' for an agent name, a model ref string ('provider/model#variant') or a model ref dict.
-    An agent file without a `model:` line cannot be routed (pass its model ref instead)."""
-    settings = load_settings() if settings is None else settings
+    An agent file without a `model:` line cannot be routed (pass its model ref instead). The Claude settings (the
+    switch) are read only for an anthropic/* route, so an OpenCode route never depends on them."""
     pinned = None
     if isinstance(agent_or_model, dict) or "/" in str(agent_or_model):
         provider = model_parts(agent_or_model)["provider"]
@@ -201,6 +200,7 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
         if pinned in ("claude-code", "claude"):
             raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file")
         return "opencode"
+    settings = load_settings() if settings is None else settings
     if settings["claude_backend"] == "opencode":
         if pinned in ("claude-code", "claude"):
             raise SeatError(f"❌ {label} exists only in Claude Code (`backend: claude-code`), but "
@@ -451,6 +451,7 @@ def quota_line(snap: dict) -> str:
 @contextmanager
 def start_lock(host: HostConnection, budget: float = 120.0):
     """Serializes the cap check with the launch it admits, across processes (one lock file beside the host socket)."""
+    import fcntl   # here, not at import: oc_seat imports this module and must still load where fcntl is absent
     path = host.socket_path.parent / "seat-start.lock"
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -475,7 +476,7 @@ def start_lock(host: HostConnection, budget: float = 120.0):
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 3 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable.,
+#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print) -> dict:

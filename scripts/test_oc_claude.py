@@ -324,7 +324,7 @@ def test_start_refuses_before_any_launch(tmp_path):
     with pytest.raises(SeatError) as e:
         start(host, tmp_path, out=lambda _: None)
     assert e.value.exit_code == oc_backend.EXIT_QUOTA and "launch" not in host.methods()
-    busy = [live(i, pending_message_uuids=["m"]) for i in range(1, 4)]
+    busy = [live(i, pending_message_uuids=["m"]) for i in range(1, 6)]      # the default cap: 5 busy seats
     host = FakeHost(tmp_path, *busy)
     with pytest.raises(SeatError) as e:
         start(host, tmp_path, out=lambda _: None)

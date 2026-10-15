@@ -72,6 +72,18 @@ class AgentFiles(unittest.TestCase):
                 data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
                 self.assertIn(data.get('mode'), ('subagent', 'primary'), 'set mode: subagent (a worker) or primary')
 
+    def test_a_backend_line_names_a_known_backend_and_claude_code_means_an_anthropic_model(self):
+        """`backend: claude-code` marks a file that runs only in Claude Code on Max (oc_backend routes it there and the
+        OpenCode installer skips it, D6); `backend: opencode` pins OpenCode. Anything else is a typo."""
+        for path in sorted(AGENT_DIR.glob('*.md')):
+            data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
+            if 'backend' not in data:
+                continue
+            with self.subTest(agent=path.name):
+                self.assertIn(data['backend'], ('claude-code', 'opencode'))
+                if data['backend'] == 'claude-code':
+                    self.assertTrue(str(data.get('model', '')).startswith('anthropic/'), 'claude-code needs anthropic/*')
+
     def test_the_conductor_agent_keeps_subagent_and_oc_launch_uses_it(self):
         """Conductors dispatch workers, so conductor.md must not deny `subagent`; oc_launch sets the agent by name."""
         path = AGENT_DIR / 'conductor.md'
