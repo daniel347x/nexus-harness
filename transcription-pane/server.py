@@ -832,16 +832,6 @@ class Handler(BaseHTTPRequestHandler):
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
             try:
                 result = method(**args)
-                if path == "/api/claude/sessions" and isinstance(reader, ClaudeFacade):
-                    # Host rows carry no name by default; the display-only Manager-Session
-                    # marker comes from the session's own native transcript (bounded
-                    # incremental index), never from a guess. Labels, not routing handles.
-                    history = reader.history
-                    for row in result.get("sessions", []):
-                        if isinstance(row, dict) and row.get("source") == "host" and "managerSession" not in row:
-                            label = history.session_label(row.get("uuid"), row.get("cwd"))
-                            if label:
-                                row["managerSession"] = label
                 if path == "/api/claude/events":
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef"):

@@ -1,99 +1,23 @@
-/* Claude live/history viewer. Every color/size introduced by the round-1 UI pass
-   lives in this one :root block, grouped by section (one theme, no picker). */
-:root {
-  color-scheme:dark; font:15px/1.45 system-ui,sans-serif; background:#151820; color:#e1e5eb;
-  /* Dan's own messages: green, strongly distinct. */
-  --user-bg:#1d3024; --user-border:#43c584; --user-label:#8fe3b1; --user-prose:#eef7f0;
-  /* Final assistant answers (round-closing, no tool call): red accent. */
-  --final-bg:#302126; --final-border:#ff7a88; --final-label:#ffa8b0;
-  /* Mid-round assistant text accompanying tool calls: gentle warm orange prose. */
-  --mid-prose:#e7c298;
-  /* Tool calls: very gentle blue. */
-  --tool-bg:#1f2937; --tool-border:#43648e; --tool-title:#a9c7ec; --tool-preview:#9db1c9;
-  /* Thinking disclosures. */
-  --think-summary:#98a1b1; --think-marker:#ffffff; --think-text:#b7bfcf; --think-stub:#7c8593; --think-bg:#1b202a; --think-border:#39424f;
-  /* Event flags (tool-result / system records with no displayable message). */
-  --flag-text:#7a8391; --flag-border:#39424f;
-  /* Small event metadata labels. */
-  --label-text:#7e8794;
-  /* Conversation ribbon and follow toggle. */
-  --ribbon-bg:#1a1f29; --ribbon-line:#303948; --follow-on:#43c584; --pill-bg:#263750; --pill-text:#bcd2f5;
-  /* Status surfaces. */
-  --brief-text:#8b93a1; --dim:#b8bfcb; --danger:#ffb3b3;
-  /* Tool size gradient (log curve set inline by the shared helper). */
-  --size-cool:#a6adb9; --size-warm:#ff8080; --size-lift-scale:1.75;
-}
+:root { color-scheme:dark; font:15px/1.45 system-ui,sans-serif; background:#151820; color:#e1e5eb; }
 * { box-sizing:border-box; }
-body { margin:0; padding:12px; max-width:100%; display:flex; flex-direction:column; height:100dvh; }
-header p { color:var(--dim); margin:4px 0 10px; }
+body { margin:0; padding:12px; max-width:100%; }
+header p { color:#b8bfcb; margin:4px 0 10px; }
 h1 { font-size:20px; margin:0; } h2 { font-size:17px; margin:8px 0; overflow-wrap:anywhere; }
-a { color:#a9c9ff; }
-main { display:grid; grid-template-columns:minmax(180px,25%) minmax(0,1fr); gap:14px; flex:1; min-height:0; }
-aside,section { min-width:0; }
-aside { min-height:0; overflow:auto; }
+a { color:#a9c9ff; } main { display:grid; grid-template-columns:minmax(180px,25%) minmax(0,1fr); gap:14px; }
+aside,section { min-width:0; } aside { max-height:80vh; overflow:auto; }
 button,select { font:inherit; background:#252b36; color:inherit; border:1px solid #627083; border-radius:4px; padding:5px 8px; }
 button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focus-visible { outline:2px solid #a9c9ff; outline-offset:2px; }
 .controls { display:flex; flex-wrap:wrap; align-items:center; gap:7px; }
-#sessions-list button,#subagents-list button { display:block; width:100%; text-align:left; overflow-wrap:anywhere; }
-#sessions-list h3 { font-size:15px; overflow-wrap:anywhere; margin:14px 0 4px; }
-#history-source,#history-window,#history-capabilities,#sessions-filter-status { color:var(--dim); overflow-wrap:anywhere; }
-#sessions-filter-status { font-size:12.5px; }
-#sessions-status { font-size:12.5px; }
-aside > label { font-size:13px; color:var(--dim); display:block; margin:8px 0; }
-
-/* ── Sidebar session rows: readable name, dim metadata, nested subagents. */
-.session-row { display:flex; flex-wrap:wrap; align-items:flex-start; gap:5px; margin:5px 0; }
-.session-row > button { flex:1; min-width:0; margin:0; padding:6px 8px; }
-.session-row .session-title { display:block; font-weight:650; font-size:14.5px; overflow-wrap:anywhere; }
-.session-row .session-meta { display:block; margin-top:2px; font-size:11.5px; line-height:1.35; color:var(--label-text); overflow-wrap:anywhere; }
-.session-expander { flex:0 0 auto; width:16px; padding-top:6px; text-align:center; color:var(--label-text); cursor:pointer; user-select:none; font-size:12px; }
-.session-expander:hover { color:#e1e5eb; }
-.session-expander.spacer { cursor:default; }
-.session-copy { flex:0 0 auto; padding-top:6px; color:var(--label-text); cursor:pointer; user-select:none; font-size:12px; }
-.session-copy:hover { color:#e1e5eb; }
-.session-row.watched > button { border-color:#a9c9ff; background:#303a4a; }
+#sessions-list button,#subagents-list button { display:block; width:100%; text-align:left; margin:5px 0; overflow-wrap:anywhere; }
+#sessions-list h3 { font-size:15px; overflow-wrap:anywhere; }
+#history-source,#history-window,#history-capabilities,#sessions-filter-status { color:#b8bfcb; overflow-wrap:anywhere; }
 #sessions-list button[aria-pressed=true],#subagents-list button[aria-pressed=true] { border-color:#a9c9ff; background:#303a4a; }
-#subagent-block { flex:1 0 100%; margin:2px 0 6px; padding:6px 8px 6px 18px; border-left:2px solid var(--ribbon-line); }
-#subagent-block h3 { font-size:12.5px; margin:0 0 4px; color:var(--label-text); font-weight:600; }
-#subagent-block .controls button { font-size:12px; padding:2px 6px; }
-#subagents-status { font-size:12px; color:var(--label-text); margin:4px 0; }
-#subagents-list button { margin:3px 0; font-size:13px; padding:5px 7px; }
-
-/* ── The always-visible status ribbon. */
-#history { display:flex; flex-direction:column; min-height:0; }
-#history-activity { position:sticky; top:0; z-index:2; padding:8px 12px; border:1px solid #8392aa; border-radius:6px; background:#252d3b; font-size:16px; font-weight:650; overflow-wrap:anywhere; box-shadow:0 2px 10px rgba(0,0,0,.35); }
-
-/* ── The collapsed "more info · options" expander. */
-#history-details { margin:4px 0 0; }
-#history-details > summary { cursor:pointer; font-size:11px; color:var(--label-text); user-select:none; padding:2px 4px; border-radius:4px; width:max-content; }
-#history-details > summary:hover { color:#c6ceda; background:#1d232e; }
-#history-details > summary::marker { color:var(--label-text); }
-.history-details-body { margin-top:6px; padding:8px 10px; border:1px solid var(--ribbon-line); border-radius:6px; background:#191e27; font-size:13px; }
-.history-details-body .controls button,.history-details-body .controls select { font-size:12.5px; padding:3px 7px; }
-.history-details-body h2 { font-size:15px; margin:2px 0; }
-.history-details-body p { margin:5px 0; }
-#history-evidence { margin:6px 0; color:var(--dim); } #history-live { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; font:12.5px/1.4 ui-monospace,monospace; }
-#history-status,#inspect-status,#target-status { font-size:12.5px; white-space:pre-wrap; }
-
-/* ── The slim always-visible status mirror under the ribbon. */
-#history-brief { margin:2px 4px 0; font-size:11px; color:var(--brief-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#history-brief[data-error=true] { color:var(--danger); }
-
-/* ── The thin control ribbon directly above the conversation. */
-#conversation-ribbon { display:flex; align-items:center; gap:8px; margin:5px 0 0; padding:3px 8px; background:var(--ribbon-bg); border:1px solid var(--ribbon-line); border-radius:6px 6px 0 0; min-height:30px; }
-#conversation-ribbon button { font-size:12px; padding:2px 9px; border-radius:999px; }
-#history-follow[aria-pressed=true] { border-color:var(--follow-on); color:var(--follow-on); background:rgba(67,197,132,.10); }
-#history-follow[aria-pressed=false] { color:var(--label-text); }
-#history-now { flex:1; min-width:0; font-size:12.5px; color:var(--label-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-#history-new-pill { background:var(--pill-bg); color:var(--pill-text); border-color:#3c5b8a; font-weight:600; }
-#history-viewport { flex:1 1 auto; min-height:260px; overflow:auto; overflow-anchor:none; border:1px solid #627083; border-top:0; border-radius:0 0 5px 5px; }
-#history-window { font-size:11.5px; margin:4px 2px 0; }
-
-/* ── Conversation events. */
-.history-event { margin:6px; padding:7px 9px; background:#202630; border-left:3px solid #627083; border-radius:4px; overflow-wrap:anywhere; }
+#history-evidence { margin:6px 0; color:#b8bfcb; } #history-live { white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto; font:13px/1.4 ui-monospace,monospace; }
+#history-viewport { height:60vh; min-height:260px; overflow:auto; overflow-anchor:none; border:1px solid #627083; border-radius:5px; }
+.history-event { margin:6px; padding:6px; background:#202630; border-left:3px solid #627083; overflow-wrap:anywhere; }
 .history-event pre { margin:8px 0; white-space:pre-wrap; tab-size:4; overflow-wrap:anywhere; font:inherit; }
-.event-label { color:var(--label-text); font-size:11px; margin-bottom:2px; }
-.event-prose { margin:6px 0; white-space:pre-wrap; tab-size:4; }
+.event-label { color:#b8bfcb; font-size:13px; }
+.event-prose { margin:8px 0; white-space:pre-wrap; tab-size:4; }
 .event-prose[data-rendering=markdown] { white-space:normal; }
 .event-prose > :first-child { margin-top:0; } .event-prose > :last-child { margin-bottom:0; }
 .event-prose p { margin:0.65em 0; }
@@ -109,51 +33,21 @@ aside > label { font-size:13px; color:var(--dim); display:block; margin:8px 0; }
 .event-prose th { background:#303a4a; font-weight:650; }
 .event-prose tr:nth-child(even) { background:#252b36; }
 .event-prose hr { border:0; border-top:1px solid #627083; margin:1em 0; }
-
-/* Dan's own messages: green, distinctly his. */
-.history-event.event-user { background:var(--user-bg); border-left-color:var(--user-border); }
-.history-event.event-user > .event-label { color:var(--user-label); }
-.history-event.event-user > .event-prose { color:var(--user-prose); }
-/* Round-closing assistant answers (text and/or thinking, no tool call): red accent. */
-.history-event.event-final { background:var(--final-bg); border-left-color:var(--final-border); }
-.history-event.event-final > .event-label { color:var(--final-label); }
-/* Mid-round assistant text accompanying tool calls: gentle warm prose. */
-.history-event.event-mid > .event-prose { color:var(--mid-prose); }
-
-/* End-of-turn receipt markers stay small and quiet. */
 .end-of-turn .event-label { display:none; }
-.end-of-turn.history-event { background:transparent; border-left-color:var(--flag-border); padding-top:2px; padding-bottom:2px; }
-.result-marker { font-size:12px; color:var(--label-text); }
-
-/* Tool-result / system records with no displayable message: one slim flag line. */
-.history-event.event-flag { margin:1px 6px; padding:0 8px; background:transparent; border-left:1px solid var(--flag-border); border-radius:0; }
-.event-flag-details summary { cursor:pointer; color:var(--flag-text); font-size:11px; padding:1px 0; user-select:none; }
-.event-flag-details summary::marker { color:var(--flag-text); }
-.event-flag-meta { white-space:pre-wrap; overflow-wrap:anywhere; font-size:11.5px; color:var(--brief-text); padding:3px 0 5px 14px; }
-
-/* Thinking disclosures: dimmer gray header, bright marker, slightly dimmed body. */
-.event-thinking { margin:6px 0; padding:6px 10px; border:1px solid var(--think-border); border-radius:5px; background:var(--think-bg); }
-.event-thinking summary { cursor:pointer; color:var(--think-summary); font-weight:600; }
-.event-thinking summary::marker { color:var(--think-marker); }
-.event-thinking .thinking-text { color:var(--think-text); }
-.event-thinking .thinking-text.thinking-stub { color:var(--think-stub); font-size:12.5px; font-style:italic; }
-
-/* Tool calls: gentle blue bars; the stored-size gradient survives and its top grows. */
-.tool-bar { display:block; width:100%; margin:4px 0; padding:5px 7px; text-align:left; background:var(--tool-bg); border:1px solid transparent; border-left:3px solid var(--tool-border); border-radius:4px; }
+.result-marker { font-size:13px; }
+.event-thinking { margin:8px 0; padding:7px 10px; border:1px solid #627083; border-radius:5px; background:#1b202a; }
+.event-thinking summary { cursor:pointer; color:#cad8ee; font-weight:600; }
+.event-thinking .thinking-text { color:#c4ccda; }
+#history-activity { position:sticky; top:0; z-index:1; padding:10px 12px; border:1px solid #8392aa; border-radius:5px; background:#252d3b; font-size:17px; font-weight:650; overflow-wrap:anywhere; }
+.tool-bar { display:block; width:100%; margin:4px 0; padding:5px 7px; text-align:left; background:#252b36; border-left:3px solid transparent; }
 .tool-bar.accepted { border-left-color:#c9d4e8; background:#303a4a; }
 .tool-bar.pending { border-left-color:#e9c479; } .tool-bar.failed { border-color:#ff8080; }
-.tool-title { display:block; overflow-wrap:anywhere; font-size:12.5px; color:var(--tool-title); }
-.tool-preview { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--preview-lines,3); overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:13.667px/1.4 ui-monospace,monospace; color:var(--tool-preview); }
+.tool-title { display:block; overflow-wrap:anywhere; font-size:13px; } .tool-preview { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--preview-lines,3); overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:13.667px/1.4 ui-monospace,monospace; }
 .tool-sizes { display:flex; flex-wrap:wrap; gap:12px; min-height:23px; align-items:center; }
-.tool-size { font-size:calc(15px + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:600; color:color-mix(in srgb,var(--size-cool), var(--size-warm) var(--tool-size-warmth,0%)); }
+.tool-size { font-size:calc(15px + var(--tool-size-lift,0px)); color:color-mix(in srgb,#a6adb9, #ff8080 var(--tool-size-warmth,0%)); }
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-[role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:var(--danger); }
-@media(max-width:640px) {
-  body { height:auto; min-height:100dvh; }
-  main { grid-template-columns:minmax(0,1fr); flex:0 0 auto; }
-  aside { max-height:240px; }
-  #history { height:72dvh; }
-}
+[role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:#ffb3b3; }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); } aside { max-height:240px; } #history-viewport { height:60vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }

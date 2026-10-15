@@ -75,19 +75,6 @@ class SubagentTests(unittest.TestCase):
         main = self.reader.events(sessionRef=self.parent["sessionRef"], scopeRef=self.parent["scopes"][0]["scopeRef"])
         self.assertEqual(self.reader.context(main["targetRef"], 0)["text"], "[USER]\nparent only")
 
-    def test_child_titles_inherit_the_parents_manager_session_label(self):
-        self.main.write_text(json.dumps(record(1, content="hello from Manager-Session-182")) + "\n")
-        self.write_child()
-        reader = ClaudeReader([{"id": "native", "root": str(self.root), "native": True}])
-        try:
-            parent = reader.sessions()["sessions"][0]
-            self.assertEqual(parent["managerSession"], "Manager-Session-182")
-            child = reader.subagents(parent["sessionRef"])["sessions"][0]
-            self.assertEqual(child["title"], "Manager-Session-182 ▸ manager-quick · fixture job")
-        finally:
-            for iterator, _ in reader.subagent_scans.values():
-                iterator.close()
-
     def test_every_child_pages_and_native_progress_is_not_a_second_conversation_leaf(self):
         for n in range(12):
             self.write_child("a" + str(n), [child_record(1, "a" + str(n))])

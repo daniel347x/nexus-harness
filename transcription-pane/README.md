@@ -22,26 +22,7 @@ The selected-session banner stays visible above the viewer: Idle, Thinking (obse
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
 last-event age. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
-rows until their final replacements.
-Everything else that once sat above the conversation (title, source, capabilities,
-host evidence, scope/leaf, target and paging controls, status lines) is collapsed
-behind one tiny **more info · options** expander; a slim one-line status mirror stays
-visible beneath it so loads and failures still show. A thin always-visible ribbon
-directly above the conversation holds the **follow toggle**: ON pins the view to the
-newest event and follows every appended turn; scrolling up by hand pauses it
-(scrolled reading is never yanked), scrolling back to the bottom — or the **↓ N new**
-pill, or ⇩ latest — resumes it. *Jump to latest* stays in the expander. Turns are
-distinguished at a glance: your own user messages carry a green panel, the
-round-closing assistant answer (text and/or thinking with no tool call in that
-stored response) a red-accented one, mid-round assistant text accompanying tool
-calls a gentle warm prose tint, and tool bars a gentle blue. Thinking-summary
-headers are dimmer gray with a bright marker, and stub states (loading, omitted,
-redacted, over the body limit) are small dim parentheticals rather than full-bright
-sentences. User-role records with no displayable message — Claude Code stores each
-tool result as a user-role record, and its content already shows under its tool
-call — collapse to one slim expandable flag line with the record's metadata, never a
-full-width empty turn. All of it themes from one grouped custom-property block at
-the top of `sessions.css`. Host replay drains 500 raw events per host
+rows until their final replacements. Host replay drains 500 raw events per host
 page within a two-second refresh budget; tail-only indexing continuations follow
 back to back with UI yields and a neutral loading/event-count label. They automatically
 finish scanning the indexed tail, including an already-completed last reply on
@@ -101,22 +82,12 @@ Workers, Conductors and unmanaged history remain view-only, including direct hot
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
-Native Claude subagents also appear in this same session list, nested beneath the
-session they belong to: each primary session row has an expand/collapse control, and
-selecting a session expands its children automatically. The nested block discovers
-new children every three seconds (paused while hidden or collapsed), labelled
-`Manager-Session-181 ▸ manager-quick · description`, with the parent prefix dropped
-in the nested display. Click one to follow its recorded messages, thinking summaries
-and tool calls at 600ms cadence. This is the contained JSONL reader, not another
-process or viewer; native transcripts record completed message blocks, not every
-streaming token.
-Session rows lead with a readable name: when the session's first genuine user
-message carries a `Manager-Session-NNN` marker (optionally suffixed, e.g. `-a`), the
-row's primary label is that marker — a display-only label read from the session's
-own native transcript while indexing, never routing or authority. The UUID keeps a
-short tail in the dim metadata line, the full value on hover, and a one-click copy
-control; sessions without the marker keep their recorded title or the UUID as
-before.
+Native Claude subagents also appear in this same session list. Select a primary
+session: its **Native subagents** section discovers new children every three seconds
+(paused while hidden), labelled `Manager-Session-181 ▸ manager-quick · description`.
+Click one to follow its recorded messages, thinking summaries and tool calls at
+600ms cadence. This is the contained JSONL reader, not another process or viewer;
+native transcripts record completed message blocks, not every streaming token.
 More subagents pages through every discovered child; a later page stays put until
 Refresh subagents rather than being replaced by the automatic first-page watch.
 Child browsing cannot change the editor's existing Manager target, grant Send or
@@ -509,9 +480,7 @@ Saved guard stubs count only their retained stub, not a lost pre-guard original;
 Row and heading size labels use a readable **15px baseline** and a continuous log-ish gray-to-red foreground:
 `log1p(bytes / 16384) / log1p(64)`, capped at **1 MiB / 1024 KiB**. Known zero is neutral gray; missing/loading
 remains distinct, not zero. From **256 KiB to 1 MiB**, numeric labels increase smoothly to **19px** (3pt extra),
-then stop growing; in the Claude session viewer the same curve's top end is scaled up again
-(15px baseline to about **22px** at 1 MiB) so the largest inputs and outputs stand out further.
-Pane dark gray/red endpoints are `#a6adb9`/`#ff8080`, with ≥4.5:1 contrast on its panel;
+then stop growing. Pane dark gray/red endpoints are `#a6adb9`/`#ff8080`, with ≥4.5:1 contrast on its panel;
 CodeNomad also has a contrast-tested light palette. No animation; forced-colors uses system text. Exact KiB
 numbers stay visible and color is supplementary. The same browser helper applies emphasis to existing byte
 counts without changing snapshot serialization, association, request/cache bounds or backend machinery.

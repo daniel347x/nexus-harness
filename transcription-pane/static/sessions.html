@@ -9,11 +9,9 @@
 <aside aria-label="Session inventory"><div class="controls"><button id="sessions-refresh">Refresh list</button><button id="sessions-prev">Previous sessions</button><button id="sessions-more">More sessions</button></div>
 <label>Session role <select id="sessions-role"><option value="all">All roles / history</option><option value="manager">Manager</option><option value="conductor">Conductor</option><option value="worker">Worker</option><option value="helper">Helper</option><option value="subagent">Native subagent</option><option value="base">Base</option><option value="history">History</option><option value="unknown">Unknown host role</option></select></label>
 <p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p>
-<div id="sessions-list"></div>
-<section id="subagent-block" aria-label="Subagents of the watched session" hidden><h3>Subagents</h3><p id="subagents-status">Choose a primary session to watch its subagents.</p><div id="subagents-list"></div><div class="controls"><button id="subagents-refresh">Refresh subagents</button><button id="subagents-more" disabled>More subagents</button></div></section></aside>
+<section aria-label="Selected parent subagents"><h3>Native subagents of the selected parent</h3><p id="subagents-status">Choose a primary session to watch its subagents.</p><div id="subagents-list"></div><button id="subagents-refresh">Refresh subagents</button><button id="subagents-more" disabled>More subagents</button></section><div id="sessions-list"></div></aside>
 <section id="history" aria-label="Stored conversation">
 <div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div>
-<details id="history-details"><summary>more info · options</summary><div class="history-details-body">
 <h2 id="history-title">Choose a session to browse</h2>
 <p id="history-source"></p>
 <p id="history-capabilities">Select a live Manager for Send, or a main history target for Refine.</p>
@@ -27,9 +25,6 @@
 <button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>
 <label>Preview lines <select id="history-density"><option value="3">3</option><option value="5">5</option></select></label></div>
 <p id="history-status" role="status"></p><p id="inspect-status" role="status">Inspect selects one held call in the existing editor.</p>
-</div></details>
-<p id="history-brief" hidden></p>
-<div id="conversation-ribbon"><button id="history-follow" type="button" aria-pressed="true" title="Follow new turns: the view stays pinned to the latest event. Scrolling up by hand pauses it; scrolling back to the bottom resumes it.">▼ following</button><button id="history-jump" type="button" title="Exhaust later pages and jump to the newest event">⇩ latest</button><span id="history-now"></span><button id="history-new-pill" type="button" hidden>↓ 0 new</button></div>
 <div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>
 <p id="history-window">History is paged; this page is not an archive or a second editor.</p>
 </section>
