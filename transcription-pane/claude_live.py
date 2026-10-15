@@ -456,7 +456,7 @@ class ClaudeFacade:
                      attempt=a.get('attempt') if state == 'retrying' else None)
 
     def _inventory_record(self, record, successor=None):
-        summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd') if k in record}
+        summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd', 'createdAt') if k in record}
         summary['title'] = self._label(record)
         if isinstance(record.get('label'), str) and record['label'].strip():
             summary['sessionLabel'] = summary['title']  # the name chosen at launch wins in the sidebar
@@ -527,6 +527,7 @@ class ClaudeFacade:
                         'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
                         'source': 'host', 'role': record.get('role', 'unknown'),
                         'executionId': execution, 'generation': generation,
+                        'createdAt': record.get('createdAt') or None,
                         'state': record.get('state', 'unknown'), 'liveState': self._live_state(record),
                         'capabilities': self._capabilities(record),
                         'lifecycle': record.get('lifecycle', self._lifecycle(record)),
@@ -713,17 +714,36 @@ class ClaudeFacade:
             return float(stamp)
         return 0.0
 
+    def _record_created(self, record):
+        """When the session was created (display order only): its transcript's first record,
+        else its generation start, else its last activity; 0 when nothing is known."""
+        try:
+            stamp = self.history.created_for_uuid(record.get('native_uuid'), record.get('cwd'))
+        except Exception:  # noqa: BLE001 - an order stamp is cosmetic; never fail the list
+            stamp = None
+        if stamp is None:
+            stamp = self._host_generation_cutoff(record)
+        if stamp is None:
+            stamp = record.get('last_activity_at')
+        return float(stamp) if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0 else 0.0
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Live ready writable Managers lead the host inventory (newest first) so a fresh launch is a first-page row; every other record keeps its host order.,
+    #   comment=Sidebar order: live ready writable Managers lead the host inventory so a fresh launch is a first-page row, then every other record newest first by creation time (transcript first record), never by name.,
     # ]
     def _order_records(self, records):
-        """Live ready writable Managers first, newest first; every other record keeps host order."""
+        """Live ready writable Managers first, then everything else; each part newest created first.
+
+        Each record gains `createdAt` (epoch seconds, display order only) for the pane."""
+        for record in records:
+            if isinstance(record, dict):
+                record['createdAt'] = self._record_created(record)
         live = [r for r in records if self._capabilities(r)['nativeInput']]
         rest = [r for r in records if not self._capabilities(r)['nativeInput']]
-        live.sort(key=self._record_recency, reverse=True)
+        live.sort(key=lambda r: r.get('createdAt') or 0.0, reverse=True)
+        rest.sort(key=lambda r: r.get('createdAt') or 0.0, reverse=True)
         return live + rest
 
     # @beacon[

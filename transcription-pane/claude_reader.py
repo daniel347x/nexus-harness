@@ -54,6 +54,7 @@ LABEL_SCAN_BYTES = 512 * 1024
 LABEL_PROSE_MESSAGES = 3
 LABEL_CACHE_FILES = 4096
 LABEL_MISS_SECONDS = 60
+CREATED_SCAN_BYTES = 64 * 1024
 
 
 class ReaderError(Exception):
@@ -429,6 +430,7 @@ class ClaudeReader:
         self.subagent_scans = OrderedDict()
         self.label_cache = OrderedDict()
         self.label_paths = OrderedDict()
+        self.created_cache = OrderedDict()
         self.lock = threading.RLock()
 
     def _agent(self, sid, path):
@@ -991,40 +993,97 @@ class ClaudeReader:
                 self.label_cache.popitem(last=False)
             return label
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.transcript_created,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Sidebar order: a session's creation time is its transcript's first timestamped record, one bounded contained head read cached per file; never identity or authority.,
+    # ]
+    def transcript_created(self, sid, path):
+        """Epoch seconds of a transcript's first timestamped record, or None (display order only).
+
+        The first record never changes, so a found stamp is cached for the file; a miss is
+        cached until the file grows. One bounded head read through open_contained.
+        """
+        with self.lock:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return None
+            cached = self.created_cache.get(path)
+            if cached is not None and (cached[1] is not None or cached[0] == size):
+                self.created_cache.move_to_end(path)
+                return cached[1]
+            try:
+                with open_contained(self.stores[sid]["root"], path) as source:
+                    head = source.read(CREATED_SCAN_BYTES)
+            except ReaderError:
+                return None
+            stamp = None
+            shared = _shared_context()
+            for line in head.split(b"\n"):
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue  # the bounded head may end mid-record
+                if isinstance(record, dict) and isinstance(record.get("timestamp"), str) and shared is not None:
+                    stamp = shared.timestamp_seconds(record["timestamp"])
+                    if stamp is not None:
+                        break
+            self.created_cache[path] = (size, stamp)
+            self.created_cache.move_to_end(path)
+            while len(self.created_cache) > LABEL_CACHE_FILES:
+                self.created_cache.popitem(last=False)
+            return stamp
+
+    def _host_transcript(self, uuid, cwd):
+        """(store, path) of a host session's native transcript, cached; a miss retries after a minute."""
+        if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+            return None, None
+        found = self.label_paths.get(uuid)
+        if found is None or (found[0] is None and time.monotonic() - found[2] > LABEL_MISS_SECONDS):
+            sid, path = self.transcript_path(uuid, cwd)
+            found = (sid, path, time.monotonic())
+            self.label_paths[uuid] = found
+            while len(self.label_paths) > LABEL_CACHE_FILES:
+                self.label_paths.popitem(last=False)
+        return found[0], found[1]
+
+    def created_for_uuid(self, uuid, cwd=None):
+        """A host session's creation time from its own native transcript, or None."""
+        with self.lock:
+            sid, path = self._host_transcript(uuid, cwd)
+            return self.transcript_created(sid, path) if sid is not None else None
+
     def label_sessions(self, rows):
-        """Attach `sessionLabel` to primary inventory rows in place (display only).
+        """Attach `sessionLabel` and `createdAt` to primary inventory rows in place (display only).
 
         Native rows use their own contained transcript; host rows locate the native
         transcript of their UUID (cwd hint first; a miss is retried after a minute).
-        Children are named by their parent in the sidebar and are skipped.
+        Children are named by their parent in the sidebar and are skipped. A host row that
+        already carries `createdAt` (the host facade's ordering stamp) keeps it.
         """
         with self.lock:
             for row in rows:
-                if (not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent"
-                        or row.get("sessionLabel")):
-                    continue  # children are named by their parent; a launch name already wins
+                if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
+                    continue  # children are named and placed by their parent
                 try:
                     if row.get("source") == "host":
-                        uuid = row.get("uuid")
-                        if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
-                            continue
-                        found = self.label_paths.get(uuid)
-                        if found is None or (found[0] is None and time.monotonic() - found[2] > LABEL_MISS_SECONDS):
-                            sid, path = self.transcript_path(uuid, row.get("cwd"))
-                            found = (sid, path, time.monotonic())
-                            self.label_paths[uuid] = found
-                            while len(self.label_paths) > LABEL_CACHE_FILES:
-                                self.label_paths.popitem(last=False)
-                        sid, path = found[0], found[1]
+                        sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
                         if sid is None:
                             continue
                     else:
                         sid, path = self._get(row.get("sessionRef"), "session")
-                    label = self.session_label(sid, path)
+                    if row.get("createdAt") is None:
+                        created = self.transcript_created(sid, path)
+                        if created is not None:
+                            row["createdAt"] = created
+                    if not row.get("sessionLabel"):  # a launch name already wins
+                        label = self.session_label(sid, path)
+                        if label:
+                            row["sessionLabel"] = label
                 except (ReaderError, OSError, KeyError, TypeError):
                     continue  # a name is cosmetic: never fail the inventory page for it
-                if label:
-                    row["sessionLabel"] = label
             return rows
 
     def _compose_context(self, record, usage, measured_at, *, source, window=None, windows=None,

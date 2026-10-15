@@ -32,7 +32,7 @@
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
-      follow:true, followPaused:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
+      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
@@ -242,7 +242,10 @@
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
-      const rows=[...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a))),primaries=rows.filter(r=>role(r)!=='subagent');
+      // Open (live, writable) sessions first, then everything newest created first: the
+      // creation stamp is the transcript's first record (server-supplied), never the name.
+      const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
+      const rows=[...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
       if(filter==='all')for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
@@ -386,7 +389,11 @@
         state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
         renderChildren();
       }
+      // Opening a different conversation lands on its newest turn, following, whatever the
+      // last one was doing; a reload of the same conversation keeps Dan's choice.
+      const switched=state.session?.sessionRef!==session.sessionRef;
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
+      if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
       disclosure();inventory();renderChildren();
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
@@ -421,21 +428,49 @@
     function restoreAnchor(saved) { const row=saved&&state.rows.get(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
     function stickToLatest() {const v=$('history-viewport');v.scrollTop=v.scrollHeight;}
+    // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
+    // grows the view pins directly; this check also runs on a clock and after every poll, so
+    // a growth path nobody thought of can lag by at most a second, never stay unpinned.
+    // A hand scroll in progress (last 1.5 s) is left alone: its own handler decides.
+    function enforceFollow() {
+      if(!state.follow || !state.session || Date.now()-state.scrollIntent<1500)return;
+      const v=$('history-viewport');if(v && v.scrollHeight-v.scrollTop-v.clientHeight>1)stickToLatest();
+    }
+    // A text selection in the conversation used to hold the view silently while the toggle
+    // still read "Following" (and a selection left behind in this frame, when Dan went back
+    // to the editor, held it forever). Now selecting text pauses following visibly; the
+    // pause ends by itself when the selection is cleared or Dan leaves the conversation.
+    function selectionInHistory() {
+      const selection=doc.getSelection?.();if(!selection || selection.isCollapsed || !selection.rangeCount)return false;
+      return selected($('history-events'));
+    }
+    function selectionChanged() {
+      if(state.follow && state.session && selectionInHistory() && (doc.hasFocus?.() ?? true)) {
+        state.follow=false;state.followPaused=true;state.selectionPause=true;ribbon();
+      } else if(state.selectionPause && !selectionInHistory())setFollow(true,{byScroll:true});
+    }
+    function leftConversation() {
+      if(!state.selectionPause)return;
+      // The copy is done; an inactive selection in this frame has no further use and would
+      // otherwise keep deferring that row's repaints.
+      try{if(selectionInHistory())doc.getSelection().removeAllRanges();}catch(_){/* display only */}
+      setFollow(true,{byScroll:true});
+    }
     // @beacon[
     //   id=opc-pane@setClaudeFollow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Follow toggle: on pins the newest turn (jumping to latest first); off never moves the reading position. A deliberate scroll up pauses it and scrolling back to the bottom resumes, like a terminal.,
+    //   comment=Follow toggle: on pins the newest turn (jumping to latest first) and stays pinned to the last pixel; off never moves the reading position. A deliberate scroll up or a text selection pauses it visibly; scrolling back to the bottom, clearing the selection or leaving the frame resumes.,
     // ]
     function setFollow(on,{byScroll=false}={}) {
-      state.follow=!!on;state.followPaused=!on && byScroll;
+      state.follow=!!on;state.followPaused=!on && byScroll;state.selectionPause=false;
       if(on){state.newCount=0;if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
     }
     function ribbon() {
       const button=$('history-follow');if(!button)return;
       button.setAttribute('aria-pressed',String(state.follow));
-      text($('history-follow-label'),state.follow?'Following':state.newCount?`Paused · ${state.newCount} new ↓`:'Paused');
+      text($('history-follow-label'),state.follow?'Following':(state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:''));
       button.title=state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
@@ -527,7 +562,12 @@
         const markdown=['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.partial!==true;
         if(globalThis.opcMessageMarkdown)opcMessageMarkdown.render(row.prose,source,markdown);
         else text(row.prose,source); // complete safe text if a local asset fails to load
+        codeCopies(row.prose);
       }
+      // The block's copy button copies the message alone, as its own Markdown source:
+      // never thinking, tool input or output (those live in their own blocks/inspector).
+      row.copySource=!result && ['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.text.trim()?event.text:null;
+      row.copy.hidden=row.copySource===null;
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -600,9 +640,27 @@
       if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
+    // @beacon[
+    //   id=opc-pane@messageCopyButtons,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Hover copy buttons: one beside each chat block's date copying that message's own Markdown source only, and one on each rendered code block copying its text.,
+    // ]
+    function codeCopies(prose) {
+      for(const pre of prose.querySelectorAll?.('pre') || []) {
+        if(pre.parentNode?.classList?.contains('code-wrap'))continue;
+        const wrap=element('div',undefined,'code-wrap'),button=element('span','⧉','code-copy');
+        button.title='Copy this code block';button.setAttribute('aria-label','Copy code block');
+        pressable(button,()=>copyText(button,pre.textContent));
+        pre.replaceWith(wrap);wrap.append(pre,button);
+      }
+    }
     function makeRow(event,epoch) {
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0};
-      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.label.append(row.role,row.meta);
+      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');
+      row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
+      pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
+      row.label.append(row.role,row.copy,row.meta);
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
@@ -863,8 +921,9 @@
       // Follow on: every page pins the newest content into view, including pages that only
       // grew a subagent group or reclassified a row (no added/updated record); an explicit
       // text selection still holds it. Follow off: the reading position never moves.
-      const stick=state.follow && mode!=='older';
-      if((stick || mode==='latest') && !selected(host) && (state.follow || !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
+      // Following implies no live selection (selecting pauses it), so nothing else holds it;
+      // an older page filled in above a following view keeps it on the newest pixel too.
+      if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
       mark(); controls();
     }
     function summaryUpdates(updates) {
@@ -1071,7 +1130,7 @@
             await new Promise(resolve=>setTimeout(resolve,0));
           }
         }
-      } finally {state.pollBusy=false;}
+      } finally {state.pollBusy=false;enforceFollow();}
     }
     function wire() {
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
@@ -1085,7 +1144,7 @@
       $('history-more').onclick=()=>void page(state.next);
       $('history-older').onclick=()=>{const at=state.pageAt-1;if(at>=0)void page(state.pages[at].cursor,'older',at);};
       $('history-latest').onclick=()=>void latest();
-      $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);restoreAnchor(saved);ribbon();};
+      $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       if($('history-follow'))$('history-follow').onclick=()=>setFollow(!state.follow);
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
@@ -1104,12 +1163,17 @@
       // The view changes height when the expander opens or the window resizes: keep following.
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session && !selected($('history-events')))stickToLatest();});
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         if(Date.now()-state.scrollIntent>1500)return;
-        const at=atLatest();if(state.follow && !at)setFollow(false,{byScroll:true});else if(!state.follow && state.followPaused && at)setFollow(true,{byScroll:true});
+        const at=atLatest();
+        if(state.follow && !at)setFollow(false,{byScroll:true});
+        else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
+        else if(!state.follow && state.followPaused && at)setFollow(true,{byScroll:true});
       });
+      doc.addEventListener?.('selectionchange',selectionChanged);
+      view?.addEventListener?.('blur',leftConversation);
       $('history-density').onchange=()=>$('history-events').style.setProperty('--preview-lines',$('history-density').value==='5'?'5':'3');
       $('history-events').classList.toggle('tools-only',$('history-tools').checked);
       doc.addEventListener?.('selectionchange',flushRepaints);
@@ -1122,7 +1186,7 @@
         event.data?.type==='browse-session' && typeof event.data.uuid==='string')void browseUuid(event.data.uuid);});
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
-      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
+      setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();}},1000);
       // Sidebar marks age out on their own: a freshness window that lapses (paused view,
       // backed-off poll) must clear a spinner without waiting for the next poll reply.
       setInterval(()=>{
@@ -1131,7 +1195,7 @@
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       },2000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify,jump,renderActivity,setActivityHidden,clock,fullTime};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

@@ -37,6 +37,8 @@
 
   /* event metadata (ids, kinds, statuses) */
   --meta-color:#5f6775; --meta-fs:10.5px;
+  /* hover copy buttons (message and code block) */
+  --copy-color:#8b93a1; --copy-fs:11px;
 
   /* event flags (records with no conversation content) */
   --flag-color:#6f7785; --flag-mark:#a3864a; --flag-fs:10.5px;
@@ -160,6 +162,16 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .event-label { display:flex; gap:8px; align-items:baseline; line-height:1.3; }
 .event-role { font-size:var(--fs-tiny); font-weight:650; letter-spacing:.03em; color:var(--text-dim); }
 .event-meta { font-size:var(--meta-fs); color:var(--meta-color); margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+/* hover copy: the message's own Markdown (beside the date), and each rendered code block */
+.event-copy { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
+.event-copy[hidden] { display:none; }
+.event-copy:not([hidden]) + .event-meta { margin-left:0; }
+.history-event:hover > .event-label > .event-copy,.event-copy:focus-visible,.event-copy.copied { opacity:1; }
+.event-copy:hover,.code-copy:hover { color:var(--text); background:var(--surface-3); }
+.event-copy.copied,.code-copy.copied { color:var(--side-live); }
+.code-wrap { position:relative; }
+.code-copy { position:absolute; top:4px; right:4px; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:2px 4px; border-radius:3px; color:var(--copy-color); background:var(--surface-2); border:1px solid var(--line); opacity:0; }
+.code-wrap:hover > .code-copy,.code-copy:focus-visible,.code-copy.copied { opacity:1; }
 .event-prose { margin:4px 0; white-space:pre-wrap; tab-size:4; }
 .event-prose:empty { display:none; }
 .event-prose[data-rendering=markdown] { white-space:normal; }

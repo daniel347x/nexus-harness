@@ -185,8 +185,25 @@ class InventorySurfaceTests(FacadeFixture):
 
     def test_live_ready_managers_lead_the_inventory_newest_first(self):
         rows = self.facade.sessions()['sessions']
+        # Open sessions first, then everything else newest created first (round 5, D).
         self.assertEqual([r['executionId'] for r in rows],
-                         [execution(FAR), execution(LIVE), execution(OLDER), execution(OLD), execution(WORKER)])
+                         [execution(FAR), execution(LIVE), execution(OLDER), execution(WORKER), execution(OLD)])
+        self.assertEqual([r['createdAt'] for r in rows], [2100.0, 2000.0, 1500.0, 2200.0, 900.0])
+
+    def test_creation_order_comes_from_the_transcript_first_record_not_the_name(self):
+        import re
+        from datetime import datetime, timezone
+        folder = Path(self.temp.name) / re.sub(r'[^a-zA-Z0-9]', '-', CWD)
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(2500.0, timezone.utc).isoformat().replace('+00:00', 'Z')
+        (folder / (OLD + '.jsonl')).write_text(
+            json.dumps({'type': 'queue-operation', 'sessionId': OLD}) + '\n' +
+            json.dumps({'type': 'queue-operation', 'timestamp': stamp, 'sessionId': OLD}) + '\n')
+        rows = self.facade.sessions()['sessions']
+        # The ended Manager-Session-181 was created (first transcript record) after the
+        # worker's generation start, so it now leads everything that is not open.
+        self.assertEqual([r['executionId'] for r in rows][3:], [execution(OLD), execution(WORKER)])
+        self.assertEqual(next(r for r in rows if r['executionId'] == execution(OLD))['createdAt'], 2500.0)
         by = {r['executionId']: r for r in rows}
         self.assertEqual((by[execution(LIVE)]['lifecycle'], by[execution(LIVE)]['capabilities']['nativeInput'],
                           by[execution(LIVE)]['capabilities']['controls']), ('live', True, True))
