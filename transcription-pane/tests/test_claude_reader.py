@@ -615,6 +615,18 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([r["uuid"] for r in second["events"]], [uid(101), uid(102)])
         self.assertEqual(first["leafRef"], second["leafRef"])
 
+    def test_events_carry_their_path_position_across_pages_and_appends(self):
+        # Round 9b: positions let the viewer keep one contiguous run and never splice a gap.
+        self.write([record(n, n - 1 if n > 1 else None) for n in range(1, 103)])
+        address = self.address()
+        first = self.reader.events(**address)
+        second = self.reader.events(**address, cursor=first["nextCursor"])
+        self.assertEqual([r["seq"] for r in first["events"] + second["events"]], list(range(102)))
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(103, 102)) + "\n")
+        delta = self.reader.events(**address, cursor=second["deltaCursor"])
+        self.assertEqual([(r["seq"], r["uuid"]) for r in delta["events"]], [(102, uid(103))])
+
     def test_held_call_refresh_follows_only_unique_descendants(self):
         self.write(self.pair()[:1])
         page = self.events()

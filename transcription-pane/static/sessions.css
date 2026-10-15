@@ -67,6 +67,11 @@
   --backend-claude:#c9a0ff; --backend-opencode:#6fd3c4; --note-color:#8b93a1; --glance-bg:#1a1f28; --glance-border:#2c3442;
   /* session list width: the divider's default and bounds live in sessions.js (SIDE_*) */
   --side-divider:#2c3442; --side-divider-hover:#4a5a74;
+  /* activity at a glance: the outline around an active program, the "waiting" flag on a session row */
+  --active-outline:#e9c479; --waiting-text:#f0d39a; --waiting-border:rgba(233,196,121,.6);
+  /* the line under the newest message when it is not the live head; the ribbon's Reconnect */
+  --edge-stale-bg:#3a2417; --edge-stale-border:#ff9b6b; --edge-stale-text:#ffd2b8; --edge-behind-text:#f0d39a;
+  --reconnect-attention-bg:#4a2a14; --reconnect-attention-border:#ff9b6b;
   /* ＋ New Manager at the top of the session list */
   --new-manager-bg:#173326; --new-manager-border:#3f9e6a; --new-manager-text:#9fe3bb;
 }
@@ -140,6 +145,10 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .program-head > .tree-toggle { left:0; top:3px; }
 .program-title { display:flex; min-width:0; color:var(--program-title); font-weight:650; }
 .program-title > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+/* an active program (a session's turn open, or waiting): one rectangle around the whole program, collapsed or not */
+.program.active-program { outline:1.5px solid var(--active-outline); outline-offset:-1px; border-radius:5px; }
+.session-item.in-active-program { box-shadow:inset 0 0 0 1px var(--active-outline); }
+.waiting-flag { flex:none; align-self:center; margin-left:6px; padding:0 5px; border:1px solid var(--waiting-border); border-radius:8px; font-size:9.5px; font-weight:600; line-height:13px; color:var(--waiting-text); }
 .program.live > .program-head .program-title::after { content:""; flex:none; align-self:center; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); }
 .program-meta { display:block; color:var(--program-meta); font-size:var(--fs-micro); overflow:hidden; text-overflow:ellipsis; }
 .tree-children { margin-left:var(--tree-indent); border-left:1px solid var(--tree-line); }
@@ -255,10 +264,19 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 #history-ribbon button.nav { padding:0 6px; border-radius:3px; border-color:transparent; }
 #history-ribbon button.chip[aria-pressed=true] { background:var(--surface-hi); border-color:var(--line-strong); color:var(--text); }
 #history-ribbon #history-successor { border-color:var(--follow-on-border); color:var(--follow-on-text); }
+#history-ribbon #ribbon-reconnect { flex:none; }
+#history-ribbon #ribbon-reconnect[data-attention=true] { background:var(--reconnect-attention-bg); border-color:var(--reconnect-attention-border); color:var(--edge-stale-text); font-weight:650; }
+#history-follow[data-state=stale] { background:var(--edge-stale-bg); border-color:var(--edge-stale-border); color:var(--edge-stale-text); }
 .ribbon-session { margin-left:auto; color:var(--text-faint); font-size:var(--fs-tiny); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
 
 #history-viewport { flex:1; min-height:200px; overflow:auto; overflow-anchor:none; border:1px solid var(--line); border-radius:5px; background:var(--bg); }
 #history-events { padding:2px 0 10px; }
+/* under the newest message whenever it is not the live head: never a silent end */
+#history-edge { margin:0 8px 10px; padding:5px 10px; border:1px dashed var(--line-strong); border-radius:4px; font-size:var(--fs-small); color:var(--edge-behind-text); display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; }
+#history-edge[hidden] { display:none; }
+#history-edge[data-kind=stale] { background:var(--edge-stale-bg); border:1px solid var(--edge-stale-border); color:var(--edge-stale-text); font-weight:600; }
+#history-edge[data-kind=loading] { color:var(--text-dim); border-style:dotted; }
+#history-edge .edge-action { font-size:var(--fs-small); }
 
 /* ------------------------------------------------------------------ turns */
 .history-event { margin:var(--turn-gap) 8px; padding:6px 10px; background:var(--turn-bg); border-left:3px solid var(--line); border-radius:0 4px 4px 0; overflow-wrap:anywhere; font-size:var(--fs-prose); }

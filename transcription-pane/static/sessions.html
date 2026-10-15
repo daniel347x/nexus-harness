@@ -19,6 +19,8 @@
 <div id="claude-new-status" role="status"></div>
 </section>
 <div class="side-bar"><select id="sessions-role" aria-label="Show sessions of one role" title="Show only sessions of one role, across the whole list"><option value="all">Show: every session</option><option value="manager">Managers only</option><option value="conductor">Conductors only</option><option value="lead-seat">Lead seats only</option><option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option><option value="worker">Workers only</option><option value="subagent">Native subagents only</option><option value="base">Base sessions only</option><option value="history">Other history only (no known role)</option><option value="unknown">Unknown host role only</option></select>
+<button id="sessions-collapse" class="icon" title="Collapse every program (active programs keep their outline, so they stand out)" aria-label="Collapse all programs">⊟</button>
+<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞</button>
 <button id="sessions-refresh" class="icon" title="Reload the whole session list now (it also refreshes itself every 10 s)" aria-label="Reload the session list">⟳</button></div>
 <p id="sessions-notice" role="status" hidden></p>
 </div>
@@ -57,8 +59,9 @@
 <button id="ribbon-subagents" class="chip" type="button" aria-pressed="true" title="Show or fold subagent activity">Subagents</button>
 <button id="history-successor" hidden>Select live Manager</button>
 <span id="ribbon-session" class="ribbon-session"></span>
+<button id="ribbon-reconnect" type="button" title="Reconnect / reload: read this conversation again from the server with fresh handles and land on its newest turn, Following. With nothing selected it opens the newest Manager. Use it whenever the view says it stopped updating (e.g. after the pane server restarted).">⟳ Reconnect</button>
 </div>
-<div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>
+<div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div><div id="history-edge" role="status" hidden></div></div>
 </section>
 </main>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>

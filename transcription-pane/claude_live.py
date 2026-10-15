@@ -1908,6 +1908,9 @@ class ClaudeFacade:
                     size = len(json.dumps(row).encode())
                 if events and (len(events) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024):
                     break
+                # Its position in this scope's rows (stable within the epoch): the viewer keeps
+                # its resident window one contiguous run and can never splice a silent gap.
+                row['seq'] = number
                 events.append(row)
                 used += size
                 end = number + 1
@@ -1917,7 +1920,7 @@ class ClaudeFacade:
             # Advancing the cursor revision without their replacements permanently
             # strands the browser on that first partial body.
             if cursor:
-                for row in rows[:start]:
+                for number, row in enumerate(rows[:start]):
                     if row['changed'] <= old_revision:
                         continue
                     value = self._event(idx, row, cache) if row['body_changed'] > old_revision else None
@@ -1925,6 +1928,7 @@ class ClaudeFacade:
                         body_size = len(json.dumps(value, ensure_ascii=False).encode())
                         if body_size > PAGE_LIMIT - 64 * 1024:
                             value = self._limit_event(value, body_size)
+                        value['seq'] = number
                     summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row)]
                     size = len(json.dumps([value, summary], ensure_ascii=False).encode())
                     if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:

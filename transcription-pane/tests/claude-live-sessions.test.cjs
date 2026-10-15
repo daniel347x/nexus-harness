@@ -525,8 +525,10 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   const f=fixture(sessionsOf(manager,c,lead,lone),{opencode:url=>url==='/api/opencode/programs'?ocEnv([helperOc,workerOc]):undefined});
   await f.api.list();await f.api.ocList();
   const groups=f.el('sessions-list').children.map(g=>g.children[0].textContent);
-  assert.deepEqual(groups,['Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
+  // Its OpenCode worker is busy: the whole program is active, so it sits in Running now, outlined (round 9b).
+  assert.deepEqual(groups,['Running now · 1 program','Manager Sessions · 1','Quick workers and helpers · quick-worker · 1']);
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
+  assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
   assert.match(head.textContent,/Pane round 7: programs\[ap:UHZREM\] · from Manager-Session-184 · 4 sessions/);
   assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
   const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
@@ -656,4 +658,64 @@ test('live programs first: a group holding a running program leads, newest runni
   assert.deepEqual(h.el('sessions-list').children.map(x=>x.children[0].children[0].textContent),['Quick programs','Full programs'],'both running: the newest running program first');
   const fullPrograms=find(h.el('sessions-list').children[1],'program-head').map(n=>n.textContent);
   assert.match(fullPrograms[0],/JJJJJJ/,'within a group, the running program leads');
+});
+
+// ---------------------------------------------------------------- round 9b: activity at a glance, Reconnect
+test('one definition of active: a turn open or waiting (turn closed, a background task open) puts the whole program in Running now, outlined; Managers get the waiting flag too',async()=>{
+  const live={lifecycle:'live',state:'ready'},waiting={liveState:{primary_turn_open:false,background_tasks:{bnm0n7xml:{task_type:'local_bash'}}}};
+  const manager={...host,sessionRef:'m',uuid:U(1),executionId:'cc-'+U(1),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50,...live,...waiting};
+  const idleC=cond(1,'AAAAAA',1,live);                                              // alive, idle: not active
+  const waitingC=cond(2,'BBBBBB',1,{...live,...waiting});                            // a Conductor waiting on its worker
+  const busyC=cond(3,'CCCCCC',1,live),busySeat=seat(4,{program:'CCCCCC',kind:'seat',quick:true,conductorN:1,title:'[ap:CCCCCC]-001 ▸ ⚡ quick worker · busy'},
+    {...live,liveState:{primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
+  const f=fixture(sessionsOf(manager,idleC,waitingC,busyC,busySeat));await f.api.list();
+  const heads=f.el('sessions-list').children.map(g=>g.children[0].textContent);
+  assert.deepEqual(heads,['Running now · 2 programs','Manager Sessions · 1','Quick programs · 1 program']);
+  const running=f.el('sessions-list').children[0],programs=find(running,'program');
+  assert.ok(programs.every(p=>p.classList.contains('active-program')),'every active program is outlined');
+  assert.match(running.textContent,/BBBBBB/);assert.match(running.textContent,/CCCCCC/);
+  assert.ok(!find(f.el('sessions-list').children[2],'program')[0].classList.contains('active-program'),'an idle program has no outline');
+  const flags=find(f.el('sessions-list'),'waiting-flag');
+  assert.equal(flags.length,2,'the waiting Manager and the waiting Conductor; the busy worker spins instead');
+  assert.match(flags[0].title,/turn is closed, but 1 background task is still open/);
+  const busyRow=sidebarItems(f).find(n=>/busy/.test(n.textContent));assert.ok(busyRow.classList.contains('active'));assert.equal(find(busyRow,'waiting-flag').length,0);
+  // Collapse all: every program closes, the outlines stay; Expand all opens them again.
+  f.el('sessions-collapse').onclick();
+  assert.equal(find(f.el('sessions-list'),'tree-children').length,0);assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.classList.contains('active-program')).length,2);
+  f.el('sessions-expand').onclick();
+  assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.children.length>1).length,3);
+  // The role filter flattens: rows of an active program keep the outline.
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
+  assert.ok(sidebarItems(f).every(n=>n.classList.contains('in-active-program')));
+});
+test('OpenCode waiting is best effort: an idle parent with a busy session under it is flagged, with a tooltip saying why',async()=>{
+  const c=cond(1,'UHZREM',1,{lifecycle:'live',state:'ready'});
+  const lead=ocRow('lead1',{kind:'seat',seatRole:'lead',conductorN:1,busy:false,title:'[ap:UHZREM]-001 ▸ seat · lead'});
+  const child=ocRow('child1',{kind:'subagent',parentId:lead.id,busy:true,title:'explore'});
+  const f=fixture(sessionsOf(c),{opencode:url=>url==='/api/opencode/programs'?ocEnv([lead,child]):undefined});
+  await f.api.list();await f.api.ocList();
+  const heads=f.el('sessions-list').children.map(g=>g.children[0].children[0].textContent);assert.equal(heads[0],'Running now');
+  const flag=find(f.el('sessions-list'),'waiting-flag');assert.equal(flag.length,1);
+  assert.match(flag[0].title,/best effort.*\/api\/session\/active.*best guess/s);
+});
+test('Reconnect: with nothing selected it opens the newest live Manager; with a selection it finds the same conversation again by identity after a restart',async()=>{
+  let gen=1;
+  const mk=(n,over)=>({...host,sessionRef:'s'+n+'g'+gen,uuid:U(n),executionId:'cc-'+U(n),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-'+(180+n),
+    cwd:'/r/manager-sessions',scopes:[{label:'main',scopeRef:'main'+n+'g'+gen}],...over});
+  const rows=()=>[mk(1,{createdAt:100,lifecycle:'ended',state:'exited'}),mk(4,{createdAt:400,lifecycle:'live',state:'ready',capabilities:{nativeInput:true,controls:true}}),mk(5,{createdAt:500,lifecycle:'ended',state:'exited'})];
+  const reads=[];
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:rows(),status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]);reads.push(q.get('sessionRef'));
+      if(!q.get('sessionRef').endsWith('g'+gen))return new Response(JSON.stringify(env({status:'stale',error:'host handle expired; reselect'})),{status:409});
+      return page([event(1)],{sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef')});}
+  });
+  await f.api.reconnect();
+  assert.equal(f.api.state.session.sessionLabel,'Manager-Session-184','nothing selected: the newest live Manager, not the newest ended one');
+  // The pane server restarts: the view stops, visibly; one Reconnect finds the same conversation under its new handle.
+  gen=2;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'false');
+  await f.api.reconnect();
+  assert.equal(f.api.state.session.sessionRef,'s4g2');assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.follow,true);
+  assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'true');assert.equal(reads.at(-1),'s4g2');
+  assert.ok(sidebarItems(f).find(n=>/Manager-Session-184/.test(n.textContent)).classList.contains('selected'));
 });

@@ -10,7 +10,7 @@
   const NAV_QUEUE = 20, JUMP_PAGES = 300, EDGE_PX = 160;
   // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
-  const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 400, OC_POLL_MS = 15000;
+  const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000;
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
@@ -245,9 +245,12 @@
       return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
     }
     // Line 1 of every row: the role word first, then the name (one line, ellipsis; the full text is on hover).
-    function nameLine(roleName,name) {
+    function nameLine(roleName,name,waiting=null) {
       const line=element('span',undefined,'session-name'),word=element('span',(ROLE_BADGE[roleName] || 'Unknown')+':','role-word');
-      word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));return line;
+      word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));
+      // Waiting: its turn is closed but something it started is still running; distinct from the busy spinner.
+      if(waiting){const flag=element('span','waiting','waiting-flag');flag.title=waiting;line.append(flag);}
+      return line;
     }
     function backendChip(backend) {
       const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
@@ -286,10 +289,35 @@
       const live=polledNewer ? {...listed,...state.liveState} : listed;
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0);
     }
+    // Background tasks still open: the selected session's polled record, else the listed one's nested live state.
     function backgroundCount(row) {
-      const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState : row,tasks=live?.background_tasks;
+      const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState :
+        row?.liveState && typeof row.liveState==='object' ? {...row,...row.liveState} : row,tasks=live?.background_tasks;
       return tasks && typeof tasks==='object' && !Array.isArray(tasks) && !tasks.status ? Object.keys(tasks).length : 0;
     }
+    // @beacon[
+    //   id=opc-pane@waitingNow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The ONE definition of active, used by the waiting flags, Running now and the program outlines: a session's turn is open (activeNow), or it is waiting (turn closed, a background task still open: it is woken when one completes). Host fields only.,
+    // ]
+    function waitingNow(row) { return row?.source==='host' && !ended(row) && !activeNow(row) && backgroundCount(row)>0; }
+    function sessionActive(row) { return activeNow(row) || waitingNow(row); }
+    // OpenCode knows only busy/idle (/api/session/active): a parent reads idle while its subagents
+    // run, so its "waiting" is a best guess from a busy session under it.
+    function ocBusy(it) { return it.row.busy===true && !state.oc.stale; }
+    function ocWaiting(it) { return !ocBusy(it) && it.children.some(kid=>kid.backend==='opencode' && (ocBusy(kid) || ocWaiting(kid))); }
+    function memberActive(it) { return it.backend==='opencode' ? ocBusy(it) || ocWaiting(it) : sessionActive(it.row); }
+    const OC_WAITING_NOTE='OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.';
+    // A session's identity that survives a pane-server restart (its handles do not): the host
+    // execution, else the transcript (source + UUID), a subagent by its parent and agent.
+    function identityOf(row) {
+      if(!row)return null;
+      if(role(row)==='subagent')return typeof row.agentId==='string'?'sub:'+row.parentUuid+':'+row.agentId:'ref:'+row.sessionRef;
+      return row.source==='host' && typeof row.executionId==='string' ? 'host:'+row.executionId : 'native:'+row.source+':'+row.uuid;
+    }
+    // The row whose conversation is on screen, also after a restart re-issued every handle.
+    function isSelected(row) { return !!state.session && !!row && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
     function childButton(row) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
@@ -297,7 +325,7 @@
       const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
       if(desc)button.append(element('span',type,'child-sub'));
       button.title=(row.title || type)+' · native subagent · view-only; transcript growth is not task acceptance';
-      button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
+      button.setAttribute('aria-pressed',String(isSelected(row)));
       if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
     }
@@ -373,7 +401,7 @@
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
-        p.live=p.members.some(memberLive);p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
+        p.live=p.members.some(memberLive);p.active=p.members.some(memberActive);p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
       }
       const ancestors=new Map();
       for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
@@ -403,6 +431,17 @@
       state.lineageOpen.delete(key);state.lineageOpen.set(key,!!open);
       while(state.lineageOpen.size>LINEAGE_OPEN_MAX)state.lineageOpen.delete(state.lineageOpen.keys().next().value);
       try{doc.defaultView?.localStorage?.setItem(LINEAGE_OPEN,JSON.stringify([...state.lineageOpen]));}catch(_){/* display preference only */}
+    }
+    // Collapse all / Expand all for the program tree (one stored write): collapse closes every program,
+    // so the active ones stand out by their outline; expand also opens the sessions under them.
+    function setAllPrograms(open) {
+      const tree=state.tree;if(!tree)return;
+      const keys=tree.programs.map(p=>p.key);
+      if(open)for(const it of tree.byId.values())if(it.children.length)keys.push(it.key);
+      for(const key of keys){state.lineageOpen.delete(key);state.lineageOpen.set(key,!!open);}
+      while(state.lineageOpen.size>LINEAGE_OPEN_MAX)state.lineageOpen.delete(state.lineageOpen.keys().next().value);
+      try{doc.defaultView?.localStorage?.setItem(LINEAGE_OPEN,JSON.stringify([...state.lineageOpen]));}catch(_){/* display preference only */}
+      inventory();
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click).
     function reveal(row) {
@@ -525,7 +564,8 @@
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale;
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',r.busy===true && !stale);item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';
-      button.append(nameLine(roleName,nodeName(it)));
+      button.append(nameLine(roleName,nodeName(it),!stale && ocWaiting(it)?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null));
+      item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
       meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':r.busy?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost)].filter(Boolean).join(' · ')));
       button.append(meta);
@@ -566,14 +606,16 @@
       // Program sessions (host rows with launch labels, and OpenCode's program rows) form one tree per program.
       const tree=lineageTree(primaries,state.oc.rows),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
-      const programGroup=kind=>({key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
-        title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'});
+      const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
+        title:'Every active program, full or quick: a session in it has its turn open, or is waiting (turn closed, a background task still open). The whole program moves here, with its Conductors, seats and helpers.'}:
+        {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
+        title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
       const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[],newest:0};groups.set(g.key,group);}return group;};
       if(filter==='all') {
-        for(const p of tree.programs){const group=groupFor(programGroup(p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
+        for(const p of tree.programs){const group=groupFor(programGroup(p.active?'running':p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
           if(p.live)group.liveNewest=Math.max(group.liveNewest || 0,p.newest);}
       } else {
-        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
+        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(it.home.active?'running':it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
       }
       for(const row of rows) {
         if(inTree.has(row))continue; // listed in its program
@@ -586,25 +628,25 @@
       // Live programs first: a program group holding a running program comes before one that holds none (the
       // newest running program first), so today's live work never sits below a page of ended programs. Within a
       // group, live programs lead too (programBlock order below). Without a live one: Full, then Quick.
-      const rank=g=>g.key==='managers'?0:g.programs?(g.liveNewest?1:2):3;
+      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.programs?(g.liveNewest?1:2):3;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || (rank(a)===1?b.liveNewest-a.liveNewest:0) ||
         (rank(a)===2?Number(a.key==='programs:quick')-Number(b.key==='programs:quick'):0) || b.newest-a.newest);
-      function item(row,{node=null,crumb=null}={}) {
+      function item(row,{node=null,crumb=null,inActive=false}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
-        item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
+        item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
+        item.classList.toggle('in-active-program',inActive);
         const open=element('button',undefined,'session-open');open.type='button';
-        const name=node?nodeName(node):displayName(row);
-        open.append(nameLine(realRole(row),name));
+        const name=node?nodeName(node):displayName(row),background=backgroundCount(row);
+        open.append(nameLine(realRole(row),name,waitingNow(row)?'Waiting: its turn is closed, but '+background+' background task'+(background===1?' is':'s are')+' still open; it is woken when one completes (host evidence).':null));
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         if(node || crumb)meta.append(backendChip('claude'));
         meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb))));open.append(meta);
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
-        const background=backgroundCount(row);
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=[name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
-        open.dataset.role=role(row);open.setAttribute('aria-pressed',String(state.session?.sessionRef===key));
+        open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
         open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
         if(role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
@@ -613,7 +655,7 @@
         }
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
-          link.setAttribute('aria-pressed',String(state.session?.sessionRef===twin.sessionRef));pressable(link,()=>void browse(twin));item.append(link);
+          link.setAttribute('aria-pressed',String(isSelected(twin)));pressable(link,()=>void browse(twin));item.append(link);
         }
         const kids=nested.get(key) || [],cached=state.childCache.get(key);
         if(role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched)) {
@@ -652,19 +694,19 @@
       }
       // A program row: its title (from its newest Conductor), core, Manager Session and size; open while live.
       function programBlock(p) {
-        state.treeDefaults.set(p.key,p.live);
-        const open=lineageOpen(p.key,p.live),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
-        box.classList.toggle('live',p.live);
+        state.treeDefaults.set(p.key,p.live || p.active);
+        const open=lineageOpen(p.key,p.live || p.active),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
+        box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // the outline: visible even when collapsed or scrolled
         const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
         title.append(element('span',p.title,'name-text'));
         head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
-        head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
+        head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setLineageOpen(p.key,!open);inventory();});
         box.append(head);
         if(open){const kids=element('div',undefined,'tree-children');for(const it of p.top)kids.append(treeNode(it));box.append(kids);}
         return box;
       }
-      const selectedIn=p=>p.members.some(m=>m.backend==='claude' && m.row.sessionRef===state.session?.sessionRef);
+      const selectedIn=p=>p.members.some(m=>m.backend==='claude' && isSelected(m.row));
       function foot(group,total,limit,page,unit) {
         if(!(total>limit || limit>page))return null;
         const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);
@@ -687,8 +729,8 @@
         } else {
           const list=group.programs?group.flat.sort((a,b)=>b.created-a.created):group.rows,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.
-          list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if(i<limit || state.session?.sessionRef===row.sessionRef)
-            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry)}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
+          list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if(i<limit || isSelected(row))
+            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
         fragment.append(box);
@@ -789,7 +831,7 @@
       $('history-more').disabled=!state.next || state.loading || state.blocked;
       $('history-older').disabled=!state.session || atStart() || state.blocked;
       $('history-latest').disabled=!state.session || state.loading || state.blocked;
-      ribbon();
+      ribbon();edge();
       // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
       // mounted row's signature, bounded at 16 MiB) — not the session's context.
       const source=sourceText();
@@ -838,7 +880,7 @@
       state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
-      state.contextReadout=null;state.sourceProgress=null;
+      state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.activity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -868,6 +910,75 @@
       if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
+    }
+    // @beacon[
+    //   id=opc-pane@historyEdge,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The line under the newest resident message whenever it is not the conversation's live head: stopped updating (with the reason and Reconnect), newer messages not loaded yet (Load them / Jump to latest), loading newer, or later history not indexed. Never a silent end.,
+    // ]
+    function edge() {
+      const node=$('history-edge');if(!node)return;
+      const last=state.rows.get(state.order.at(-1)),since=last?.time?fullTime(last.time):'';
+      let kind='',line='',actions=[];
+      if(!state.session){/* nothing on screen */}
+      else if(state.blocked){kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.blockedReason || 'the server refused the next read')+'. Newer messages may exist below this point.';
+        actions=[['⟳ Reconnect',()=>void reconnect()]];}
+      else if(state.next || state.indexingContinuation) {
+        if(state.follow || state.indexingContinuation){kind='loading';line='Loading newer messages …';}
+        else {kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];}
+      } else if(state.indexLimit){kind='limit';line='Later history is not indexed here (the viewer’s index bound was reached): newer messages are not shown.';}
+      const signature=kind+'|'+line;
+      if(node.dataset.signature===signature)return;
+      node.dataset.signature=signature;node.dataset.kind=kind;node.hidden=!kind;
+      const parts=[element('span',line,'edge-text')];
+      for(const [name,act] of actions){const b=element('button',name,'link edge-action');b.type='button';b.onclick=act;parts.push(b);}
+      node.replaceChildren(...parts);
+    }
+    // @beacon[
+    //   id=opc-pane@reconnectHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The ribbon's one-click Reconnect: reads the whole list again (fresh server handles), finds the same conversation by its stable identity (host execution, else source + UUID; a subagent through its parent) or, with nothing selected, the newest Manager, clears the fold's stale lines and reloads it at its newest turn, Following.,
+    // ]
+    async function reconnect() {
+      if(state.reconnecting)return;state.reconnecting=true;ribbon();
+      const was=state.session,scopeLabel=state.scope?.label;
+      try {
+        const before=state.inventoryAt;await list();if(state.inventoryAt===before)await list(); // one retry: another tab may hold the scan
+        const row=was?await sameSession(was):newestManager();
+        if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
+        // The fold's lines from the old handles start again from neutral; the orange subagent line
+        // refreshes by itself once its discovery succeeds.
+        state.failed=null;state.pending=null;mark();
+        message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+        state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+        await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
+        notice((was?'Reconnected: ':'Opened the newest Manager: ')+sessionName(row)+' · its newest turn');
+      } catch(e) {notice('Reconnect failed: '+e.message,true);}
+      finally {state.reconnecting=false;ribbon();}
+    }
+    // The same conversation in the freshly read list: its host execution (a newer generation is the
+    // same conversation), its transcript, or a subagent found again under its parent.
+    async function sameSession(was) {
+      if(role(was)!=='subagent')
+        return state.inventory.filter(r=>role(r)!=='subagent' && identityOf(r)===identityOf(was)).sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
+      const parent=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===was.parentUuid).sort((a,b)=>Number(b.source==='host')-Number(a.source==='host'))[0];
+      if(!parent)return null;
+      let cursor=null;
+      for(let i=0;i<64;i++) {
+        const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));envelope(data);
+        const hit=listField(data.sessions,'subagents').find(r=>r && identityOf(r)===identityOf(was) && ref(r.sessionRef) && Array.isArray(r.scopes));
+        if(hit)return hit;
+        if(!data.hasMore || !ref(data.nextCursor))break;cursor=data.nextCursor;
+      }
+      return null;
+    }
+    // With nothing selected: the newest Manager (a live one first).
+    function newestManager() {
+      const created=r=>typeof r.createdAt==='number' && Number.isFinite(r.createdAt)?r.createdAt:0;
+      return state.inventory.filter(r=>role(r)!=='subagent' && realRole(r)==='manager' && !r.hostTwin && Array.isArray(r.scopes))
+        .sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a))[0] || null;
     }
     async function browseUuid(uuid) {
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
@@ -929,10 +1040,17 @@
       ribbon();
     }
     function ribbon() {
+      const again=$('ribbon-reconnect'),stale=!!state.session && state.blocked,behind=!!state.session && !stale && !!state.next;
+      if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
-      button.setAttribute('aria-pressed',String(state.follow));
-      text($('history-follow-label'),state.follow?'Following':(state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:''));
-      button.title=state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
+      // Following lit means pinned to the newest turn the server has: a view that stopped updating
+      // (an expired handle, a refused read) never shows it, whatever the toggle was.
+      button.setAttribute('aria-pressed',String(state.follow && !stale));
+      if(stale)button.dataset.state='stale';else delete button.dataset.state;
+      text($('history-follow-label'),stale?'Not updating':state.follow?(behind || state.indexingContinuation?'Following · loading newer':'Following'):
+        (state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:'')+(behind?' · newer below':''));
+      button.title=stale?'This conversation stopped updating: '+(state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
+        state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
       const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
@@ -1324,12 +1442,33 @@
         }
       }
     }
-    function trim(saved,mode) {
-      while(state.order.length>WINDOW_EVENTS || state.used>WINDOW_BYTES){
-        const candidates=mode==='older'?[...state.order].reverse():state.order;
-        const key=candidates.find(k=>k!==saved?.key&&!protectedRow(state.rows.get(k))) ?? candidates.find(k=>!protectedRow(state.rows.get(k)));
-        if(key===undefined)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
-        if(key===state.order.at(-1))state.tailEvicted=true;
+    // @beacon[
+    //   id=opc-pane@trimHistoryWindow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Keeps the resident window one contiguous run: over its bound rows leave from an END only, never from the middle (which kept the reading anchor as an island above a silent gap). Growing at the bottom the oldest go (paused: only those above the reading position), else the newest go and the window is behind; growing at the top the newest go.,
+    // ]
+    function trim(saved,grew) {
+      const over=()=>state.order.length>WINDOW_EVENTS || state.used>WINDOW_BYTES;
+      // Following: the reader is at the bottom, so any row above may go (a text selection pauses
+      // following). Paused: only rows above the reading position go from the top; the newest rows
+      // may go from the bottom (the window is then "behind" and they are read again on demand).
+      const free=side=>{
+        const key=side==='head'?state.order[0]:state.order.at(-1),row=state.rows.get(key);
+        if(!row)return false;
+        if(state.follow)return side==='head'?!selected(row.node):grew==='older' && !protectedRow(row);
+        return key!==saved?.key && !protectedRow(row);
+      };
+      while(over()) {
+        const sides=grew==='older'?['tail','head']:['head','tail'];let side=sides.find(free);
+        if(!side && state.follow && state.order.length && selected(state.rows.get(state.order[0]).node)) {
+          // A text selection the window would slide past is kept: following pauses (as selecting
+          // does) and the newest rows wait below instead.
+          state.follow=false;state.followPaused=true;state.selectionPause=true;side=sides.find(free);
+        }
+        if(!side)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
+        const key=side==='head'?state.order[0]:state.order.at(-1);
+        if(side==='tail'){state.tailEvicted=true;state.dropped=true;}
         const row=state.rows.get(key);state.order.splice(state.order.indexOf(key),1);state.used-=row.size;row.node.remove();state.rows.delete(key);
         if(row.identity)state.identities.delete(row.identity);
       }
@@ -1348,13 +1487,31 @@
       if(changed){classify();if(state.follow)stickToLatest();else restoreAnchor(saved);mark();controls();}
     }
     // @beacon[
+    //   id=opc-pane@placeNewRows,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Where new rows go: with the server's positions (seq) a row is mounted only where it extends the resident run at either end; a row further away is not mounted and marks the window behind (read again later), so no silent gap can form. Rows without positions (an older server) keep the plain append/prepend order.,
+    // ]
+    function placeNew(fresh,mode) {
+      const seqs=state.order.map(k=>state.rows.get(k)?.seq);
+      if(!fresh.length || !fresh.every(f=>Number.isSafeInteger(f.event.seq)) || !seqs.every(Number.isSafeInteger))
+        return mode==='older'?{head:fresh,tail:[]}:{head:[],tail:fresh};
+      const ascending=[...fresh].sort((a,b)=>a.event.seq-b.event.seq),head=[],tail=[];
+      let lo=seqs.length?seqs[0]:ascending[0].event.seq,hi=seqs.length?seqs.at(-1):lo-1;
+      for(const f of ascending)if(f.event.seq===hi+1){tail.push(f);hi++;}
+      for(const f of [...ascending].reverse())if(f.event.seq===lo-1){head.unshift(f);lo--;}
+      // Rows past the newest resident one are read again once the window reaches them.
+      if(ascending.some(f=>f.event.seq>hi))state.dropped=true;
+      return {head,tail};
+    }
+    // @beacon[
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile record and UUID-scope keys without duplicate mounts, defer selected partial-final text and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
+    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: resident rows update in place (selected partial-final text deferred), new rows mount only where placeNew extends the one contiguous run, then trim from an end; preserve pixel anchor and held inspection.,
     // ]
-    function reconcile(events, mode, epoch, checkpoint=null) {
-      const saved=anchor(), added=[];let updated=0;
+    function reconcile(events, mode, epoch, checkpoint=null, from=null) {
+      const saved=anchor(), fresh=[];let updated=0;
       for(const event of events) {
         if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
         const calls=event.calls || [];
@@ -1367,21 +1524,36 @@
         const held=old && (selected(old.node)||removesFocusedTool(old,event)),size=2*bytes(signature)+(held?2*bytes(old.renderedSignature):0);
         const protectedBytes=held?[...state.rows.values()].reduce((sum,r)=>sum+(r!==old&&protectedRow(r)?r.size:0),0):0;
         if(size+protectedBytes>WINDOW_BYTES)throw new Error('history view limit while text/focus is held; release selection then reload, last view retained');
-        const row=old || makeRow(event,epoch);
-        if(old){state.used-=old.size;if(held)old.deferred={event,epoch};else{updateRow(old,event,epoch);updated++;}}else added.push(key);
+        if(!old) { // a later copy in the same page updates the earlier one, as for a resident row
+          const twin=fresh.find(f=>f.key===key || (identity && f.identity===identity));
+          if(twin)Object.assign(twin,{event,signature,size,identity:identity || twin.identity});else fresh.push({event,key,identity,signature,size});
+          continue;
+        }
+        state.used-=old.size;if(held)old.deferred={event,epoch};else{updateRow(old,event,epoch);updated++;}
         // A host final can supply a native UUID where its streaming row previously
         // carried a synthetic one. The unchanged record witness owns that swap.
-        if(old?.identity && old.identity!==identity)state.identities.delete(old.identity);
-        row.signature=signature;row.size=size;row.key=key;row.identity=identity;
-        if(checkpoint && !row.page)row.page=checkpoint; // the page this row is read from (older-page lookup)
+        if(old.identity && old.identity!==identity)state.identities.delete(old.identity);
+        old.signature=signature;old.size=size;old.key=key;old.identity=identity;
+        if(Number.isSafeInteger(event.seq))old.seq=event.seq;
+        if(checkpoint && !old.page)old.page=checkpoint;
         if(identity)state.identities.set(identity,key);
-        state.rows.set(key,row);state.used+=row.size;
+        state.used+=old.size;
       }
-      if(mode==='older')state.order=[...added,...state.order];else state.order.push(...added);
+      const {head,tail}=placeNew(fresh,mode),mounted=[...head,...tail];
+      for(const f of mounted) {
+        const row=makeRow(f.event,epoch);
+        Object.assign(row,{signature:f.signature,size:f.size,key:f.key,identity:f.identity,seq:Number.isSafeInteger(f.event.seq)?f.event.seq:null,from,time:f.event.time});
+        if(checkpoint)row.page=checkpoint; // the page this row is read from (older-page lookup)
+        if(f.identity)state.identities.set(f.identity,f.key);
+        state.rows.set(f.key,row);state.used+=row.size;
+      }
+      state.order=[...head.map(f=>f.key),...state.order,...tail.map(f=>f.key)];
       const host=$('history-events');
-      if(mode==='older'){for(const key of [...added].reverse())host.prepend(state.rows.get(key).node);}else for(const key of added)host.append(state.rows.get(key).node);
-      trim(saved,mode);classify();renderActivity();
-      if(mode==='delta' && !state.follow)state.newCount+=added.length;
+      for(const f of [...head].reverse())host.prepend(state.rows.get(f.key).node);
+      for(const f of tail)host.append(state.rows.get(f.key).node);
+      trim(saved,head.length && !tail.length?'older':'newer');classify();renderActivity();
+      const added=mounted.filter(f=>state.rows.has(f.key)).length;
+      if(mode==='delta' && !state.follow)state.newCount+=tail.filter(f=>state.rows.has(f.key)).length;
       // Follow on: every page pins the newest content into view, including pages that only
       // grew a subagent group or reclassified a row (no added/updated record); an explicit
       // text selection still holds it. Follow off: the reading position never moves.
@@ -1389,7 +1561,7 @@
       // an older page filled in above a following view keeps it on the newest pixel too.
       if(state.follow ||(mode==='latest' && !selected(host) && !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
       mark(); controls();
-      return added.length;
+      return added;
     }
     function summaryUpdates(updates) {
       const events=[];
@@ -1428,8 +1600,10 @@
         const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
         // Rows remember the page they came from, so "older" can always find the page before them.
         const tag=mode==='delta'?null:bookmark!==null?(state.pages[bookmark] || checkpoint):checkpoint;
-        if(mode!=='delta' && mode!=='older' && !data.hasMore)state.tailEvicted=false; // the newest page is resident again
-        added=reconcile(data.events,mode,data.fileEpoch,tag);
+        state.dropped=false;
+        added=reconcile(data.events,mode,data.fileEpoch,tag,cursor);
+        if(mode!=='delta' && mode!=='older' && !data.hasMore && !state.dropped)state.tailEvicted=false; // the newest page is resident again
+        state.indexLimit=data.indexLimit && typeof data.indexLimit==='object'?data.indexLimit:null;
         if(!cursor && mode!=='delta') {
           // The session's very first record (or none at all yet): atStart() compares against it.
           const first=data.events.length?resident(data.events[0]):null;
@@ -1449,7 +1623,17 @@
         }
         if(data.indexingContinuation!=null && (state.session.source!=='host' || !ref(data.indexingContinuation) ||
           data.status!=='indexing' || !data.hasMore || data.indexingContinuation!==data.nextCursor))throw new Error('invalid indexing continuation schema');
-        state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
+        if(state.dropped) {
+          // Rows past the newest resident one were not mounted (or just left the window): the page
+          // that delivered the newest resident row, read again, continues exactly after it. Until
+          // then the window is behind: Following catches up, Paused shows "newer below".
+          const resume=state.rows.get(state.order.at(-1))?.from;
+          if(resume)state.next=resume;else if(mode!=='older')state.next=cursor || checkpoint.next;
+          state.indexingContinuation=null;
+        } else if(mode!=='older') {
+          // Earlier pages leave the forward cursors as they were: they still continue the newest row.
+          state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
+        }
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         const limit=data.indexLimit;
         const source=sourceText();
@@ -1459,7 +1643,7 @@
           (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
       } catch(e) {if(generation===state.generation){
         state.observationError=e.message;activity();
-        if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message))state.blocked=true;
+        if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message)){state.blocked=true;state.blockedReason=e.message;}
         const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
         state.nextPoll=Date.now()+Math.min(indexing?3000:15000,3000*++state.failures);
         message('history-status',indexing?`Loading history … ${state.order.length} events · Retry in 3 s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!indexing);
@@ -1469,7 +1653,7 @@
     async function latest() {
       // A protected range can force newer views off the window. A deliberate jump
       // reloads their durable pages instead of pretending the older held window is latest.
-      if(state.tailEvicted && !state.loading && !state.blocked) {
+      if(state.tailEvicted && !state.next && !state.loading && !state.blocked) {
         const expected=state.generation+1;await browse(state.session,state.scope);if(state.generation!==expected)return;
       }
       const generation=state.generation;state.newCount=0;
@@ -1639,7 +1823,7 @@
       const list=$('subagents-list');if(!list)return;
       const running=runningAgents(),signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title,running.has(row.agentId)]));
       if(signature===state.childSignature) {
-        for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(state.session?.sessionRef===state.children[i].sessionRef));
+        for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(isSelected(state.children[i])));
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
         return;
       }
@@ -1745,6 +1929,8 @@
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};
+      if($('sessions-collapse'))$('sessions-collapse').onclick=()=>setAllPrograms(false);
+      if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
       sideDivider();
       $('sessions-role').onchange=inventory;
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
@@ -1756,7 +1942,9 @@
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
-      if($('history-follow'))$('history-follow').onclick=()=>setFollow(!state.follow);
+      // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
+      if($('history-follow'))$('history-follow').onclick=()=>state.session && state.blocked?void reconnect():setFollow(!state.follow);
+      if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
       if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{
@@ -1812,7 +2000,8 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth};
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      reconnect,edge,identityOf,isSelected,sessionActive,waitingNow,setAllPrograms};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

@@ -291,6 +291,20 @@ class LiveTests(unittest.TestCase):
         all_rows = first['events'] + second['events'] + third['events']
         self.assertEqual([r['text'] for r in all_rows], [str(n) for n in range(240)])
 
+    def test_every_event_carries_its_position_so_the_viewer_never_splices_a_gap(self):
+        # Round 9b: the viewer keeps one contiguous run of rows; it needs each row's position.
+        for n in range(150):
+            self.host.frame('assistant', [{'type':'text','text':str(n)}], 'a'+str(n), message_id='p')
+        address = self.address()
+        first = self.page(address)
+        second = self.page({**address, 'cursor':first['nextCursor']})
+        self.assertEqual([e['seq'] for e in first['events'] + second['events']], list(range(150)))
+        self.host.frame('assistant', [{'type':'text','text':'later'}], 'later', message_id='q')
+        delta = self.page({**address, 'cursor':second['deltaCursor']})
+        self.assertEqual([(e['seq'], e['text']) for e in delta['events']], [(150, 'later')])
+        again = self.page({**address, 'cursor':first['nextCursor']})  # a page read again keeps its positions
+        self.assertEqual([e['seq'] for e in again['events']][:3], [100, 101, 102])
+
     def test_context_budget_unicode_and_prose_exclusions(self):
         self.host.user('🌈' * 4000)
         self.host.user('continue RECOVERY SECRET', 'recovery', recovery=True)

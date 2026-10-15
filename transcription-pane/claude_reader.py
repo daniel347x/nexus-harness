@@ -1543,6 +1543,7 @@ class ClaudeReader:
                     size = len(json.dumps(row).encode())
                 if rows and (len(rows) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 32 * 1024):
                     break
+                row["seq"] = number  # position on this path: the viewer keeps one contiguous run
                 rows.append(row)
                 used += size
                 end = number + 1

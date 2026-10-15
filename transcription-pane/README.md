@@ -46,7 +46,8 @@ session details, scope/leaf, target, paging controls, Tools only, preview lines,
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
-between your messages and between final answers, a thinking open/close switch and Tools only.
+between your messages and between final answers, a thinking open/close switch, Tools only and, at its right end,
+**⟳ Reconnect** (round 9b, below).
 "Earlier" is one mechanism (round 6): scrolling to the top, ↑ past the oldest message on screen and
 **Load earlier messages** all load the page before the oldest one shown, above a stable reading
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
@@ -54,6 +55,22 @@ the same holds forward (scrolling to the bottom, ↓, **Load later messages**). 
 five quick clicks are five moves, in order. ⤒ First reopens the conversation at its first page
 (paused) and lands on its first message; Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
+**One contiguous run, never a silent gap (round 9b).** Every page row carries its position (`seq`) and
+the viewer keeps exactly one contiguous run of rows: a row is mounted only where it extends either end,
+and over the 200-event bound rows leave from an end only (following: the oldest; paused: the oldest above
+the reading position, else the newest, and the view is then *behind*). It used to keep the row being read
+as an island above the live tail, which is how Dan read a 16:18 message directly above 17:47 with nothing
+marked between. A line under the newest message says whenever it is not the live head: *Loading newer
+messages …*, *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
+reads *Paused · newer below*), *Later history is not indexed*, or **⚠ Not updating since ‹time›: ‹reason›**
+with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
+and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
+finds the same conversation by its stable identity (host execution, a newer generation included; else the
+transcript; a subagent through its parent) or, with nothing selected, the newest Manager (a live one first),
+clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. The orange
+"Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
+pane server's memory: every pane-server restart (each build round ends with one) re-issues them all, which
+is what "handle expired; reselect" means; the sidebar keeps the selected row highlighted by identity.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
 silently behind a lit Following). Opening a different conversation lands Following. Hovering
@@ -263,7 +280,15 @@ filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
 first** (round 8): a program group holding a running program comes before one that holds none (if
 both do, the one with the newest running program first; with none running, Full then Quick), and
-within a group running programs lead, then newest. **OpenCode
+within a group running programs lead, then newest. **Running now** (round 9b) leads the whole list:
+every *active* program, full or quick. A session is active while its turn is open (the spinner:
+`primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
+open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
+so the whole program moves there, and every active program carries an outline (also on its rows when the
+Show filter flattens the tree). Waiting rows, Managers included, show a small **waiting** flag. OpenCode
+rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
+flagged waiting as a best guess, and its tooltip says so. **⊟ / ⊞** beside the Show filter collapse or
+expand every program (remembered like the expanders). **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
 outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
@@ -335,7 +360,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   eight resident directory continuations; stale/replayed cursors require Refresh.
   Browser paths, roots, titles and process control are never accepted.
 - `GET /api/claude/events` — `sessionRef`+`scopeRef` plus optional `leafRef`,
-  `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope);
+  `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope); every event
+  carries `seq`, its position in the scope's rows (host) or on the selected path (native);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.
