@@ -26,7 +26,7 @@ class Clock:
 async def setup(tmp_path):
     clock = Clock()
     async def auth():
-        return {'subscriptionType': 'max', 'cli_version': '2.1.299'}
+        return {'subscriptionType': 'max', 'cli_version': '2.1.300 (Claude Code)'}
     def builder(run_dir, **params):
         for name in ('prompt.md', 'mcp.json', 'settings.json'):
             private_file(run_dir / name, b'fixture')
@@ -191,7 +191,7 @@ def test_orphan_recheck_requires_both_pid_witness_absent_and_lock_free(tmp_path)
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('mode', ['missing', 'late', 'wrong-pid', 'wrong-version',
+@pytest.mark.parametrize('mode', ['missing', 'late', 'wrong-pid', 'missing-version', 'malformed-version',
     'running', 'nonempty', 'malformed-level', 'no-fresh-level', 'work-after-query', 'child-level', 'foreign-level'])
 def test_boundary_readback_unknown_or_changed_never_authorizes_eof(tmp_path, monkeypatch, mode):
     async def run():
@@ -212,9 +212,10 @@ def test_boundary_readback_unknown_or_changed_never_authorizes_eof(tmp_path, mon
                     if mode == 'missing':
                         clock.value += 31
                         return
-                    body = {'pid': session.process.pid, 'claude_code_version': '2.1.299', 'session_state': 'idle'}
+                    body = {'pid': session.process.pid, 'claude_code_version': '2.1.300', 'session_state': 'idle'}
                     if mode == 'wrong-pid': body['pid'] += 1
-                    if mode == 'wrong-version': body['claude_code_version'] = '2.1.300'
+                    if mode == 'missing-version': del body['claude_code_version']
+                    if mode == 'malformed-version': body['claude_code_version'] = 'unknown'
                     if mode == 'running': body['session_state'] = 'running'
                     frame(session, {'type': 'control_response', 'response': {'subtype': 'success',
                         'request_id': request_id, 'response': body}})
@@ -262,7 +263,7 @@ def test_native_readback_is_not_a_reinitialize_auth_or_settings_reset(tmp_path):
     asyncio.run(run())
 
 
-def test_unqualified_launch_or_version_never_collects_even_after_days(tmp_path):
+def test_unqualified_launch_never_collects_even_after_days_and_no_version_is_pinned(tmp_path):
     async def run():
         host, serving, session, clock = await setup(tmp_path)
         try:
@@ -270,9 +271,100 @@ def test_unqualified_launch_or_version_never_collects_even_after_days(tmp_path):
             for value in ({'collector_envelope': {}}, {'collector_envelope': {'eligible': False}}, {}):
                 session.update(launch=value)
                 assert not await collect_session(host, session)
-            session.update(launch={'collector_envelope': {'eligible': True}}, auth={'cli_version': '2.1.300'})
-            assert not await collect_session(host, session)
+                assert 'launch envelope not collectable' in session.record['collection_refusal']
             assert session.process.returncode is None
+            # The launch-time `claude --version` string gates nothing any more.
+            session.update(launch={'collector_envelope': {'eligible': True}}, auth={'cli_version': 'unknown'})
+            assert await collect_session(host, session)
+            await until(lambda: session.record.get('owner') == 'gone')
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('version', ['2.1.299', '2.1.300', '2.2.0', '3.0.0-beta.1'])
+def test_any_claude_code_version_is_collected_when_its_own_readback_proves_the_capabilities(
+        tmp_path, monkeypatch, version):
+    monkeypatch.setenv('FIXTURE_CLAUDE_CODE_VERSION', version)
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            mid = str(uuid.uuid4())
+            await session.send(mid, 'one finished turn', 'one finished turn')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'] and
+                        session.record['native_session_state'] == 'idle')
+            assert session.record['native_cli_version'] == version
+            assert host.state(session.sid)['collection_eligible'] is True
+            assert host.state(session.sid)['collection_refusal'] is None
+            health = await host.dispatch({'method': 'health'})
+            assert health['collection_gate'] == 'native_capabilities' and health['collection_native_proof']
+            clock.value += 11
+            assert await collect_session(host, session)
+            await until(lambda: session.record.get('owner') == 'gone')
+            assert session.record['close_reason'] == 'collected'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('version', ['', 'unknown', '2.1'])
+def test_a_readback_without_a_well_formed_version_refuses_that_process_and_says_why(
+        tmp_path, monkeypatch, version):
+    monkeypatch.setenv('FIXTURE_CLAUDE_CODE_VERSION', version)
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            clock.value += 10000
+            for _ in range(2):
+                assert not await collect_session(host, session)
+            assert session.process.returncode is None and session.record['state'] == 'ready'
+            skipped = [e['detail']['reason'] for e in host.store.replay(sid=session.sid, limit=500)['events']
+                       if e['kind'] == 'collection_skipped']
+            assert skipped and all('initialize readback missing or malformed' in reason for reason in skipped)
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_a_release_without_session_state_pushes_is_refused_once_it_ran_a_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv('FIXTURE_NO_STATE_EVENTS', '1')
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            assert host.state(session.sid)['collection_refusal'] is None  # no turn yet: nothing to push
+            mid = str(uuid.uuid4())
+            await session.send(mid, 'a turn with no state pushes', 'a turn with no state pushes')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            clock.value += 10000
+            for _ in range(3):
+                assert not await collect_session(host, session)
+            assert 'session_state_changed' in session.record['collection_refusal']
+            refused = [e for e in host.store.replay(sid=session.sid, limit=500)['events']
+                       if e['kind'] == 'collection_refused']
+            assert len(refused) == 1 and 'session-state events missing' in refused[0]['detail']['reason']
+            assert session.process.returncode is None
+            # Only the automatic collector refuses; a deliberate operator close is unaffected.
+            closed = await host.dispatch({'method': 'close_input', 'params': {
+                'execution_id': session.sid, 'generation': 1}})
+            assert closed['status'] == 'input_close_queued'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+def test_an_unrecognised_native_system_subtype_refuses_only_the_collector(tmp_path):
+    async def run():
+        host, serving, session, clock = await setup(tmp_path)
+        try:
+            frame(session, {'type': 'system', 'subtype': 'some_future_background_notice'})
+            assert settlement_blockers(session.record, require_native=True) == []  # never a hold
+            clock.value += 10000
+            assert not await collect_session(host, session)
+            assert 'some_future_background_notice' in host.state(session.sid)['collection_refusal']
+            assert session.process.returncode is None
+            closed = await host.dispatch({'method': 'close_input', 'params': {
+                'execution_id': session.sid, 'generation': 1}})
+            assert closed['status'] == 'input_close_queued'
         finally:
             await teardown(host, serving)
     asyncio.run(run())
@@ -329,7 +421,10 @@ def test_host_resume_gateway_migration_preserves_other_bytes_and_records_change(
 @pytest.mark.parametrize('patch', [{'hooks': {'Stop': [{'command': 'unexpected'}]}},
     {'autoCompactEnabled': True}, {'idleCompaction': True}, {'autoMemoryEnabled': True},
     {'fastMode': True}, {'promptSuggestions': True}, {'progressSummaries': True},
-    {'env': {'DISABLE_CRON': '0'}}, {'env': {'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '0'}}])
+    {'env': {'DISABLE_CRON': '0'}}, {'env': {'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '0'}},
+    # A release that stops reporting a signal refuses, never assumes the default.
+    {'env': None}, {'env': {}}, {'env': {'DISABLE_CRON': '1'}},
+    {'env': {'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '1'}}, {'fastMode': None}])
 def test_native_effective_envelope_override_never_collects(tmp_path, patch):
     async def run():
         host, serving, session, clock = await setup(tmp_path)

@@ -325,6 +325,9 @@ snapshot byte remains exact. `workflowy_endpoint_reresolved` records prior/curre
 Process collection is native idle/empty-level proof, not silence: see the single
 [lifecycle contract](claude-headless-manager.md#conversation-and-process-lifecycle-contract).
 Health/state expose the default 3 h threshold and rotating cadence; unknown evidence stays running.
+No Claude Code version is pinned: each process must prove the collector's capabilities in its own
+native output (health `collection_gate: native_capabilities` and `collection_native_proof`; state
+`collection_refusal` names what a refused process lacks).
 
 **ALLOW BY DEFAULT:** every native `can_use_tool` is immediately journaled and answered:
 

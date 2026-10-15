@@ -621,8 +621,9 @@ def test_collector_envelope_baseline_is_eligible_with_explicit_tools():
     envelope = envelope_inputs()
     assert envelope["eligible"] is True
     assert envelope["reasons"] == []
-    assert envelope["qualified_cli_version"] == "2.1.299"
-    assert envelope["version_verified_here"] is False
+    # No Claude Code version is pinned: the collector's per-process native proof decides.
+    assert "qualified_cli_version" not in envelope and not hasattr(launch, "QUALIFIED_CLI_VERSION")
+    assert "any version" in envelope["version_note"]
     assert envelope["facts"]["monitor_not_offered"] is True
     assert envelope["facts"]["tools_policy"] == ["Bash", "Read"]
     assert envelope["facts"]["state_events_variable"] == "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"

@@ -299,9 +299,6 @@ progress-summaries or Monitor gate), so an unreviewed name in any of these names
 feature enablement. Arbitrary OS environment names outside them are not the envelope's business.
 """
 
-QUALIFIED_CLI_VERSION = "2.1.299"
-"""The CLI version the collector's readback contract was qualified on; never assumed by launch."""
-
 _AUXILIARY_INERT_VALUES = (False, None, "", "0", "false", "off", "no")
 
 
@@ -365,9 +362,11 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     state-event push simply produces ``eligible: false`` (``cron_gate_open`` /
     ``state_events_missing``) rather than a refusal, exactly as the collection ruling requires.
 
-    ``version_verified_here`` stays false on purpose: the launch never runs the CLI, so the
-    collector's own boundary readback must additionally confirm ``qualified_cli_version`` and the
-    native idle/empty-task evidence before it may collect a process.
+    The envelope is necessary, never sufficient, and pins no Claude Code version: the launch never
+    runs the CLI, so on any version the collector additionally requires the process's own native
+    proof (``collection.NATIVE_PROOF``: the effective-settings readback, observed session-state
+    pushes, a well-formed initialize readback and a fresh empty task snapshot) before it may
+    collect a process.
     """
     profile_env = profile.get("env") if isinstance(profile.get("env"), dict) else {}
     # The settings env block outranks the child environment, so these are the values the native
@@ -437,11 +436,10 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     return {
         "eligible": not reasons,
         "reasons": reasons,
-        "qualified_cli_version": QUALIFIED_CLI_VERSION,
-        "version_verified_here": False,
-        "version_note": ("the launch never runs the CLI; the collector's boundary readback must "
-                         f"confirm claude_code_version {QUALIFIED_CLI_VERSION} and native idle "
-                         "with an empty task level before any collection"),
+        "version_note": ("no Claude Code version is pinned: the launch never runs the CLI, and on "
+                         "any version the collector's own per-process native readback must prove "
+                         "its capabilities and native idle with an empty task level before any "
+                         "collection"),
         "facts": {
             "state_events_enabled": state_variable is not None,
             "state_events_variable": state_variable,

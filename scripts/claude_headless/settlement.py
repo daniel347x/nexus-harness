@@ -81,7 +81,7 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
 def never_tasked(record):
     """The host watched this generation's whole stream and saw no background or subagent work.
 
-    Claude Code 2.1.299 reports no background task level on a process that has never run a
+    Claude Code (2.1.299, 2.1.300) reports no background task level on a process that has never run a
     task (only the collector's readback probe seeds it), so a fresh Manager would hold every
     operator close and guarded restart forever. A level that is unknown only because nothing
     was ever started is not unsettled work: no task frame, no subagent frame, no level snapshot

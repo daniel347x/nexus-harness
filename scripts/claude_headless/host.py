@@ -393,7 +393,7 @@ class NativeSession:
         if typ in ('user', 'assistant', 'command_lifecycle', 'stream_event'):
             self.reset_settlement()
         # The Manager's OWN turn: every primary turn opens with a primary system/init frame
-        # and closes with its primary result (strictly alternating on 2.1.299). Native
+        # and closes with its primary result (strictly alternating on 2.1.299 and 2.1.300). Native
         # session_state stays 'running' while background agents/tasks work after that
         # result, so the Send gate needs this witness to tell the two apart.
         if typ == 'system' and event.get('subtype') == 'init':
@@ -407,7 +407,10 @@ class NativeSession:
             else:
                 if state != self.record.get('native_session_state') or state != 'idle':
                     self.reset_settlement()
-                self.update(native_session_state=state, native_state_cursor=cursor)
+                # native_state_push_cursor witnesses the push capability itself (the collector
+                # requires it once a turn ran); initialize readbacks never set it.
+                self.update(native_session_state=state, native_state_cursor=cursor,
+                            native_state_push_cursor=cursor)
         if (typ in ('user', 'assistant')
                 or (typ == 'system' and event.get('subtype') == 'compact_boundary')
                 or (typ == 'stream_event' and (event.get('event') or {}).get('type') in
@@ -454,18 +457,22 @@ class NativeSession:
                     probe = self.settlement_probe
                     body = response.get('response') or {}
                     if probe and probe['request_id'] == rid:
+                        from .collection import well_formed_version
+                        # Any Claude Code version: the readback itself must carry every field
+                        # the collector reads; a missing or malformed one refuses this process.
                         valid = (response.get('subtype') == 'success' and
                             type(body.get('pid')) is int and body['pid'] == self.process.pid and
                             probe['generation'] == self.generation and
                             body.get('session_state') in ('idle', 'running', 'requires_action') and
-                            body.get('claude_code_version') == '2.1.299' and
+                            well_formed_version(body.get('claude_code_version')) and
                             not any(response.get(key) or body.get(key) for key in
                                 ('pending_permission_requests', 'pending_user_dialog_requests')))
                         probe.update(response_frame=self.frame_number, response_cursor=cursor,
                             response_at=self.host.monotonic(), valid=valid,
                             session_state=body.get('session_state'))
                         if valid:
-                            self.update(native_session_state=body['session_state'])
+                            self.update(native_session_state=body['session_state'],
+                                        native_cli_version=body['claude_code_version'])
                     for key in ('pending_permission_requests', 'pending_user_dialog_requests'):
                         for envelope, path in ((response, ('response', key)),
                                 (body, ('response', 'response', key))):
@@ -477,6 +484,8 @@ class NativeSession:
                     native_state = response.get('response', {}).get('session_state')
                     if native_state in ('idle', 'running', 'requires_action'):
                         self.update(native_session_state=native_state, native_state_cursor=cursor)
+                    # The running binary's own version (display/diagnosis; never a collection gate).
+                    self.update(native_cli_version=response.get('response', {}).get('claude_code_version'))
                     confirmed = 'max' in str(account.get('subscriptionType', '')).lower()
                     self.update(initialized=response.get('subtype') == 'success',
                                 initialize_max_confirmed=confirmed,
@@ -659,7 +668,12 @@ class NativeSession:
                 'thinking_tokens', 'vcs_state_changed'):
             # A system frame is a status notice: it carries no input, result or effect. An unknown
             # subtype is retained and logged, never a settlement hold (nothing can be lost by it).
+            # Only the automatic collector refuses this generation: a new native notice may
+            # announce work its readback does not cover (collection.collection_refusal).
             self.event('unknown_system_subtype', {'frame_cursor': cursor, 'subtype': event.get('subtype')})
+            seen = list(self.record.get('unknown_system_subtypes') or [])
+            if str(event.get('subtype')) not in seen:
+                self.update(unknown_system_subtypes=seen + [str(event.get('subtype'))])
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_notification', 'permission_denied'):
             if event.get('subtype') == 'permission_denied':
                 self.host.supervisor.incident(self.record, 'permission_denied', source_cursor=cursor,
@@ -1369,11 +1383,12 @@ class Host:
         sid = native_id(execution_id)
         if sid in self.sessions:
             session = self.sessions[sid]
-            from .collection import eligible
+            from .collection import collection_refusal
+            refusal = collection_refusal(session)
             return {**session.record, 'settled_age_seconds': (max(0, self.monotonic() - session.settled_since)
                 if session.settled_since is not None else None),
                 'collection_threshold_seconds': self.collection_threshold,
-                'collection_eligible': eligible(session),
+                'collection_eligible': refusal is None, 'collection_refusal': refusal,
                 'collection_check_in_progress': session.collection_in_progress,
                 'reconnect_policy': RECONNECT_POLICY}
         record = self.store.get('sessions', sid)
@@ -1489,6 +1504,7 @@ class Host:
         if not isinstance(params, dict):
             raise ValueError('params must be object')
         if method == 'health':
+            from .collection import NATIVE_PROOF
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
@@ -1500,6 +1516,9 @@ class Host:
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,
                     'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
+                    # Any Claude Code version: each process's own native proof, never a version pin.
+                    'collection_gate': 'native_capabilities',
+                    'collection_native_proof': list(NATIVE_PROOF),
                     'supervision_error': getattr(self, 'supervision_error', None),
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
                     # Dan's ruling D2 ([ap:0OP1FK]): every role measures context as the Manager does

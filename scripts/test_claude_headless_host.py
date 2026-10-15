@@ -529,6 +529,8 @@ def test_system_status_frames_never_hold_settlement(tmp_path):
             assert not session.record.get('protocol_attention')
             logged = [e for e in host.store.replay(limit=500)['events'] if e['kind'] == 'unknown_system_subtype']
             assert [e['detail']['subtype'] for e in logged] == ['some_future_notice']
+            # Recorded for the automatic collector only (it refuses this generation); no hold.
+            assert session.record['unknown_system_subtypes'] == ['some_future_notice']
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

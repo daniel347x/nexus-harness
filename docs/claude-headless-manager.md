@@ -290,9 +290,8 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   keeps the launcher's version, any version a running process locks, and the two newest others,
   and deletes the rest. `claude install <version>` re-downloads any published version.
 * **`status`:** current version, versions on disk (current · known-good · running), the
-  known-good record, who governs updates, the channel, and the version the host's settlement
-  readback is qualified on (`launch.QUALIFIED_CLI_VERSION`; on any other version the idle-process
-  collection simply never closes a process).
+  known-good record, who governs updates and the channel. (The host's idle-process collection pins
+  no version: it checks each process's own native readback, see *Automatic collection*.)
 * **`mark-good [VERSION] [--note …]`:** records the version (default: current) in
   `~/.local/state/opencode-companion/claude-code-known-good.json` with its sha256, and keeps a hard
   link of the binary in `claude-code-known-good/` beside it (the newest two good versions keep one),
@@ -372,12 +371,13 @@ threshold, observed settled age and whether a check is in progress. The age uses
 clock and is never restored from a wall-clock timestamp after host/process restart. Native idle
 with an explicitly known empty task level and all companion holds clear starts the span; native
 non-idle/task work, any Send/control or native-only turn resets it. Suspend/silence is not work proof.
-The first native initialize on 2.1.299 can omit the task level: a repeat readback seeds an otherwise
+The first native initialize can omit the task level (2.1.299, 2.1.300): a repeat readback seeds an otherwise
 idle generation's unknown level, starts its age only then, and never closes on that first observation.
 
 At the boundary the host holds the same per-process Send gate, issues a journaled native
-`initialize` on its owned stdin, and requires its correlated current-generation/PID/version
-response to say **idle**, followed by its **fresh `background_tasks_changed tasks:[]`** snapshot.
+`initialize` on its owned stdin, and requires its correlated current-generation/PID response,
+carrying a well-formed `claude_code_version`, to say **idle**, followed by its **fresh
+`background_tasks_changed tasks:[]`** snapshot.
 Cached emptiness, an old run's task notification or an earlier user result is insufficient.
 It rechecks native activity and every shared close/restart hold immediately before EOF, and the
 writer revokes an authorized close if observed work changes before actual EOF. The ordinary
@@ -393,10 +393,25 @@ only on work a close could lose and reports settings, escalation, protocol, fina
 pending-control markers instead (`settlement_advisories`, `reported_not_blocking` in the restart
 report), and may close a `launch_blocked` process. Legacy
 pre-state-push generations retain explicit operator-close compatibility only and are **never**
-automatically collected. Missing, malformed, unsupported, wrong-version/PID, lost, changed or late
+automatically collected. Missing, malformed, unsupported, wrong-PID, lost, changed or late
 readback means **leave running**. A readback certificate is usable only within a 30 s observation
 window; expiry abandons collection, never cancels the native request or adds a tool/reply deadline.
-Unsupported native versions are ineligible; the qualified readback is installed **2.1.299**.
+
+**No version pin; per-process capability proof** (`collection.collection_refusal`, the list is
+`collection.NATIVE_PROOF`, also in host health as `collection_native_proof` with
+`collection_gate: native_capabilities`). A process is collected on any Claude Code version once its
+own generation shows: the qualified launch envelope; its effective-settings readback with
+compaction/memory/fast mode `false`, no hooks, no auxiliary feature on, and an `env` block
+reporting `DISABLE_CRON=1` and the session-state variable `1` (absent is a refusal, never a
+default); at least one native `session_state_changed` push once it has run a turn
+(`native_state_push_cursor`; initialize readbacks never set it); no unrecognised native system
+subtype (`unknown_system_subtypes`; recorded for the collector only, never a Send/close/restart
+hold); and the boundary readback above. Anything missing or malformed refuses **that process**,
+leaves it running and says why: a `collection_refused` event once per change (state shows
+`collection_refusal`), or a `collection_skipped` event naming the boundary failure. The
+launch-time `claude --version` (`auth.cli_version`) and the readback's version
+(`native_cli_version`) are recorded for diagnosis and gate nothing. Verified on 2.1.300
+(scratch host, real Haiku processes) before the pin was removed.
 
 **Execution envelope:** native cron is off (`DISABLE_CRON=1`), Monitor is not offered, setting
 sources are empty and no hooks are configured, prompt suggestions/progress summaries/side questions
@@ -431,7 +446,7 @@ arbitrary detached/external work. Do not widen it without qualification.
 | WSL shutdown / Windows reboot | Old boot witnesses vanish; durable host/native files remain, interrupted effects are not rolled back. | Start the independent host if absent; it never resumes every conversation at boot. First Send reconnects the selected settled conversation and re-resolves a dynamic gateway URL. |
 | Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe native/network retry/error evidence. Monotonic settled age never replaces fresh boundary proof. |
 | Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |
-| Native version/feature change | Running binary unchanged; next launch reads installed version and explicit envelope. | Unknown version/feature never collects; unsupported initialization remains visible, no guessed protocol promotion. |
+| Native version/feature change | Running binary unchanged; next launch reads installed version and explicit envelope. | Any version collects only on its own processes' capability proof; a missing/malformed signal or unrecognised system subtype refuses that process (`collection_refused`/`collection_skipped` with the reason), never a whole version; unsupported initialization remains visible, no guessed protocol promotion. |
 | Two programs / alternate state roots | Canonical host root + inherited UUID flock protect supported entry points. | Manual native resume/another state root is outside that namespace: never use it to bypass ownership guards. |
 
 **After reboot/host loss:** save the draft; try normal pane observation. If the host is absent,

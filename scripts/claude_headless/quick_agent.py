@@ -39,9 +39,9 @@ Conductor or an OpenCode session. The following differences override the doctrin
 """
 
 
-# Thinking-effort variants of the same agent. Pinned 2.1.299's agent-definition schema
-# accepts effort as low|medium|high|xhigh|max or an integer; the CLI silently downgrades a
-# level the chosen model does not support (as for --effort).
+# Thinking-effort variants of the same agent. The agent-definition schema (as read on 2.1.299;
+# no version gate here) accepts effort as low|medium|high|xhigh|max or an integer; the CLI
+# silently downgrades a level the chosen model does not support (as for --effort).
 EFFORT_VARIANTS = ('medium', 'high', 'xhigh', 'max')
 
 

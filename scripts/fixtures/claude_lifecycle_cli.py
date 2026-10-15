@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Inert native-wire process for reconnect/collection tests. Makes no network requests."""
+"""Inert native-wire process for reconnect/collection tests. Makes no network requests.
+
+``FIXTURE_CLAUDE_CODE_VERSION`` sets the reported ``claude_code_version`` (any string; empty =
+omitted); ``FIXTURE_NO_STATE_EVENTS=1`` never pushes ``session_state_changed`` (a release
+without the session-state event capability).
+"""
 import json
 import os
 import sys
 
 
 def emit(frame):
+    if NO_STATE_EVENTS and frame.get('subtype') == 'session_state_changed':
+        return
     print(json.dumps(frame), flush=True)
 
 
+VERSION = os.environ.get('FIXTURE_CLAUDE_CODE_VERSION', '2.1.300')
+NO_STATE_EVENTS = os.environ.get('FIXTURE_NO_STATE_EVENTS') == '1'
 state = 'idle'
 tasks = []
 initialized = False
@@ -19,11 +28,14 @@ for line in sys.stdin:
         subtype = request['subtype']
         body = {}
         if subtype == 'initialize':
-            body = {'pid': os.getpid(), 'claude_code_version': '2.1.299', 'session_state': state,
-                    'account': {'subscriptionType': 'max'}}
+            body = {'pid': os.getpid(), 'session_state': state, 'account': {'subscriptionType': 'max'}}
+            if VERSION:
+                body['claude_code_version'] = VERSION
         elif subtype == 'get_settings':
+            # The effective env block as real 2.1.300 reports it for our launch profile.
             body = {'applied': {'model': 'haiku', 'effort': 'low'}, 'effective': {
-                'autoCompactEnabled': False, 'idleCompaction': False, 'autoMemoryEnabled': False, 'fastMode': False}}
+                'autoCompactEnabled': False, 'idleCompaction': False, 'autoMemoryEnabled': False, 'fastMode': False,
+                'env': {'DISABLE_CRON': '1', 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '1'}}}
         emit({'type': 'control_response', 'response': {'subtype': 'success',
             'request_id': frame['request_id'], 'response': body}})
         if subtype == 'initialize':
