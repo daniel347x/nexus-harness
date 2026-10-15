@@ -16,6 +16,7 @@ import uuid
 from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, user_origin
+from .settlement import RECONNECT_POLICY
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -31,6 +32,13 @@ def native_id(value):
     if canonical != value:
         raise ValueError('use an exact canonical UUID or cc-UUID')
     return canonical
+
+
+def released_receipt(receipt):
+    """An unfinished input that no longer gates Send: a recovery continue superseded it, or a
+    reconnect proved its process gone (a new process can never answer it). Its effects stay
+    uncertain and it is never replayed."""
+    return bool(receipt.get('superseded_by_recovery') or receipt.get('released_by_reconnect'))
 
 
 def witness(pid):
@@ -159,7 +167,9 @@ class NativeSession:
     # ]
     def close_input(self, *, reason='manual', settled_age=None):
         from .settlement import settlement_blockers
-        blockers = settlement_blockers(self.record, ignore_control=(self.settlement_probe or {}).get('request_id'))
+        # A deliberate operator close holds only on work it could lose; the collector holds on all.
+        blockers = settlement_blockers(self.record, ignore_control=(self.settlement_probe or {}).get('request_id'),
+                                       automatic=reason == 'collected')
         if blockers:
             raise RuntimeError('cannot close input with unsettled work: ' + '; '.join(blockers))
         self.event('input_close_authorized', {'reason': reason, 'settled_age_seconds': settled_age})
@@ -207,7 +217,8 @@ class NativeSession:
             if item == 'close_input':
                 from .settlement import settlement_blockers
                 blockers = settlement_blockers({**self.record, 'state': 'ready'},
-                    ignore_control=(self.settlement_probe or {}).get('request_id'))
+                    ignore_control=(self.settlement_probe or {}).get('request_id'),
+                    automatic=self.record.get('close_reason') == 'collected')
                 if blockers or self.close_revision != self.work_revision:
                     self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
                     self.update(state='ready', close_reason=None, collected_settled_age_seconds=None,
@@ -784,16 +795,26 @@ class NativeSession:
             if busy:
                 raise RuntimeError('busy: ' + busy + '; wait or interrupt')
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
-                raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld')
+                raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld '
+                                   '(press Re-check settings, or apply the model/thinking again)')
             # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the
             # conversation and are its doorbell: they never block Dan's next message. Only an active
             # native retry does.
             if self.record.get('native_retry_active'):
                 raise RuntimeError('busy: native retry unsettled')
-            if self.record.get('pending_escalations'):
-                raise RuntimeError('pending escalation; explicit operator disposition required')
+            superseded = None
             if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
-                raise RuntimeError('pending recovery; ordinary Send withheld')
+                # Dan's own message replaces a still-scheduled automatic `continue` (two inputs
+                # would race); a recovery already claimed or sending is in flight and still waits.
+                rid = self.record['pending_recovery']
+                action = self.host.supervisor.actions.get((self.record['execution_id'], rid))
+                recovery = self.store.get('recoveries', self.sid, rid)
+                if (action is not None and not action.done()) or (recovery or {}).get('status') in ('claimed', 'accepted'):
+                    raise RuntimeError('busy: an automatic recovery is sending its continue right now; wait a moment')
+                if recovery and recovery.get('status') == 'scheduled':
+                    recovery.update(status='cancelled', operator_disposition="superseded by Dan's explicit Send " + mid)
+                    self.store.put('recoveries', self.sid, recovery, rid)
+                superseded = rid
             receipt = {'execution_id': self.record['execution_id'], 'generation': self.generation,
                 'message_uuid': mid, 'original': original, 'submitted': submitted,
                 'original_sha256': hashlib.sha256(original.encode()).hexdigest(),
@@ -802,6 +823,15 @@ class NativeSession:
                  'started': False, 'completed': False, 'results': []}
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
+            if self.record.get('pending_escalations'):
+                if self.record.get('role') != 'Manager':
+                    # A seat's escalation goes to its owning Conductor, who dispositions it first.
+                    raise RuntimeError('pending escalation; explicit operator disposition required')
+                # A Manager's escalations are addressed to Dan, and Dan is the one sending: they are
+                # shown beside the conversation and recorded on this receipt, never a refusal.
+                receipt['escalations_open_at_send'] = list(self.record['pending_escalations'])
+            if superseded:
+                receipt['superseded_recovery'] = superseded
             if self.infrastructure_error:
                 raise RuntimeError('durability unavailable: Send refused')
             self.store.put('receipts', self.sid, receipt, mid)
@@ -812,7 +842,11 @@ class NativeSession:
             self.reset_settlement()
             self.context_revision += 1
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
-                        last_retry=None, last_rate_limit_info=None)
+                        last_retry=None, last_rate_limit_info=None,
+                        **({'pending_recovery': None} if superseded else {}))
+            if superseded:
+                self.host.supervisor.incident(self.record, 'recovery_superseded', 'retain', mids=[mid],
+                    detail={'recovery_id': superseded, 'by': 'explicit Send', 'original_replay': False})
             payload = {'type': 'user', 'uuid': mid, 'session_id': self.sid,
                        'message': {'role': 'user', 'content': submitted}, 'parent_tool_use_id': None}
             receipt['intent_cursor'] = self.enqueue((json.dumps(payload, ensure_ascii=False) + '\n').encode(),
@@ -942,7 +976,7 @@ class Host:
                             {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
                     self.store.put('recoveries', record['native_uuid'], action, action['recovery_id'])
             incomplete = [r['message_uuid'] for r in self.store.receipts(record['native_uuid'])
-                          if not r.get('completed') and not r.get('superseded_by_recovery')]
+                          if not r.get('completed') and not released_receipt(r)]
             if incomplete and record.get('execution_id'):
                 if alive or held:
                     self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
@@ -1062,7 +1096,7 @@ class Host:
                     'actual_effort': None, 'auth': auth, 'run_dir': str(run_dir),
                     'state': 'launching', 'owner': 'host', 'initialized': False,
                     'pending_message_uuids': [r['message_uuid'] for r in self.store.receipts(sid)
-                                                if not r.get('completed') and not r.get('superseded_by_recovery')], 'launch': spec['safe'],
+                                                if not r.get('completed') and not released_receipt(r)], 'launch': spec['safe'],
                     'last_activity_at': self.supervisor.clock(), 'setting_control_pending': True,
                     # A resume starts a fresh native generation; the old generation's retry and
                     # background markers are dead evidence and are never copied into it.
@@ -1150,7 +1184,7 @@ class Host:
     #   id=opc@Host.reconnect,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Idempotent exact-conversation transport restoration; concurrent old-generation requests reuse one live owner and never send or replay a message.,
+    #   comment=Idempotent exact-conversation transport restoration under the shared reconnect_blockers rule; a proved-gone owner's dead-generation markers and uncertain inputs are released with a logged incident, never replayed; a live owner is reused.,
     # ]
     async def reconnect(self, *, execution_id, generation):
         sid = native_id(execution_id)
@@ -1177,25 +1211,53 @@ class Host:
                     await asyncio.sleep(.05)
                 old = self.state(sid)
             if session and session.record.get('owner') != 'gone':
-                raise RuntimeError('old owner drains are unsettled; reconnect withheld')
-            if old.get('owner') != 'gone' or old.get('state') not in ('exited', 'launch_failed'):
-                raise RuntimeError('old owner is not proved gone; reconnect withheld')
-            if old.get('state') != 'launch_failed' and (not old.get('process_witness') or not old.get('pid')):
-                raise RuntimeError('old PID/start identity is unknown; reconnect withheld')
-            if old.get('process_witness') and witness(old['pid']) == old['process_witness']:
-                raise RuntimeError('old PID/start witness still alive; reconnect withheld')
-            # launch rechecks witness and acquires the UUID flock before spawning. These holds
-            # describe uncertain semantic effects, not permission to erase/replay old receipts.
-            if (old.get('pending_message_uuids') or old.get('pending_recovery') or
-                    old.get('pending_escalations') or old.get('infrastructure_error') or
-                    old.get('protocol_attention') or old.get('settings_mismatch')):
-                raise RuntimeError('conversation has unresolved prior work/effects; inspect receipts before reconnect')
+                raise RuntimeError('its previous Claude process is still draining its output; wait a moment and Send again.')
+            from .settlement import DEAD_GENERATION_HOLDS, reconnect_blockers
+            recovery = (self.store.get('recoveries', sid, old['pending_recovery'])
+                        if old.get('pending_recovery') else None)
+            action = self.supervisor.actions.get(('cc-' + sid, (recovery or {}).get('recovery_id')))
+            blockers = reconnect_blockers(old, policy=RECONNECT_POLICY,
+                witness_alive=bool(old.get('process_witness') and witness(old['pid']) == old['process_witness']),
+                recovery_status='claimed' if action is not None and not action.done() else (recovery or {}).get('status'))
+            if blockers:
+                raise RuntimeError(blockers[0])
             if generation != old['generation']:
                 raise RuntimeError('conversation changed and is no longer live; select its current generation')
+            # The old owner is proved gone (witness absent, drains settled; launch reacquires the
+            # UUID lock). What the dead generation left behind is evidence, never a hold: its
+            # uncertain inputs stay uncertain and are never replayed, but a new process can never
+            # answer them, so they no longer gate the new generation's Send.
+            released = {key: old.get(key) for key in DEAD_GENERATION_HOLDS if old.get(key)}
+            uncertain = []
+            for receipt in self.store.receipts(sid):
+                if not receipt.get('completed') and not released_receipt(receipt):
+                    receipt['released_by_reconnect'] = {'from_generation': old['generation'], 'at': time.time(),
+                        'effects': 'uncertain; inspect the transcript before relying on or repeating it'}
+                    self.store.put('receipts', sid, receipt, receipt['message_uuid'])
+                    uncertain.append(receipt['message_uuid'])
+            if recovery and recovery.get('status') == 'scheduled':
+                # Dan's own next message replaces the automatic generic `continue`; two inputs
+                # would race. The recovery stays in the journal with this disposition.
+                recovery.update(status='cancelled', operator_disposition=(
+                    "superseded: Dan's Send reconnected the conversation and carries his next message"))
+                self.store.put('recoveries', sid, recovery, recovery['recovery_id'])
+                stored = self.store.get('sessions', sid)
+                stored['pending_recovery'] = None
+                self.store.put('sessions', sid, stored)
+                if session is not None:
+                    session.record['pending_recovery'] = None
+                released['pending_recovery'] = recovery['recovery_id']
+            if released or uncertain:
+                self.supervisor.incident(self.state(sid), 'dead_generation_holds_released', 'retain',
+                    detail={'reason': 'reconnect: the previous process is proved gone, so these markers '
+                                      'describe it and no longer gate the conversation',
+                            'released': released, 'uncertain_message_uuids': uncertain,
+                            'message_replayed': False})
             row = await self.resume_snapshot(sid)
             session = self.sessions[sid]
             session.event('conversation_reconnected', {'expected_generation': generation,
-                'generation': row['generation'], 'message_replayed': False})
+                'generation': row['generation'], 'message_replayed': False,
+                'released_dead_generation_holds': sorted(released), 'uncertain_message_uuids': uncertain})
             return row
 
     # @beacon[
@@ -1267,11 +1329,13 @@ class Host:
                 if session.settled_since is not None else None),
                 'collection_threshold_seconds': self.collection_threshold,
                 'collection_eligible': eligible(session),
-                'collection_check_in_progress': session.collection_in_progress}
+                'collection_check_in_progress': session.collection_in_progress,
+                'reconnect_policy': RECONNECT_POLICY}
         record = self.store.get('sessions', sid)
         if record is None:
             raise ValueError('unknown exact execution ID')
-        return record
+        # Readers (the pane) apply exactly this host's reconnect rule, never a guessed one.
+        return {**record, 'reconnect_policy': RECONNECT_POLICY}
 
     def session(self, execution_id, generation):
         sid = native_id(execution_id)
@@ -1406,7 +1470,7 @@ class Host:
         if method == 'state':
             return self.state(**params)
         if method == 'list':
-            records = {row['native_uuid']: row for row in self.store.sessions()}
+            records = {row['native_uuid']: {**row, 'reconnect_policy': RECONNECT_POLICY} for row in self.store.sessions()}
             records.update({sid: self.state(sid) for sid in self.sessions})
             return list(records.values())
         if method == 'send':

@@ -80,6 +80,8 @@
     function reconnectable(row) { return row?.source==='host' && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
     function successor(row) { return row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
     function endedText(row) { const live=successor(row);const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':' No live Manager in this workspace is ready yet; the list refreshes automatically.';
+      if(row?.capabilities?.reconnect!==true && typeof row?.reconnectBlocked==='string' && row.reconnectBlocked)
+        return 'This Manager has ended and Send cannot reconnect it: '+row.reconnectBlocked+replacement;
       return sleeping(row) ? 'This Manager is sleeping (reconnects on Send).'+replacement : 'This Manager has ended.'+replacement+' Send to it reconnects the conversation.'; }
     function evidence(value) { return value===undefined || value===null ? 'unknown' : typeof value==='string' ? value : JSON.stringify(value); }
     // The context figure rides the same page responses as the conversation; it is the
@@ -154,13 +156,23 @@
     function sessionStatus(row) {
       return `${roleLabel(row)} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`;
     }
+    // @beacon[
+    //   id=opc-pane@activeNow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Sidebar spinner from host signals only (own turn open, Send unanswered) plus the selected view's live activity while that view's own poll keeps it fresh; a paused or stalled view can never freeze a spinner on an idle Manager.,
+    // ]
     // Working right now (host signals only): the Manager's own turn is open, a Send is
     // still unanswered, or the live stream says it is thinking/writing/running a tool.
+    // The selected view's liveState counts only while its own poll keeps it fresh: a view
+    // paused on an older page (or backing off) stops refreshing it, and a stale snapshot
+    // must never override the inventory's host truth (refreshed every 10 s).
     function activeNow(row) {
       if(row?.source!=='host' || ended(row))return false;
-      const live=state.session?.sessionRef===row.sessionRef && state.liveState ? {...row,...state.liveState} : row;
+      const fresh=state.session?.sessionRef===row.sessionRef && !!state.liveState && Date.now()-(state.liveStateAt||0)<5000;
+      const live=fresh ? {...row,...state.liveState} : row;
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0) ||
-        (state.session?.sessionRef===row.sessionRef && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
+        (fresh && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
     }
     function backgroundCount(row) {
       const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState : row,tasks=live?.background_tasks;
@@ -267,7 +279,7 @@
       if(data.hostLaunch || (['launching','initializing'].includes(previousState) && data.liveState?.state==='ready') ||
           Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
-      if(Object.hasOwn(data,'liveState'))state.liveState=data.liveState;
+      if(Object.hasOwn(data,'liveState')){state.liveState=data.liveState;state.liveStateAt=Date.now();}
       if(Object.hasOwn(data,'liveState') && state.session?.source==='host' && role(state.session)==='manager')state.parentLive=data.liveState;
       if(state.session) {
         const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);

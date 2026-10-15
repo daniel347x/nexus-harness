@@ -224,12 +224,9 @@ class Harness:
 
 @pytest.mark.parametrize("field,value", [
     ("pending_message_uuids", ["11111111-1111-1111-1111-111111111111"]),
-    ("setting_control_pending", True),
-    ("settings_mismatch", True),
     ("native_retry_active", True),
     ("background_unsettled", True),
     ("pending_recovery", "recovery-key"),
-    ("pending_escalations", ["incident-key"]),
     ("infrastructure_error", "sqlite3.OperationalError"),
 ])
 def test_any_unsettled_session_refuses_before_anything_else(field, value):
@@ -239,6 +236,22 @@ def test_any_unsettled_session_refuses_before_anything_else(field, value):
     assert "unsettled work" in str(refused.value)
     assert h.client.methods == ["list"]          # the refusal needs the least contact
     assert h.kills == [] and h.starts == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("setting_control_pending", True),
+    ("settings_mismatch", True),
+    ("pending_escalations", ["incident-key"]),
+    ("protocol_attention", True),
+    ("financial_route_attention", True),
+])
+def test_markers_a_close_cannot_lose_are_reported_never_blocking(field, value):
+    """Guard sweep: settings are re-verified by the next generation, escalations and protocol
+    evidence stay in the durable feed, and a financial-attention process is better closed."""
+    h = Harness([rec(9001, state="ready", owner="host", initialized=True, **{field: value})])
+    report = h.restart(close_idle=True)
+    assert h.kills == [HOST_PID] and h.starts == 1
+    assert "close_input" in h.client.methods
 
 
 def test_a_live_owner_without_close_idle_refuses():
@@ -253,7 +266,6 @@ def test_a_live_owner_without_close_idle_refuses():
 @pytest.mark.parametrize("state,owner,initialized", [
     ("initializing", "host", False),
     ("launching", "host", False),
-    ("launch_blocked", "host", False),
     ("ownership_unknown", "unknown", False),
     ("ready", "gone", True),    # inconsistent record: gone owner, non-exit state
 ])
@@ -264,6 +276,14 @@ def test_close_idle_refuses_a_session_that_is_not_an_idle_ready_session(state, o
     assert any(reason in str(refused.value) for reason in ("not an idle", "witness", "ownership uncertainty"))
     assert "close_input" not in h.client.methods
     assert h.kills == [] and h.starts == 0
+
+
+def test_close_idle_closes_a_process_the_host_blocked_for_auth_or_billing():
+    """A launch_blocked owner was a permanent restart refusal; closing it is the safe direction."""
+    h = Harness([rec(9001, state="launch_blocked", owner="host", initialized=False)])
+    h.restart(close_idle=True)
+    assert "close_input" in h.client.methods
+    assert h.kills == [HOST_PID] and h.starts == 1
 
 
 def test_close_idle_refuses_a_ready_session_with_no_verifiable_pid_witness():

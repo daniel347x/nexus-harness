@@ -44,7 +44,9 @@ def host_record(uuid_value, *, role='Manager', cwd=CWD, state='ready', owner='ho
         'last_activity_at': started_at, 'pending_message_uuids': [], 'background_tasks': {},
         'background_unsettled': False, 'pending_escalations': [], 'pending_recovery': None,
         'native_retry_active': False, 'setting_control_pending': False,
-        'controls_effective': {'model': 'claude-sonnet-5-5', 'effort': 'high', 'generation': generation}}
+        'controls_effective': {'model': 'claude-sonnet-5-5', 'effort': 'high', 'generation': generation},
+        # Every host-launched record carries its native PID/start witness (reconnect checks it).
+        'pid': 40000 + generation, 'process_witness': {'pid': 40000 + generation, 'start_ticks': '1', 'boot_id': 'fixture'}}
     if label is not None:
         record['label'] = label
     if close_reason is not None:

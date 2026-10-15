@@ -255,7 +255,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.request('/api/claude/state', 'POST', body)[0], 405)
         self.assertEqual(self.query('state', path='/tmp/no')[0], 400)
         self.assertEqual(self.request('/api/claude/send', 'OPTIONS')[0], 403)
-        for operation in ([], {}, None, 'launch', 'get_settings'):
+        for operation in ([], {}, None, 'launch', 'set_settings'):  # get_settings is the explicit Re-check (guard sweep)
             control = {'schemaVersion':1, 'backend':'claude', **self.identity,
                 'requestId':str(uuid.uuid4()), 'operation':operation}
             self.assertEqual(self.request('/api/claude/control', 'POST', control)[0], 400)

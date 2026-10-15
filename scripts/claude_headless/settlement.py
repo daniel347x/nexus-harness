@@ -1,35 +1,59 @@
-"""The single process-close predicate. Silence is never evidence of settlement."""
+"""The single process-close predicate and the single reconnect predicate.
+
+Silence is never evidence of settlement. The host and the pane both import these, so they
+cannot disagree about what blocks a close, a restart or a reconnect.
+"""
+
+RECONNECT_POLICY = 2
+"""Version of :func:`reconnect_blockers` this code enforces. The host stamps it on every record it
+returns, so a pane always applies the exact rule of the host that answered (an older host's
+records carry none and get the legacy rule, policy 1)."""
+
+DEAD_GENERATION_HOLDS = ('protocol_attention', 'settings_mismatch', 'setting_control_pending',
+                         'infrastructure_error', 'incident_unpersisted')
+"""Markers that describe what a proved-gone process did, never anything that can still happen.
+A reconnect starts a new generation without them (settings are re-verified natively, a new
+stream is parsed afresh) and logs their old values; resume has always ignored them."""
 
 
 # @beacon[
 #   id=opc@process_settlement_blockers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared close collector and restart holds; native work and unknown evidence fail closed independently of elapsed silence.,
+#   comment=Shared close/collector/restart holds; the automatic collector holds on every marker, a deliberate operator close or restart only on work a close could lose (others are reported). Silence is never settlement.,
 # ]
-def settlement_blockers(record, *, require_native=None, ignore_control=None):
+def settlement_blockers(record, *, require_native=None, ignore_control=None, automatic=True):
+    """Reasons a process must not be closed now.
+
+    ``automatic=False`` is a deliberate operator close or guarded restart: the holds marked
+    advisory below protect nothing such a close could lose (settings are re-verified by the next
+    generation, escalations and protocol evidence stay in the durable feed, a financial-attention
+    process is better closed than kept), so they are reported by :func:`settlement_advisories`
+    instead of blocking. The automatic collector keeps every hold: when in doubt it simply leaves
+    the process running, which costs Dan nothing.
+    """
     reasons = []
     pending = record.get('pending_message_uuids') or []
     if pending:
         reasons.append(f'accepted input awaiting a result ({len(pending)} message UUID(s))')
-    for key, explanation in (
-        ('setting_control_pending', 'settings control pending (native applied readback unfinished)'),
-        ('settings_mismatch', 'effective settings unverified or mismatched'),
-        ('native_retry_active', 'native retry active'),
-        ('background_unsettled', 'background tasks unsettled'),
-        ('background_tasks', 'registered background task(s) present'),
-        ('pending_recovery', 'a scheduled recovery is pending'),
-        ('pending_escalations', 'pending escalation(s) awaiting operator disposition'),
-        ('protocol_attention', 'protocol attention; work evidence is incomplete'),
-        ('pending_native_requests', 'native permission/dialog request awaiting delivery'),
-        ('native_queued_turns', 'native queued turn(s) pending'),
-        ('financial_route_attention', 'native financial route attention'),
-        ('stdout_eof', 'native reply channel EOF'),
+    for key, explanation, advisory in (
+        ('setting_control_pending', 'settings control pending (native applied readback unfinished)', True),
+        ('settings_mismatch', 'effective settings unverified or mismatched', True),
+        ('native_retry_active', 'native retry active', False),
+        ('background_unsettled', 'background tasks unsettled', False),
+        ('background_tasks', 'registered background task(s) present', False),
+        ('pending_recovery', 'a scheduled recovery is pending', False),
+        ('pending_escalations', 'pending escalation(s) awaiting operator disposition', True),
+        ('protocol_attention', 'protocol attention; work evidence is incomplete', True),
+        ('pending_native_requests', 'native permission/dialog request awaiting delivery', False),
+        ('native_queued_turns', 'native queued turn(s) pending', False),
+        ('financial_route_attention', 'native financial route attention', True),
+        ('stdout_eof', 'native reply channel EOF', False),
     ):
-        if record.get(key):
+        if record.get(key) and (automatic or not advisory):
             reasons.append(explanation)
     controls = [rid for rid in record.get('pending_control_requests', []) if rid != ignore_control]
-    if controls:
+    if controls and automatic:
         reasons.append('native control reply pending')
     if record.get('infrastructure_error'):
         reasons.append(f"host-reported durability failure: {record['infrastructure_error']}")
@@ -46,6 +70,66 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None):
             reasons.append('native session state is not verified idle')
         if record.get('background_level_known') is not True:
             reasons.append('native background task level is unknown')
-        if record.get('state') != 'ready' or record.get('owner') != 'host':
+        # An operator may also close a process the host blocked for auth/financial reasons:
+        # closing it is the safe direction, and a blocked state is never cleared otherwise.
+        closable = ('ready',) if automatic else ('ready', 'launch_blocked')
+        if record.get('state') not in closable or record.get('owner') != 'host':
             reasons.append('native transport is not a ready owned process')
     return reasons
+
+
+def settlement_advisories(record, *, ignore_control=None):
+    """What a deliberate operator close or restart reports but does not block on."""
+    full = settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=True)
+    held = set(settlement_blockers(record, ignore_control=ignore_control, require_native=False, automatic=False))
+    return [reason for reason in full if reason not in held]
+
+
+def owner_proved_gone(record):
+    """The record's own proof that no process of this conversation can still run."""
+    return record.get('owner') == 'gone' and record.get('state') in ('exited', 'launch_failed')
+
+
+# @beacon[
+#   id=opc@reconnect_blockers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one reconnect rule for host and pane: plain-words reasons (each naming the way out) why Send cannot reconnect an ended Manager; dead-generation markers never block once the owner is proved gone.,
+# ]
+def reconnect_blockers(record, *, policy=None, witness_alive=False, recovery_status=None):
+    """Plain-words reasons Send cannot reconnect this ended conversation, each naming the way
+    out; an empty list means it can. One rule for the host's ``reconnect`` and the pane's offer.
+
+    ``policy`` defaults to the record's own ``reconnect_policy`` stamp (absent = 1, the legacy
+    rule of a host that predates this function). ``witness_alive``/``recovery_status`` are the
+    host's extra facts (the pane cannot see /proc or the recovery journal; the host still
+    refuses with its exact reason if one of them holds).
+    """
+    if policy is None:
+        policy = record.get('reconnect_policy', 1)
+    fresh = ' Start a fresh conversation with ＋ New Manager; this one stays in the list.'
+    if record.get('role') != 'Manager':
+        return ['only a registered Manager conversation can be reconnected from the pane.']
+    if not owner_proved_gone(record):
+        return ['its previous Claude process is not proved gone yet (owner '
+                f"{record.get('owner')!r}, state {record.get('state')!r}); wait a moment and Send again."
+                + (fresh if record.get('state') == 'ownership_unknown' else '')]
+    if record.get('state') != 'launch_failed' and (not record.get('process_witness') or not record.get('pid')):
+        return ['the identity of its previous Claude process is unknown, so a second process could run '
+                'beside it.' + fresh]
+    if witness_alive:
+        return ['its previous Claude process is still running, so a second one would write to the same '
+                'conversation; wait for it to exit, then Send again.']
+    if policy < 2:
+        legacy = [key for key in ('pending_message_uuids', 'pending_recovery', 'pending_escalations',
+                                  'infrastructure_error', 'protocol_attention', 'settings_mismatch')
+                  if record.get(key)]
+        if legacy:
+            return ['the running Claude host still uses its old reconnect rule and refuses while '
+                    f"{', '.join(legacy)} is recorded on the ended process." + fresh +
+                    ' The next guarded host restart installs the new rule, after which Send reconnects it.']
+        return []
+    if record.get('pending_recovery') and recovery_status in ('claimed', 'accepted'):
+        return ['an automatic crash recovery is reconnecting this conversation right now; wait a moment, '
+                'then Send again.']
+    return []

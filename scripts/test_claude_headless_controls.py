@@ -302,17 +302,35 @@ def test_model_change_cannot_silently_alter_effort():
 
 def test_second_setter_refuses_in_flight_and_corrects_after_terminal_reply():
     async def scenario():
-        for state in ('pending', 'replied', 'uncertain'):
+        for state in ('pending', 'replied'):
             session = FakeSession(sid=f'fake-{state}')
             session.record.update(setting_control_pending=True, setting_control_state=state,
                                   setting_control_request_id='rid-old',
                                   setting_control_block_reason='awaiting_native_reply')
             session.store.put('controls', session.sid, {
                 'request_id': 'rid-old', 'operation_class': 'setting', 'requested': {'model': 'sonnet'},
-                'state': state, 'blocks_send': True, 'dispatched_at': 1.0}, 'rid-old')
+                'state': state, 'blocks_send': True, 'dispatched_at': 1.0, 'dispatched_generation': 1}, 'rid-old')
             with pytest.raises(RuntimeError, match='without a native terminal reply'):
                 await controls.dispatch_control(session, 'set_model', {'model': 'opus'})
             assert session.requests == []
+
+        # Guard sweep: an uncertain outcome, or a setter from an ended generation (its reply can
+        # never arrive), is superseded by a new explicit setter whose own readback decides.
+        for sid, state, generation in (('fake-uncertain', 'uncertain', 1), ('fake-dead-generation', 'pending', 1)):
+            session = FakeSession(sid=sid, generation=2 if sid == 'fake-dead-generation' else 1)
+            session.record.update(setting_control_pending=True, setting_control_state=state,
+                                  setting_control_request_id='rid-old',
+                                  setting_control_block_reason='uncertain_outcome')
+            session.store.put('controls', session.sid, {
+                'request_id': 'rid-old', 'operation_class': 'setting', 'requested': {'model': 'sonnet'},
+                'state': state, 'blocks_send': True, 'dispatched_at': 1.0, 'dispatched_generation': generation}, 'rid-old')
+            session.script('set_model', lambda rid, request: reply(rid))
+            session.script('get_settings', lambda rid, request: reply(
+                rid, response=readback(model='claude-opus-4-6', effort='low')))
+            result = await controls.dispatch_control(session, 'set_model', {'model': 'opus'})
+            assert result['state'] == 'applied', sid
+            assert controls.receipt(session, 'rid-old')['state'] == 'superseded'
+            assert controls.settings_gate(session)['blocked'] is False
 
         session = FakeSession(sid='fake-correction')
         session.record.update(setting_control_pending=True, setting_control_state='mismatch',
@@ -333,15 +351,29 @@ def test_second_setter_refuses_in_flight_and_corrects_after_terminal_reply():
     asyncio.run(scenario())
 
 
-def test_setter_refuses_native_retry_background_and_recovery():
+def test_setter_waits_for_retry_and_own_turn_but_not_background_or_recovery():
     async def scenario():
-        for field, value in (('native_retry_active', True), ('background_unsettled', True),
-                             ('pending_recovery', 'recovery-1')):
-            session = FakeSession(sid=f'fake-{field}')
-            session.record[field] = value
+        for values in ({'native_retry_active': True},
+                       {'native_state_required': True, 'native_session_state': 'running'},
+                       {'native_state_required': True, 'native_session_state': 'running', 'primary_turn_open': True}):
+            session = FakeSession(sid='fake-' + '-'.join(sorted(values)))
+            session.record.update(values)
             with pytest.raises(RuntimeError, match='wait for it'):
                 await controls.dispatch_control(session, 'set_model', {'model': 'sonnet'})
             assert session.requests == []
+        # Guard sweep: background agents/tasks keep the choices they started with, and a
+        # scheduled recovery re-checks the settings gate before sending: neither blocks a
+        # change between the Manager's own turns any more.
+        for values in ({'background_unsettled': True, 'background_tasks': {'t': {'task_id': 't'}}},
+                       {'pending_recovery': 'recovery-1'},
+                       {'native_state_required': True, 'native_session_state': 'running', 'primary_turn_open': False}):
+            session = FakeSession(sid='fake-ok-' + '-'.join(sorted(values)), effective={'model': 'claude-haiku-4-5', 'effort': 'low'})
+            session.record.update(values)
+            session.script('set_model', lambda rid, request: reply(rid))
+            session.script('get_settings', lambda rid, request: reply(
+                rid, response=readback(model='claude-sonnet-4-6', effort='low')))
+            result = await controls.dispatch_control(session, 'set_model', {'model': 'sonnet'})
+            assert result['state'] == 'applied', values
     asyncio.run(scenario())
 
 

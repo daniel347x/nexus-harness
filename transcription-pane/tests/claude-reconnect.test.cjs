@@ -343,3 +343,24 @@ test('a reconnect that finds the same live generation reuses it and sends to it 
   assert.equal(sends(f)[0].targetRef,f.server.newRef);
   assert.equal(f.api.state.claudeTarget.lifecycle,'live');
 });
+
+test('guard sweep: a refused reconnect keeps the host reason on screen with the way out, and the target is not treated as broken',{timeout:20000},async()=>{
+  const reason='the running Claude host still uses its old reconnect rule and refuses while protocol_attention is recorded on the ended process. Start a fresh conversation with ＋ New Manager; this one stays in the list.';
+  const f=setup();f.box.value='keep me';f.server.reconnectError={status:409,message:reason};
+  await f.api.send();
+  assert.equal(sends(f).length,0);assert.equal(f.box.value,'keep me');
+  assert.match(f.el('status').textContent,/Not sent — Claude would not reconnect Manager-Session-181: the running Claude host still uses its old reconnect rule/);
+  assert.match(f.el('status').textContent,/New Manager/);
+  assert.equal(f.api.state.claudeTargetError,null);                 // not a broken target: no flash-and-replace
+  assert.ok(!f.server.calls.some(c=>c.url.startsWith('/api/claude/sessions')));
+  f.api.renderTarget();
+  assert.match(f.el('backend-status').textContent,/could not be reconnected: the running Claude host/);
+});
+
+test('guard sweep: an ended Manager the host will not reconnect says why instead of promising a reconnect',()=>{
+  const f=setup({target:sleepingTarget({lifecycle:'ended',capabilities:{nativeInput:false,controls:false,reconnect:false},
+    reconnectBlocked:'its previous Claude process is not proved gone yet (owner \'unknown\', state \'ownership_unknown\'); wait a moment and Send again.'})});
+  const text=f.api.endedManagerText(f.api.state.claudeTarget);
+  assert.match(text,/Send cannot reconnect it: its previous Claude process is not proved gone yet/);
+  assert.doesNotMatch(text,/Send to it reconnects/);
+});

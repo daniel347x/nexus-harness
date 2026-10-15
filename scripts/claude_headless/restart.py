@@ -61,12 +61,22 @@ def socket_path_of(client) -> str:
 #   id=opc@claude_restart_settlement,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Names every marker that makes a host session unsettled; only records with a live or unproved owner are held by it.,
+#   comment=The host's own close predicate in operator mode: holds only on losable work of a live or unproved owner; settings/escalation/protocol/financial markers are reported, never blocking.,
 # ]
 def settlement_blockers(record: dict) -> list[str]:
-    """Use the host's process-close predicate, not a second restart-specific rule."""
+    """Use the host's process-close predicate, not a second restart-specific rule.
+
+    A guarded restart is a deliberate operator close: it holds only on work a close could lose
+    (inputs awaiting a result, native turns, background tasks, retries, permission requests,
+    queued turns, scheduled recovery, ownership doubt). Settings, escalations, protocol and
+    financial markers are reported (:func:`settlement_advisories`) but never block it."""
     from .settlement import settlement_blockers as process_blockers
-    return process_blockers(record)
+    return process_blockers(record, automatic=False)
+
+
+def settlement_advisories(record: dict) -> list[str]:
+    from .settlement import settlement_advisories as advisories
+    return advisories(record)
 
 
 def owner_proved_dead(record: dict) -> bool:
@@ -251,7 +261,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             state = record.get("state")
             if state in ("input_closing", "exited_draining"):
                 continue  # already closing/draining; wait for the proved exit below
-            if state != "ready" or not record.get("initialized") or record.get("owner") == "gone":
+            if (state not in ("ready", "launch_blocked") or record.get("owner") == "gone"
+                    or (state == "ready" and not record.get("initialized"))):
                 raise RestartRefused(
                     f"refusing to close or signal {session_label(record)}: {state!r} is not an idle "
                     "ready session; review it before restarting")
@@ -287,6 +298,10 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
             if late_historical:
                 detail += ". " + historical_note(late_historical)
             raise RestartRefused(detail)
+        advisories = [{"session": session_label(record), "markers": settlement_advisories(record)}
+                      for record in final_rows if settlement_advisories(record)]
+        if advisories:
+            report["phases"]["reported_not_blocking"] = advisories
         if late_historical:
             report["phases"]["historical_records"] = [
                 {"session": session_label(record), "markers": reasons}

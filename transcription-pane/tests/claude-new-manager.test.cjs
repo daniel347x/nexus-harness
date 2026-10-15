@@ -126,3 +126,13 @@ test('an empty name is refused before any request', async () => {
   assert.match(f.el('claude-new-status').textContent, /Type a name first/);
   assert.equal(server.calls.length, 0);
 });
+
+test('guard sweep: an earlier Send whose turn completed never holds later Sends, even without a byte-exact echo', () => {
+  const {f} = setup();
+  const t = f.api.state.claudeTarget;
+  const op = {schemaVersion:1,target:t,messageUuid:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',original:'x',submitted:'x',acknowledged:false};
+  f.api.state.claudeSend = op;
+  assert.equal(f.api.pendingConversationSend(t), op);                       // still unresolved: held
+  op.receipt = {durable:true, completed:true};                              // native result for that UUID
+  assert.equal(f.api.pendingConversationSend(t), null);
+});

@@ -359,3 +359,17 @@ test('Dan: turns are told apart and tool-result carrier records fold away',async
   assert.equal(f.api.state.rows.get('h1').node.classList.contains('event-silent'),true);
   assert.equal(f.api.state.rows.get('r6').node.classList.contains('turn-mid'),true); // a later tool call reopens the round
 });
+test('guard sweep: a stale live-state snapshot never freezes the sidebar spinner on an idle Manager',async()=>{
+  // 182's false yellow spinner: the selected view stopped refreshing (paused on an older page)
+  // while its last snapshot said 'permission'; the host meanwhile had the Manager idle.
+  const live={...host,capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',primary_turn_open:false,pending_message_uuids:[]};
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:[live],status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/events'))return page([tool(1)],{liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[],activity:{state:'permission'}}});
+  });
+  f.setNow(1_000_000);await f.api.list();await f.api.browse(live);await f.flush();
+  const item=()=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found[0];};
+  assert.equal(item().classList.contains('active'),true);          // fresh observation: shown
+  f.setNow(1_000_000+20_000);await f.api.list();                    // the view went quiet; inventory refreshed
+  assert.equal(item().classList.contains('active'),false);         // host truth: idle, no spinner
+});

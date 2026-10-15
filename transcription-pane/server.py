@@ -908,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             else:
                 operation = args.get('operation')
-                additions = {'set_model': {'model'}, 'apply_effort': {'effort'}, 'interrupt': set()}
+                additions = {'set_model': {'model'}, 'apply_effort': {'effort'}, 'interrupt': set(), 'get_settings': set()}
                 if not isinstance(operation, str) or operation not in additions:
                     raise ReaderError(400, 'schema', 'unsupported Manager control')
                 allowed |= {'requestId', 'operation'} | additions[operation]

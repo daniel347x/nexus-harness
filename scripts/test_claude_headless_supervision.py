@@ -160,6 +160,12 @@ def test_unknown_escalation_and_operator_disposition(tmp_path,role,target):
             assert incident['escalation']['owning_conductor']=='[ap:CONDUCTOR]'
             assert incident['escalation']['status']=='pending'
             assert not host.store.records('recoveries')
+            if role == 'Manager':
+                # Guard sweep: a Manager's escalation is addressed to Dan, who is the sender; his
+                # Send proceeds and the receipt records which escalations were open at the time.
+                receipt = await session.send(str(uuid.uuid4()), 'x','x')
+                assert receipt['escalations_open_at_send'] == [incident['incident_id']]
+                return
             with pytest.raises(RuntimeError,match='escalation'):
                 await session.send(str(uuid.uuid4()), 'x','x')
             host.supervisor.resolve_incident(session.sid, incident['incident_id'], 'Operator inspected fixture; next turn authorized')

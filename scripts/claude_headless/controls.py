@@ -462,11 +462,15 @@ def _require_ready_idle(session):
         raise RuntimeError('native session not initialized and Max-confirmed/ready')
     if session.pending:
         raise RuntimeError('busy: model/effort changes are idle-only; wait or explicitly interrupt')
-    for field, reason in (('native_retry_active', 'a native retry is active'),
-                          ('background_unsettled', 'background work is unsettled'),
-                          ('pending_recovery', 'a crash recovery is pending')):
-        if session.record.get(field):
-            raise RuntimeError(f'busy: {reason}; model/effort changes wait for it')
+    # The Manager's OWN turn is what a mid-turn switch could split. Background agents/tasks
+    # keep the choices they started with, and a scheduled recovery re-checks the settings gate
+    # before it sends, so neither blocks a change between turns any more.
+    from .host import own_turn_busy
+    busy = own_turn_busy(session.record) if isinstance(session.record, dict) else None
+    if busy and session.record.get('native_state_required'):
+        raise RuntimeError(f'busy: {busy}; model/effort changes wait for it')
+    if session.record.get('native_retry_active'):
+        raise RuntimeError('busy: a native retry is active; model/effort changes wait for it')
 
 
 def _check_generation(session, generation):
@@ -795,11 +799,16 @@ async def _setting_operation(session, method, requested, *, generation, authorit
         _require_ready_idle(session)
         restore_setting_gate(session)
         prior_state = session.record.get('setting_control_state')
-        if (session.record.get('setting_control_pending') is True
-                and session.record.get('setting_control_request_id')
-                and prior_state in IN_FLIGHT_SETTING_STATES):
+        prior_id = session.record.get('setting_control_request_id')
+        prior = _record(session, prior_id) if prior_id else None
+        # Only a setter this very process may still answer serializes the next one. An uncertain
+        # outcome, or a setter from an ended generation (its reply can never arrive), is
+        # superseded by the new request, whose own readback is authoritative.
+        if (session.record.get('setting_control_pending') is True and prior_id
+                and prior_state in ('pending', 'replied')
+                and (prior or {}).get('dispatched_generation', session.generation) == session.generation):
             raise RuntimeError(f'busy: a setting operation is {prior_state} without a native terminal '
-                               'reply; wait for it or reconcile with get_settings before a new setter')
+                               'reply; wait a moment or press Re-check settings')
         supersedes = _supersede_prior(session)
         no_op = _matches_effective(requested, session.record.get('controls_effective'))
         if 'model' in requested:

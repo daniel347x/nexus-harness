@@ -278,8 +278,10 @@ def test_dead_historical_markers_are_reported_and_do_not_block():
     assert len(historical) == 1 and historical[0]["session"].startswith(SERVER)
     markers = "; ".join(historical[0]["markers"])
     for marker in ("native retry active", "background tasks unsettled",
-                   "accepted input awaiting a result", "pending escalation"):
+                   "accepted input awaiting a result"):
         assert marker in markers
+    # An escalation is never a restart hold (it stays in the durable feed): not listed as one.
+    assert "pending escalation" not in markers
 
 
 def test_a_launch_failed_record_with_markers_is_history_not_a_hold():
@@ -309,7 +311,7 @@ def test_an_unproved_owner_with_markers_still_refuses():
 
 def test_dead_history_is_named_when_a_live_owner_refuses():
     endpoint = FakeEndpoint([
-        record(state="ready", owner="host", pending_escalations=["live-incident"]),
+        record(state="ready", owner="host", pending_message_uuids=["33333333-3333-3333-3333-333333333333"]),
         record(state="exited", owner="gone", native_retry_active=True)])
     with pytest.raises(restart.RestartRefused) as refused:
         endpoint.restart()

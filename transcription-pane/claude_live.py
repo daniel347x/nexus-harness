@@ -21,6 +21,14 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import sys
+
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+# The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
+from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
+
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
@@ -106,7 +114,7 @@ class PaneHostClient:
 #   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'begin_control', 'reconnect'))
+    METHODS = frozenset(('send', 'begin_control', 'reconnect', 'get_settings'))
 
 
 @dataclass
@@ -390,6 +398,8 @@ class ClaudeFacade:
                 a['thinkingTokens'] = None
         elif typ == 'control_request':
             request = fields.get('request')
+            if request and scalar(request.members(), 'agent_id', 'string'):
+                return  # a background subagent's own tool permission is not the Manager's turn
             if request and scalar(request.members(), 'subtype', 'string') in ('can_use_tool', 'elicitation'):
                 req = request.members()
                 rid = scalar(fields, 'request_id', 'string')
@@ -456,6 +466,9 @@ class ClaudeFacade:
         summary['lifecycle'] = self._lifecycle(record)
         if record.get('role') == 'Manager' and self._ended(record):
             summary['successor'] = successor
+            blocked = self._reconnect_blockers(record)
+            summary['reconnectBlocked'] = blocked[0] if blocked else None
+            summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
     @reader_operation
@@ -521,6 +534,8 @@ class ClaudeFacade:
                             'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
                     if 'successor' in record:
                         row['successor'] = record['successor']
+                    if record.get('reconnectBlocked'):
+                        row['reconnectBlocked'] = record['reconnectBlocked']
                     rows.append(row)
                 more = end < len(records) or storeRef != self.store_ref
                 next_stage = 'host' if end < len(records) else 'native'
@@ -634,21 +649,34 @@ class ClaudeFacade:
                 and record.get('state') != 'ownership_unknown'
                 and (record.get('close_reason') or record.get('state')) == 'collected')
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._reconnect_blockers,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The pane offers reconnect exactly when the host that answered would accept it: the host's own reconnect_blockers under that host's stamped policy, plain-words reasons with the way out.,
+    # ]
+    @classmethod
+    def _reconnect_blockers(cls, record):
+        """Plain-words reasons Send cannot reconnect this ended Manager ([] = it can).
+
+        The very function the host's ``reconnect`` enforces, under the policy stamped on the
+        record by the host that produced it, so the pane never offers what that host refuses."""
+        if record.get('role') != 'Manager' or not cls._ended(record):
+            return ['only an ended registered Manager conversation is reconnected by Send.']
+        if isinstance(record.get('reconnectBlockers'), list):
+            return list(record['reconnectBlockers'])  # an inventory summary carries the full record's verdict
+        execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
+        if not (isinstance(execution, str) and isinstance(uuid_value, str)
+                and execution == 'cc-' + uuid_value and canonical_uuid(uuid_value)):
+            return ['its host identity is incomplete.']
+        if record.get('state') == 'collected' and record.get('owner') == 'gone':
+            record = {**record, 'state': 'exited'}  # a collected transport is a proved, settled exit
+        return host_reconnect_blockers(record)
+
     @classmethod
     def _reconnectable(cls, record):
-        """A registered Manager conversation a Send may wake: its old owner is proved
-        gone (or it was collected) and ownership/protocol uncertainty is absent.
-
-        The host remains the launcher with the final say; this predicate only decides
-        whether the pane may offer reconnect authority at all."""
-        if record.get('role') != 'Manager' or not cls._ended(record):
-            return False
-        if (record.get('state') == 'ownership_unknown' or record.get('owner') in ('unknown', 'draining')
-                or record.get('infrastructure_error') or record.get('incident_unpersisted')):
-            return False
-        execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
-        return (isinstance(execution, str) and isinstance(uuid_value, str)
-                and execution == 'cc-' + uuid_value and canonical_uuid(uuid_value))
+        """A registered Manager conversation a Send may wake (the host's own rule)."""
+        return not cls._reconnect_blockers(record)
 
     @staticmethod
     def _label(record, execution=None):
@@ -1940,6 +1968,8 @@ class ClaudeFacade:
             capabilities=self._capabilities(state), status=idx.status, bindingRef=None,
             authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state),
             successor=self._successor_for(state) if archived else None,
+            reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
+                              if state.get('role') == 'Manager' and self._ended(state) else None),
             contextIdentity=self._ref('context', (execution, generation, idx.epoch, boundary, revision)))
 
     def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False):
@@ -2031,6 +2061,13 @@ class ClaudeFacade:
                 raise ReaderError(400, 'schema', 'canonical request UUID required')
             self.validate_target(targetRef)
             operation = fields['operation']
+            if operation == 'get_settings':
+                # Read-only native readback (allowed busy): a matching applied model/effort clears
+                # a stale settings gate; nothing is set, sent or repeated.
+                value = self._command('get_settings', execution_id=executionId, generation=generation)
+                return {**result, 'settingsReadback': {k: value.get(k) for k in (
+                    'state', 'applied', 'model', 'effort', 'blocks_send', 'disclosure', 'gate', 'effective')
+                    if isinstance(value, dict) and k in value}}
             params = ({'model': fields['model']} if operation == 'set_model' else
                       {'effort': fields['effort']} if operation == 'apply_effort' else
                       {'reason': fields.get('reason'), 'cancel_queued': True})
@@ -2097,7 +2134,12 @@ class ClaudeFacade:
         current = state.get('generation')
         if type(current) is not int or current < generation:
             raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
-        if not self._ownership_settled(state):
+        if self._ended(state):
+            blocked = self._reconnect_blockers(state)
+            if blocked:
+                unproved = state.get('state') == 'ownership_unknown' or state.get('owner') in ('unknown', 'draining')
+                raise ReaderError(409, 'ownership' if unproved else 'refused', blocked[0])
+        elif not self._ownership_settled(state):
             raise ReaderError(409, 'ownership', 'ownership is not proved settled; reconnect withheld')
         try:
             # The pane's ORIGINAL expected generation is what the host decides on: a live

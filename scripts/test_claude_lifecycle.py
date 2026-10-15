@@ -11,7 +11,7 @@ import pytest
 from claude_headless.collection import collect_session
 from claude_headless.host import Host, owner_lock, witness
 from claude_headless.restart import settlement_blockers as restart_blockers
-from claude_headless.settlement import settlement_blockers
+from claude_headless.settlement import settlement_advisories, settlement_blockers
 from claude_headless.store import private_file
 from test_claude_headless_host import teardown, until
 
@@ -79,6 +79,11 @@ def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(t
     asyncio.run(run())
 
 
+OPERATOR_ADVISORY = [{'setting_control_pending': True}, {'settings_mismatch': True},
+                     {'pending_escalations': ['incident']}, {'protocol_attention': True},
+                     {'pending_control_requests': ['unknown-control']}]
+
+
 @pytest.mark.parametrize('values', [
     {'native_session_state': 'running'},  # human or synthetic/native-only held reply
     {'native_session_state': 'requires_action'},
@@ -102,7 +107,16 @@ def test_all_work_and_unknown_holds_protect_collector_and_direct_close(tmp_path,
             before = host.store.path(session.sid, 1, 'stdin').read_bytes()
             assert not await collect_session(host, session)
             session.update(**values)  # a baseline resnapshot may have learned the formerly unknown level
-            assert settlement_blockers(session.record) == restart_blockers(session.record)
+            assert settlement_blockers(session.record, automatic=False) == restart_blockers(session.record)
+            if values in OPERATOR_ADVISORY:
+                # Guard sweep: these protect nothing a deliberate operator close could lose. The
+                # collector still holds on them; an explicit close proceeds and reports them.
+                assert restart_blockers(session.record) == []
+                assert settlement_advisories(session.record)
+                closed = await host.dispatch({'method': 'close_input', 'params': {
+                    'execution_id': session.sid, 'generation': 1}})
+                assert closed['status'] == 'input_close_queued'
+                return
             with pytest.raises(RuntimeError, match='unsettled work'):
                 await host.dispatch({'method': 'close_input', 'params': {
                     'execution_id': session.sid, 'generation': 1}})
