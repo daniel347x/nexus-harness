@@ -50,8 +50,8 @@ def test_every_role_restriction_survives_global_allow():
                 assert effect(action, CONFIG["permissions"], rules) == "deny", path.name
         if path.stem in ("manager", "manager-gpt"):
             assert effect("websearch", CONFIG["permissions"], rules) == "allow"
-        if path.stem == "conductor":
-            assert effect("subagent", CONFIG["permissions"], rules) == "allow"
+        if path.stem == "conductor":   # never a subagent inside a program: workers start by oc_seat.sh
+            assert effect("subagent", CONFIG["permissions"], rules) == "deny"
     assert workers
 
 

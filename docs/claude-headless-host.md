@@ -480,7 +480,9 @@ system prompt. **D6:** agent files marked `backend: claude-code` are never insta
 expect them: every `anthropic/*` agent file carries it (the cast's `opus55`, `opus55-xhigh`,
 `opus55-max`, `opus5`, `fable51` and the quick `quick-opus55-*`; not the `-or` twins), so a stray
 `subagent(opus55)` in OpenCode fails ("agent not found") instead of billing the Anthropic API.
-`fable51` therefore runs nowhere until Fable is admitted on Max (`fable51-or` does).
+`fable51` therefore runs nowhere until Fable is admitted on Max (`fable51-or` does). The `conductor`
+agent itself denies `subagent` (one permission line in `agents/agent/conductor.md`, removable), so an
+OpenCode Conductor cannot start any subagent at all: every program worker starts by `oc_seat.sh`.
 
 Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
 attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN

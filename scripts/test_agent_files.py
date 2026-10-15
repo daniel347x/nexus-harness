@@ -84,13 +84,14 @@ class AgentFiles(unittest.TestCase):
                 if data['backend'] == 'claude-code':
                     self.assertTrue(str(data.get('model', '')).startswith('anthropic/'), 'claude-code needs anthropic/*')
 
-    def test_the_conductor_agent_keeps_subagent_and_oc_launch_uses_it(self):
-        """Conductors dispatch workers, so conductor.md must not deny `subagent`; oc_launch sets the agent by name."""
+    def test_the_conductor_agent_denies_subagent_and_oc_launch_uses_it(self):
+        """Never a subagent inside a program (Dan's rule): a Conductor starts every worker with oc_seat.sh, so
+        conductor.md denies `subagent` (removable: one permission line); oc_launch sets the agent by name."""
         path = AGENT_DIR / 'conductor.md'
         data = yaml.safe_load(frontmatter(path.read_text(encoding='utf-8')))
         self.assertEqual(data.get('mode'), 'primary')
         denied = {r.get('action') for r in data.get('permissions') or [] if r.get('effect') == 'deny'}
-        self.assertNotIn('subagent', denied)
+        self.assertIn('subagent', denied)
         launch = (AGENT_DIR.parents[1] / 'scripts' / 'oc_launch.py').read_text(encoding='utf-8')
         self.assertIn('CONDUCTOR_AGENT = "conductor"', launch)
 

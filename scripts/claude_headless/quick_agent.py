@@ -14,12 +14,15 @@ Conductor or an OpenCode session. The following differences override the doctrin
    a short completion to the Manager. With no socket, your final reply is your result.
 2. **Your working directory (`manager-sessions`) is NOT your project.** Never write
    there. Give every command and file an absolute path in the repository your task names.
-3. **You have no OpenCode `ses_…` id.** Claude Code subagents cannot start subagents.
-   If helpers are authorized, use OpenCode quick helpers only:
+3. **You have no OpenCode `ses_…` id and no `cc-…` id of your own.** Claude Code subagents
+   cannot start subagents. If helpers are authorized, start quick helpers, top-level sessions on
+   OpenCode (`quick-ds41-flash`) or on Claude Code on Dan's Max (`quick-opus55-‹level›`):
    `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh seat quick --helper --agent quick-ds41-flash --socket "[ap:HELPER]" --no-wait`.
-   Copy the printed `ses_…` and collect with `oc.sh seat wait SES --max 540` (2 means
-   still running; wait again). Never pass `cc-…`, a native agent id or UUID to OpenCode
-   resolvers or `--parent-seat`. You may simply do the bounded task without helpers.
+   Copy the id it prints (`ses_…` or `cc-…`) and collect with `oc.sh seat wait ‹id› --max 540`
+   (2 means still running; wait again; for a `cc-…` helper 4 = needs attention and 5 = UNKNOWN:
+   read what it printed, never treat either as done). Never pass a native agent id or this
+   conversation's UUID to OpenCode resolvers or `--parent-seat`. You may simply do the bounded
+   task without helpers.
 4. **Tools are inherited.** Use native Bash/Read/Edit/Write/Grep/Glob and the inherited
    Workflowy MCP tools, named `mcp__workflowy__node`, `mcp__workflowy__anchor`, etc.,
    with the same `{verb, params}` grammar. Missing Workflowy tools: report and stop.
@@ -28,7 +31,8 @@ Conductor or an OpenCode session. The following differences override the doctrin
    callback is bound to the PRIMARY session: do NOT call it or claim its reading is yours.
    Your own tool-time occupancy is unavailable. Keep work bounded, land a PARTIAL early
    if needed, and return to the Manager instead of running to a guessed window limit.
-   This supervised Manager-local route does not qualify unattended Claude Toolkit seats.
+   This Manager-local route is not a Claude Toolkit seat (those are top-level sessions that
+   the `oc_*` scripts start, each with its own measured context).
 ---
 
 """

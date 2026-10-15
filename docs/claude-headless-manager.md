@@ -156,8 +156,11 @@ cannot set it): `manager-quick` uses the session default; `manager-quick-medium`
 silently downgraded). An isolated loopback probe confirmed the child's requests carry
 `output_config.effort: max` while the parent's carry its own `low`
 (`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
-another agent type for real work. Native subagents cannot start subagents. Authorized OpenCode helpers remain
-`oc.sh seat quick --helper …`; never supply the native identity as `--parent-seat`.
+another agent type for real work. Native subagents cannot start subagents. Authorized helpers are
+`oc.sh seat quick --helper …` top-level sessions, OpenCode (`quick-ds41-flash`) or Claude Code on Max
+(`quick-opus55-‹level›`, a `cc-…` id collected with `oc.sh seat wait`); never supply the native identity
+as `--parent-seat`. Work that must outlive the conversation goes through the scripts (`oc.sh quick`, or
+`oc.sh seat quick --agent quick-opus55-‹level›` as a top-level seat).
 
 Native task completion is the doorbell; then read the socket's `## Result` and judge actual
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
@@ -275,7 +278,9 @@ success payload says `"sent": false`.
   output/cumulative/local estimates are not occupancy. This does not qualify exact tool-time
   occupancy or unattended Toolkit seats. The child inherits the primary-bound callback but must
   not call it as its own measurement. Old sessions keep their original prompt/MCP snapshot.
-* **No seats:** the pane's Manager path is implemented; no Claude program/seat/registry wiring is added.
+* **Seats are the scripts':** Claude Code Conductors, workers, lead seats and helpers are started and
+  managed by the `oc_*` scripts (`docs/claude-headless-host.md` § Seats through the oc_* scripts); the
+  Manager reaches them through `oc.sh` with their own `cc-…` ids and never passes its own.
 * **Nothing global:** the host writes only its private per-run state; the Max login, global Claude
   settings and OpenCode stay untouched. `map.refresh`, restarts and global settings are never this
   tool's job.

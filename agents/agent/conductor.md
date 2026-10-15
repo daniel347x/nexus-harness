@@ -1,7 +1,8 @@
 ---
-description: 'The CONDUCTOR: the agent every conductor session runs as (oc_launch.py and self-resume set it; pick it in the TUI before pasting a hand-started ignition). A primary agent, so it is selectable in the TUI and never offered to a conductor as a subagent. No model line: oc_launch passes the model and thinking level on every launch, and a hand-started session uses the config default until switched. Its body replaces OpenCode''s built-in coding prompt; ~/AGENTS.md still follows it. Keeps subagent (it dispatches workers); denies the five tools no conductor has used (added Manager-Session-149).'
+description: 'The CONDUCTOR: the agent every conductor session runs as (oc_launch.py and self-resume set it; pick it in the TUI before pasting a hand-started ignition). A primary agent, so it is selectable in the TUI and never offered to a conductor as a subagent. No model line: oc_launch passes the model and thinking level on every launch, and a hand-started session uses the config default until switched. Its body replaces OpenCode''s built-in coding prompt; ~/AGENTS.md still follows it. Denies subagent: inside a program every worker is a top-level session started by oc_seat.sh (dispatch, fork, quick), never a subagent, and a Claude agent through subagent would bill the Anthropic API (Dan''s rule; removable: delete the subagent line below). Also denies the five tools no conductor has used (added Manager-Session-149).'
 mode: primary
 permissions:
+  - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}
   - {action: question, resource: "*", effect: deny}
   - {action: skill, resource: "*", effect: deny}
