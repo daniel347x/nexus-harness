@@ -80,8 +80,10 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   (`oc.sh quick`), or a quick worker as a top-level seat of its own, on Claude Code
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --no-wait` prints a `cc-…`
   id; `quick-fable51-‹level›` for Fable 5.1) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
-  `oc.sh seat wait ‹id› --max 540` (2 still running; for a `cc-…` id 4 needs attention and
-  5 UNKNOWN, never done). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
+  `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`; 2 still
+  running: start it again; for a `cc-…` id 4 needs attention and 5 UNKNOWN, never done). Such a
+  doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
+  Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait` (OpenCode `quick-ds41-flash`
   or Claude Code `quick-opus55-‹level›` · `quick-fable51-‹level›`); never pass this native identity as `--parent-seat`.
   The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
