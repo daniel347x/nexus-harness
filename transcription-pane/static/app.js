@@ -1569,12 +1569,12 @@ function claudeBusy(s) {
 //   id=opc-pane@claudeSteerBlock,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send while the Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step); only what the host withholds every message for still refuses: a native retry or a pending recovery.,
+//   comment=Send while the Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step, a native retry in its turn included); only what the host withholds every message for still refuses: a pending recovery.,
 // ]
 function claudeSteerBlock(s) {
   if (!s) return 'the Manager’s state is not known yet';
-  return s.native_retry_active ? 'Claude Code is retrying a failed request' :
-    s.pending_recovery ? 'a crash recovery is pending' : '';
+  // A native retry inside the Manager's turn is no blocker: Claude Code holds the steer through it.
+  return s.pending_recovery ? 'a crash recovery is pending' : '';
 }
 // @beacon[
 //   id=opc-pane@renderClaudeManager,

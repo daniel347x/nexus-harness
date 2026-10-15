@@ -204,8 +204,9 @@ test('a retarget after the deliberate rebind but before the reply cancels the fi
   assert.match(f.el('status').textContent,/target\/draft changed after reconnect; message not sent/);
 });
 
-test('the Manager\'s own turn (native-origin, a permission, unknown state, a queued turn) takes Send as one host steer',{timeout:20000},async()=>{
+test('the Manager\'s own turn (native-origin, a permission, unknown state, a queued turn, a native retry) takes Send as one host steer',{timeout:20000},async()=>{
   for(const liveExtra of [{native_session_state:'running'},{native_session_state:'running',primary_turn_open:true},
+                          {native_session_state:'running',native_retry_active:true},
                           {native_session_state:'requires_action'},{native_session_state:'unknown',native_state_required:true},
                           {native_queued_turns:1},{pending_native_requests:{req:'permission'}}]){
     const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
@@ -218,9 +219,9 @@ test('the Manager\'s own turn (native-origin, a permission, unknown state, a que
   }
 });
 
-test('a native retry or a pending recovery still refuses Send with no queue',{timeout:20000},async()=>{
-  for(const [liveExtra,reason] of [[{native_session_state:'running',native_retry_active:true},'retrying a failed request'],
-                                   [{pending_recovery:'rec-1'},'crash recovery is pending']]){
+test('a pending recovery still refuses Send with no queue',{timeout:20000},async()=>{
+  for(const [liveExtra,reason] of [[{pending_recovery:'rec-1'},'crash recovery is pending'],
+                                   [{native_session_state:'running',native_retry_active:true,pending_recovery:'rec-1'},'retrying a failed request']]){
     const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
     f.server.liveExtra=liveExtra;f.box.value='held draft';
     await f.api.send();

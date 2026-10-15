@@ -441,7 +441,8 @@ host's steer (`steer: true` on `POST /api/claude/send`): a steer reaches a busy 
 next tool step; one long-running command delays it until that command ends. The status and receipt
 line say **queued** (Claude Code holds it; the unchanged draft clears then) and **delivered** (its
 replay echo: the Manager has it). One steer is in flight at a time: a second Send waits until the
-first is delivered, draft kept. A native retry or a pending recovery still refuses, keeps the draft,
+first is delivered, draft kept. A native retry inside the turn is no blocker (the steer is queued
+through it); a pending recovery still refuses, keeps the draft,
 says why in plain words and points to **■ Interrupt**, shown beside Send for a live Manager (lit while
 its own turn runs; also under the Manager controls); interrupt never rolls back tool effects. A host
 started before the steer refuses it in plain words until its guarded restart. `priority: "now"`
@@ -938,9 +939,9 @@ and `claude-manager.html` add registered Manager receipt/control/recovery/race c
 `claude-reconnect.test.cjs` adds the batch B pane flow: Send to a sleeping Manager reconnects,
 waits for readiness and delivers one new journaled Send to the rebounded generation; a refused
 reconnect, an edited draft, an edit away/back, a retarget (including away/back and after the
-rebind), a never-writable generation, a native retry/pending-recovery busy refusal and an
+rebind), a never-writable generation, a pending-recovery busy refusal and an
 unreconciled earlier Send each leave nothing sent and the draft intact (a native-origin turn,
-queued turn or permission takes the message as one host steer); ownership-unknown,
+queued turn, permission or native retry takes the message as one host steer); ownership-unknown,
 worker and history targets gain no reconnect. `test_claude_reconnect.py` adds the identity-only
 facade and HTTP contract, the sleeping/ended lifecycle, expected-generation pass-through (live
 newer reuse; stale expectation against an ended transport refuses) and ten-concurrent-reconnect

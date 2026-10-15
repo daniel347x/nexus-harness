@@ -842,7 +842,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer (steer=True) is accepted mid-turn and Claude Code queues it for the next tool step. Every other gate holds for both.,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer (steer=True) is accepted mid-turn, a native API retry in that turn included, and Claude Code queues it for the next tool step. Every other gate holds for both.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -860,7 +860,8 @@ class NativeSession:
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
             # A steer is the native queued message (no priority field = "next"): written while the
             # turn runs, Claude Code hands it to the model at its next tool step in the same turn, or
-            # it starts the next turn if this one ends first. Only the open turn is waived for it.
+            # it starts the next turn if this one ends first. Only the open turn, and a native retry
+            # inside it, are waived for it.
             busy = own_turn_busy(self.record)
             turn_open = bool(self.pending or busy)
             if self.pending and not steer:
@@ -871,9 +872,11 @@ class NativeSession:
                 raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld '
                                    '(press Re-check settings, or apply the model/thinking again)')
             # Background tasks (e.g. a Manager's background `oc.sh seat wait`) run independently of the
-            # conversation and are its doorbell: they never block Dan's next message. Only an active
-            # native retry does.
-            if self.record.get('native_retry_active'):
+            # conversation and are its doorbell: they never block Dan's next message. An active native
+            # retry blocks an ordinary Send, but never a steer into the open turn: Claude Code holds the
+            # queued line through the retry and hands it to the model at its next tool step.
+            steer_joins_turn = steer and turn_open
+            if self.record.get('native_retry_active') and not steer_joins_turn:
                 raise RuntimeError('busy: native retry unsettled')
             superseded = None
             if self.record.get('pending_recovery') and recovery_id != self.record['pending_recovery']:
@@ -921,8 +924,10 @@ class NativeSession:
             self.context_revision += 1
             # last_input_uuid names the newest accepted input (a recovery continue included), so a
             # seat script's wait can read that input's receipt and result without local state.
+            # A steer that joins the open turn keeps that turn's retry/rate-limit evidence: a terminal
+            # error of the same turn still schedules its recovery from it.
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
-                        last_retry=None, last_rate_limit_info=None,
+                        **({} if steer_joins_turn else {'last_retry': None, 'last_rate_limit_info': None}),
                         last_input_uuid=mid, last_input_at=time.time(),
                         **({'pending_recovery': None} if superseded else {}))
             if superseded:

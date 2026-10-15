@@ -41,8 +41,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · --queue: deliver only after its current turn ends instead: watches HERE (no hidden host queue) and sends the
       moment its own turn ends, printing as it waits (--max seconds, default 3000; exit 2 = still mid-turn, nothing
       sent); a worker's turn end is its run's end, so a queued worker steer also needs --force
-    · starting, closing, a settings readback, a native API retry or a recovery's `continue` in flight → not sent (the
-      host withholds every message then); a Conductor's --queue waits it out
+    · starting, closing, a settings readback or a recovery's `continue` in flight → not sent (the host withholds
+      every message then); a Conductor's --queue waits it out. A native API retry inside the open turn is no blocker:
+      the steer is queued through it
     · an idle Claude worker is refused unless --force, as on OpenCode; a Manager conversation, unknown ownership or an
       escalation awaiting a disposition → refused (nothing a wait fixes)
 
@@ -339,8 +340,9 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
       resume  its process has ended: the host resumes the same conversation (same id), then the message is sent
       steer   its own turn is open (an input is being answered): the host's steer queues the message for its next
               tool step (`steers=False`, a host that predates the steer, turns this into `wait`)
-      wait    it is starting, closing, reading back settings, inside a native API retry or sending a recovery's
-              `continue`: the host withholds every message until that clears; --queue waits for it
+      wait    it is starting, closing, reading back settings or sending a recovery's `continue` (or, its turn
+              closed or the host predating the steer, inside a native API retry): the host withholds the message
+              until that clears; --queue waits for it
       refuse  nothing a wait fixes: a Manager, unknown ownership, an escalation awaiting a disposition, a failed launch."""
     eid = record.get("execution_id")
     owner, state = record.get("owner"), record.get("state")
@@ -373,12 +375,14 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
         return "refuse", f"state {state}, owner {owner}"
     if record.get("setting_control_pending"):
         return "wait", "a settings readback is pending"
-    if record.get("native_retry_active"):
-        return "wait", "mid-turn: a native API retry is unsettled (the host withholds every message until its turn ends)"
     status = (recovery or {}).get("status")
     if rid and status in ("claimed", "accepted"):
         return "wait", f"an automatic recovery ({rid}) is sending its `continue` right now"
     turn = "mid-turn: answering an accepted message" if record.get("pending_message_uuids") else _turn_reason(record)
+    # A native API retry withholds an ordinary send, never a steer into the open turn: Claude Code holds the steer
+    # through the retry and hands it to the model at its next tool step.
+    if record.get("native_retry_active") and not (turn and steers):
+        return "wait", "a native API retry is unsettled (the host withholds an ordinary message until its turn ends)"
     if turn:
         if not steers:
             return "wait", (f"{turn} (this Claude host predates mid-turn steering: it activates at Dan's next guarded "

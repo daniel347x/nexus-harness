@@ -705,10 +705,43 @@ def test_steer_lost_with_its_process_is_uncertain(tmp_path):
     asyncio.run(scenario())
 
 
+def test_steer_into_a_retried_turn_is_accepted_but_a_pending_recovery_still_refuses(tmp_path):
+    # Dan's ruling: a native API retry inside the open turn never blocks a steer (Claude Code holds
+    # the queued line through the retry); an ordinary Send and a recovery in flight still wait.
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            retry = {'cursor': 'x:1', 'attempt': 1, 'max_retries': 10, 'error_status': 529}
+            session.record.update(native_retry_active=True, last_retry=retry)
+            with pytest.raises(HostError, match='busy'):
+                await send(client, row, 'an ordinary Send still waits')
+            rid = 'rec-in-flight'
+            host.store.put('recoveries', session.sid, {'recovery_id': rid, 'status': 'claimed'}, rid)
+            session.record.update(pending_recovery=rid)
+            with pytest.raises(HostError, match='automatic recovery'):
+                await steer(client, row, 'steer: refused while the recovery sends')
+            session.record.update(pending_recovery=None)
+            mid, accepted = await steer(client, row, 'steer: through the retry')
+            assert accepted['kind'] == 'steer' and accepted['turn_open_at_send'] is True
+            assert accepted['status'] == 'accepted' and accepted['durable']
+            assert host.store.get('receipts', session.sid, mid)['submitted'] == 'steer: through the retry'
+            assert session.record['last_retry'] == retry and session.record['native_retry_active']
+            assert sorted(session.record['pending_message_uuids']) == sorted([held, mid])
+            await until(lambda: host.store.get('receipts', session.sid, mid)['queued'])
+            stdin = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            assert sum(1 for x in stdin.splitlines() if json.loads(x).get('uuid') == mid) == 1
+            session.record.update(native_retry_active=False)
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('hold,match', [
     ({'pending_escalations': ['incident-1']}, 'pending escalation'),
     ({'setting_control_pending': True}, 'settings pending'),
-    ({'native_retry_active': True}, 'native retry'),
 ])
 def test_steer_keeps_every_other_send_guard(tmp_path, hold, match):
     async def scenario():

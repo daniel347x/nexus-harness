@@ -92,7 +92,11 @@ def test_the_gate_mirrors_the_hosts_send_gate():
     assert g({**base, "pending_message_uuids": ["m2"]}) == ("steer", "mid-turn: answering an accepted message")
     verdict, why = g({**base, "pending_message_uuids": ["m2"]}, steers=False)                # a host before the steer
     assert verdict == "wait" and "predates mid-turn steering" in why
-    assert g({**base, "pending_message_uuids": ["m2"], "native_retry_active": True})[0] == "wait"
+    retried = {**base, "pending_message_uuids": ["m2"], "native_retry_active": True}    # a retry never blocks a steer
+    assert g(retried)[0] == "steer"
+    assert g({**base, "native_session_state": "running", "primary_turn_open": True, "native_retry_active": True})[0] == "steer"
+    assert g(retried, steers=False)[0] == "wait"
+    assert g({**retried, "pending_recovery": "rec-1"}, {"recovery_id": "rec-1", "status": "claimed"})[0] == "wait"
     assert g({**base, "pending_message_uuids": ["m2"], "setting_control_pending": True})[0] == "wait"
     assert g({**base, "state": "initializing"})[0] == "wait"
     assert g({**base, "state": "input_closing"})[0] == "wait"
@@ -293,10 +297,17 @@ def test_queue_on_a_busy_worker_needs_force_and_a_withheld_worker_is_not_sent(st
     wid = worker(steer_env, native_session_state="running", primary_turn_open=True)
     code, out = steer(steer_env, sid=wid, queue=True)
     assert code == 1 and "its run's end" in out and "add --force" in out
-    steer_env.host.records[wid].update(native_retry_active=True)
+    steer_env.host.records[wid].update(setting_control_pending=True)
     code, out = steer(steer_env, sid=wid)
-    assert code == 1 and "NOT SENT" in out and "native API retry" in out and "oc.sh seat resume" in out
+    assert code == 1 and "NOT SENT" in out and "settings readback" in out and "oc.sh seat resume" in out
     assert steer_env.host.sent == [] and steer_env.host.steered == []
+
+
+def test_a_busy_worker_inside_a_native_retry_is_still_steered(steer_env):
+    wid = worker(steer_env, native_session_state="running", primary_turn_open=True, native_retry_active=True)
+    code, out = steer(steer_env, sid=wid)
+    assert code == 0, out
+    assert len(steer_env.host.steered) == 1 and steer_env.host.sent == []
 
 
 def test_an_idle_claude_worker_is_refused_unless_force_and_its_socket_places_the_record(steer_env):
