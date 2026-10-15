@@ -223,8 +223,9 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
 def claude_target_refusal(cc_id: str, what: str) -> str:
     """Steering a Claude Code session is U2b's; until then say so, and name the stopgap that already works."""
     return (f"❌ {what} is a Claude Code session, {cc_id}: oc_steer does not reach Claude sessions yet. Nothing sent. "
-            f"While it is idle (between turns), `oc.sh claude follow-up {cc_id} --prompt-file FILE --no-wait` delivers a "
-            "message you compose yourself (`Dan rules: … (relayed by Manager-Session-NNN)`); record it by hand.")
+            f"When it is idle with no background wait running (e.g. halted), `oc.sh claude follow-up {cc_id} --prompt-file "
+            "FILE --no-wait` delivers a message you compose yourself (`Dan rules: … (relayed by Manager-Session-NNN)`); "
+            "record it by hand. A halted quick program can also be answered through `## Ruling` and a successor.")
 
 
 # @beacon[
