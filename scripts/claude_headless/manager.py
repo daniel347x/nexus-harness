@@ -59,7 +59,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   The same scripts start and manage **Claude Code** Conductors and seats on Dan's Max
   subscription (an `anthropic/*` agent or model routes there): `oc.sh quick … --model
   anthropic/claude-opus-5-5 --variant ‹level›` seats a Claude Conductor, `--worker
-  quick-opus55-‹level›` a Claude worker, and a Conductor's `oc_seat.sh dispatch` starts Claude cast
+  quick-opus55-‹level›` (or `quick-fable51-‹level›`) a Claude worker, and a Conductor's `oc_seat.sh dispatch` starts Claude cast
   workers and lead seats. Each prints its own `cc-…` id, which goes back to the same scripts
   (`oc.sh seat wait · info · socket · resume · cancel · resolve`, `oc.sh steer`, `oc.sh seal`); they
   route it to the Claude host. **This conversation's own id is never passed to them:** never pass
@@ -79,11 +79,11 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   must outlive this conversation** goes through the scripts: a Conductor-owned quick program
   (`oc.sh quick`), or a quick worker as a top-level seat of its own, on Claude Code
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --no-wait` prints a `cc-…`
-  id) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
+  id; `quick-fable51-‹level›` for Fable 5.1) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
   `oc.sh seat wait ‹id› --max 540` (2 still running; for a `cc-…` id 4 needs attention and
   5 UNKNOWN, never done). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
   child's authorized helpers use `oc.sh seat quick --helper --no-wait` (OpenCode `quick-ds41-flash`
-  or Claude Code `quick-opus55-‹level›`); never pass this native identity as `--parent-seat`.
+  or Claude Code `quick-opus55-‹level›` · `quick-fable51-‹level›`); never pass this native identity as `--parent-seat`.
   The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
   OpenCode. Watch programs with `oc.sh view` (it lists OpenCode sessions; a Claude seat is read
   with `oc.sh seat info cc-…`), `oc.sh steer` and `oc.sh session list`.
