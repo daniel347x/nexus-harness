@@ -294,6 +294,30 @@ def test_start_guards_launches_announces_waits_ready_sends_and_confirms(tmp_path
     assert lines[1].startswith("🚀 CLAUDE WORKER cc-") and "quick-opus55-high (claude-opus-5-5 · high)" in lines[1]
 
 
+def test_start_with_a_preallocated_id_lets_the_first_message_name_it(tmp_path):
+    host = FakeHost(tmp_path)
+    eid = oc_claude.new_execution_id()
+    prompt = f"You are a QUICK WORKER (session {eid}). Your socket is [ap:SOCK]."
+    res = start(host, tmp_path, out=lambda _: None, execution_id=eid, prompt=prompt)
+    assert res["execution_id"] == eid and host.sent == [prompt]
+    assert [p["native_uuid"] for m, p in host.calls if m == "launch"] == [eid[3:]]
+    for bad in ("cc-1234", "ses_abc", eid.upper(), eid[3:]):
+        host = FakeHost(tmp_path)
+        with pytest.raises(SeatError, match="execution_id"):
+            start(host, tmp_path, out=lambda _: None, execution_id=bad)
+        assert host.calls == []
+
+
+def test_context_of_reports_the_reading_or_unknown(tmp_path):
+    host = FakeHost(tmp_path, live(last_input_uuid="m"))
+    unknown = oc_claude.context_of(eid_of(), host=host)
+    assert unknown["ok"] is False and unknown["line"].startswith("context: UNKNOWN")
+    host.context = {"ok": True, "occupancy_tokens": 5000, "window_tokens": 1_000_000, "fraction_used": .005,
+                    "target": {"fraction": .4, "source": "launch context_target", "crossed": False}, "label": "m"}
+    known = oc_claude.context_of(eid_of(), host=host)
+    assert known["ok"] and "5,000 / 1,000,000" in known["line"] and "launch context_target" in known["line"]
+
+
 def test_start_refuses_before_any_launch(tmp_path):
     frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .9, "resetsAt": time.time() + 999}}}
     host = FakeHost(tmp_path, live(9, last_rate_limit_info=frame, last_rate_limit_cursor="id:3"))

@@ -301,7 +301,7 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
             receipt = None
         if not receipt:
             raise SeatError(f"❌ {eid}: the Send's outcome is unknown (IPC reply lost; message {mid}). It was NOT "
-                            f"repeated. Check `{HINT} status {eid}` before anything else.", EXIT_UNKNOWN) from None
+                            f"repeated. Check `{HINT} info {eid}` before anything else.", EXIT_UNKNOWN) from None
     t0 = clock()
     while not (receipt.get("acknowledged") or receipt.get("completed")):
         if receipt.get("status") == "uncertain":
@@ -316,6 +316,12 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
     return receipt
 
 
+def new_execution_id() -> str:
+    """A fresh `cc-<uuid>` for start(execution_id=…): a quick worker's first message names its own id (its helpers
+    get it as --parent-seat), so the caller composes that message before the launch."""
+    return "cc-" + str(uuid.uuid4())
+
+
 # @beacon[
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -325,20 +331,23 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
 def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
           owning_conductor: str | None = None, context_target: float | None = None, labels: dict | None = None,
-          host: HostConnection | None = None, settings: dict | None = None, enforce_quota: bool = True,
-          on_id: Callable[[str, dict], None] | None = None, out: Callable = print, ready_budget: float = 600.0,
-          ack_budget: float = 120.0, poll: float = 0.5, sleep: Callable = time.sleep,
+          execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
+          enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
+          ready_budget: float = 600.0, ack_budget: float = 120.0, poll: float = 0.5, sleep: Callable = time.sleep,
           clock: Callable = time.monotonic) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
-    oc_backend). The id is announced (on_id, else one 🚀 line) as soon as the host has registered it, before the
-    first message is sent, so a later failure still leaves it on screen for reconciliation."""
+    oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
+    message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
+    the host has registered it, before the first message is sent, so a later failure still leaves it on screen."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels)
+    eid = new_execution_id() if execution_id is None else execution_id
+    sid = eid[3:] if isinstance(eid, str) and eid.startswith("cc-") else ""
+    if not _CANONICAL.fullmatch(sid):
+        raise SeatError(f"❌ execution_id {execution_id!r}: a fresh cc-<canonical uuid> (oc_claude.new_execution_id)")
     host = host or connect()
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
-    sid = str(uuid.uuid4())
-    eid = "cc-" + sid
     with start_lock(host):
         if enforce_quota:
             quota_guard(host, role=role, settings=settings, out=out)
@@ -349,7 +358,7 @@ def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str
                                context_target=context_target, labels=labels)
         except SeatError as e:
             if e.lost:
-                raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} status {eid}`; "
+                raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "
                                 "never relaunch the same id.", EXIT_UNKNOWN) from None
             raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
     if on_id:
@@ -488,6 +497,14 @@ def context_report(host: HostConnection, eid: str, record: dict) -> dict:
         return host.call("get_context_usage", execution_id=eid, generation=record.get("generation"))
     except SeatError as e:
         return {"ok": False, "reason": str(e).splitlines()[0][:200]}
+
+
+def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict:
+    """The seat's context reading (input of its previous completed model call, the role/launch target, advice) plus a
+    one-line `line`: what follow_up checks first, for a wrapper's `resume --check-only`. ok False = UNKNOWN, not 0."""
+    host, eid = _resolve(execution_id, host)
+    report_ = context_report(host, eid, host.call("state", execution_id=eid))
+    return {**report_, "line": _context_line(report_)}
 
 
 # @beacon[
