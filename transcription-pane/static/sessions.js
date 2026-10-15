@@ -184,7 +184,9 @@
     function activeNow(row) {
       if(row?.source!=='host' || ended(row))return false;
       const fresh=state.session?.sessionRef===row.sessionRef && !!state.liveState && Date.now()-(state.liveStateAt||0)<5000;
-      const live=fresh ? {...row,...state.liveState} : row;
+      // Inventory rows carry the host record nested under liveState (refreshed every 10 s).
+      const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
+      const live=fresh ? {...listed,...state.liveState} : listed;
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0) ||
         (fresh && ['thinking','writing','tool','retrying','permission'].includes(live.activity?.state));
     }
@@ -1113,6 +1115,13 @@
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
+      // Sidebar marks age out on their own: a freshness window that lapses (paused view,
+      // backed-off poll) must clear a spinner without waiting for the next poll reply.
+      setInterval(()=>{
+        if(doc.hidden || !state.session)return;
+        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);
+        if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
+      },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify,jump,renderActivity,setActivityHidden,clock,fullTime};
   }
