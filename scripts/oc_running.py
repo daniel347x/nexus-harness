@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
+from oc_binding import row_session_id
 
 ROOT_LIMIT = 4
 ROOT_BYTES = 16 * 1024
@@ -261,8 +262,8 @@ async def read_running_roots(handles):
                                      "canonical": program_handle(ap[0]) if ap else handle,
                                      "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
                                      "registry_rows": iface["sessions"],
-                                     "registry": [r["opencode_session_id"] for r in iface["sessions"]
-                                                  if isinstance(r, dict) and isinstance(r.get("opencode_session_id"), str)]}
+                                     "registry": [row_session_id(r) for r in iface["sessions"]
+                                                  if isinstance(r, dict) and row_session_id(r)]}
                 except Exception:
                     notes.append("some program roots could not be verified")
 

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from oc_running import CONDUCTOR_RE, Owner, RunningOwners, brief, metadata, program_handle
+from oc_binding import row_session_id
 
 
 def activity(session):
@@ -110,7 +111,7 @@ class ViewEntries:
             handle = e.key[1]
             facts = self.owners.roots.get(handle, {})
             rows = facts.get("registry_rows", [])
-            numbered = {r.get("opencode_session_id"): r.get("number") for r in rows if isinstance(r, dict)}
+            numbered = {row_session_id(r): r.get("number") for r in rows if isinstance(r, dict)}
             bindings = set(facts.get("registry", []))
             # Explicit conductor linkage identifies renamed conductors without a history read.
             for s in e.members:

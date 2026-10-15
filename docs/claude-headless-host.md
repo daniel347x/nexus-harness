@@ -412,8 +412,31 @@ takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `
 host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
 `oc_quick --worker quick-opus55-‹level›` admits the worker against the host and the quota guard
-before any write; an `anthropic/*` Conductor `--model` refuses until a Claude Conductor exists.
-`create`/`fork` and `--fork-from` stay OpenCode (a `cc-` fork source refuses).
+before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
+quota). `create`/`fork` and `--fork-from` stay OpenCode (a `cc-` fork source refuses).
+
+**The Claude Conductor (`oc_launch`, callers unchanged).** `oc.sh launch "[ap:PROG]" --seeded|--resume
+--model anthropic/claude-opus-5-5 --variant ‹level› --authority …` (and `oc.sh quick --model
+anthropic/… --variant …`) seats the Conductor on Claude Code: the same reservation, title, fixed
+ignition and one-active rule as OpenCode; before any write the level (required), the composed
+prompt, the host and the quota guard are checked; then role `conductor` (prompt **replaces** Claude
+Code's: `seat_prompt.compose_conductor_prompt` = preamble, the `conductor` agent body, `agents/AGENTS.md`
+adapted, the native Conductor runtime, the context binding), cwd `$HOME`, immutable labels (`title`,
+`kind: conductor`, `registry_n`, `program_core`, `model_ref`, …). The launch record is verified
+(title, role, model, level, program) before the ignition is sent; Claude's echo acknowledges it. The
+registry row is bound with `execution: {backend: claude, id: "cc-…"}` **in place of** the null
+`opencode_session_id` line, with the dated comment naming model and level; every reader goes through
+`scripts/oc_binding.py` (`row_binding`, `row_session_id`, `is_reservation`: a reservation has no
+binding of either kind). `--self-resume` (`oc_self_resume.sh`, unchanged) reads model, level and
+target back (comment, else the host record) and seats a new Claude Conductor under the next number
+and a new id; a crash is the host's own same-id recovery, and the row stays bound. A busy, recovering,
+background-waiting or ownership-unknown Claude Conductor, or one whose host does not answer, refuses
+a second launch on either backend (`--force` overrides); title clashes are checked on the host's
+labels too. The runtime tells the Conductor to dispatch every worker by script (`oc_seat.sh quick`,
+either backend; OpenCode seat bases; no `subagent`), to wait with background `oc_seat.sh wait … --max
+3000` (Bash `run_in_background`, timeout one hour), confirm a waiter for every in-flight worker and end
+its turn. `oc_steer` refuses a Claude Conductor (U2b wires it); `oc_seal` and `oc_preflight` ask the host
+about a Claude Conductor's row; `oc_peek` points at `oc.sh seat info cc-…`.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`

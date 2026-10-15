@@ -30,6 +30,9 @@ import time
 from oc_client import tool_output_text
 from oc_common import (
     Workflowy,
+    claude_live_checker,
+    row_backend,
+    row_session_id,
     hms,
     model_ref_str,
     msg_cost,
@@ -65,10 +68,14 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
     async with Workflowy() as wf:
         _, root_note = await wf.read_note(args.program)
     rows = registry_rows(root_note)
-    row = newest_live_row(rows, by_id)
+    row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
     if not row:
         raise SystemExit(f"{args.program}: no registry row has a live session (rows: {len(rows)}) — use --sid")
-    conductor = by_id[row["opencode_session_id"]]
+    if row_backend(row) == "claude":
+        cid = row_session_id(row)
+        raise SystemExit(f"{args.program}: the current Conductor is a Claude Code session, {cid}; oc_peek reads OpenCode "
+                         f"transcripts only: `oc.sh seat info {cid}` (or the pane) shows it")
+    conductor = by_id[row_session_id(row)]
     if not args.worker:
         return [conductor]
     workers = pick_workers(conductor["id"], sessions, args.worker, status)

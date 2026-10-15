@@ -32,6 +32,23 @@ the catalog): its agent does not supply one. So --model is required, always, and
 The session runs as the `conductor` agent (agents/agent/conductor.md, Manager-Session-149): its body replaces
 OpenCode's built-in coding prompt, and ~/AGENTS.md follows it as for every worker.
 An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
+
+CLAUDE CONDUCTOR (overnight build U2a, plan [ap:0OP1FK]). An `anthropic/*` --model (decision D1; the switch
+OC_CLAUDE_BACKEND=opencode sends it back to OpenCode) seats the Conductor on CLAUDE CODE, Dan's Max subscription, through
+the local Claude host instead of creating an OpenCode session. Same reservation, title, ignition and one-active rule;
+--variant is required (a Claude effort is fixed at launch). Before anything is written: the composed Conductor prompt
+(claude_headless/seat_prompt.compose_conductor_prompt: the conductor body + ~/AGENTS.md adapted + the native Conductor
+runtime, replace mode; doctrine drift refuses), a usable host (exit 8) and the Max quota guard (exit 6). Then the id is
+preallocated (`cc-…`), the host launches role `conductor` in $HOME with immutable labels (title, program, registry
+number); the launch record's title, role, model and level are verified before the ignition is sent; the host reads the
+model and level back before the send; Claude's echo of the ignition is its acknowledgement. The row is then bound with
+the backend-neutral form `execution: {backend: claude, id: "cc-…"}` written IN PLACE of the null sid line, with the
+same dated comment naming the model and level, so --self-resume (oc_self_resume.sh, unchanged) reseats a Claude
+Conductor as Claude, under a new number and a new id. A crash of a Claude Conductor is the host's own recovery: the
+same id resumes, and the row stays bound to it. Every registry read goes through oc_binding.row_binding: a reservation
+is a row with no binding of either kind; a busy or recovering Claude Conductor (or one whose host does not answer)
+refuses a second launch exactly as a busy OpenCode one does (--force overrides); title clashes are checked against
+the host's labels too.
 """
 from __future__ import annotations
 
@@ -40,6 +57,7 @@ import asyncio
 import json
 import re
 import sys
+from pathlib import Path
 
 from oc_common import (
     IGNITION_ROOT,
@@ -47,6 +65,8 @@ from oc_common import (
     Workflowy,
     ap_core,
     confirm_prompt,
+    is_reservation,
+    load_config,
     note_json,
     oc_create_session,
     oc_prompt,
@@ -58,13 +78,19 @@ from oc_common import (
     program_short_name,
     quick_policy,
     registry_from_note,
+    row_backend,
+    row_binding,
+    row_session_id,
     sessions_by_id,
     today,
 )
+import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the Claude host, exit codes
+import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 
 RULE = "=" * 96
 THIN = "-" * 96
 CONDUCTOR_AGENT = "conductor"   # agents/agent/conductor.md: its body replaces OpenCode's coding prompt (Manager-Session-149)
+CONDUCTOR_CWD = str(Path.home())   # a Claude Conductor's working directory: neutral, no repository (workers use absolute paths)
 
 
 # ----------------------------------------------------------------------------- registry row composition
@@ -161,14 +187,88 @@ def compose_quick_ignition(program: str, job: str | None, resume: bool, n: int, 
             f"Registry session number {n:03d}. human_present: {'true' if human_present else 'false'}.")
 
 
+# ----------------------------------------------------------------------------- the Claude Conductor (U2a)
+
+
+def binding_line(root_note: str, n: int) -> str:
+    """Row n's binding line (`opencode_session_id: …` or `execution: …`, with its dated comment), or ''."""
+    m = re.search(rf"- number: {int(n)}\n[ \t]*(?:opencode_session_id|execution):[^\n]*", root_note)
+    return m.group(0) if m else ""
+
+
+def model_from_binding(line: str) -> tuple[str, str | None] | None:
+    """(provider/model, variant or None) from a binding line's comment (`… · model P/M variant V`), else None."""
+    m = re.search(r"model (\S+/\S+?)(?: variant (\S+))?(?:\s|$)", line or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+# @beacon[
+#   id=oc-launch@claude_binding,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=D4: the registry binding of a Claude Conductor — `execution: {backend: claude, id: "cc-…"}` written in place of the null sid line, with the dated comment naming model and level that --self-resume reads back.,
+# ]
+def claude_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: str, variant: str) -> str:
+    """The bound sid line of a Claude Conductor's row (the replacement for `opencode_session_id: null …`)."""
+    return (f"- number: {n}\n{row_indent}  execution: {{backend: claude, id: {json.dumps(eid)}}}   "
+            f"# bound by oc_launch.py {today()} · Claude Code on Max · title label, model and level verified on the "
+            f"host · ignition {delivery} · model {model_ref} variant {variant}")
+
+
+def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) -> tuple:
+    """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError.
+    Otherwise a missing host socket file means no Claude session can exist ({}), and a host that does not answer is
+    (None, None, why): the caller decides what an unknown answer means."""
+    try:
+        host = host or oc_claude.connect(require_seats=required)
+        return host, {r.get("execution_id"): r for r in host.call("list")}, None
+    except oc_backend.SeatError as e:
+        if required:
+            raise
+        if not oc_backend.host_socket().exists():
+            return None, {}, None
+        return None, None, str(e).splitlines()[0][:200]
+
+
+def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) -> tuple[list, list]:
+    """Claude-bound rows other than the caller's → (busy [(row, why)], unknown [(row, why)]). A record the host no
+    longer has is gone (like a deleted OpenCode session); a running, recovering, background-waiting or
+    ownership-unknown Conductor is busy (oc_backend.seat_busy); a host that does not answer makes every one unknown."""
+    busy, unknown = [], []
+    for r in rows:
+        if row_backend(r) != "claude" or row_session_id(r) == me_id:
+            continue
+        sid = row_session_id(r)
+        if records is None:
+            unknown.append((r, "the Claude host does not answer"))
+            continue
+        rec = records.get(sid)
+        if rec is not None and oc_backend.seat_busy(rec):
+            why = "; ".join(oc_claude.busy_reasons(rec)) or ("a scheduled recovery" if rec.get("pending_recovery")
+                                                            else f"state {rec.get('state')}, owner {rec.get('owner')}")
+            busy.append((r, why))
+    return busy, unknown
+
+
+def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
+                            composed: dict) -> dict:
+    """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place)."""
+    return {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
+            "entry_action": entry_action, "quick_program": bool(quick),
+            "manager_session": str(load_config().get("manager_session") or "?"),
+            "model_ref": choice["model_ref"], "variant": choice["effort"], "composer": composed["kind"],
+            "prompt_sha256": composed["prompt_sha256"][:16]}
+
+
 # ----------------------------------------------------------------------------- main
 
 
 # @beacon[
 #   id=auto-beacon@run-jt7f,
 #   role=run,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
+#   comment=Seat a Conductor on either backend: registry read through row_binding (reservation = no binding of either kind) · the one-active rule across OpenCode and the Claude host · title clash on both · OpenCode create/verify/prompt, or (anthropic/*) Claude launch/verify/ignite · bind (`execution:` for Claude) · self-resume marks the caller's row stopped.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     program = args.program
@@ -212,12 +312,27 @@ async def run(args: argparse.Namespace) -> int:
         # active conductor per program, so the newest bound row is the caller by construction). My own session is
         # allowed to be busy (I am running this command inside my turn); any OTHER busy row still refuses. Authority,
         # briefs and model default to my row's when omitted; my row is marked stopped/handed-off after the bind.
+        # Every binding is read through oc_binding.row_binding (decision D4): `opencode_session_id` (OpenCode) or the
+        # additive `execution: {backend: claude, id: cc-…}` (a Claude Code Conductor). An unreadable one is OUT OF SYNC.
+        invalid = [r for r in rows if row_backend(r) == "invalid"]
+        if invalid:
+            for r in invalid:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} has an unreadable binding: "
+                      f"execution={r.get('execution')!r} opencode_session_id={r.get('opencode_session_id')!r}")
+            raise SystemExit("a registry binding no script can read — the registry is OUT OF SYNC; settle it by hand; "
+                             "nothing written")
         me: dict | None = None
+        me_record: dict | None = None   # a Claude predecessor's host record (model and target fall back to it)
         if args.self_resume:
-            bound = [r for r in rows if r.get("opencode_session_id") not in (None, "", "null")]
+            bound = [r for r in rows if row_binding(r)]
             if not bound:
                 raise SystemExit("--self-resume: no registry row has a bound session id — there is no predecessor to resume from")
             me = max(bound, key=lambda r: int(r.get("number") or 0))
+            if row_backend(me) == "claude":
+                try:
+                    me_record = oc_claude.status(row_session_id(me))["record"]
+                except oc_backend.SeatError as e:
+                    print(f"(note: the predecessor's Claude record is unreadable: {str(e).splitlines()[0][:160]})")
             if not args.authority:
                 args.authority = (me.get("authority") or "").strip() or None
                 if not args.authority:
@@ -226,40 +341,76 @@ async def run(args: argparse.Namespace) -> int:
                 mb = me.get("briefs")
                 briefs = [mb] if isinstance(mb, str) and mb else [b for b in (mb or []) if b]
             if not args.model:
-                sid_line = ""
-                mm = re.search(rf"- number: {int(me.get('number') or 0)}\n[ \t]*opencode_session_id:[^\n]*", root_note)
-                sid_line = mm.group(0) if mm else ""
-                m2 = re.search(r"model (\S+/\S+?)(?: variant (\S+))?(?:\s|$)", sid_line)
-                if not m2:
+                found = model_from_binding(binding_line(root_note, int(me.get("number") or 0)))
+                if not found and me_record and me_record.get("requested_model"):
+                    found = (f"anthropic/{me_record['requested_model']}", me_record.get("requested_effort"))
+                if not found:
                     raise SystemExit("--self-resume: could not read the predecessor's model from its registry row comment — pass --model (and --variant)")
-                args.model = m2.group(1)
-                if not args.variant and m2.group(2):
-                    args.variant = m2.group(2)
+                args.model = found[0]
+                if not args.variant and found[1]:
+                    args.variant = found[1]
             if args.target is None:   # a target set for the predecessor travels to its successor
-                c_me, s_me = oc_request("GET", f"/api/session/{me.get('opencode_session_id')}")
-                t_me = ((s_me or {}).get("metadata") or {}).get("context_target") if c_me == 200 and isinstance(s_me, dict) else None
+                if row_backend(me) == "claude":
+                    t_me = (me_record or {}).get("context_target")
+                else:
+                    c_me, s_me = oc_request("GET", f"/api/session/{row_session_id(me)}")
+                    t_me = ((s_me or {}).get("metadata") or {}).get("context_target") if c_me == 200 and isinstance(s_me, dict) else None
                 try:
                     args.target = float(t_me) if t_me not in (None, "") else None
                 except (TypeError, ValueError):
                     args.target = None
         if args.target is not None and not 0 < args.target <= 1:
             raise SystemExit(f"❌ --target {args.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
-        provider, model_id = parse_model(args.model)
-        if not args.variant:
+        # ---- the backend (decision D1): anthropic/* → a Claude Code Conductor on Max; everything else → OpenCode
+        try:
+            backend = oc_backend.backend_for(args.model) if "/" in args.model else "opencode"
+        except oc_backend.SeatError as e:
+            raise SystemExit(oc_backend.report(e, sys.stdout)) from None
+        choice = composed = host = None
+        records: dict | None = None
+        if backend == "claude":
+            # Everything a Claude launch needs is checked BEFORE a row is reserved: the level, the composed prompt
+            # (doctrine drift refuses), a usable host and the Max quota guard (a dry run reports a refusal instead).
+            from claude_headless.seat_prompt import compose_conductor_prompt
+            try:
+                choice = oc_backend.claude_launch_choice(model=args.model, variant=args.variant)
+                try:
+                    composed = compose_conductor_prompt()
+                except ValueError as e:
+                    raise oc_backend.SeatError(f"❌ {e}") from None
+                host, records, _ = claude_records(None, required=True)
+                try:
+                    oc_backend.quota_guard(host, role="conductor", records=list(records.values()))
+                except oc_backend.SeatError as e:
+                    if not args.dry_run:
+                        raise
+                    print(f"⚠️  pending: a real launch would refuse now: {e}")
+            except oc_backend.SeatError as e:
+                raise SystemExit(oc_backend.report(e, sys.stdout)) from None
+            for w in composed["warnings"]:
+                print(f"⚠️  {w}")
+            provider, model_id = "anthropic", choice["model"]
+            args.variant = choice["effort"]
+        else:
+            provider, model_id = parse_model(args.model)
+        if backend != "claude" and not args.variant:
             print("⚠️  no --variant: this conductor gets NO thinking level, so the provider's default applies (a silent "
                   "choice, like a default model). Name one (low|medium|high|xhigh|max) unless that is obviously fine.")
-        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with opencode_session_id null AND
-        # state `registered` is a RESERVATION, not a session. (A legacy row whose session ID is simply unknown is
-        # `stopped` — registered from evidence, never a reservation.) If the Manager (or a human) hand-reserved the
-        # next row at seeding, this command ADOPTS it — same number, no second row — instead of silently allocating
-        # max+1 past it. Two reservations, or a reservation that is not the newest row, is OUT OF SYNC → refuse loudly.
-        unbound = [r for r in rows
-                   if r.get("opencode_session_id") in (None, "", "null")
-                   and (str(r.get("state") or "registered").strip().lower() == "registered")]
+        # A Claude-bound row needs the host to say whether its Conductor may still run (an OpenCode launch asks too).
+        host_problem = None
+        if records is None and any(row_backend(r) == "claude" for r in rows):
+            host, records, host_problem = claude_records(None, required=False)
+        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with NO binding of either kind (no
+        # opencode_session_id, no execution) AND state `registered` is a RESERVATION, not a session. (A legacy row whose
+        # session ID is simply unknown is `stopped` — registered from evidence, never a reservation.) If the Manager (or a
+        # human) hand-reserved the next row at seeding, this command ADOPTS it — same number, no second row — instead of
+        # silently allocating max+1 past it. Two reservations, or a reservation that is not the newest row, is OUT OF
+        # SYNC → refuse loudly.
+        unbound = [r for r in rows if is_reservation(r)]
         adopt: dict | None = None
         if len(unbound) > 1:
             for r in unbound:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} is a reservation (opencode_session_id: null, state: registered)")
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} is a reservation (no session bound, state: registered)")
             raise SystemExit("more than one reservation — the registry is OUT OF SYNC; settle it by hand; nothing written")
         if unbound:
             r = unbound[0]
@@ -295,12 +446,30 @@ async def run(args: argparse.Namespace) -> int:
             for s in clash:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
             raise SystemExit("registry and server are OUT OF SYNC — settle it with Dan before launching; nothing written")
-        busy_rows = [r for r in rows if r.get("opencode_session_id") in by_id
-                     and status_ok and status.get(r["opencode_session_id"], "idle") != "idle"
-                     and not (me is not None and r.get("opencode_session_id") == me.get("opencode_session_id"))]
-        if busy_rows and not args.force:
+        if records is None and backend != "claude" and host_problem is None:
+            host, records, host_problem = claude_records(host, required=False)   # the title glance covers the host too
+        cc_clash = [r for r in (records or {}).values()
+                    if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)]
+        if cc_clash:
+            for r in cc_clash:
+                print(f"❌ a Claude Code session already carries {title_prefix}: {r.get('execution_id')}  "
+                      f"'{(r.get('labels') or {}).get('title')}' (role {r.get('role')})")
+            raise SystemExit("registry and the Claude host are OUT OF SYNC — settle it with Dan before launching; nothing written")
+        if records is None and host_problem and not any(row_backend(r) == "claude" for r in rows):
+            print(f"(note: the Claude host did not answer, so its titles were not glanced at: {host_problem})")
+        me_id = row_session_id(me) if me is not None else None
+        busy_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id
+                     and status_ok and status.get(row_session_id(r), "idle") != "idle"
+                     and not (me is not None and row_session_id(r) == me_id)]
+        cc_busy, cc_unknown = claude_busy_rows(rows, records, me_id)
+        if (busy_rows or cc_busy or cc_unknown) and not args.force:
             for r in busy_rows:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} session {r['opencode_session_id']} is still BUSY")
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} session {row_session_id(r)} is still BUSY")
+            for r, why in cc_busy:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)} is still BUSY ({why})")
+            for r, why in cc_unknown:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)}: UNKNOWN whether "
+                      f"it still runs ({why}{': ' + host_problem if host_problem else ''})")
             raise SystemExit("no second active conductor while the first may still be running ([ap:O2QNOF] §6) — "
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
@@ -329,14 +498,21 @@ async def run(args: argparse.Namespace) -> int:
         if args.variant:
             model_ref["variant"] = args.variant
         create_body: dict = {"title": title, "agent": CONDUCTOR_AGENT, "model": model_ref}
+        labels = (claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action, quick=bool(qp),
+                                          choice=choice, composed=composed) if backend == "claude" else None)
 
         print(RULE)
         print(f"LAUNCH · {title}")
         print(f"  program: {program}  ({short})   entry_action={entry_action}   registry rows so far: {len(rows)} → "
               + (f"ADOPTING reserved row -{n:03d} (unbound; hand-reserved at seeding)" if adopt else f"new number {n:03d}"))
         print(f"  agent: {CONDUCTOR_AGENT}   model: {provider}/{model_id}" + (f"  variant={args.variant}" if args.variant else "") + f"   human_present={'true' if args.human_present else 'false'}")
+        if backend == "claude":
+            print(f"  backend: CLAUDE CODE on Max (host {host.socket_path}) · role conductor (prompt replaces Claude Code's) · "
+                  f"cwd {CONDUCTOR_CWD}" + (f" · context target {args.target}" if args.target is not None else ""))
+            print(f"  system prompt: {composed['kind']} composer · {composed['bytes']:,} bytes · sha256 "
+                  f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
         if me is not None:
-            print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me.get('opencode_session_id')}) is the caller; it will be marked stopped · handed off after the bind")
+            print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me_id}) is the caller; it will be marked stopped · handed off after the bind")
         if qp:
             print(f"  authority: {args.authority}   QUICK PROGRAM: the Conductor follows {QUICK_PAGE}; job {quick_job or '(not named in policy.job)'}")
         else:
@@ -351,7 +527,10 @@ async def run(args: argparse.Namespace) -> int:
         print("ignition (fixed sentence" + (", quick program" if qp else "") + "):")
         print(f"  {ignition}")
         print(THIN)
-        print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
+        if backend == "claude":
+            print(f"title: {title!r}   host launch: role conductor · labels {json.dumps(labels, ensure_ascii=False)}")
+        else:
+            print(f"title: {title!r}   POST /api/session body: {json.dumps(create_body)}")
         anchor_lines = to_replace.splitlines()
         if adopt is None:
             print(f"note edit: append after the {len(anchor_lines)}-line `sessions:` block ending "
@@ -373,53 +552,105 @@ async def run(args: argparse.Namespace) -> int:
         mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
         if not mine:
             raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
-        if mine.get("opencode_session_id") not in (None, "", "null"):
-            raise SystemExit(f"❌ row -{n:03d} is already bound to {mine.get('opencode_session_id')} — someone else wrote it; no session created")
+        if row_binding(mine):
+            raise SystemExit(f"❌ row -{n:03d} is already bound to {row_binding(mine)[1]} — someone else wrote it; no session created")
         print(f"✅ registry row -{n:03d} {'adopted' if adopt else 'reserved'} (readback ok: state={mine.get('state')}, sid={mine.get('opencode_session_id')})")
 
-        # ---- 3. create → verify title and model
-        code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
-                                          metadata={"context_target": args.target} if args.target is not None else None)
-        if code != 200 or not isinstance(created, dict) or not created.get("id"):
-            print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
-            print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
-            return 1
-        sid = created["id"]
-        print(f"CREATED {sid}  title: {created.get('title')!r}")
+        if backend == "claude":
+            # ---- 3–4 (Claude Code). The id is preallocated; the host launches role `conductor` with immutable labels;
+            # the launch record is verified (title, role, model, level, program) BEFORE the ignition is sent, as the
+            # OpenCode path verifies by GET before it prompts; the host reads the model and level back before its send;
+            # Claude's exact echo of the ignition is the acknowledgement. An unready or unverified session is reported,
+            # never killed, and its row stays a reservation (as an unverified OpenCode session's does).
+            eid = oc_claude.new_execution_id()
+            launched: dict = {}
 
-        def readback() -> tuple[bool, bool, dict]:
-            c, g = oc_request("GET", f"/api/session/{sid}")
-            g = g if (c == 200 and isinstance(g, dict) and g.get("id") == sid) else {}
-            m = g.get("model") or {}
-            level = None if m.get("variant") in (None, "", "default") else m.get("variant")   # no level named → "default"
-            model_ok = (m.get("providerID") == provider and m.get("id") == model_id
-                        and level == (args.variant or None) and g.get("agent") == CONDUCTOR_AGENT)
-            return g.get("title") == title, model_ok, g
+            def verify_launch(execution_id: str, record: dict) -> None:
+                launched["record"] = record
+                lab = record.get("labels") or {}
+                print(f"CREATED {execution_id}  title label: {lab.get('title')!r} · Claude Code on Max", flush=True)
+                wrong = [what for what, ok in (
+                    ("title", lab.get("title") == title), ("role", record.get("role") == "conductor"),
+                    ("model", record.get("requested_model") == model_id),
+                    ("level", record.get("requested_effort") == args.variant),
+                    ("program", record.get("program") == program)) if not ok]
+                if wrong:
+                    raise oc_backend.SeatError(
+                        f"❌ NOT VERIFIED for {execution_id} (the host's launch record differs in: {', '.join(wrong)}) — "
+                        f"not igniting. Row -{n:03d} reserved with no session bound; the session exists, unignited: "
+                        f"`oc.sh claude info {execution_id}`, then `oc.sh claude cancel {execution_id} --note …`.",
+                        oc_backend.EXIT_ATTENTION)
+                print(f"✅ VERIFY title ok: {title!r} · role ok: conductor · model ok: {provider}/{model_id}#{args.variant} "
+                      "(the host reads model and level back before the send)", flush=True)
 
-        title_ok, model_ok, got = readback()
-        if not title_ok and got:
-            print(f"VERIFY: title={got.get('title')!r} ≠ intended → PATCH once")
-            code, _p = oc_update_session(sid, title=title)
-            print(f"PATCH → {code}")
+            try:
+                started = oc_claude.start(model=model_id, effort=args.variant, system_prompt=composed["text"],
+                                          prompt=ignition, role="conductor", cwd=CONDUCTOR_CWD, program=program,
+                                          agent=CONDUCTOR_AGENT, context_target=args.target, labels=labels,
+                                          execution_id=eid, host=host, on_id=verify_launch)
+            except oc_backend.SeatError as e:
+                code = oc_backend.report(e, sys.stdout)
+                if "record" not in launched:
+                    print(f"   row -{n:03d} stays reserved with no session bound ("
+                          + (f"the launch outcome is UNKNOWN: inspect {eid} first" if e.lost else "nothing started")
+                          + ") — reconcile by hand (do not re-run blindly)")
+                    return code or 1
+                print(f"   {eid} exists; row -{n:03d} stays reserved with no session bound — inspect it before anything "
+                      "else (do not re-run blindly)")
+                return 2
+            sid = eid
+            mid = f"message {started['message_uuid']}"
+            delivery = "acknowledged" if started["acknowledged"] else "accepted"
+            landed = True
+            try:
+                st = oc_claude.status(eid, host=host)["phase"]
+            except oc_backend.SeatError:
+                st = "unknown"
+            print(f"ignition {delivery}: {mid} · status: {st}")
+        else:
+            # ---- 3. create → verify title and model
+            code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
+                                              metadata={"context_target": args.target} if args.target is not None else None)
+            if code != 200 or not isinstance(created, dict) or not created.get("id"):
+                print(f"❌ POST /api/session → {code}: {str(created)[:300]}")
+                print(f"   row -{n:03d} stays reserved with sid null — reconcile by hand (do not re-run blindly)")
+                return 1
+            sid = created["id"]
+            print(f"CREATED {sid}  title: {created.get('title')!r}")
+
+            def readback() -> tuple[bool, bool, dict]:
+                c, g = oc_request("GET", f"/api/session/{sid}")
+                g = g if (c == 200 and isinstance(g, dict) and g.get("id") == sid) else {}
+                m = g.get("model") or {}
+                level = None if m.get("variant") in (None, "", "default") else m.get("variant")   # no level named → "default"
+                model_ok = (m.get("providerID") == provider and m.get("id") == model_id
+                            and level == (args.variant or None) and g.get("agent") == CONDUCTOR_AGENT)
+                return g.get("title") == title, model_ok, g
+
             title_ok, model_ok, got = readback()
-        if not (title_ok and model_ok):
-            print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, model {got.get('model')!r}) — not "
-                  f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
-            return 2
-        print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
+            if not title_ok and got:
+                print(f"VERIFY: title={got.get('title')!r} ≠ intended → PATCH once")
+                code, _p = oc_update_session(sid, title=title)
+                print(f"PATCH → {code}")
+                title_ok, model_ok, got = readback()
+            if not (title_ok and model_ok):
+                print(f"❌ NOT VERIFIED for {sid} (title {'ok' if title_ok else 'WRONG'}, agent {got.get('agent')!r}, model {got.get('model')!r}) — not "
+                      f"igniting. Row -{n:03d} reserved with sid null; the session exists, unignited.")
+                return 2
+            print(f"✅ VERIFY title ok: {title!r} · agent ok: {CONDUCTOR_AGENT} · model ok: {provider}/{model_id}" + (f"#{args.variant}" if args.variant else ""))
 
-        # ---- 4. ignite → confirm → bind
-        code, item = oc_prompt(sid, ignition)
-        mid = item.get("id") if isinstance(item, dict) else None
-        print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
-        if code != 200 or not mid:
-            print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
-            return 1
-        delivery, detail = confirm_prompt(sid, mid)
-        landed = delivery != "missing"
-        _ok, st_now = oc_status()
-        st = st_now.get(sid, "idle")
-        print(f"ignition {delivery}: {detail} · status: {st}")
+            # ---- 4. ignite → confirm → bind
+            code, item = oc_prompt(sid, ignition)
+            mid = item.get("id") if isinstance(item, dict) else None
+            print(f"IGNITION prompt → {code}" + (f"  {mid}" if mid else f"  {str(item)[:300]}"))
+            if code != 200 or not mid:
+                print(f"❌ ignition not accepted. Session {sid} exists with the verified title; row -{n:03d} has sid null. Inspect before retrying.")
+                return 1
+            delivery, detail = confirm_prompt(sid, mid)
+            landed = delivery != "missing"
+            _ok, st_now = oc_status()
+            st = st_now.get(sid, "idle")
+            print(f"ignition {delivery}: {detail} · status: {st}")
 
         # the sid line may carry a trailing comment (a hand-reserved row does); match the whole line
         bind_re = re.compile(rf"- number: {n}\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*")
@@ -429,10 +660,13 @@ async def run(args: argparse.Namespace) -> int:
             return 1
         bind_search = bind_hits[0].group(0)
         row_indent = bind_hits[0].group(1)[:-2] if len(bind_hits[0].group(1)) >= 2 else bind_hits[0].group(1)
-        bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
-                        f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
-                        f" · model {provider}/{model_id}"
-                        f"{(' variant ' + args.variant) if args.variant else ''}")
+        if backend == "claude":
+            bind_replace = claude_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
+        else:
+            bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
+                            f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
+                            f" · model {provider}/{model_id}"
+                            f"{(' variant ' + args.variant) if args.variant else ''}")
         reply = await wf.call("node", "edit", {"node_handle": program, "note_search": bind_search, "note_replace": bind_replace})
         j = note_json(reply)
         if j and j.get("success") is False:
@@ -440,8 +674,9 @@ async def run(args: argparse.Namespace) -> int:
             return 1
         _, note_final = await wf.read_note(program)
         _, rows_final = registry_from_note(note_final)
-        bound = next((r for r in rows_final if int(r.get("number") or 0) == n and r.get("opencode_session_id") == sid), None)
-        print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.opencode_session_id = {sid}")
+        bound = next((r for r in rows_final if int(r.get("number") or 0) == n and row_session_id(r) == sid), None)
+        bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
+        print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.{bind_field} = {sid}")
 
         # ---- 5. self-resume: mark the predecessor row handed off (the caller owns its own row — [ap:O2QNOF] §3)
         if me is not None and bound:
@@ -466,7 +701,9 @@ async def run(args: argparse.Namespace) -> int:
     print(f"  registry row: -{n:03d} · {entry_action} · human_present={'true' if args.human_present else 'false'} · authority {args.authority} · briefs {briefs}")
     print(f"  ignition: {ignition}")
     print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
-    print(f"  bound: opencode_session_id written {today()}" + ("" if bound else "  ⚠️ readback failed — check the root note"))
+    if backend == "claude":
+        print(f"  backend: Claude Code on Max · id {sid} · watch: oc.sh seat wait {sid} --max 540 · oc.sh seat info {sid}")
+    print(f"  bound: {bind_field} written {today()}" + ("" if bound else "  ⚠️ readback failed — check the root note"))
     print(RULE)
     return 0 if bound else 1
 
@@ -479,7 +716,8 @@ def main() -> None:
     mode.add_argument("--resume", action="store_true", help="a successor session: 'Resuming from [ap:PROG]'")
     ap.add_argument("--brief", action="append", default=[], help="brief AP the session reads at start (repeatable)")
     ap.add_argument("--authority", help="launch/ruling reference for the registry row, e.g. [ap:BECYMO] (required unless --self-resume)")
-    ap.add_argument("--model", help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED unless --self-resume (no default model, ever)")
+    ap.add_argument("--model", help="providerID/modelID, e.g. openrouter/deepseek/deepseek-v4.1-flash — REQUIRED unless --self-resume (no default model, ever). "
+                                    "anthropic/… (e.g. anthropic/claude-opus-5-5) seats a Claude Code Conductor on Dan's Max subscription")
     ap.add_argument("--self-resume", action="store_true",
                     help="the caller IS this program's running conductor seating its own successor at the context threshold: "
                          "implies --resume; the newest bound row is the caller and may be busy; authority/briefs/model default to that row's; "
@@ -487,7 +725,8 @@ def main() -> None:
     ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
                     help="the conductor's THINKING LEVEL for every turn — name it on every launch, exactly as --model is named "
                          "(--self-resume carries the predecessor row's). Omitted: no level is sent, so the provider default "
-                         "applies (the conductor runs with no agent file) and a warning is printed")
+                         "applies (the conductor runs with no agent file) and a warning is printed; a Claude Conductor refuses "
+                         "without one")
     ap.add_argument("--target", type=float,
                     help="the conductor's context target as a fraction of its window (e.g. 0.40), stamped on the session; its "
                          "context_status (called with no arguments) uses it instead of the model's handoff. Omitted: the "

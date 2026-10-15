@@ -48,6 +48,8 @@ from oc_common import (
     program_short_name,
     read_text_source,
     registry_from_note,
+    row_backend,
+    row_session_id,
     sessions_by_id,
     today,
     verify_manager_session,
@@ -110,11 +112,30 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
     else:
         notes.append(f"{len(busy_total)} session(s) busy on the server (checked against the program's own below)")
 
-    live_rows = [r for r in rows if r.get("opencode_session_id") in by_id]
+    # A Claude Code Conductor's row (`execution: {backend: claude, …}`) is checked on the Claude host: busy, recovering
+    # or ownership unknown blocks, and so does a host that cannot answer. (The program's Claude seats are U2b's union.)
+    for row in [r for r in rows if row_backend(r) == "claude"]:
+        cid, num = row_session_id(row), int(row.get("number") or 0)
+        try:
+            import oc_claude
+            st = oc_claude.status(cid)
+        except Exception as e:  # noqa: BLE001  — SeatError, or the host gone: never seal blind
+            if "no Claude session" in str(e) or "unknown exact execution ID" in str(e):
+                notes.append(f"registry -{num:03d} {cid}: the Claude host no longer has it (gone)")
+            else:
+                blockers.append(f"registry -{num:03d} {cid}: the Claude host cannot say whether it is idle "
+                                f"({str(e).splitlines()[0][:160]}) — not sealing blind")
+            continue
+        if st["busy"]:
+            blockers.append(f"registry -{num:03d} {cid} (Claude Code) is {st['phase']}: {'; '.join(st['reasons'])[:200]}"
+                            " — a conductor working now cannot be sealed")
+        else:
+            notes.append(f"registry -{num:03d} {cid} (Claude Code) idle · {st['phase']}")
+    live_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id]
     if not live_rows:
-        notes.append("no registry row has a live session on the server (nothing to quiesce)")
+        notes.append("no registry row has a live OpenCode session on the server")
     for row in live_rows:
-        sid = row["opencode_session_id"]
+        sid = row_session_id(row)
         num = int(row.get("number") or 0)
         st = status.get(sid, "idle")
         label = f"registry -{num:03d} {sid}"

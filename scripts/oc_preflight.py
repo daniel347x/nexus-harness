@@ -89,8 +89,11 @@ from pathlib import Path
 from oc_common import (
     Workflowy,
     ap_core,
+    claude_live_checker,
     find_yaml_key,
     newest_live_row,
+    row_backend,
+    row_session_id,
     note_json,
     oc_request,
     oc_sessions,
@@ -1245,11 +1248,22 @@ async def run(args: argparse.Namespace) -> int:
             if not rows:
                 r.ok("prior conductor session", "none registered — a fresh -001")
             else:
-                live_row = newest_live_row(rows, by_id)
+                live_row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
                 if not live_row:
                     r.ok("prior conductor session idle", "no registry row has a live session on the server")
+                elif row_backend(live_row) == "claude":
+                    # A Claude Code Conductor is asked on the Claude host (busy, recovering or unknown = not idle).
+                    cid = row_session_id(live_row)
+                    label = f"prior conductor -{int(live_row.get('number') or 0):03d} {cid} (Claude Code)"
+                    try:
+                        import oc_claude
+                        cst = oc_claude.status(cid)
+                        (r.bad if cst["busy"] else r.ok)(f"{label} {cst['phase']}",
+                                                         "; ".join(cst["reasons"])[:160] or "idle")
+                    except Exception as e:  # noqa: BLE001
+                        r.bad(f"{label} status", f"the Claude host cannot say: {str(e).splitlines()[0][:160]}")
                 else:
-                    sid = live_row["opencode_session_id"]
+                    sid = row_session_id(live_row)
                     st = status.get(sid, "idle") if status_ok else "unknown"
                     label = f"prior conductor -{int(live_row.get('number') or 0):03d} {sid}"
                     if st == "idle":

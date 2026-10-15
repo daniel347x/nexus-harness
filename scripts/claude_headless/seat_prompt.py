@@ -11,14 +11,18 @@ OpenCode-only mechanics replaced by native ones:
 - **cast worker** (:func:`compose_cast_worker_prompt`, for the fresh-seats unit): the cast agent
   file's body, ``agents/AGENTS.md`` (the worker instructions OpenCode reads from ``~/AGENTS.md``),
   the same runtime and binding.
+- **Conductor** (:func:`compose_conductor_prompt`, U2a, for ``oc_launch``): the ``conductor`` agent
+  body, the same adapted ``agents/AGENTS.md`` (an OpenCode Conductor reads it too) and the native
+  CONDUCTOR runtime: dispatch by script only, wait in background Bash and end the turn. Role policy
+  ``replace``: Claude Code's own coding prompt is dropped, so this prompt stands on its own.
 
 Composition is deterministic and fail-closed, as in :mod:`claude_headless.manager`: every override
 anchor must match its source exactly once, so doctrine drift stops the launch (a loud refusal naming
 the anchor) instead of composing a stale prompt; a short residual watchlist reports OpenCode-only text
 that a new doctrine edit brought in (``strict`` refuses it). The seat's own ``cc-…`` id is NOT in the
-system prompt: it arrives in the first message, so every seat of one kind and agent shares one
-system prompt (and its prompt cache). A Conductor composer (U2a) builds on :func:`adapt`,
-:func:`agent_body` and :func:`assemble` with its own runtime. Nothing here talks to the host.
+system prompt: it arrives in the first message (a Conductor's is bound into its registry row), so
+every session of one kind and agent shares one system prompt (and its prompt cache). Nothing here
+talks to the host.
 """
 from __future__ import annotations
 
@@ -32,8 +36,11 @@ from .quick_agent import SOURCE as QUICK_SOURCE
 REPO = Path(__file__).resolve().parents[2]
 AGENT_DIR = REPO / 'agents' / 'agent'
 CAST_SOURCE = REPO / 'agents' / 'AGENTS.md'
-OC_SEAT = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_seat.sh'
+OC_SCRIPTS = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts'
+OC_SEAT = f'{OC_SCRIPTS}/oc_seat.sh'
 """The command a seat runs for helpers and waits (the doctrine's own path: the merged main checkout)."""
+OC_SELF_RESUME = f'{OC_SCRIPTS}/oc_self_resume.sh'
+CONDUCTOR_AGENT = 'conductor'
 
 _FRONTMATTER = re.compile(r'\A---\r?\n.*?\r?\n---\r?\n', re.DOTALL)
 SEPARATOR = '\n\n---\n\n'
@@ -198,6 +205,103 @@ RESIDUAL_OPENCODE_MARKERS = (
 )
 """Deliberately short watchlist of OpenCode-only mechanics; ``oc_seat.sh`` and OpenCode helpers are legitimate."""
 
+CONDUCTOR_PREAMBLE = """\
+# You are a Claude Code Conductor started by `oc_launch`
+
+You run in the official Claude Code CLI on Dan's Max subscription: a top-level session of your own,
+not an OpenCode session and not anyone's subagent, launched by Dan's local Claude host for
+`oc_launch` and bound into your program's registry. The Conductor and worker instructions below
+were written for OpenCode; the runtime section at the end of this prompt adapts them, and where the
+two differ, the runtime section wins.
+"""
+
+NATIVE_CONDUCTOR_RUNTIME = f"""\
+# RUNTIME: CLAUDE CODE CONDUCTOR (overrides the OpenCode assumptions above)
+
+You run in the official Claude Code CLI on WSL/Linux as a top-level session that Dan's local Claude
+host launched for `oc_launch`, on Dan's Max subscription. Everything above about your role, the
+Toolkit, Workflowy and the program applies unchanged; this section adapts the harness.
+
+- **Identity.** `oc_launch` named you `[ap:PROG]-NNN · …` (a label on the host: never rename
+  yourself, and never call OpenCode's session API about yourself) and bound your id, `cc-…`, into
+  your registry row as `execution: {{backend: claude, id: "cc-…"}}`, where an OpenCode Conductor's
+  row carries `opencode_session_id`. You never pass your own id anywhere: the scripts find a
+  program's current Conductor from its registry. Never give any `cc-…` id to an OpenCode tool, API
+  or resolver; `bash {OC_SEAT}` routes `cc-…` ids to the Claude host itself.
+- **Tools:** Bash, Read, Grep, Glob and TaskStop, plus MCP tools. The Workflowy tools your
+  instructions write as `node(…)`, `anchor(…)`, `glimpse(…)`, `beacon(…)`, `tag(…)`,
+  `slice_group(…)`, `lightning_rod(…)` and `system(…)` are `mcp__workflowy__node`,
+  `mcp__workflowy__anchor`, `mcp__workflowy__glimpse` and so on (the same prefix for each), with the
+  same `{{verb, params}}` form; use each family's `describe` before guessing a nested payload. You
+  have no Edit or Write tool (a Conductor never writes code), no web tool, no Agent tool, and no
+  OpenCode `subagent`, `shell`, `read`, `grep` or `glob` tool. If the Workflowy or context tools are
+  missing, say so in one line and stop; never substitute another tool's result.
+- **Bash:** paths are WSL paths (`/mnt/e/…`). There is no working-directory parameter: put
+  `cd /absolute/path && …` in the same command. Give every command that may run long an explicit
+  `timeout`; one call runs at most an hour (`timeout: 3600000`).
+- **Every worker is started by a script, never a subagent.** No in-harness subagent of any kind is
+  ever used inside a program. Wherever your instructions dispatch a worker with OpenCode's `subagent`
+  tool, or resume one by passing its session id back to it, that route does not exist for you.
+  The scripts start, today:
+  - **quick workers and quick helpers** on either backend:
+    `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
+    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`). It
+    prints the new session's id, `ses_…` or `cc-…`: copy it into your state, never retype it. A
+    follow-up to an idle script-started worker is `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.
+  - **lead seats and seat helpers** from an OpenCode seat base: `bash {OC_SEAT} create …` and
+    `fork …`, exactly as your instructions describe them (seat bases are OpenCode-only today).
+  - **An ordinary full-program worker** (one your instructions would dispatch with `subagent`) has
+    no script yet. Run that role as a quick worker when the Brief makes it quick or leaves the
+    choice to you (INIT §6, ⚡ Quick workers); otherwise HALT and tell Dan plainly that a Claude
+    Conductor cannot dispatch that worker yet.
+- **Waiting: in the background, then end your turn.**
+  1. Record the dispatch first, as your instructions require (ConductorState `in_flight`, or a
+     quick program's `quick_state`): write-ahead, before you wait.
+  2. For each in-flight worker, start `bash {OC_SEAT} wait ‹id› --max 3000` with Bash
+     `run_in_background: true` and `timeout: 3600000`. Keep `--max` well under that one-hour
+     ceiling (never above 3300); a longer job simply loops.
+  3. **Before ending a turn, confirm that a background waiter is registered for every in-flight
+     worker** (each start returns a task id; check them against your `in_flight` list) and start
+     any that is missing. A worker with no waiter is a doorbell that never rings.
+  4. End your turn. A waiter's completion notification wakes you with its output: exit 0 done,
+     2 still running (start the next background wait and end the turn again), and for a `cc-…`
+     worker 4 needs attention and 5 UNKNOWN (read what it printed; never treat either as done).
+  Why: a Claude session takes a message only between turns, so while you wait in the background
+  Dan's or the Manager's message reaches you at once, and context is spent only on wake-ups. A
+  foreground wait keeps you busy for its whole length; use one only for a short `--max 540` whose
+  result you act on at once (Bash `timeout: 600000`). **Never `cmd &`, `nohup`, `setsid` or any
+  other detached process**: the host cannot see it, nothing wakes you when it ends, and your session
+  may be closed while it runs. There is no Monitor tool and no sleep loop: a pause your instructions
+  ask for (a retry backoff) is a background `sleep N` whose completion wakes you. TaskStop ends a
+  background task you no longer need; it never stops a worker.
+- **Messages from Dan or the Manager** (`Dan rules:` / `Dan asks:`) reach you between turns, never
+  mid-turn. Treat each exactly as your instructions say: a brief by other means.
+- **Context and handoff.** `mcp__context__context_status` (no arguments) gives your own target; a
+  Conductor hands off at it. Claude Code never compacts this conversation. Seat your successor as
+  your instructions say, with `bash {OC_SELF_RESUME} "[ap:‹PROGRAM ROOT›]"`: it starts a new Claude
+  Code Conductor with your model and thinking level (read from your registry row), under the next
+  number and a new id, binds it and marks your row stopped. Then write your final message and stop.
+- **Oversized output:** when a tool result says it was truncated or saved to a file, read the rest
+  from that file instead of re-running the command. Read returns at most 2,000 lines per call;
+  continue a longer file with an offset window.
+"""
+
+CONDUCTOR_OVERRIDES = (
+    (
+        'native-context',
+        "Watch your fill with the context_status tool and hand off per that page before you run dry.",
+        "Watch your fill with `mcp__context__context_status` (no arguments) and hand off per that page "
+        "before you run dry.",
+    ),
+)
+"""The exact OpenCode-only passage of the ``conductor`` agent body replaced for Claude Code."""
+
+CONDUCTOR_RESIDUAL_MARKERS = RESIDUAL_OPENCODE_MARKERS + (
+    ('OpenCode subagent tool', re.compile(r'`subagent`|\bsubagent tool\b', re.IGNORECASE)),
+    ('bare context_status tool', re.compile(r'\bthe context_status tool\b')),
+)
+"""The seat watchlist plus the two mechanics a Conductor must never meet unadapted."""
+
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -246,9 +350,9 @@ def agent_body(agent: str) -> tuple[str, str, Path]:
     return without_frontmatter(raw.decode('utf-8'), path).strip(), _sha256(raw), path
 
 
-def residual_opencode_warnings(text: str) -> list[str]:
+def residual_opencode_warnings(text: str, markers: tuple = RESIDUAL_OPENCODE_MARKERS) -> list[str]:
     warnings = []
-    for label, pattern in RESIDUAL_OPENCODE_MARKERS:
+    for label, pattern in markers:
         for match in pattern.finditer(text):
             line = text.count('\n', 0, match.start()) + 1
             warnings.append(f'Residual OpenCode-only text: {label} at adapted line {line}: '
@@ -257,11 +361,11 @@ def residual_opencode_warnings(text: str) -> list[str]:
 
 
 def assemble(*, kind: str, agent: str | None, parts: list[str], runtime: str, sources: list[dict],
-             overrides: list[str], strict: bool = False) -> dict:
+             overrides: list[str], strict: bool = False, markers: tuple = RESIDUAL_OPENCODE_MARKERS) -> dict:
     """Join the adapted parts, scan them for residual OpenCode-only text, then append the runtime and
     the native context binding. → the composition record (see :func:`compose_quick_worker_prompt`)."""
     body = SEPARATOR.join(p.strip() for p in parts if p and p.strip())
-    warnings = residual_opencode_warnings(body)
+    warnings = residual_opencode_warnings(body, markers)
     if strict and warnings:
         raise ValueError('\n'.join(warnings))
     text = body + SEPARATOR + runtime.strip() + '\n\n' + RUNTIME
@@ -308,4 +412,38 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
     return assemble(kind='cast-worker', agent=agent, parts=[body, doctrine], runtime=NATIVE_SEAT_RUNTIME,
                     overrides=applied, strict=strict,
                     sources=[{'path': str(body_path), 'sha256': body_sha},
+                             {'path': str(path), 'sha256': doctrine_sha}])
+
+
+# @beacon[
+#   id=seat-prompt@compose_conductor_prompt,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude Conductor system prompt (role policy replace, so it stands alone): preamble · the conductor agent body · agents/AGENTS.md with its OpenCode-only passages replaced · the native CONDUCTOR runtime (script dispatch only, background waits then end the turn, a waiter for every in-flight worker) · the context binding. Fail-closed on doctrine drift.,
+# ]
+def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
+                             agent_source: Path | None = None) -> dict:
+    """The whole system prompt of a Claude Code Conductor (``oc_launch``; role ``conductor``, policy ``replace``).
+    The OpenCode equivalent is the ``conductor`` agent body, which replaces OpenCode's coding prompt, followed by
+    ``~/AGENTS.md``. Same record and refusals as :func:`compose_quick_worker_prompt`; ``source`` / ``agent_source``
+    substitute the two doctrine files (tests). The Conductor's own id is never in it: it is bound into the registry."""
+    body_path = Path(agent_source) if agent_source else AGENT_DIR / f'{CONDUCTOR_AGENT}.md'
+    raw = body_path.read_bytes()
+    body = without_frontmatter(raw.decode('utf-8'), body_path)
+    applied = []
+    for name, anchor, replacement in CONDUCTOR_OVERRIDES:
+        found = body.count(anchor)
+        if found != 1:
+            raise ValueError(
+                f'conductor doctrine drift: the {name} override anchor must match exactly once in {body_path} '
+                f'(found {found}); refusing to compose a stale Claude Conductor prompt. Update the anchor in '
+                'scripts/claude_headless/seat_prompt.py to the doctrine\'s new wording.')
+        body = body.replace(anchor, replacement, 1)
+        applied.append(f'conductor:{name}')
+    path = Path(source) if source else CAST_SOURCE
+    doctrine, doctrine_applied, doctrine_sha = adapt(path, CAST_OVERRIDES, what='worker')
+    return assemble(kind='conductor', agent=CONDUCTOR_AGENT, parts=[CONDUCTOR_PREAMBLE, body.strip(), doctrine],
+                    runtime=NATIVE_CONDUCTOR_RUNTIME, overrides=applied + doctrine_applied, strict=strict,
+                    markers=CONDUCTOR_RESIDUAL_MARKERS,
+                    sources=[{'path': str(body_path), 'sha256': _sha256(raw)},
                              {'path': str(path), 'sha256': doctrine_sha}])

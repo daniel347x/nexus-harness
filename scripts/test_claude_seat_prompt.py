@@ -108,3 +108,79 @@ def test_empty_doctrine_unknown_agent_and_bad_names_refuse(tmp_path):
         sp.compose_quick_worker_prompt("quick-opus99")
     with pytest.raises(ValueError, match="not an agent name"):
         sp.compose_quick_worker_prompt("../manager")
+
+
+# ------------------------------------------------------------------------------------ the Conductor (U2a)
+
+def test_conductor_prompt_is_preamble_body_doctrine_runtime_and_stands_alone():
+    """Role policy `replace`: Claude Code's own coding prompt is dropped, so the composed text is the whole prompt."""
+    r = sp.compose_conductor_prompt(strict=True)
+    text = r["text"]
+    assert text.startswith(sp.CONDUCTOR_PREAMBLE.strip())
+    i_body = text.index("You are the CONDUCTOR of a program")
+    i_doc = text.index("# Global Agent Instructions")
+    i_runtime = text.index("# RUNTIME: CLAUDE CODE CONDUCTOR")
+    assert 0 < i_body < i_doc < i_runtime and text.endswith(RUNTIME)
+    assert r["kind"] == "conductor" and r["agent"] == "conductor" and r["warnings"] == []
+    assert r["overrides"] == (["conductor:" + n for n, _, _ in sp.CONDUCTOR_OVERRIDES]
+                              + [n for n, _, _ in sp.CAST_OVERRIDES])
+    assert [s["path"] for s in r["sources"]] == [str(sp.AGENT_DIR / "conductor.md"), str(sp.CAST_SOURCE)]
+    import json
+    roles = json.loads((sp.REPO / "config" / "claude-headless-roles.json").read_text(encoding="utf-8"))
+    assert roles["conductor"]["system_prompt_mode"] == "replace" and "Agent" not in roles["conductor"]["tools"]
+
+
+def test_conductor_doctrine_is_the_sources_with_only_the_declared_overrides():
+    text = sp.compose_conductor_prompt()["text"]
+    body = sp.without_frontmatter(sp.AGENT_DIR.joinpath("conductor.md").read_text(encoding="utf-8"),
+                                  sp.AGENT_DIR / "conductor.md").strip()
+    start = text.index("You are the CONDUCTOR of a program")
+    end = text.index(sp.SEPARATOR + "# Global Agent Instructions")
+    assert undo(text[start:end], sp.CONDUCTOR_OVERRIDES) == body
+    start = text.index("# Global Agent Instructions")
+    end = text.index(sp.SEPARATOR + sp.NATIVE_CONDUCTOR_RUNTIME.strip())
+    assert undo(text[start:end], sp.CAST_OVERRIDES) == sp.CAST_SOURCE.read_text(encoding="utf-8").strip()
+
+
+def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules():
+    text = sp.compose_conductor_prompt()["text"]
+    for rule in ("never a subagent", "No in-harness subagent", f"bash {sp.OC_SEAT} quick --agent",
+                 "quick-opus55-‹level›", "`ses_…` or `cc-…`", "run_in_background: true", "timeout: 3600000",
+                 "--max 3000", "never above 3300", "confirm that a background waiter is registered for every in-flight",
+                 "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
+                 f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
+                 "no Edit or Write tool", "between turns", "cannot dispatch that worker yet",
+                 "execution: {backend: claude"):
+        assert rule in text, rule
+    for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
+                          "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool"):
+        assert opencode_only not in text, opencode_only
+    assert "cc-0" not in text and sp.compose_conductor_prompt() == sp.compose_conductor_prompt()   # no id; deterministic
+
+
+@pytest.mark.parametrize("where", ["conductor", "agents"])
+@pytest.mark.parametrize("mutation", ["missing", "repeated"])
+def test_conductor_drift_refuses_naming_the_anchor(tmp_path, where, mutation):
+    if where == "conductor":
+        source = (sp.AGENT_DIR / "conductor.md").read_text(encoding="utf-8")
+        name, anchor, _ = sp.CONDUCTOR_OVERRIDES[0]
+    else:
+        source = sp.CAST_SOURCE.read_text(encoding="utf-8")
+        name, anchor, _ = sp.CAST_OVERRIDES[0]
+    drifted = source.replace(anchor, "reworded") if mutation == "missing" else source + "\n" + anchor + "\n"
+    path = tmp_path / "doctrine.md"
+    path.write_text(drifted, encoding="utf-8")
+    kw = {"agent_source": path} if where == "conductor" else {"source": path}
+    with pytest.raises(ValueError, match=f"{name} override anchor must match exactly once") as e:
+        sp.compose_conductor_prompt(**kw)
+    assert "seat_prompt.py" in str(e.value)
+
+
+def test_conductor_residual_subagent_text_warns_and_strict_refuses(tmp_path):
+    path = tmp_path / "AGENTS.md"
+    path.write_text(sp.CAST_SOURCE.read_text(encoding="utf-8") + "\nDispatch it with the `subagent` tool.\n",
+                    encoding="utf-8")
+    r = sp.compose_conductor_prompt(source=path)
+    assert len(r["warnings"]) == 1 and "OpenCode subagent tool" in r["warnings"][0]
+    with pytest.raises(ValueError, match="Residual OpenCode-only text"):
+        sp.compose_conductor_prompt(source=path, strict=True)

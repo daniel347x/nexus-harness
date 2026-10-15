@@ -114,6 +114,7 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
     oc_status,
     who,
 )
+from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -769,7 +770,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                                  "quick": info.get("quick", False),
                                  "name": _clean_title(re.sub(r"^\[name:[^\]]*\]\s*(?:\[ap:[^\]]*\]\s*)?", "", info.get("root_name") or "")),
                                  "registry_rows": info.get("registry") or [],
-                                 "registry": [r.get("opencode_session_id") for r in info.get("registry") or [] if isinstance(r, dict) and r.get("opencode_session_id")]}
+                                 "registry": [row_session_id(r) for r in info.get("registry") or [] if isinstance(r, dict) and row_session_id(r)]}
     inventory = ViewEntries(sessions, roots)
     verification_notes = []
     if args.recent and not args.no_workflowy:
@@ -878,8 +879,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             return
         print(f"registry ({len(registry)} sessions):")
         for row in sorted(registry, key=lambda r: int(r.get("number") or 0)):
-            sid = row.get("opencode_session_id")
-            live = "live" if sid in by_id else ("deleted/absent" if sid else "unbound")
+            sid = row_session_id(row)
+            live = "live" if sid in by_id else ("Claude Code" if (sid or "").startswith("cc-") else "deleted/absent" if sid else "unbound")
             print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
                   f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
 

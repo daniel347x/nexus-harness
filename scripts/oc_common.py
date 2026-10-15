@@ -79,6 +79,7 @@ __all__ = [
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
     "ap_core", "registry_rows", "registry_from_note", "quick_policy", "QUICK_PAGE", "newest_live_row", "pick_workers",
+    "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "parse_model",
     "CONFIG_PATH", "IGNITION_ROOT", "load_config", "save_config", "note_json", "find_yaml_key",
     "MANAGER_SESSIONS_DOCK", "CONFIG_SOURCE", "newest_session_index", "judge_manager_session",
@@ -271,6 +272,32 @@ def registry_rows(root_note: str) -> list[dict]:
     return registry_from_note(root_note)[1]
 
 
+# ----------------------------------------------------------------------------- registry binding (decision D4)
+# The binding readers live in oc_binding (stdlib only, so the viewers can import them without a cycle); every script
+# reads a row's binding through them, never through the raw keys.
+from oc_binding import is_reservation, row_backend, row_binding, row_session_id  # noqa: E402,F401
+
+
+def claude_live_checker():
+    """→ live(cc_id) -> bool for newest_live_row: the Claude host knows that session (a record exists, in any state, as
+    an OpenCode session exists until deleted). One host `list` per checker. A host that does not answer counts every
+    Claude id as live (unknown is never 'gone'); no host socket file at all means no Claude session can exist."""
+    known: dict = {}
+
+    def live(sid: str) -> bool:
+        if "ids" not in known:
+            import oc_backend
+            import oc_claude
+            try:
+                host = oc_claude.connect(require_seats=False)
+                known["ids"] = {r.get("execution_id") for r in host.call("list")}
+            except oc_backend.SeatError:
+                known["ids"] = set() if not oc_backend.host_socket().exists() else None
+        return True if known["ids"] is None else sid in known["ids"]
+
+    return live
+
+
 # @beacon[
 #   id=oc_common@quick_policy,
 #   slice_labels=opc-basic,
@@ -294,11 +321,18 @@ def quick_policy(root_note: str) -> tuple[dict, dict] | None:
 #   slice_labels=opc-basic,
 #   kind=ast,
 # ]
-def newest_live_row(rows: list[dict], by_id: dict[str, dict]) -> dict | None:
-    """The newest registry row (highest number) whose opencode_session_id is live on the server."""
+def newest_live_row(rows: list[dict], by_id: dict[str, dict], claude_live=None) -> dict | None:
+    """The newest registry row (highest number) whose bound session is live: an OpenCode id that is on the server
+    (by_id), or a Claude id that claude_live(id) confirms (claude_live_checker()). Without claude_live, Claude rows are
+    skipped: the caller reads OpenCode sessions only and must say so rather than act on an older row."""
     for row in sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True):
-        sid = row.get("opencode_session_id")
-        if sid and sid in by_id:
+        b = row_binding(row)
+        if not b:
+            continue
+        backend, sid = b
+        if backend == "opencode" and sid in by_id:
+            return row
+        if backend == "claude" and claude_live is not None and claude_live(sid):
             return row
     return None
 
@@ -596,15 +630,16 @@ async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
 
 
 async def current_conductor(program: str) -> tuple[str, int] | None:
-    """(sid, number) of the program's CURRENT conductor session: the newest registry row whose session is live
-    on the server (the rule oc_steer and oc_self_resume use). Lets a seat be stamped with the conductor that
-    started it without the conductor knowing its own sid ([ap:HXRRRB]). None when no row is live."""
+    """(id, number) of the program's CURRENT conductor session: the newest registry row whose session is live
+    (an OpenCode `ses_…` on the server, or a Claude `cc-…` the host knows; the rule oc_steer and oc_self_resume use).
+    Lets a seat be stamped with the conductor that started it without the conductor knowing its own id ([ap:HXRRRB]).
+    None when no row is live."""
     async with Workflowy() as wf:
         _, note = await wf.read_note(program)
-    row = newest_live_row(registry_rows(note), sessions_by_id())
+    row = newest_live_row(registry_rows(note), sessions_by_id(), claude_live=claude_live_checker())
     if not row:
         return None
-    return str(row["opencode_session_id"]), int(row.get("number") or 0)
+    return str(row_session_id(row)), int(row.get("number") or 0)
 
 
 def note_json(txt: str) -> dict | None:

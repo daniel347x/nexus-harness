@@ -16,8 +16,9 @@ Everything is checked before the first write:
            request and none of the turn in progress. --map is optional: omitted, the policy records `map: null`.
            A Claude worker (--worker quick-opus55-medium|high|xhigh|max: Claude Code on Dan's Max subscription, id
            cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
-           prompt, a usable host and the Max quota guard and seat cap. The Conductor stays on OpenCode: an anthropic/*
-           --model refuses (no Claude Conductor yet; through OpenCode it would bill the API).
+           prompt, a usable host and the Max quota guard and seat cap. A Claude Conductor (--model anthropic/claude-…
+           --variant LEVEL: Claude Code on Max, id cc-…, bound as `execution:` in the registry) is checked the same way:
+           its level, the composed Conductor prompt, the host and the quota guard.
 Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
@@ -46,6 +47,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live there
 import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
+import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
 from oc_client import parse_model_ref  # noqa: E402
 from oc_common import (QUICK_PAGE, Workflowy, ap_core, load_config, normalize_session_id, oc_messages,  # noqa: E402
                        resolve_sid, today)
@@ -190,22 +192,22 @@ def reply_ap(j: dict) -> str | None:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write: the worker on its own backend (OpenCode catalog + installed agent, or a Claude quick agent against the Claude host and the Max quota guard) and the Conductor on OpenCode; an anthropic/* Conductor model refuses (no Claude Conductor yet; it would bill the API).,
+#   comment=Before any write: the worker and the Conductor, each on its own backend — OpenCode's live catalog (+ installed agent), or the Claude host: a quick-opus55 worker (model, prompt, Max quota guard, seat cap) and an anthropic/* Conductor (level, composed Conductor prompt, Max quota guard).,
 # ]
 def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False) -> str:
     """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
-    OpenCode's live catalog and installed agents. The Conductor runs on OpenCode: an anthropic/* --model refuses, since
-    oc_launch has no Claude path yet and through OpenCode it would bill the Anthropic API (the switch
-    OC_CLAUDE_BACKEND=opencode keeps that deliberate route). Raises SystemExit, with the Claude exit code on that side."""
+    OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
+    (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
+    validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
+    SystemExit, with the Claude exit code on that side."""
     try:
         backend = oc_seat.seat_backend(worker, None)
         if backend == "claude":
             oc_seat.validate_claude_quick(worker, dry_run=dry_run)
-        if oc_backend.backend_for(model) == "claude":
-            raise SystemExit(f"❌ --model {model}: a Claude Conductor is not available yet (oc_launch has no Claude path), "
-                             "and through OpenCode it would bill the Anthropic API. Use a Sol Conductor (the default); "
-                             "set OC_CLAUDE_BACKEND=opencode only to run it on the API deliberately.")
+        conductor_backend = oc_backend.backend_for(model)
+        if conductor_backend == "claude":
+            validate_claude_conductor(model, variant, dry_run=dry_run)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
     if backend != "claude":
@@ -213,8 +215,28 @@ def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = Fal
         if worker_level := oc_seat.agent_variant(worker):
             worker_ref["variant"] = worker_level
         oc_seat.validate_quick_runtime(worker_ref, agent=worker, dry_run=dry_run)
-    oc_seat.validate_quick_runtime(parse_model_ref(f"{model}#{variant}"))
+    if conductor_backend != "claude":
+        oc_seat.validate_quick_runtime(parse_model_ref(f"{model}#{variant}"))
     return backend
+
+
+def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False) -> dict:
+    """Read-only admission of a Claude Code Conductor before a quick program writes anything: its model and level, the
+    composed Conductor prompt (doctrine drift refuses), a usable host and the Max quota guard (oc_launch repeats every
+    check before it reserves the row). A dry run prints what a real launch would refuse. → the launch choice."""
+    from claude_headless.seat_prompt import compose_conductor_prompt
+    choice = oc_backend.claude_launch_choice(model=model, variant=variant)
+    try:
+        compose_conductor_prompt()
+    except ValueError as e:
+        raise oc_backend.SeatError(f"❌ {e}") from None
+    try:
+        oc_backend.quota_guard(oc_claude.connect(), role="conductor")
+    except oc_backend.SeatError as e:
+        if not dry_run:
+            raise
+        print(f"⚠️  pending: a real launch would refuse the Claude Conductor now: {e}", flush=True)
+    return choice
 
 
 def printed_sid(out: str) -> str | None:

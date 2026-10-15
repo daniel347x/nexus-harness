@@ -98,6 +98,7 @@ from oc_common import (  # noqa: E402
     oc_status,
     program_short_name,
     registry_from_note,
+    row_session_id,
     split_session_turns,
 )
 
@@ -325,8 +326,8 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
             for r in rows:
                 n = int(r.get("number") or 0)
                 p.max_n = max(p.max_n, n)
-                if r.get("opencode_session_id"):
-                    p.registry[str(r["opencode_session_id"])] = n
+                if row_session_id(r):
+                    p.registry[row_session_id(r)] = n
                 if r.get("report"):
                     p.report_of_n[n] = str(r["report"])
 

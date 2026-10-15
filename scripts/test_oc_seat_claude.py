@@ -291,12 +291,18 @@ def test_oc_quick_admits_a_claude_worker_against_the_host_not_opencode(host, mon
     assert seen[1][1] == {"agent": "quick-sol61-fast-high", "dry_run": False}
 
 
-def test_oc_quick_refuses_a_claude_conductor_and_reports_quota_codes(host, monkeypatch, capsys):
-    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **k: None)
-    with pytest.raises(SystemExit, match="Claude Conductor is not available"):
-        oc_quick.check_runtimes("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "medium")
+def test_oc_quick_admits_a_claude_conductor_and_reports_quota_codes(host, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **k: seen.append(ref))
+    backend, out = run(oc_quick.check_runtimes, "quick-sol61-fast-high", "anthropic/claude-opus-5-5", "xhigh")
+    assert backend == "opencode" and "🔋 Max quota" in out                   # the Claude Conductor met the quota guard
+    assert [r["providerID"] for r in seen] == ["openai"]                     # only the worker went to OpenCode's catalog
+    with pytest.raises(SystemExit):                                          # a Claude Conductor needs a real level
+        oc_quick.check_runtimes("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "turbo")
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "opencode")                     # the deliberate API route stays open
+    seen.clear()
     oc_quick.check_runtimes("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "medium")
+    assert [r["providerID"] for r in seen] == ["openai", "anthropic"]        # …and is checked against OpenCode
     monkeypatch.delenv("OC_CLAUDE_BACKEND")
     frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .95, "resetsAt": 4_000_000_000}}}
     host.records[eid_of(1)] = live(1, last_rate_limit_info=frame, last_rate_limit_cursor="id:9")

@@ -12,6 +12,7 @@ from pathlib import Path
 from oc_client import msg_created, msg_text, msg_type, oc_list
 from oc_running import brief, metadata, program_handle, short_ids
 from oc_view_entries import activity, links
+from oc_binding import row_session_id
 
 ACCOUNT_CALLS = 24
 ACCOUNT_BYTES = 64 * 1024
@@ -288,7 +289,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
             except Exception:
                 errors[sid] = "messages unavailable"
     await asyncio.gather(*(history(sid) for sid in dict.fromkeys(
-        [r.get("opencode_session_id") for r in displayed] + [w["id"] for w in workers])))
+        [row_session_id(r) for r in displayed] + [w["id"] for w in workers])))
     for row in displayed[:-1]:
         if isinstance(row.get("report"), str) and row["report"].strip():
             requests.append({"handle": row["report"], "report": True})
@@ -319,7 +320,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
         lines.extend("      " + line for line in crop_ends(text, end, head=head).splitlines())
 
     for row in displayed:
-        sid = row.get("opencode_session_id")
+        sid = row_session_id(row)
         number = row.get("number")
         label = f"-{int(number):03d}" if number is not None else "-???"
         current = row is rows[-1]
@@ -342,7 +343,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
                 lines.append("    No recent text after ignition (session absent or not started).")
         else:
             successor = rows[rows.index(row) + 1]
-            next_session = inventory.by_id.get(successor.get("opencode_session_id"), {})
+            next_session = inventory.by_id.get(row_session_id(successor), {})
             boundary = (next_session.get("time") or {}).get("created")
             final, wakes = final_of_handoff_turn(own_msgs, boundary)
             excerpt("handoff-turn final", final, opening=True)

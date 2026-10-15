@@ -40,7 +40,10 @@ import sys
 from oc_common import (
     CONFIG_SOURCE,
     Workflowy,
+    claude_live_checker,
     find_yaml_key,
+    row_backend,
+    row_session_id,
     load_config,
     newest_live_row,
     note_json,
@@ -58,6 +61,7 @@ from oc_common import (
     verify_manager_session,
     normalize_session_id,
 )
+from oc_backend import is_claude_handle
 
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
 WORKER_REMINDER = (
@@ -187,6 +191,8 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     root_name = ""
     row = None
     if explicit_sid:
+        if is_claude_handle(explicit_sid):
+            raise SystemExit(claude_target_refusal(explicit_sid, "--sid"))
         s = resolve_sid_prefix(explicit_sid, sessions)
         # still read the root (for --record naming); tolerate Workflowy being down
         try:
@@ -200,13 +206,25 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
     rows = registry_rows(root_note)
     if not rows:
         raise SystemExit(f"{program}: no `sessions` registry rows in the root note — give --sid")
-    row = newest_live_row(rows, by_id)
+    row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
     if not row:
         listing = "\n".join(
-            f"  -{int(r.get('number') or 0):03d} sid={r.get('opencode_session_id') or 'null'} state={r.get('state')}"
+            f"  -{int(r.get('number') or 0):03d} sid={row_session_id(r) or 'null'} state={r.get('state')}"
             for r in rows)
-        raise SystemExit(f"{program}: no registry row has a LIVE OpenCode session:\n{listing}\n(give --sid to override)")
-    return by_id[row["opencode_session_id"]], root_name, program_short_name(root_name, program), row
+        raise SystemExit(f"{program}: no registry row has a LIVE session:\n{listing}\n(give --sid to override)")
+    if row_backend(row) == "claude":
+        # U2b wires steering a Claude Conductor (an idle send, or --queue until its turn ends). Until then refuse
+        # loudly: never fall back to an older OpenCode row, which is not the program's current Conductor.
+        raise SystemExit(claude_target_refusal(row_session_id(row), f"the current Conductor of {program} "
+                                               f"(registry -{int(row.get('number') or 0):03d})"))
+    return by_id[row_session_id(row)], root_name, program_short_name(root_name, program), row
+
+
+def claude_target_refusal(cc_id: str, what: str) -> str:
+    """Steering a Claude Code session is U2b's; until then say so, and name the stopgap that already works."""
+    return (f"❌ {what} is a Claude Code session, {cc_id}: oc_steer does not reach Claude sessions yet. Nothing sent. "
+            f"While it is idle (between turns), `oc.sh claude follow-up {cc_id} --prompt-file FILE --no-wait` delivers a "
+            "message you compose yourself (`Dan rules: … (relayed by Manager-Session-NNN)`); record it by hand.")
 
 
 # @beacon[
