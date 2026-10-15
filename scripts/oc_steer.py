@@ -20,12 +20,14 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
   --dry-run prints everything (resolved sid, status, the exact message) and sends/writes nothing
 
   WORKER targets (direct steers — ruled Manager-Session-033 · doctrine [ap:UP7YVO] · [ap:Y4DHSH] check 14):
-  when --sid resolves to a CHILD session (it has a parentID) the steer is a direct steer into a worker:
+  when --sid resolves to a WORKER the steer is a direct steer into it. A worker is a seat the scripts started (session
+  metadata `kind: seat|helper`: `oc_seat dispatch`, fork or quick; a top-level session with no parentID) or a child
+  session (it has a parentID):
     · an IDLE worker is refused unless --force — nobody is awaiting it, so the message would go nowhere
     · the message gains one reminder line ("list this under steers_received …") unless --no-reminder
     · --record titles the AP `📨 Steer · ‹program› · for worker ‹socket› · ‹date›` and places it BESIDE the
-      worker's socket: --socket "[ap:X]" names it; else the program's ConductorState `in_flight` rows are
-      matched to the worker's @agent; else the program root, with a printed warning
+      worker's socket: --socket "[ap:X]" names it; else the seat's own metadata `socket`; else the program's
+      ConductorState `in_flight` rows are matched to the worker's @agent; else the program root, with a printed warning
 
   CLAUDE CODE targets (a registry row bound `execution: {backend: claude, id: cc-…}`, or --sid cc-…): the same command,
   through the Claude host. A Claude session takes a message only BETWEEN turns (the host's Send gate; no mid-turn steer):
@@ -141,6 +143,33 @@ def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> 
     if "\n" in text:
         return f"{prefix}{text}\n\n{suffix}"
     return f"{prefix}{text} {suffix}"
+
+
+SEAT_KINDS = ("seat", "helper")   # session metadata `kind` of every seat the scripts start (oc_seat dispatch/fork/quick)
+
+
+# @beacon[
+#   id=oc_steer@is_worker_session,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Who gets a direct (worker) steer on OpenCode: a child session, or a top-level seat the scripts started (oc_seat dispatch/fork/quick: metadata kind seat|helper). Idle → refused unless --force; reminder line; --record beside its socket.,
+# ]
+def is_worker_session(session: dict) -> bool:
+    """A direct-steer target: a child session (parentID), or a seat the scripts started as a TOP-LEVEL session
+    (`oc_seat dispatch`, fork, quick: metadata kind seat|helper), which has no parentID. A Conductor is neither."""
+    md = session.get("metadata") or {}
+    return bool(session.get("parentID")) or str(md.get("kind") or "") in SEAT_KINDS
+
+
+def seat_socket(session: dict) -> str | None:
+    """The socket a script-started seat was given (its metadata `socket`), as an [ap:X] handle; None when absent."""
+    raw = str((session.get("metadata") or {}).get("socket") or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("[ap:"):
+        return raw
+    import re
+    return f"[ap:{raw}]" if re.fullmatch(r"[A-Z0-9]{4,}", raw) else raw   # a bare AP core; a UUID stays as given
 
 
 def worker_agent(session: dict) -> str | None:
@@ -421,7 +450,7 @@ def claude_quota(host) -> str:
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
-    is_worker = role in oc_backend.SEAT_ROLES
+    is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record))
     labels = record.get("labels") or {}
@@ -603,7 +632,8 @@ async def run(args: argparse.Namespace) -> int:
     if session.get("backend") == "claude":
         return await run_claude(args, session, short, row, text, nnn)
     sid = session["id"]
-    is_worker = bool(session.get("parentID"))
+    is_worker = is_worker_session(session)
+    md = session.get("metadata") or {}
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
@@ -624,6 +654,8 @@ async def run(args: argparse.Namespace) -> int:
     if is_worker:
         if args.socket:
             worker_socket, socket_note = args.socket, "--socket"
+        elif seat_socket(session):
+            worker_socket, socket_note = seat_socket(session), "its session metadata"
         elif args.record or args.dry_run:
             worker_socket, socket_note = await find_worker_socket(args.program, session)
 
@@ -632,7 +664,14 @@ async def run(args: argparse.Namespace) -> int:
     print(f"  program: {args.program}  ({short})" + (f"  registry row -{int(row.get('number') or 0):03d}" if row else "  [explicit --sid]"))
     if is_worker:
         parent_sid = session.get("parentID") or ""
-        print(f"  target: WORKER (@{worker_agent(session) or '?'}) — child of conductor session {parent_sid[:12]}…  [direct steer, doctrine [ap:UP7YVO]]")
+        if parent_sid:
+            origin = f"child of conductor session {parent_sid[:12]}…"
+        else:
+            cond = md.get("conductor_sid")
+            origin = (f"a {md.get('kind') or 'seat'} the scripts started (top-level); its Conductor "
+                      f"{str(cond)[:12] + '…' if cond else '?'}")
+        print(f"  target: {'HELPER' if md.get('kind') == 'helper' else 'WORKER'} (@{worker_agent(session) or '?'}) — "
+              f"{origin}  [direct steer, doctrine [ap:UP7YVO]]")
         if args.record or args.dry_run:
             print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
                   else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
@@ -643,9 +682,10 @@ async def run(args: argparse.Namespace) -> int:
     print("-" * 96)
 
     if is_worker and st == "idle" and not args.force:
-        print("REFUSED: the worker is idle — its subagent call has returned (or never started), so no one would read this. "
-              "Steer the Conductor instead, or pass --force if you know the conductor will resume this worker "
-              "(the subagent tool's sessionID).")
+        print("REFUSED: the worker is idle — its run has landed (or never started), so no one is awaiting it and no one "
+              "would read this. Steer the Conductor instead, follow it up with "
+              f"`oc.sh seat resume {sid} --socket \"{worker_socket or '[ap:SOCKET]'}\"`, or pass --force if you know "
+              "its Conductor will wait on it again.")
         return 1
 
     if args.dry_run:

@@ -245,6 +245,18 @@ def test_an_idle_claude_worker_is_refused_unless_force_and_its_socket_places_the
     assert steer_env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
 
 
+def test_a_claude_seat_started_by_oc_seat_dispatch_is_steered_as_a_worker(steer_env):
+    # what start_dispatch_claude launches: host role `worker`, labels kind seat · fresh · seat_role, a socket
+    wid = worker(steer_env, n=8, socket="[ap:SOCK02]",
+                 labels={"kind": "seat", "fresh": True, "seat_role": "worker", "title": f"{PROG} ▸ worker · U3"})
+    code, out = steer(steer_env, sid=wid)
+    assert code == 1 and "the worker is idle" in out and steer_env.host.sent == []
+    code, out = steer(steer_env, sid=wid, force=True, record=True)
+    assert code == 0, out
+    assert oc_steer.WORKER_REMINDER in steer_env.host.sent[0]
+    assert steer_env.recorded[0][1] == {"worker_socket": "[ap:SOCK02]", "is_worker": True}
+
+
 def test_a_claude_worker_waiting_on_its_helper_in_background_takes_the_steer(steer_env):
     wid = worker(steer_env, native_session_state="running", background_tasks={"t": {}})
     code, out = steer(steer_env, sid=wid, no_reminder=True)
