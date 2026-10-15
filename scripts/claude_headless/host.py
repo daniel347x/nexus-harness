@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,37 @@ def native_id(value):
     if canonical != value:
         raise ValueError('use an exact canonical UUID or cc-UUID')
     return canonical
+
+
+LABEL_KEY = re.compile(r'[a-z][a-z0-9_]{0,63}')
+
+
+# @beacon[
+#   id=opc@validate_labels,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The optional immutable provenance a seat script stamps at launch (title, kind, quick, manager_session, conductor id/n, seat_base): lowercase keys, JSON scalars; resume never changes it.,
+# ]
+def validate_labels(labels):
+    """Optional launch provenance for seats started by the oc_* scripts. None means none. At most 32
+    lowercase identifier keys; values are strings (at most 2000 characters), numbers, booleans or null.
+    Immutable: a resume keeps the stored labels and refuses different ones."""
+    if labels is None:
+        return None
+    if not isinstance(labels, dict) or len(labels) > 32:
+        raise ValueError('labels must be an object with at most 32 entries')
+    clean = {}
+    for key, value in labels.items():
+        if not isinstance(key, str) or not LABEL_KEY.fullmatch(key):
+            raise ValueError('label keys must be lowercase identifiers (a-z, 0-9, _; at most 64 characters)')
+        if isinstance(value, str):
+            if len(value) > 2000:
+                raise ValueError('label values are at most 2000 characters')
+        elif not (value is None or type(value) in (bool, int) or
+                  (type(value) is float and math.isfinite(value))):
+            raise ValueError('label values must be strings, finite numbers, booleans or null')
+        clean[key] = value
+    return clean
 
 
 def released_receipt(receipt):
@@ -553,7 +585,8 @@ class NativeSession:
             self.verify_model_witness(event.get('message', {}).get('model'), cursor)
         elif typ == 'rate_limit_event':
             info = event.get('rate_limit_info', {})
-            self.update(last_rate_limit_info=info, last_rate_limit_cursor=cursor)
+            self.update(last_rate_limit_info=info, last_rate_limit_cursor=cursor,
+                        last_rate_limit_at=time.time())
             if info.get('isUsingOverage'):
                 self.update(state='launch_blocked', financial_route_attention=True)
                 self.event('financial_route_attention', {'frame_cursor': cursor, 'reason': 'native overage observed'})
@@ -841,8 +874,11 @@ class NativeSession:
             self.pending.add(mid)
             self.reset_settlement()
             self.context_revision += 1
+            # last_input_uuid names the newest accepted input (a recovery continue included), so a
+            # seat script's wait can read that input's receipt and result without local state.
             self.update(pending_message_uuids=sorted(self.pending), last_activity_at=self.host.supervisor.clock(),
                         last_retry=None, last_rate_limit_info=None,
+                        last_input_uuid=mid, last_input_at=time.time(),
                         **({'pending_recovery': None} if superseded else {}))
             if superseded:
                 self.host.supervisor.incident(self.record, 'recovery_superseded', 'retain', mids=[mid],
@@ -995,10 +1031,11 @@ class Host:
 
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
-                     workflowy_url=None, owning_conductor=None, context_target=None):
+                     workflowy_url=None, owning_conductor=None, context_target=None, labels=None):
         from .launch import build_launch
         from .context import validate_target
         validate_target(context_target)
+        labels = validate_labels(labels)
         sid = native_id(native_uuid)
         if role not in ('Manager', 'conductor', 'worker', 'helper', 'base'):
             raise ValueError('explicit supported role required')
@@ -1041,6 +1078,9 @@ class Host:
                     if context_target is not None and context_target != old.get('context_target'):
                         raise ValueError('resume cannot change context target')
                     context_target = old.get('context_target')
+                    if labels is not None and labels != old.get('labels'):
+                        raise ValueError('resume cannot change execution labels')
+                    labels = old.get('labels')
                 auth = await (self.auth_check or subscription_preflight)()
                 generation = old['generation'] + 1 if old else 1
                 run_dir = private_dir(directory / f'g{generation:06d}')
@@ -1088,6 +1128,10 @@ class Host:
                 record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'backend': 'claude',
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
+                    'labels': labels,
+                    'first_launched_at': (old or {}).get('first_launched_at') or time.time(),
+                    'last_input_uuid': (old or {}).get('last_input_uuid'),
+                    'last_input_at': (old or {}).get('last_input_at'),
                     'context_target': context_target,
                     'context_generation_started_at': time.time(),
                     'context_binding_sha256': hashlib.sha256(context_binding.encode()).hexdigest(),
@@ -1143,7 +1187,7 @@ class Host:
                     prior = self.store.get('sessions', sid) or {'native_uuid': sid, 'generation': 0,
                         'execution_id': 'cc-' + sid, 'state': 'launch_failed', 'owner': 'gone', 'initialized': False,
                         'role': role, 'parent': parent, 'owning_conductor': owning_conductor,
-                        'program': program, 'socket': socket_handle}
+                        'program': program, 'socket': socket_handle, 'labels': labels}
                     self.supervisor.incident(prior, 'launch_failure', 'alert_no_retry',
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
@@ -1154,7 +1198,8 @@ class Host:
             model=old['requested_model'], effort=old['requested_effort'],
             system_prompt=(Path(old['run_dir']) / 'prompt.md').read_bytes().decode('utf-8'),
             resume=True, role=old['role'], agent=old.get('agent'), program=old.get('program'),
-            socket_handle=old.get('socket'), parent=old.get('parent'), owning_conductor=old.get('owning_conductor'))
+            socket_handle=old.get('socket'), parent=old.get('parent'), owning_conductor=old.get('owning_conductor'),
+            labels=old.get('labels'))
 
     # @beacon[
     #   id=opc@Host.empty_conversation_proved,
@@ -1457,10 +1502,18 @@ class Host:
                     'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
                     'supervision_error': getattr(self, 'supervision_error', None),
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
-                    'unattended_roles_enabled': False,
+                    # Dan's ruling D2 ([ap:0OP1FK]): every role measures context as the Manager does
+                    # (the previous completed model call, OpenCode's own context_status basis). Exact
+                    # tool-time occupancy itself stays unqualified, and says so.
+                    'unattended_roles_enabled': True,
+                    'unattended_context_basis': 'D2: measured input as of the previous completed model call '
+                                                '(the Manager and OpenCode context_status basis)',
                     'native_tool_time_context_qualified': False,
                     'supervised_context_basis': 'measured input as of the previous completed model call',
-                    'pending_unit': {'seats': 'U08+; construction/lifecycle qualification not installed'}}
+                    # Seat scripts (scripts/oc_claude.py) require this interface: launch labels,
+                    # first_launched_at and last_input_uuid on records.
+                    'seat_interface': 1,
+                    'pending_unit': {'seats': 'scripts/oc_claude.py core adapter (U1a); oc_seat wiring U1b+'}}
         if method == 'launch':
             return await self.launch(**params)
         if method == 'resume':

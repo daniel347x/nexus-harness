@@ -6,7 +6,8 @@ inference, native tools/retries and transcripts. The host adds **no execution/co
 deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
 `continue` only after an explicit terminal capacity/quota error or proved missing-result process
 exit, never during native retries or because of silence. The U05/U06 viewer/guarded Manager Send
-are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are later work.
+are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are started
+by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts-u1a)).
 
 ## Start explicitly, independently of the pane
 
@@ -63,8 +64,8 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities. |
-| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record. Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities, `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host) and `unattended_roles_enabled` (true under D2). |
+| `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
@@ -138,12 +139,12 @@ would violate measured-current-context policy. Three real MCP calls across two U
 resume therefore correctly returned UNKNOWN/null; one later idle operator boundary measured21635/1M.
 Summary category drift also produced unverified idle reads. The stdio/IPC/native-control plumbing
 is qualified, **the mandatory no-argument measured tool-time guard is NOT**. Host health explicitly
-reports `native_tool_time_context_qualified:false` and `unattended_roles_enabled:false`.
-Do not roll out U08+ unattended roles on this receipt. Required upstream mechanism: a native,
-tool-call-safe current token count with declared measurement/fallback provenance (and an entitled
-window), not a hybrid estimate or a final-usage event withheld until the tool returns. A relaxed
-estimate/last-API policy would require an explicit different decision; none is implemented here.
-The supervised U06 Manager remains usable under Dan's watch; this blocker does not roll it back.
+reports `native_tool_time_context_qualified:false`. That exact native mechanism (a tool-call-safe
+current token count with declared provenance and an entitled window) is still absent upstream.
+**The different decision has since been taken (D2, 2026-10-15, [ap:0OP1FK]):** every role measures
+as the Manager does, the input of the previous completed model call, which is also what
+OpenCode's own `context_status` measures. Health therefore reports `unattended_roles_enabled:true`
+and the shared runtime text says so; the tool-time qualification above stays false and honest.
 
 Strict per-run `mcp.json` explicitly contains **both** `workflowy` and `context` (stdio,
 the host's Python + `scripts/claude_context_mcp.py`). The model-facing tool is
@@ -174,8 +175,8 @@ to its own row; Haiku/Sonnet currently honestly report the authority's fallback.
 use handoff; worker/helper/base use land_by; an explicit host launch `context_target` wins and is
 preserved on same-UUID resume. No copied target table or OpenCode behavior change. `LAND`/`HANDOFF`
 means finish the current thing then output/PARTIAL or baton, not kill/compact. Unknown/stale means
-no unattended continuation based on that reading. **Unattended seats remain uninstalled/disabled
-until U08+ construction/lifecycle qualification; supervised Manager remains usable.** Existing
+no unattended continuation based on that reading. Seats use this same reading (D2) and are started
+through `scripts/oc_claude.py`. Existing
 pre-U07 sessions retain their original prompt/MCP snapshots; do not retrofit or restart them.
 
 ### One incident feed and journaled recovery
@@ -274,7 +275,10 @@ read without upgrading. No credentials, email/account IDs or inherited env value
 
 Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
 coding prompt, explicitly selects ten built-ins (including Grep/Glob, background Bash/TaskStop and Agent),
-and disables skills; MCP tools remain strict/eager. `config/claude-headless-settings.json` carries
+and disables skills; MCP tools remain strict/eager. Seat roles name their tools too, so settled seats
+are collectable: `conductor` replaces the coding prompt with `[Bash,Read,Grep,Glob,TaskStop]`;
+`worker`/`helper`/`base` append to it with `[Bash,Read,Edit,Write,Grep,Glob,TaskStop]`; none has
+Agent, WebFetch/WebSearch or Monitor, and all disable skills. `config/claude-headless-settings.json` carries
 the description cap16384, eager tool setting and empty attribution/no-git-instructions policy.
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
@@ -372,6 +376,40 @@ To stop an owned fixture, explicitly `close_input`, verify native `owner:"gone"`
 then end that host using its verified PID/start witness. There is no automatic service restart/stop
 or safe "kill everything" command. Stopping a host with live CLI processes can leave uncertain
 ownership/effects; never treat a disappearing pane/socket/PID alone as permission to replace them.
+
+## Seats through the oc_* scripts (U1a)
+
+Plan and decisions: [ap:0OP1FK]. A seat is one host conversation with role `conductor`, `worker`,
+`helper` or `base`, started by a script through `claude_headless.client`; nothing Claude-specific
+lives in `oc_client.py`. Two modules:
+
+* `scripts/oc_backend.py`: **routing** `backend_for(agent | model ref)`: `anthropic/*` → Claude
+  Code on Max, everything else (also `openrouter/anthropic/*`) → OpenCode; one loud global switch,
+  `.oc_config.json` `"claude_backend": "opencode"` or env `OC_CLAUDE_BACKEND=opencode` (env wins); an
+  agent file with front-matter `backend: claude-code` refuses that switch. `claude_launch_choice`
+  maps an agent/`--model`/`--variant` to host model + effort (Fable refused until checked on Max).
+  **Ids** `resolve_claude_id`: exact `cc-UUID`, a bare UUID, or `cc-` + a unique ≥8-hex prefix;
+  never OpenCode's `resolve_sid`. **Host** `connect()`: `OC_CLAUDE_HOST_SOCKET` overrides the
+  default socket; an absent host or one without `seat_interface` refuses (exit 8); it never starts
+  a host. **Quota guard** `quota_guard` before every new seat or Conductor: the freshest native
+  rate-limit frame across records must show five-hour < 0.80 and seven-day < 0.85 (a window past
+  its reset counts as reset), else exit 6; at most 3 busy seats (worker/helper/base), else exit 7.
+  Thresholds: `claude_quota_five_hour`, `claude_quota_seven_day`, `claude_max_seats` in
+  `.oc_config.json`, or `OC_CLAUDE_QUOTA_FIVE_HOUR`, `OC_CLAUDE_QUOTA_SEVEN_DAY`, `OC_CLAUDE_MAX_SEATS`.
+* `scripts/oc_claude.py` (`oc.sh claude …`): `start` (guard under a cross-process lock → `launch`
+  with labels → print `cc-…` → wait `ready` with settings read back → `send` → Claude's exact echo),
+  `status`, `wait`, `info`, `follow-up` (idle only; context check first; host `resume` of the same
+  UUID when the process ended), `socket`, `cancel` (cancel a still-scheduled recovery, then
+  `close_input`; a busy seat is refused), `resolve` (an escalation or recovery), `quota`, `route`.
+
+Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
+attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN
+(ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host.
+`seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
+`start`/`follow-up` (ready 600 s, echo 120 s) bound only how long the script watches; nothing is
+killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
+`seat_interface`, D2 health) need Dan's guarded host restart; the role-policy JSON applies to
+the next fresh launch of each seat role.
 
 ## Verification and activation
 

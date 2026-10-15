@@ -96,7 +96,9 @@ def expected_argv(settings, mcp, prompt, session_flag="--session-id"):
         "--model", MODEL,
         "--effort", EFFORT,
         "--append-system-prompt-file", str(prompt),
-        "--tools", "default",
+        # The repository's explicit worker policy (U1a): collectable, no Agent/Web tools.
+        "--tools", "Bash,Read,Edit,Write,Grep,Glob,TaskStop",
+        "--disable-slash-commands",
         session_flag, SESSION_ID,
     ]
 
@@ -714,8 +716,31 @@ def test_forced_collector_gates_are_materialized_and_override_hostile_inheritanc
     assert envelope["facts"]["monitor_not_offered"] is True
 
 
+def test_repository_seat_roles_are_explicit_and_collectable(tmp_path, manager_doctrine):
+    """U1a: every non-Manager role names its tools, so the collector can close settled seats."""
+    expected = {"worker": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+                "helper": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+                "base": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+                "conductor": ["Bash", "Read", "Grep", "Glob", "TaskStop"]}
+    for role, tools in expected.items():
+        result = build(tmp_path, role=role)
+        policy = result["safe"]["role_policy"]
+        assert policy["tools"] == tools and policy["disable_skills"] is True
+        assert policy["system_prompt_mode"] == ("replace" if role == "conductor" else "append")
+        for denied in ("Agent", "WebFetch", "WebSearch", "Monitor"):
+            assert denied not in tools
+        envelope = result["safe"]["collector_envelope"]
+        assert envelope["eligible"] is True and envelope["reasons"] == [], (role, envelope["reasons"])
+        assert "--forward-subagent-text" not in result["argv"] and "--agents" not in result["argv"]
+
+
 def test_collector_envelope_refuses_default_tools_and_monitor(tmp_path, monkeypatch,
                                                               manager_doctrine):
+    defaults = tmp_path / "roles-default.json"
+    defaults.write_text(json.dumps({
+        "default": {"system_prompt_mode": "append", "tools": "default", "disable_skills": False}}),
+        encoding="utf-8")
+    monkeypatch.setattr(launch, "ROLE_POLICY_PATH", defaults)
     worker = build(tmp_path, role="worker")["safe"]["collector_envelope"]
     assert worker["eligible"] is False
     assert worker["facts"]["monitor_not_offered"] is False

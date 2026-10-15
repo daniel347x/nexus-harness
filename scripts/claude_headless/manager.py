@@ -123,8 +123,8 @@ BODY_OVERRIDES = (
         "**Context:** Dan watches the session's context himself. Call the launch-bound native "
         "`mcp__context__context_status` with no arguments for measured input as of your previous "
         "completed model call, with its timestamp/age. This is not exact tool-time occupancy. "
-        "UNKNOWN means no completed call yet in this generation, not zero. The supervised Manager "
-        "remains usable under Dan's watch; unattended Claude Toolkit roles stay disabled. "
+        "UNKNOWN means no completed call yet in this generation, not zero. Claude Conductors and "
+        "seats measure the same way (Dan's ruling). "
         "Never fabricate an unavailable or stale reading.",
     ),
     (

@@ -1,0 +1,311 @@
+"""oc_backend offline: D1 routing and its switch, the cc- router, quota guard and seat cap (D5), host lookup."""
+import uuid
+from pathlib import Path
+
+import pytest
+
+import oc_backend as B
+from oc_backend import SeatError
+
+NOW = 1_800_000_000
+
+
+def S(config=None, **env):
+    return B.load_settings(config=config or {}, environ=env)
+
+
+# ------------------------------------------------------------------------------------ routing (D1)
+
+def test_anthropic_routes_to_claude_everything_else_to_opencode():
+    s = S()
+    assert B.backend_for("opus55", settings=s) == "claude"
+    assert B.backend_for("opus55-xhigh", settings=s) == "claude"
+    assert B.backend_for("opus5", settings=s) == "claude"
+    assert B.backend_for("opus55-or", settings=s) == "opencode"        # OpenRouter twin stays OpenCode
+    assert B.backend_for("quick-sol61-high", settings=s) == "opencode"
+    assert B.backend_for("anthropic/claude-haiku-5-5#low", settings=s) == "claude"
+    assert B.backend_for("openrouter/anthropic/claude-opus-5.5#high", settings=s) == "opencode"
+    assert B.backend_for({"providerID": "anthropic", "id": "claude-opus-5-5"}, settings=s) == "claude"
+    assert B.backend_for({"providerID": "openai", "id": "gpt-6.1-sol"}, settings=s) == "opencode"
+    with pytest.raises(SeatError, match="no `model:` line"):
+        B.backend_for("conductor", settings=s)
+    with pytest.raises(SeatError, match="no agent file"):
+        B.backend_for("no-such-agent-xyz", settings=s)
+    with pytest.raises(SeatError, match="not an agent name"):
+        B.backend_for("..passwd", settings=s)
+    with pytest.raises(SeatError, match="not an agent name"):
+        B.backend_for("bad name", settings=s)
+    with pytest.raises(SeatError, match="provider/model"):
+        B.backend_for({"providerID": "anthropic"}, settings=s)
+
+
+def test_global_switch_is_loud_env_wins_and_bad_values_refuse(capsys):
+    B._announced.clear()
+    s = S({"claude_backend": "opencode"})
+    assert B.backend_for("opus55", settings=s) == "opencode"
+    err = capsys.readouterr().err
+    assert "CLAUDE BACKEND SWITCH" in err and "API billing" in err and "claude_backend" in err
+    assert B.backend_for("opus55", settings=s) == "opencode"
+    assert capsys.readouterr().err == ""                                 # once per process and route
+    assert B.backend_for("quick-sol61-high", settings=s) == "opencode"
+    assert B.backend_for("opus55", settings=S({"claude_backend": "opencode"}, OC_CLAUDE_BACKEND="claude-code")) == "claude"
+    assert S(OC_CLAUDE_BACKEND="opencode")["claude_backend_source"] == "env OC_CLAUDE_BACKEND"
+    assert S()["claude_backend"] == "claude" and S()["claude_backend_source"] is None
+    with pytest.raises(SeatError, match="use 'opencode'"):
+        S(OC_CLAUDE_BACKEND="api")
+
+
+def test_claude_only_marker_refuses_the_switch_and_opencode_marker_pins(tmp_path, monkeypatch):
+    monkeypatch.setattr(B, "AGENT_DIR", tmp_path)
+    (tmp_path / "quick-opus55-high.md").write_text(
+        "---\ndescription: 'x'\nmodel: anthropic/claude-opus-5-5#high\nbackend: claude-code\n---\nbody\n")
+    (tmp_path / "opus55-api.md").write_text("---\nmodel: anthropic/claude-opus-5-5#high\nbackend: opencode\n---\n")
+    (tmp_path / "wrong.md").write_text("---\nmodel: openai/gpt-6.1-sol#high\nbackend: claude-code\n---\n")
+    (tmp_path / "bodyonly.md").write_text("---\ndescription: x\n---\nmodel: anthropic/claude-opus-5-5#high\n")
+    assert B.backend_for("quick-opus55-high", settings=S()) == "claude"
+    with pytest.raises(SeatError, match="exists only in Claude Code"):
+        B.backend_for("quick-opus55-high", settings=S(OC_CLAUDE_BACKEND="opencode"))
+    assert B.backend_for("opus55-api", settings=S()) == "opencode"
+    with pytest.raises(SeatError, match="not anthropic"):
+        B.backend_for("wrong", settings=S())
+    with pytest.raises(SeatError, match="no `model:` line"):    # only the front matter counts
+        B.backend_for("bodyonly", settings=S())
+
+
+def test_launch_choice_precedence_conflicts_and_host_admission():
+    assert B.claude_launch_choice(agent="opus55") == {
+        "model": "claude-opus-5-5", "effort": "high", "model_ref": "anthropic/claude-opus-5-5#high"}
+    assert B.claude_launch_choice(agent="opus55-max")["effort"] == "max"
+    assert B.claude_launch_choice(agent="opus55", variant="low")["effort"] == "low"
+    smoke = B.claude_launch_choice(agent="opus55", model="anthropic/claude-haiku-5-5")
+    assert smoke == {"model": "claude-haiku-5-5", "effort": "high", "model_ref": "anthropic/claude-haiku-5-5#high"}
+    assert B.claude_launch_choice(model="anthropic/claude-haiku-5-5#low", variant="low")["effort"] == "low"
+    with pytest.raises(SeatError, match="conflicts"):
+        B.claude_launch_choice(model="anthropic/claude-haiku-5-5#low", variant="high")
+    with pytest.raises(SeatError, match="D7"):
+        B.claude_launch_choice(agent="fable51")
+    with pytest.raises(SeatError, match="not an anthropic"):
+        B.claude_launch_choice(agent="opus55-or")
+    with pytest.raises(SeatError, match="no thinking level"):
+        B.claude_launch_choice(model="anthropic/claude-haiku-5-5")
+    with pytest.raises(SeatError, match="not a Claude Code effort"):
+        B.claude_launch_choice(model="anthropic/claude-haiku-5-5#turbo")
+    with pytest.raises(SeatError, match="admits"):
+        B.claude_launch_choice(model="anthropic/claude-opus-5-5[1m]#high")
+    with pytest.raises(SeatError, match="no model"):
+        B.claude_launch_choice()
+
+
+# ------------------------------------------------------------------------------------ ids
+
+class ListHost:
+    socket_path = Path("/nonexistent/host.sock")
+
+    def __init__(self, records):
+        self.records, self.calls = records, []
+
+    def call(self, method, **params):
+        self.calls.append(method)
+        if method == "list":
+            return self.records
+        if method == "state":
+            for r in self.records:
+                if "cc-" + r["native_uuid"] == params["execution_id"]:
+                    return r
+            raise SeatError("❌ Claude host state: ValueError: unknown exact execution ID")
+        raise AssertionError(method)
+
+
+A = "1234abcd-0000-4000-8000-000000000001"
+B2 = "1234abcd-1111-4000-8000-000000000002"
+C = "99990000-2222-4000-8000-000000000003"
+
+
+def test_cc_router_exact_bare_prefix_and_never_fuzzy():
+    host = ListHost([{"native_uuid": x, "execution_id": "cc-" + x} for x in (A, B2, C)])
+    assert B.is_claude_handle("cc-1234") and B.is_claude_handle(A) and B.is_claude_handle(f"`cc-{A}`")
+    assert not B.is_claude_handle("1234abcd") and not B.is_claude_handle("ses_1234abcd") and not B.is_claude_handle("")
+    assert B.resolve_claude_id("cc-" + A, host) == "cc-" + A
+    assert B.resolve_claude_id(A.upper(), host) == "cc-" + A
+    assert B.resolve_claude_id("cc-99990000", host) == "cc-" + C
+    assert B.resolve_claude_id("cc-1234abcd-0", host) == "cc-" + A
+    assert B.resolve_claude_id("cc-1234abcd0000", host) == "cc-" + A     # dashes optional in a prefix
+    with pytest.raises(SeatError, match="ambiguous"):
+        B.resolve_claude_id("cc-1234abcd", host)
+    with pytest.raises(SeatError, match="at least 8 hex"):
+        B.resolve_claude_id("cc-9999000", host)
+    with pytest.raises(SeatError, match="at least 8 hex"):
+        B.resolve_claude_id("cc-zzzzzzzzzz", host)
+    with pytest.raises(SeatError, match="no Claude session on the host matches"):
+        B.resolve_claude_id("cc-deadbeef", host)
+    with pytest.raises(SeatError, match="no Claude session cc-"):
+        B.resolve_claude_id("cc-" + str(uuid.uuid4()), host)
+    with pytest.raises(SeatError, match="not a Claude id"):
+        B.resolve_claude_id("1234abcd", host)
+    with pytest.raises(SeatError, match="near|not a Claude|no Claude"):
+        B.resolve_claude_id("cc-" + A[:-1] + "2", host)                   # a one-character typo is never corrected
+
+
+# ------------------------------------------------------------------------------------ busy and quota (D5)
+
+def frame(five=None, seven=None, reset5=NOW + 3600, reset7=NOW + 86400, status="allowed", overage=False):
+    windows = {}
+    if five is not None:
+        windows["five_hour"] = {"utilization": five, "resetsAt": reset5}
+    if seven is not None:
+        windows["seven_day"] = {"utilization": seven, "resetsAt": reset7}
+    return {"status": status, "rateLimitType": "five_hour", "resetsAt": reset5, "isUsingOverage": overage,
+            "overageStatus": "rejected", "unifiedWindows": windows}
+
+
+def rec(n, *, role="worker", info=None, cursor=None, **kw):
+    return {"execution_id": f"cc-{n}", "native_uuid": str(n), "role": role, "owner": "gone", "state": "exited",
+            "last_rate_limit_info": info, "last_rate_limit_cursor": cursor, **kw}
+
+
+def test_seat_busy_counts_live_work_recovery_and_unknown_ownership():
+    assert not B.seat_busy(rec(1))
+    assert not B.seat_busy(rec(1, owner="host", state="ready", native_session_state="idle"))
+    assert B.seat_busy(rec(1, owner="host", state="initializing"))
+    assert B.seat_busy(rec(1, owner="host", state="ready", pending_message_uuids=["m"]))
+    assert B.seat_busy(rec(1, owner="host", state="ready", native_session_state="running"))
+    assert B.seat_busy(rec(1, owner="host", state="ready", background_tasks={"t": {}}))
+    assert B.seat_busy(rec(1, owner="host", state="ready", native_retry_active=True))
+    assert B.seat_busy(rec(1, pending_recovery="r1"))                                 # the fallback trap
+    assert B.seat_busy(rec(1, owner="unknown", state="ownership_unknown"))
+    assert not B.seat_busy(rec(1, native_session_state="running"))                   # stale marker of a gone owner
+
+
+def test_quota_snapshot_takes_the_freshest_frame_by_numeric_cursor_and_honours_resets():
+    rows = [rec(1, info=frame(.9, .9), cursor="id:9"), rec(2, info=frame(.2, .1), cursor="id:12"),
+            rec(3, info=None, cursor="id:99"), rec(4)]
+    snap = B.quota_snapshot(rows, now=NOW)
+    assert snap["known"] and snap["source"] == "cc-2"
+    assert snap["windows"]["five_hour"]["utilization"] == .2
+    stale = B.quota_snapshot([rec(1, info=frame(.95, .5, reset5=NOW - 1), cursor="id:1")], now=NOW)
+    assert stale["windows"]["five_hour"] == {"utilization": 0.0, "raw_utilization": .95, "resets_at": NOW - 1,
+                                             "reset_passed": True}
+    assert B.quota_snapshot([rec(1), rec(2)], now=NOW) == {"known": False}
+    assert "unknown" in B.quota_line({"known": False})
+    assert "five-hour 20%" in B.quota_line(snap) and "seven-day 10%" in B.quota_line(snap)
+
+
+def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
+    def guard(info, role="worker", **env):
+        lines = []
+        result = B.quota_guard(None, role=role, settings=S(**env), records=[rec(1, info=info, cursor="id:1")],
+                               now=NOW, out=lines.append)
+        return result, lines
+    result, lines = guard(frame(.79, .84))
+    assert result["busy_seats"] == 0 and lines[0].startswith("🔋 Max quota: five-hour 79%")
+    with pytest.raises(SeatError) as e:
+        guard(frame(.80, .1))
+    assert e.value.exit_code == B.EXIT_QUOTA and "fallback" in str(e.value) and "five-hour" in str(e.value)
+    with pytest.raises(SeatError) as e:
+        guard(frame(.1, .85), role="conductor")
+    assert e.value.exit_code == B.EXIT_QUOTA and "seven-day" in str(e.value)
+    with pytest.raises(SeatError) as e:
+        guard(frame(.6, .1), OC_CLAUDE_QUOTA_FIVE_HOUR="0.5")
+    assert e.value.exit_code == B.EXIT_QUOTA
+    guard(frame(.95, .1, reset5=NOW - 10))                                   # that window has reset since
+    with pytest.raises(SeatError) as e:
+        guard(frame(.3, .1, status="rejected"))
+    assert e.value.exit_code == B.EXIT_QUOTA and "exhausted" in str(e.value)
+    guard(frame(.3, .1, status="rejected", reset5=NOW - 10))                # exhausted window already reset
+    with pytest.raises(SeatError, match="overage"):
+        guard(frame(.1, .1, overage=True))
+    guard(None)                                                              # unknown quota admits, and says so
+
+
+def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
+    busy = [rec(i, owner="host", state="ready", pending_message_uuids=["m"]) for i in range(3)]
+    others = [rec(10, role="Manager", owner="host", state="ready", native_session_state="running"),
+              rec(11, role="conductor", owner="host", state="ready", background_tasks={"wait": {}}),
+              rec(12, owner="host", state="ready", native_session_state="idle")]
+    with pytest.raises(SeatError) as e:
+        B.quota_guard(None, role="helper", settings=S(), records=busy + others, out=lambda _: None)
+    assert e.value.exit_code == B.EXIT_CAP and "cap 3" in str(e.value) and "cc-0" in str(e.value)
+    assert B.quota_guard(None, role="conductor", settings=S(), records=busy + others, out=lambda _: None)["busy_seats"] == 3
+    assert B.quota_guard(None, role="worker", settings=S(), records=busy + others, exclude="cc-0",
+                         out=lambda _: None)["busy_seats"] == 2
+    assert B.quota_guard(None, role="worker", settings=S(OC_CLAUDE_MAX_SEATS="4"), records=busy,
+                         out=lambda _: None)["cap"] == 4
+    with pytest.raises(SeatError):
+        B.quota_guard(None, role="worker", settings=S({"claude_max_seats": 0}), records=[], out=lambda _: None)
+
+
+def test_settings_validation():
+    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .85, "claude_max_seats": 3,
+                   "claude_backend": "claude", "claude_backend_source": None}
+    assert S({"claude_quota_seven_day": .9})["claude_quota_seven_day"] == .9
+    for bad in ({"claude_quota_five_hour": 0}, {"claude_quota_five_hour": 1.5}, {"claude_max_seats": -1},
+                {"claude_quota_seven_day": "x"}):
+        with pytest.raises(SeatError):
+            S(bad)
+
+
+# ------------------------------------------------------------------------------------ the host
+
+class Client:
+    def __init__(self, behaviour):
+        self.behaviour = behaviour
+
+    def call(self, method, **params):
+        result = self.behaviour(method, params)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def test_connect_reports_absent_old_and_unknown_hosts_loudly(tmp_path):
+    with pytest.raises(SeatError) as e:
+        B.connect(tmp_path / "absent.sock")
+    assert e.value.exit_code == B.EXIT_NO_HOST and "claude_host.sh start" in str(e.value)
+    refused = Client(lambda m, p: ConnectionRefusedError())
+    with pytest.raises(SeatError) as e:
+        B.connect(tmp_path / "x.sock", client=refused)
+    assert e.value.exit_code == B.EXIT_NO_HOST
+    old = Client(lambda m, p: {"protocol_version": 1})
+    with pytest.raises(SeatError) as e:
+        B.connect(tmp_path / "x.sock", client=old)
+    assert e.value.exit_code == B.EXIT_NO_HOST and "guarded host restart" in str(e.value)
+    assert B.connect(tmp_path / "x.sock", client=old, require_seats=False).health == {"protocol_version": 1}
+    with pytest.raises(SeatError, match="unknown protocol"):
+        B.connect(tmp_path / "x.sock", client=Client(lambda m, p: {"protocol_version": 2}))
+    new = B.connect(tmp_path / "x.sock", client=Client(lambda m, p: {"protocol_version": 1, "seat_interface": 1}))
+    assert new.health["seat_interface"] == 1
+    assert B.host_socket({"OC_CLAUDE_HOST_SOCKET": "/tmp/t/h.sock"}) == Path("/tmp/t/h.sock")
+    assert B.host_socket({}) == B.DEFAULT_SOCKET
+
+
+def test_host_errors_keep_their_message_and_mark_lost_replies(tmp_path):
+    from claude_headless.client import HostError
+    host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError("RuntimeError: busy: x")))
+    with pytest.raises(SeatError) as e:
+        host.call("send")
+    assert "busy: x" in str(e.value) and not e.value.lost
+    host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: HostError(
+        "IPC response lost: query exact receipt; NEVER repeat uncertain Send")))
+    with pytest.raises(SeatError) as e:
+        host.call("send")
+    assert e.value.lost
+    host = B.HostConnection(tmp_path / "x.sock", Client(lambda m, p: BrokenPipeError()))
+    with pytest.raises(SeatError) as e:
+        host.call("send")
+    assert e.value.lost and e.value.exit_code == B.EXIT_UNKNOWN
+
+
+def test_start_lock_serializes_and_reports(tmp_path):
+    import fcntl
+    import os
+    host = B.HostConnection(tmp_path / "host.sock", Client(lambda m, p: None))
+    with B.start_lock(host):
+        fd = os.open(tmp_path / "seat-start.lock", os.O_RDWR)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(fd)
+        with pytest.raises(SeatError, match="held"):
+            with B.start_lock(host, budget=0.3):
+                pass
+    with B.start_lock(host, budget=0.3):
+        pass

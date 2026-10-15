@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+r"""oc_backend.py — which backend runs a session, and the Claude host the Claude side talks to (overnight build U1a).
+
+ROUTING (decision D1, build plan [ap:0OP1FK]). An agent or model whose provider is `anthropic` runs on CLAUDE CODE
+(Dan's Max subscription) through the local headless host; every other provider runs on OPENCODE, including
+`openrouter/anthropic/…` (the `-or` twins are the per-row "Claude through OpenCode" choice). One global emergency
+switch sends anthropic/* back to OpenCode (Anthropic API billing): `"claude_backend": "opencode"` in
+scripts/.oc_config.json, or env OC_CLAUDE_BACKEND=opencode (env wins). It is printed loudly whenever it changes a route.
+An agent file whose front matter says `backend: claude-code` exists only for Claude Code: the switch refuses it loudly
+instead of sending it to OpenCode, where it is not installed.
+
+IDS. A Claude session's id is `cc-<uuid>`, the host's execution id. `resolve_claude_id` accepts the exact id, a bare
+canonical UUID, or `cc-` plus a unique prefix of at least 8 hex characters among the host's records — nothing fuzzy.
+Never pass a Claude id through OpenCode's resolve_sid (it turns bare hex into `ses_…` and corrects near misses);
+`is_claude_handle` tells the two apart. Bare hex stays OpenCode's.
+
+HOST. One host per user (scripts/claude_host.sh; socket /tmp/opencode/cc-<uid>/host.sock). OC_CLAUDE_HOST_SOCKET points
+the scripts at another one (tests, an isolated smoke host). `connect()` checks health and refuses loudly when the host
+is absent (exit 8) or predates the seat interface (it needs Dan's guarded host restart). It never starts a host.
+
+QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
+freshest native rate-limit frame across the host's records must show five-hour utilization below 0.80 and seven-day
+below 0.85 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". At most
+3 seats (roles worker · helper · base) may be busy at once, else exit 7. Thresholds: .oc_config.json
+`claude_quota_five_hour` · `claude_quota_seven_day` · `claude_max_seats`, or env OC_CLAUDE_QUOTA_FIVE_HOUR ·
+OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
+
+EXIT CODES (shared with oc_claude): 0 done · 1 error · 2 still running (call again) · 3 follow-up refused at/past the
+seat's context target · 4 needs attention (an escalation, a failed recovery, a launch that never became ready) ·
+5 UNKNOWN (ownership or the host unreachable: never "done") · 6 Max quota high · 7 seat cap reached · 8 no Claude host.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+REPO = HERE.parent
+AGENT_DIR = REPO / "agents" / "agent"
+CONFIG_PATH = HERE / ".oc_config.json"          # the same file oc_common.load_config reads
+DEFAULT_SOCKET = Path(f"/tmp/opencode/cc-{os.getuid()}/host.sock")   # = claude_headless.host.SOCKET_PATH
+SOCKET_ENV = "OC_CLAUDE_HOST_SOCKET"
+BACKEND_ENV = "OC_CLAUDE_BACKEND"
+SEAT_INTERFACE = 1                               # the host health field `seat_interface` this code needs
+SEAT_ROLES = ("worker", "helper", "base")        # the roles the concurrency cap counts
+LAUNCH_ROLES = ("conductor", "worker", "helper", "base")   # Managers are the pane's, never a script's
+HOST_START = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh start"
+
+EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
+EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_QUOTA, EXIT_CAP, EXIT_NO_HOST = 4, 5, 6, 7, 8
+
+DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.85, "claude_max_seats": 3}
+THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
+                 "claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
+                 "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
+
+_CANONICAL = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_AP = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
+
+
+class SeatError(Exception):
+    """A loud refusal or failure with its exit code (see EXIT CODES). `lost` marks an IPC call whose outcome is unknown
+    (the request may have reached the host): query the receipt, never repeat it."""
+
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR, *, lost: bool = False):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.lost = lost
+
+
+def report(error: SeatError, stream=None) -> int:
+    """Print a SeatError the way the scripts do and return its exit code (for a script's main)."""
+    print(str(error), file=stream or sys.stderr, flush=True)
+    return error.exit_code
+
+
+def ap_core(handle: str | None) -> str | None:
+    m = _AP.search(handle or "")
+    return m.group(1) if m else None
+
+
+def same_socket(a: str | None, b: str | None) -> bool:
+    """Two socket handles name the same node: equal AP cores, else equal text."""
+    if not a or not b:
+        return False
+    return (ap_core(a) or a.strip()) == (ap_core(b) or b.strip())
+
+
+# ------------------------------------------------------------------------------------ settings
+
+def load_settings(config: dict | None = None, environ: dict | None = None) -> dict:
+    """The routing switch and the quota thresholds: .oc_config.json, overridden by the environment."""
+    env = os.environ if environ is None else environ
+    if config is None:
+        config = {}
+        if CONFIG_PATH.exists():
+            try:
+                config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")) or {}
+            except (OSError, ValueError) as e:
+                raise SeatError(f"❌ {CONFIG_PATH} is unreadable ({e}); fix it before routing a Claude seat")
+    settings = {}
+    for key, default in DEFAULTS.items():
+        raw = env.get(THRESHOLD_ENV[key]) if env.get(THRESHOLD_ENV[key]) not in (None, "") else config.get(key)
+        value = default if raw in (None, "") else raw
+        try:
+            value = int(value) if key == "claude_max_seats" else float(value)
+        except (TypeError, ValueError):
+            raise SeatError(f"❌ {key} = {raw!r} is not a number") from None
+        if key == "claude_max_seats":
+            if value < 0:
+                raise SeatError(f"❌ {key} = {value}: a seat count, 0 or more")
+        elif not (math.isfinite(value) and 0 < value <= 1):
+            raise SeatError(f"❌ {key} = {value}: a utilization fraction above 0 and at most 1")
+        settings[key] = value
+    switch, source = None, None
+    if env.get(BACKEND_ENV):
+        switch, source = env[BACKEND_ENV], f"env {BACKEND_ENV}"
+    elif config.get("claude_backend"):
+        switch, source = config["claude_backend"], f"{CONFIG_PATH.name} claude_backend"
+    if switch is not None:
+        switch = str(switch).strip().lower()
+        if switch in ("claude", "claude-code", "claude_code"):
+            switch = "claude"
+        elif switch != "opencode":
+            raise SeatError(f"❌ {source} = {switch!r}: use 'opencode' (send anthropic/* to OpenCode) or 'claude-code'")
+    settings["claude_backend"] = switch or "claude"
+    settings["claude_backend_source"] = source
+    return settings
+
+
+# ------------------------------------------------------------------------------------ routing (D1)
+
+def agent_front_matter(agent: str) -> dict:
+    """`model:` and `backend:` from agents/agent/<agent>.md's front matter → {"model": "p/m#v" | None, "backend": …}."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent or ""):
+        raise SeatError(f"❌ {agent!r} is not an agent name")
+    path = AGENT_DIR / f"{agent}.md"
+    if not path.exists():
+        raise SeatError(f"❌ no agent file {path} — give --model, or use a registered agent name (CAST [ap:DDXU5A])")
+    text = path.read_text(encoding="utf-8")
+    head = text.split("\n---", 1)[0] if text.startswith("---") else ""
+    fields = {}
+    for key in ("model", "backend"):
+        m = re.search(rf"^{key}:\s*(\S+)\s*$", head, re.M)
+        fields[key] = m.group(1).strip("'\"") if m else None
+    return fields
+
+
+def model_parts(spec: str | dict) -> dict:
+    """'provider/model[#variant]' or {providerID, id[, variant]} → {"provider", "model", "variant"}."""
+    if isinstance(spec, dict):
+        provider, model, variant = spec.get("providerID"), spec.get("id"), spec.get("variant")
+    else:
+        base, _, variant = str(spec).strip().partition("#")
+        provider, sep, model = base.partition("/")
+        if not sep:
+            provider, model = None, None
+    if not provider or not model:
+        raise SeatError(f"❌ model must be provider/model[#variant], got {spec!r}")
+    return {"provider": provider, "model": model, "variant": variant or None}
+
+
+_announced: set = set()
+
+
+# @beacon[
+#   id=oc-backend@backend_for,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=D1 routing: anthropic/* → Claude Code on Max, everything else (openrouter/anthropic included) → OpenCode; the global OC_CLAUDE_BACKEND / claude_backend switch is printed loudly and refuses Claude-only agent files.,
+# ]
+def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, announce: bool = True,
+                stream=None) -> str:
+    """'claude' or 'opencode' for an agent name, a model ref string ('provider/model#variant') or a model ref dict.
+    An agent file without a `model:` line cannot be routed (pass its model ref instead)."""
+    settings = load_settings() if settings is None else settings
+    pinned = None
+    if isinstance(agent_or_model, dict) or "/" in str(agent_or_model):
+        provider = model_parts(agent_or_model)["provider"]
+        label = agent_or_model if isinstance(agent_or_model, str) else f"{provider}/{agent_or_model.get('id')}"
+    else:
+        fields = agent_front_matter(str(agent_or_model))
+        if not fields["model"]:
+            raise SeatError(f"❌ agent {agent_or_model} has no `model:` line: route it by the model you pass (--model)")
+        provider = model_parts(fields["model"])["provider"]
+        pinned = (fields["backend"] or "").lower() or None
+        label = f"{agent_or_model} ({fields['model']})"
+    if pinned == "opencode":
+        return "opencode"
+    if provider != "anthropic":
+        if pinned in ("claude-code", "claude"):
+            raise SeatError(f"❌ {label}: `backend: claude-code` but its model is not anthropic/*; fix the agent file")
+        return "opencode"
+    if settings["claude_backend"] == "opencode":
+        if pinned in ("claude-code", "claude"):
+            raise SeatError(f"❌ {label} exists only in Claude Code (`backend: claude-code`), but "
+                            f"{settings['claude_backend_source']} sends anthropic/* to OpenCode. Use the cast row's "
+                            "fallback or an -or twin, or clear the switch.", EXIT_ERROR)
+        key = (label, settings["claude_backend_source"])
+        if announce and key not in _announced:
+            _announced.add(key)
+            print(f"⚠️  CLAUDE BACKEND SWITCH: {settings['claude_backend_source']}=opencode sends {label} to OPENCODE "
+                  "(Anthropic API billing), not to Claude Code on Max", file=stream or sys.stderr, flush=True)
+        return "opencode"
+    return "claude"
+
+
+# @beacon[
+#   id=oc-backend@claude_launch_choice,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule; Fable 5.1 refuses until checked on Max (D7).,
+# ]
+def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
+    """{"model": host model name, "effort": level, "model_ref": "anthropic/…#level"} for a Claude launch.
+    Precedence as in oc_seat: --model beats the agent file's model; --variant beats the model's #variant, which beats
+    the agent file's. An explicit --variant that differs from an explicit --model#variant is a conflict."""
+    from claude_headless.launch import EFFORT_LEVELS, _validated_model
+    fields = agent_front_matter(agent) if agent else {"model": None, "backend": None}
+    spec = model or fields["model"]
+    if not spec:
+        raise SeatError("❌ no model: give --model anthropic/… or an agent whose file has a `model:` line")
+    parts = model_parts(spec)
+    if parts["provider"] != "anthropic":
+        raise SeatError(f"❌ {spec} is not an anthropic/* model: it runs on OpenCode, not Claude Code")
+    if variant and model and parts["variant"] and parts["variant"] != variant:
+        raise SeatError("❌ --model #thinking conflicts with --variant; choose one thinking level")
+    file_variant = model_parts(fields["model"])["variant"] if fields["model"] else None
+    effort = variant or parts["variant"] or file_variant
+    if not effort:
+        raise SeatError(f"❌ no thinking level for {spec}: give --variant ({'|'.join(EFFORT_LEVELS)})")
+    if effort not in EFFORT_LEVELS:
+        raise SeatError(f"❌ thinking level {effort!r} is not a Claude Code effort ({'|'.join(EFFORT_LEVELS)})")
+    try:
+        _validated_model(parts["model"])
+    except ValueError:
+        if "fable" in parts["model"]:
+            raise SeatError(f"❌ {parts['model']}: Fable is not admitted on Max yet (decision D7: check it is offered on "
+                            "Max in Claude Code first). Use its -or twin or another agent.") from None
+        raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus or claude-(haiku|sonnet|opus)-N "
+                        "names only") from None
+    return {"model": parts["model"], "effort": effort, "model_ref": f"anthropic/{parts['model']}#{effort}"}
+
+
+# ------------------------------------------------------------------------------------ the host
+
+def host_socket(environ: dict | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    return Path(env[SOCKET_ENV]) if env.get(SOCKET_ENV) else DEFAULT_SOCKET
+
+
+class HostConnection:
+    """One local host endpoint. Every call opens one private connection (claude_headless.client.Client): no retries,
+    no timeouts. Errors become SeatError; a call whose response was lost raises with `lost=True`."""
+
+    def __init__(self, socket_path: Path, client: Any = None):
+        self.socket_path = Path(socket_path)
+        if client is None:
+            from claude_headless.client import Client
+            client = Client(self.socket_path)
+        self.client = client
+        self.health: dict = {}
+
+    def call(self, method: str, **params):
+        from claude_headless.client import HostError
+        try:
+            return self.client.call(method, **params)
+        except (FileNotFoundError, ConnectionRefusedError) as e:
+            raise SeatError(f"❌ no Claude host at {self.socket_path} ({type(e).__name__}). Start it with `{HOST_START}`, "
+                            "or use the cast row's fallback.", EXIT_NO_HOST) from None
+        except HostError as e:
+            text = str(e)
+            raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost="IPC response lost" in text) from None
+        except OSError as e:
+            raise SeatError(f"❌ Claude host {method}: connection failed mid-call ({type(e).__name__}); the outcome is "
+                            "unknown — inspect, never repeat blindly", EXIT_UNKNOWN, lost=True) from None
+
+
+# @beacon[
+#   id=oc-backend@connect,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Finds the Claude host (OC_CLAUDE_HOST_SOCKET for tests/isolated hosts), checks health and the seat interface; absent → exit 8 with the start command, never auto-started.,
+# ]
+def connect(socket_path: Path | str | None = None, *, client: Any = None, require_seats: bool = True,
+            environ: dict | None = None) -> HostConnection:
+    """A checked connection to the Claude host. require_seats: refuse a host that predates the seat interface."""
+    host = HostConnection(Path(socket_path) if socket_path else host_socket(environ), client)
+    health = host.call("health")
+    if not isinstance(health, dict) or health.get("protocol_version") != 1:
+        raise SeatError(f"❌ {host.socket_path} answered health with an unknown protocol; nothing done")
+    host.health = health
+    if require_seats and (health.get("seat_interface") or 0) < SEAT_INTERFACE:
+        raise SeatError("❌ the running Claude host predates the seat interface (launch labels, last input): Claude "
+                        "seats need Dan's guarded host restart at a settled moment "
+                        "(scripts/claude_restart.sh). Use the cast row's fallback until then.", EXIT_NO_HOST)
+    return host
+
+
+# ------------------------------------------------------------------------------------ ids
+
+def is_claude_handle(handle: str | None) -> bool:
+    """True for `cc-…` and for a bare canonical UUID (never an OpenCode id); bare hex stays OpenCode's."""
+    h = (handle or "").strip().strip("`'\"")
+    return h.startswith("cc-") or bool(_CANONICAL.fullmatch(h.lower()))
+
+
+# @beacon[
+#   id=oc-backend@resolve_claude_id,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The cc- router: exact cc-UUID or bare UUID (checked on the host), or cc- + a unique ≥8-hex prefix among host records; never fuzzy, never OpenCode's resolve_sid.,
+# ]
+def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | None = None) -> str:
+    """The exact `cc-<uuid>` a handle names, or a loud SeatError (no correction, no guess)."""
+    h = (handle or "").strip().strip("`'\"")
+    body = (h[3:] if h.startswith("cc-") else h).lower()
+    if _CANONICAL.fullmatch(body):
+        try:
+            host.call("state", execution_id="cc-" + body)
+        except SeatError as e:
+            if "unknown exact execution ID" in str(e):
+                raise SeatError(f"❌ no Claude session cc-{body} on the host at {host.socket_path}. Copy the id from the "
+                                "tool output rather than retyping it.") from None
+            raise
+        return "cc-" + body
+    if not h.startswith("cc-"):
+        raise SeatError(f"❌ {handle!r} is not a Claude id (cc-…)")
+    flat = body.replace("-", "")
+    if not re.fullmatch(r"[0-9a-f]+", flat) or len(flat) < 8:
+        raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
+    rows = host.call("list") if records is None else records
+    hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
+    if len(hits) == 1:
+        return "cc-" + hits[0]
+    if not hits:
+        raise SeatError(f"❌ no Claude session on the host matches {handle!r}. Copy the id from the tool output.")
+    raise SeatError(f"❌ {handle!r} is ambiguous ({len(hits)} Claude sessions start with it); give more characters:\n"
+                    + "\n".join(f"   cc-{sid}" for sid in hits[:8]))
+
+
+# ------------------------------------------------------------------------------------ busy and quota (D5)
+
+# @beacon[
+#   id=oc-backend@seat_busy,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Whether one host record is live work: launching, accepted input, a native turn, background tasks or retry, a scheduled recovery (it will wake the seat) or unknown ownership; the socket guard and the seat cap both use it.,
+# ]
+def seat_busy(record: dict) -> bool:
+    """True while a host record may still do work. Unknown ownership counts as busy; so does a pending recovery,
+    which will wake the seat later (the fallback trap, recon §5)."""
+    if record.get("owner") == "unknown" or record.get("state") == "ownership_unknown":
+        return True
+    if record.get("state") in ("launching", "initializing"):
+        return True
+    if record.get("pending_message_uuids") or record.get("pending_recovery"):
+        return True
+    if record.get("owner") in ("host", "draining"):
+        if record.get("native_session_state") in ("running", "requires_action"):
+            return True
+        if (record.get("background_unsettled") or record.get("background_tasks") or record.get("native_retry_active")
+                or record.get("native_queued_turns")):
+            return True
+    return False
+
+
+def cursor_seq(cursor: Any) -> int:
+    try:
+        return int(str(cursor).rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return -1
+
+
+# @beacon[
+#   id=oc-backend@quota_snapshot,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The freshest native Max rate-limit frame across host records (by durable cursor): five-hour/seven-day utilization, reset times, exhausted status; a window whose reset has passed counts as reset.,
+# ]
+def quota_snapshot(records: list[dict], now: float | None = None) -> dict:
+    """{"known": False} when no record carries a rate-limit frame, else the freshest one's windows."""
+    now = time.time() if now is None else now
+    best, best_seq = None, None
+    for r in records:
+        info = r.get("last_rate_limit_info")
+        if not isinstance(info, dict) or not info:
+            continue
+        seq = cursor_seq(r.get("last_rate_limit_cursor"))
+        if best is None or seq > best_seq:
+            best, best_seq = r, seq
+    if best is None:
+        return {"known": False}
+    info = best["last_rate_limit_info"]
+    windows = {}
+    for name, w in (info.get("unifiedWindows") or {}).items():
+        if not isinstance(w, dict):
+            continue
+        util = w.get("utilization")
+        reset = w.get("resetsAt")
+        passed = isinstance(reset, (int, float)) and reset <= now
+        windows[name] = {"utilization": 0.0 if passed else util, "raw_utilization": util,
+                         "resets_at": reset, "reset_passed": passed}
+    resets = info.get("resetsAt")
+    exhausted = (str(info.get("status") or "allowed") not in ("allowed", "allowed_warning")
+                 and not (isinstance(resets, (int, float)) and resets <= now))
+    return {"known": True, "status": info.get("status"), "type": info.get("rateLimitType"), "resets_at": resets,
+            "exhausted": exhausted, "using_overage": bool(info.get("isUsingOverage")), "windows": windows,
+            "source": best.get("execution_id"), "as_of": best.get("last_rate_limit_at")}
+
+
+def hhmm(epoch: Any) -> str:
+    try:
+        return time.strftime("%H:%M", time.localtime(float(epoch)))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
+def quota_line(snap: dict) -> str:
+    """One human line: '🔋 Max quota: five-hour 17% (resets 14:00) · seven-day 3% (resets Mon 09:00)'."""
+    if not snap.get("known"):
+        return "🔋 Max quota: unknown (no rate-limit frame recorded on the host yet)"
+    parts = []
+    for name, label in (("five_hour", "five-hour"), ("seven_day", "seven-day")):
+        w = snap["windows"].get(name)
+        if not w or not isinstance(w.get("utilization"), (int, float)):
+            continue
+        reset = (" (reset since)" if w["reset_passed"] else
+                 f" (resets {time.strftime('%a %H:%M', time.localtime(w['resets_at']))})"
+                 if isinstance(w.get("resets_at"), (int, float)) else "")
+        parts.append(f"{label} {w['utilization']:.0%}{reset}")
+    age = ""
+    if isinstance(snap.get("as_of"), (int, float)):
+        age = f" · as of {hhmm(snap['as_of'])}"
+    line = "🔋 Max quota: " + (" · ".join(parts) or "no utilization windows in the frame") + age
+    if snap.get("exhausted"):
+        line += f" · ⏸️ EXHAUSTED ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}"
+    return line
+
+
+@contextmanager
+def start_lock(host: HostConnection, budget: float = 120.0):
+    """Serializes the cap check with the launch it admits, across processes (one lock file beside the host socket)."""
+    path = host.socket_path.parent / "seat-start.lock"
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise SeatError(f"❌ cannot open the seat start lock {path}: {e}") from None
+    try:
+        t0 = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() - t0 > budget:
+                    raise SeatError(f"❌ another Claude seat start held {path} for {budget:.0f}s; nothing started") from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)
+
+
+# @beacon[
+#   id=oc-backend@quota_guard,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 3 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable.,
+# ]
+def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
+                exclude: str | None = None, now: float | None = None, out: Callable = print) -> dict:
+    """Admit or refuse one new Claude launch (or a follow-up that wakes an idle seat: `exclude` = its own id)."""
+    settings = load_settings() if settings is None else settings
+    rows = host.call("list") if records is None else records
+    snap = quota_snapshot(rows, now)
+    out(quota_line(snap))
+    five, seven = settings["claude_quota_five_hour"], settings["claude_quota_seven_day"]
+    fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"
+    if snap.get("using_overage"):
+        raise SeatError("❌ Max quota guard: the newest native frame reports overage in use; no new Claude seat. "
+                        + fallback, EXIT_QUOTA)
+    if snap.get("exhausted"):
+        raise SeatError(f"❌ Max quota exhausted ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}; "
+                        "no new Claude seat: " + fallback, EXIT_QUOTA)
+    for name, limit in (("five_hour", five), ("seven_day", seven)):
+        util = (snap.get("windows") or {}).get(name, {}).get("utilization")
+        if isinstance(util, (int, float)) and util >= limit:
+            raise SeatError(f"❌ Max quota high: {name.replace('_', '-')} utilization {util:.0%} ≥ {limit:.0%}; no new "
+                            "Claude seat: " + fallback, EXIT_QUOTA)
+    busy = [r for r in rows if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
+    cap = settings["claude_max_seats"]
+    if role in SEAT_ROLES and len(busy) >= cap:
+        listing = "\n".join(f"   {r.get('execution_id')} · {r.get('role')} · {r.get('socket') or '—'}" for r in busy[:8])
+        raise SeatError(f"❌ Claude seat cap: {len(busy)} seat(s) already busy (cap {cap}); wait for one to finish, "
+                        f"or use the cast row's fallback:\n{listing}", EXIT_CAP)
+    return {"quota": snap, "busy_seats": len(busy), "cap": cap}

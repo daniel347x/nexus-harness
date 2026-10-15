@@ -27,8 +27,8 @@ yet in this generation, not zero. A number remains usable while another call/too
 Call before large reads, at landing/handoff decisions and whenever instructed. No output reserve
 is subtracted. Targets are goals: finish the thing in hand, then land or hand off as advised.
 Never substitute cumulative usage, byte ratios or another conversation's transcript.
-Unattended Claude roles remain disabled; this reading is for the supervised Manager under
-Dan's watch. Auto-compaction stays off; silence never kills.
+Every role (Manager, Conductor, worker, helper) measures this way, by Dan's ruling.
+Auto-compaction stays off; silence never kills.
 """
 
 
@@ -121,7 +121,8 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
         'measurement_scope': 'Input of the previous completed model call; subsequent tools/input and output are not included.',
         'count_basis': 'ONE model call input_tokens + cache_read_input_tokens + cache_creation_input_tokens',
         'native_api_usage_snapshot': {key: usage[key] for key in INPUT_KEYS},
-        'unattended_roles_enabled': False}
+        # Dan's ruling D2: seats land on this same previous-call reading.
+        'unattended_roles_enabled': True}
 
 
 # @beacon[

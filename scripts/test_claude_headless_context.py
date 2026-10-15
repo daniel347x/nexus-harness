@@ -312,7 +312,8 @@ def test_measured_previous_call_live_order_of_magnitude_timestamp_age_and_no_out
     assert result['target']['tokens'] == 550000
     assert result['age_seconds'] == 60
     assert result['label'] == 'measured: as of the previous model call (2026-10-14T19:11:00Z, 60s old)'
-    assert result['unattended_roles_enabled'] is False and not result['fresh']
+    # Dan's ruling D2 (overnight build plan [ap:0OP1FK]): seats land on this same reading.
+    assert result['unattended_roles_enabled'] is True and not result['fresh']
 
 
 def test_as_of_age_never_expires_the_number_and_unknown_is_only_absent_call():
