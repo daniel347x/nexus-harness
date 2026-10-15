@@ -134,6 +134,14 @@ retrofit it. Private evidence: `tmp/headless-prompt-capture/u06c-parity/`, `tmp/
 
 ## Commands
 
+### New Manager from the pane (no shell needed)
+
+The pane's **＋ New Manager** runs exactly `claude_manager_headless.sh launch --model M --effort E`
+through the running host (`transcription-pane/claude_launch.py` calls this launcher's `run_launch`),
+names the conversation (display only) and selects it for Send once ready. If the host is not
+running it is started first with `claude_host.py start`. The existing Manager keeps running
+untouched and stays in the list. This is the way out whenever a conversation cannot be reconnected.
+
 ### The Manager's own quick workers
 
 Capture a socket containing the complete bounded task as usual, then use **Agent**:
@@ -292,8 +300,14 @@ and expected generation; the browser supplies no launch paths, prompt or endpoin
 through the stored snapshot only after the old PID/start witness is absent, drains are settled and
 the UUID lock is free. Ten concurrent reconnect requests produce one replacement process, not ten.
 Sends remain idle-only: concurrent reconnect does not queue ten messages or promise they all run
-at once. Unresolved prior receipts/effects, recovery, escalation, protocol or ownership uncertainty
-refuse with the actual reason. A missing/lost Send reply is still **query the original receipt,
+at once. The pane and the host apply one rule (`settlement.reconnect_blockers`, stamped as
+`reconnect_policy` on every host record): only a live, unknown or unproved owner, an unknown PID
+identity or a recovery already in flight refuses, each with a plain reason and the way out. Once
+the owner is proved gone, the dead generation's protocol/settings/infrastructure markers are
+released and its uncertain inputs stop gating Send (still uncertain, never replayed), logged as one
+`dead_generation_holds_released` incident; resume has always ignored those markers. A host older
+than this rule still refuses on them, and the pane, reading that host's records, says so and
+offers **＋ New Manager** instead of a reconnect that will fail. A missing/lost Send reply is still **query the original receipt,
 never replay**; reconnect is not permission to repeat an uncertain semantic input.
 Native `--resume` has no file for a never-messaged UUID. Only when the complete host journal proves
 **no accepted message and no native turn ever occurred**, snapshot restoration uses `--session-id`
@@ -324,7 +338,11 @@ The durable close reason is **collected**, with settled age and both native proo
 Holds include accepted inputs; native running/requires_action/queued turns; Bash/Agent/background
 tasks; permission/dialog requests awaiting delivery; any native control reply; settings pending or
 mismatched; native retry; recovery; escalation; infrastructure/protocol attention; and ownership
-uncertainty. One predicate serves direct `close_input`, collection and guarded restart. Legacy
+uncertainty. One predicate serves direct `close_input`, collection and guarded restart: the
+automatic collector holds on every marker; a deliberate operator close or guarded restart holds
+only on work a close could lose and reports settings, escalation, protocol, financial and
+pending-control markers instead (`settlement_advisories`, `reported_not_blocking` in the restart
+report), and may close a `launch_blocked` process. Legacy
 pre-state-push generations retain explicit operator-close compatibility only and are **never**
 automatically collected. Missing, malformed, unsupported, wrong-version/PID, lost, changed or late
 readback means **leave running**. A readback certificate is usable only within a 30 s observation
@@ -360,7 +378,7 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
 | Host loss while native owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown; no duplicate process. Periodic 60 s orphan recheck marks exited only when witness is absent AND lock free; semantic-effect incidents still require review. |
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
-| Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery; ordinary reconnect refuses unresolved prior work. Idle crash reconnects after proof of gone. |
+| Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery. Once exit is proved, Send reconnects; uncertain inputs stay uncertain and are never replayed. |
 | WSL shutdown / Windows reboot | Old boot witnesses vanish; durable host/native files remain, interrupted effects are not rolled back. | Start the independent host if absent; it never resumes every conversation at boot. First Send reconnects the selected settled conversation and re-resolves a dynamic gateway URL. |
 | Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe native/network retry/error evidence. Monotonic settled age never replaces fresh boundary proof. |
 | Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |

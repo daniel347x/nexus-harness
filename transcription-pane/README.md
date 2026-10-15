@@ -412,6 +412,32 @@ path/argv/CWD/endpoint control. Strict schemas/origin checks; 8 MiB request boun
 The pre-removal U1–U3 milestone records live in Git history; this README states
 current behavior only.
 
+### New Manager, way-out controls and honest refusals (guard sweep)
+
+* **＋ New Manager** (Claude mode, under the target line): name (default one above the highest
+  `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
+  labels), model and thinking (default Opus 5.5 / high). **Launch & select** posts
+  `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
+  the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
+  one host `launch` with role Manager, nothing sent), starting a stopped host first with
+  `claude_host.py start` (its own lock refuses a second host). The browser allocates the UUID, so a
+  repeat or lost reply answers the first launch, never a second conversation. The current Manager
+  is never touched; the new one becomes the Send target when ready (Dan picking another target
+  first wins) and the right pane shows it. A reload keeps watching for it. Names live in
+  `~/.local/state/opencode-companion/transcription-pane/session-names.json` (display only).
+* **Re-check settings** asks Claude Code for the applied model/thinking (one read-only
+  `get_settings`): a matching readback clears a stale settings hold; nothing is set or sent.
+  Apply model/thinking can also supersede an uncertain setter or one from an ended process.
+* **Reconnect refusals say why.** The pane offers Send-reconnect exactly when the answering host
+  would accept it (`reconnect_blockers`, under the host's stamped `reconnect_policy`); otherwise the
+  ended row and status line show the host's reason in plain words plus the way out (usually ＋ New
+  Manager). A refused reconnect keeps that reason on screen and never marks the target broken.
+* **Spinner.** The sidebar spinner counts the selected view's live activity only while that
+  view's own poll keeps it fresh (5 s); otherwise host truth (own turn open, Send unanswered) from
+  the 10 s inventory decides. A background subagent's permission prompt is not the Manager's turn.
+* A completed native result for an earlier Send settles it for the next Send even when its echo
+  never matched byte for byte (it is still never resent).
+
 ### Removed transport and old private receipts
 
 `POST /api/claude/send` now targets the independent host's registered Manager only; browsing
