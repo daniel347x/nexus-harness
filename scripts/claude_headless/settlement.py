@@ -68,7 +68,7 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
     if require_native:
         if record.get('native_session_state') != 'idle':
             reasons.append('native session state is not verified idle')
-        if record.get('background_level_known') is not True:
+        if record.get('background_level_known') is not True and (automatic or not never_tasked(record)):
             reasons.append('native background task level is unknown')
         # An operator may also close a process the host blocked for auth/financial reasons:
         # closing it is the safe direction, and a blocked state is never cleared otherwise.
@@ -76,6 +76,21 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
         if record.get('state') not in closable or record.get('owner') != 'host':
             reasons.append('native transport is not a ready owned process')
     return reasons
+
+
+def never_tasked(record):
+    """The host watched this generation's whole stream and saw no background or subagent work.
+
+    Claude Code 2.1.299 reports no background task level on a process that has never run a
+    task (only the collector's readback probe seeds it), so a fresh Manager would hold every
+    operator close and guarded restart forever. A level that is unknown only because nothing
+    was ever started is not unsettled work: no task frame, no subagent frame, no level snapshot
+    and no protocol doubt means there is nothing a close could lose. Any of those clears it.
+    """
+    return (not record.get('background_tasks') and not record.get('background_unsettled')
+            and record.get('background_level_cursor') is None
+            and record.get('last_subagent_cursor') is None
+            and not record.get('protocol_attention'))
 
 
 def settlement_advisories(record, *, ignore_control=None):

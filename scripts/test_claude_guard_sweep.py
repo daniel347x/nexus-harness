@@ -67,6 +67,21 @@ def test_operator_close_and_restart_hold_only_on_work_a_close_could_lose():
         assert settlement_blockers(hold, require_native=False, automatic=False), hold
 
 
+def test_a_never_tasked_manager_does_not_hold_a_guarded_restart_on_an_unknown_task_level():
+    # 2.1.299 reports no task level on a process that never ran a task; a fresh Manager
+    # refused every restart until the collector's readback happened to seed it.
+    fresh = {'native_state_required': True, 'native_session_state': 'idle', 'state': 'ready',
+             'owner': 'host', 'background_level_known': False, 'background_tasks': {},
+             'background_unsettled': False, 'background_level_cursor': None, 'last_subagent_cursor': None}
+    assert settlement_blockers(fresh, automatic=False) == []
+    assert settlement_blockers(fresh) == ['native background task level is unknown']   # the collector still seeds
+    assert settlement_advisories({**fresh, 'native_state_required': False}) == []
+    for evidence in ({'last_subagent_cursor': 'c:1'}, {'background_level_cursor': 'c:2'},
+                     {'protocol_attention': True}):
+        assert settlement_blockers({**fresh, **evidence}, automatic=False) == [
+            'native background task level is unknown'], evidence
+
+
 def test_the_182_lockout_reconnects_once_logs_the_release_and_never_replays(tmp_path):
     async def run():
         host, serving, session, clock = await setup(tmp_path)
