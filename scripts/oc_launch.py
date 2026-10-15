@@ -262,6 +262,18 @@ def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: s
             "prompt_sha256": composed["prompt_sha256"][:16]}
 
 
+NOT_CONDUCTOR_KINDS = ("seat", "worker", "helper", "warm")
+
+
+def conductor_like(kind, role=None) -> bool:
+    """Whether a session carrying a Conductor's title prefix counts as that Conductor for the one-session-per-row check:
+    labelled `conductor` (kind or host role), or unlabelled (old Conductors carry no kind). A seat, worker, helper or warm
+    fork never does: oc_quick's pre-Conductor worker carries `[ap:CORE]-001` before its Conductor launches."""
+    if "conductor" in (kind, role):
+        return True
+    return kind not in NOT_CONDUCTOR_KINDS
+
+
 def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: float | None) -> dict:
     """An OpenCode Conductor's session metadata, mirroring a Claude Conductor's labels, so readers (the pane's program
     tree) place it by label rather than by its title prefix: kind, program, number, Manager Session (+ context target)."""
@@ -453,7 +465,8 @@ async def run(args: argparse.Namespace) -> int:
         short = args.name or program_short_name(root_name, program)
         title = f"{title_prefix} · {short}"
 
-        clash = [s for s in sessions if not s.get("parentID") and (s.get("title") or "").startswith(title_prefix)]
+        clash = [s for s in sessions if not s.get("parentID") and (s.get("title") or "").startswith(title_prefix)
+                 and conductor_like((s.get("metadata") or {}).get("kind"))]
         if clash:
             for s in clash:
                 print(f"❌ a top-level OpenCode session already carries {title_prefix}: {s['id']}  '{s.get('title')}'")
@@ -461,7 +474,8 @@ async def run(args: argparse.Namespace) -> int:
         if records is None and backend != "claude" and host_problem is None:
             host, records, host_problem = claude_records(host, required=False)   # the title glance covers the host too
         cc_clash = [r for r in (records or {}).values()
-                    if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)]
+                    if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)
+                    and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
         if cc_clash:
             for r in cc_clash:
                 print(f"❌ a Claude Code session already carries {title_prefix}: {r.get('execution_id')}  "

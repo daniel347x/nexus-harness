@@ -313,6 +313,52 @@ def test_a_title_already_on_the_host_is_out_of_sync(env):
     assert "Claude host are OUT OF SYNC" in str(code) and not env.wf.edits
 
 
+def quick_root(env):
+    env.wf.note = oc_quick.root_note_text(
+        root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handle=None, worker="quick-opus55-high",
+        fork_from=None, before=None, continuations=2, authority=AUTH, state="running", worker_sid=eid_of(7),
+        record=None, now="2026-10-15 12:00", day="2026-10-15")
+
+
+def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env):
+    """oc_quick starts its worker (titled `[ap:CORE]-001 ▸ ⚡ quick worker · …`, conductor_n=1) BEFORE the Conductor:
+    on either backend that worker is not a second Conductor for row 001."""
+    quick_root(env)
+    env.host.records[eid_of(7)] = live(7, labels={"title": f"{PROG}-001 ▸ ⚡ quick worker · [ap:JOB001]", "kind": "seat",
+                                                  "quick": True, "conductor_n": 1})
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert "ADOPTING reserved row -001" in out and oc_binding.row_backend(rows_of(env.wf.note)[1]) == "claude"
+    quick_root(env)                                                                    # the same with an OpenCode worker
+    env.host.records.clear()
+    env.host.sent.clear()
+    env.sessions = [{"id": "ses_qw1", "title": f"{PROG}-001 ▸ ⚡ quick worker · [ap:JOB001]",
+                     "metadata": {"kind": "seat", "quick": True, "program": PROG, "conductor_n": 1}}]
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert "ADOPTING reserved row -001" in out and "already carries" not in out
+
+
+@pytest.mark.parametrize("where", ["claude", "opencode", "opencode-untitled-kind"])
+def test_a_real_conductor_carrying_the_prefix_still_refuses(env, where):
+    quick_root(env)
+    if where == "claude":
+        env.host.records[eid_of(5)] = live(5, labels={"title": f"{PROG}-001 · stray", "kind": "conductor"},
+                                           role="conductor")
+    else:                                          # an old OpenCode Conductor carries no metadata: the title decides
+        meta = {"kind": "conductor", "program": PROG, "conductor_n": 1} if where == "opencode" else {}
+        env.sessions = [{"id": "ses_c1", "title": f"{PROG}-001 · stray", "metadata": meta}]
+    note = env.wf.note
+    code, out = refused(seeded=True, resume=False, quick=True, variant="high")
+    assert "OUT OF SYNC" in str(code) and "already carries" in out and env.wf.note == note and not env.wf.edits
+
+
+def test_conductor_like_counts_conductors_and_unlabelled_sessions_only():
+    assert oc_launch.conductor_like("conductor") and oc_launch.conductor_like(None)
+    assert oc_launch.conductor_like(None, "conductor") and oc_launch.conductor_like("seat", "conductor")
+    assert not any(oc_launch.conductor_like(k, "worker") for k in ("seat", "worker", "helper", "warm"))
+
+
 def test_two_reservations_or_an_unreadable_binding_refuse(env):
     env.wf.note = root_note(OLD_ROW.replace("ses_old1", "null").replace("state: stopped", "state: registered")
                             + RESERVED_ROW)
