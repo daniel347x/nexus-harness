@@ -85,8 +85,13 @@ def test_launch_choice_precedence_conflicts_and_host_admission():
     assert B.claude_launch_choice(model="anthropic/claude-haiku-5-5#low", variant="low")["effort"] == "low"
     with pytest.raises(SeatError, match="conflicts"):
         B.claude_launch_choice(model="anthropic/claude-haiku-5-5#low", variant="high")
-    with pytest.raises(SeatError, match="D7"):
-        B.claude_launch_choice(agent="fable51")
+    assert B.claude_launch_choice(agent="fable51") == {                       # Fable 5.1 on Max, like Opus
+        "model": "claude-fable-5-1", "effort": "high", "model_ref": "anthropic/claude-fable-5-1#high"}
+    assert B.claude_launch_choice(agent="fable51-max")["effort"] == "max"
+    assert B.claude_launch_choice(agent="quick-fable51-medium")["model_ref"] == "anthropic/claude-fable-5-1#medium"
+    assert B.claude_launch_choice(model="anthropic/claude-fable-5-1", variant="xhigh")["effort"] == "xhigh"
+    with pytest.raises(SeatError, match="admits haiku/sonnet/opus/fable"):
+        B.claude_launch_choice(model="anthropic/claude-mythos-1#high")
     with pytest.raises(SeatError, match="not an anthropic"):
         B.claude_launch_choice(agent="opus55-or")
     with pytest.raises(SeatError, match="no thinking level"):

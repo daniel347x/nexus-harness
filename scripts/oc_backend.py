@@ -219,7 +219,7 @@ def backend_for(agent_or_model: str | dict, *, settings: dict | None = None, ann
 #   id=oc-backend@claude_launch_choice,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule; Fable 5.1 refuses until checked on Max (D7).,
+#   comment=Model and effort for a Claude launch from --model / --variant / the agent file (precedence and conflicts as oc_seat), validated by the host's own admission rule (haiku/sonnet/opus/fable; Fable 5.1 runs on Max like Opus).,
 # ]
 def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
     """{"model": host model name, "effort": level, "model_ref": "anthropic/…#level"} for a Claude launch.
@@ -244,11 +244,8 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
     try:
         _validated_model(parts["model"])
     except ValueError:
-        if "fable" in parts["model"]:
-            raise SeatError(f"❌ {parts['model']}: Fable is not admitted on Max yet (decision D7: check it is offered on "
-                            "Max in Claude Code first). Use its -or twin or another agent.") from None
-        raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus or claude-(haiku|sonnet|opus)-N "
-                        "names only") from None
+        raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus/fable or "
+                        "claude-(haiku|sonnet|opus|fable)-N names only") from None
     return {"model": parts["model"], "effort": effort, "model_ref": f"anthropic/{parts['model']}#{effort}"}
 
 

@@ -762,12 +762,16 @@ def _validated_directory(value: str, what: str) -> str:
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+\-\[\]]{0,127}")
 
+MAX_MODEL_FAMILIES = ('haiku', 'sonnet', 'opus', 'fable')
+"""Claude Code's family aliases on Dan's Max subscription (2.1.299 offers `fable` → claude-fable-5-1, effort
+low..max); an explicit name must be `claude-‹family›-N…`."""
+
 
 def _validated_model(model: str) -> str:
     if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
         raise ValueError(f"model must be a plain model name or alias: {model!r}")
-    if model not in ('haiku', 'sonnet', 'opus') and not re.fullmatch(r'claude-(?:haiku|sonnet|opus)-[0-9][0-9.-]*', model):
-        raise ValueError('native Max host requires haiku/sonnet/opus or an explicit matching Claude model; provider/paid-context routes are unqualified')
+    if model not in MAX_MODEL_FAMILIES and not re.fullmatch(r'claude-(?:haiku|sonnet|opus|fable)-[0-9][0-9.-]*', model):
+        raise ValueError('native Max host requires haiku/sonnet/opus/fable or an explicit matching Claude model; provider/paid-context routes are unqualified')
     return model
 
 

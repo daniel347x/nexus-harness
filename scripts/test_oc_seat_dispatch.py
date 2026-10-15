@@ -21,7 +21,7 @@ from oc_backend import SeatError
 from oc_sessions import socket_of
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
-CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51")
+CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max")
 
 
 def run(fn, *args, **kw):
@@ -206,13 +206,16 @@ def test_a_claude_fresh_lead_seat_at_its_level(host):
     assert (host.launched["model"], host.launched["effort"]) == ("claude-opus-5", "max")
 
 
-def test_fable_refuses_on_max_and_the_switch_refuses_claude_only_files(host, opencode, monkeypatch):
-    with pytest.raises(SeatError, match="Fable"):
-        oc_seat.start_dispatch(agent="fable51", socket="[ap:S]", program="[ap:P]")
+def test_fable_runs_on_max_and_the_switch_refuses_claude_only_files(host, opencode, monkeypatch):
+    for agent, level in (("fable51", "high"), ("fable51-xhigh", "xhigh"), ("fable51-max", "max")):
+        sid, out = run(oc_seat.start_dispatch, agent=agent, socket=f"[ap:F{level}]", program="[ap:P]")
+        assert sid.startswith("cc-") and (host.launched["model"], host.launched["effort"]) == ("claude-fable-5-1", level)
+        assert host.launched["system_prompt"] == seat_prompt.compose_cast_worker_prompt(agent)["text"]
+    assert [m for m in host.methods() if m == "launch"] == ["launch"] * 3
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "opencode")
     with pytest.raises(SeatError, match="exists only in Claude Code"):
         oc_seat.start_dispatch(agent="opus55", socket="[ap:S]", program="[ap:P]")
-    assert "launch" not in host.methods() and not opencode["created"]
+    assert [m for m in host.methods() if m == "launch"] == ["launch"] * 3 and not opencode["created"]
 
 
 def test_quota_cap_and_drift_refuse_before_any_launch(host, monkeypatch):

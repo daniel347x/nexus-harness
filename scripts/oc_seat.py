@@ -29,8 +29,9 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
           [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
                                                              doctrine; no base, no manifest; the socket's note is its prompt.
-                                                             A Claude agent (quick-opus55-‹level›) starts a Claude Code
-                                                             session on Dan's Max subscription instead: CLAUDE SEATS below
+                                                             A Claude agent (quick-opus55-‹level›, quick-fable51-‹level›)
+                                                             starts a Claude Code session on Dan's Max subscription
+                                                             instead: CLAUDE SEATS below
   quick   --fork-from ses_… [--before msg_…] --socket "[ap:JOB]" [--program "[ap:ROOT]"] [--map "[ap:MAP]"]
           [--model P/M#V] [--title T] [--no-wait]          → a FORK worker: the Manager's conversation forked before a
                                                              message, restamped as a quick worker whose job is the socket's
@@ -1727,7 +1728,8 @@ def main() -> int:
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's fork route [ap:XUWU84], or the Manager forking itself)")
     q.add_argument("--agent", help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash on OpenCode; "
-                   "quick-opus55-medium|high|xhigh|max on Claude Code, Dan's Max subscription); required unless "
+                   "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
+                   "required unless "
                    "--fork-from")
     q.add_argument("--socket", required=True, help="the socket whose note holds this worker's prompt")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
@@ -1753,7 +1755,7 @@ def main() -> int:
                        "on Max (cc-…), every other on OpenCode (ses_…). How a Conductor starts every program worker: "
                        "never the subagent tool")
     d.add_argument("--agent", required=True, help="the cast agent (CAST [ap:DDXU5A]), at its row's thinking level "
-                   "(opus55* and opus5 run on Claude Code on Max; every other on OpenCode)")
+                   "(opus55*, opus5 and fable51* run on Claude Code on Max; every other on OpenCode)")
     d.add_argument("--socket", required=True, help="the socket whose dispatch this worker reads")
     d.add_argument("--program", required=True, help="the program root (stamped on the session; names its Conductor)")
     d.add_argument("--lead", action="store_true", help="a LEAD SEAT started fresh: its dispatch names its seat clause "

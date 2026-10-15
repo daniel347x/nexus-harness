@@ -544,9 +544,10 @@ def test_a_braced_or_upper_case_uuid_is_canonicalized(tmp_path):
 def test_valid_models_and_efforts_are_accepted(tmp_path):
     for effort in launch.EFFORT_LEVELS:
         assert pair(build(tmp_path, effort=effort)["argv"], "--effort") == effort
-    for model in ("haiku", "sonnet", "opus", "claude-sonnet-5-5", "claude-opus-5-5"):
+    for model in ("haiku", "sonnet", "opus", "fable", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1",
+                  "claude-fable-5"):
         assert pair(build(tmp_path, model=model)["argv"], "--model") == model
-    for model in ('gpt-6', 'fable', 'claude-opus-5-5[1m]', 'default'):
+    for model in ('gpt-6', 'fables', 'claude-fable', 'claude-opus-5-5[1m]', 'default'):
         with pytest.raises(ValueError, match='unqualified'):
             build(tmp_path, model=model)
 

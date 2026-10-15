@@ -102,9 +102,21 @@ def test_model_and_variant_overrides_and_conflicts(host):
                             variant="high")
     with pytest.raises(SystemExit, match="quick-\\* agent"):
         oc_seat.start_quick(agent="opus55", socket="[ap:C]")                 # a cast agent is never a quick worker
-    with pytest.raises(SeatError, match="Fable"):
-        oc_seat.start_quick(agent="quick-opus55-high", socket="[ap:D]", model="anthropic/claude-fable-5-1")
-    assert [m for m, _ in host.calls].count("launch") == 1
+    run(oc_seat.start_quick, agent="quick-opus55-high", socket="[ap:D]", model="anthropic/claude-fable-5-1")
+    assert (host.launched["model"], host.launched["effort"]) == ("claude-fable-5-1", "high")   # Fable on Max
+    assert [m for m, _ in host.calls].count("launch") == 2
+
+
+@pytest.mark.parametrize("level", ["medium", "high", "xhigh", "max"])
+def test_a_fable_quick_worker_runs_on_claude_code_at_its_level(host, monkeypatch, level):
+    no_opencode_resolver(monkeypatch)
+    agent = f"quick-fable51-{level}"
+    sid, out = run(oc_seat.start_quick, agent=agent, socket="[ap:JOB]", program="[ap:ROOT]")
+    p = host.launched
+    assert sid.startswith("cc-") and (p["role"], p["cwd"], p["model"], p["effort"], p["agent"]) == (
+        "worker", oc_seat.QUICK_DIR, "claude-fable-5-1", level, agent)
+    assert p["system_prompt"] == seat_prompt.compose_quick_worker_prompt(agent)["text"]
+    assert f"⚡ QUICK WORKER {sid} · {agent} (anthropic/claude-fable-5-1#{level} · Claude Code on Max)" in out
 
 
 def test_claude_helper_under_a_claude_worker_inherits_its_program(host, monkeypatch):
@@ -289,6 +301,8 @@ def test_oc_quick_admits_a_claude_worker_against_the_host_not_opencode(host, mon
     assert seen == [({"providerID": "openai", "id": "gpt-6.1-sol-fast", "variant": "medium"}, {})]   # the Conductor only
     assert run(oc_quick.check_runtimes, "quick-sol61-fast-high", "openai/gpt-6.1-sol-fast", "medium")[0] == "opencode"
     assert seen[1][1] == {"agent": "quick-sol61-fast-high", "dry_run": False}
+    assert run(oc_quick.check_runtimes, "quick-fable51-high", "openai/gpt-6.1-sol-fast", "medium")[0] == "claude"
+    assert len(seen) == 4 and seen[3] == seen[0]                             # only the Conductor went to OpenCode
 
 
 def test_oc_quick_admits_a_claude_conductor_and_reports_quota_codes(host, monkeypatch, capsys):
@@ -297,6 +311,9 @@ def test_oc_quick_admits_a_claude_conductor_and_reports_quota_codes(host, monkey
     backend, out = run(oc_quick.check_runtimes, "quick-sol61-fast-high", "anthropic/claude-opus-5-5", "xhigh")
     assert backend == "opencode" and "🔋 Max quota" in out                   # the Claude Conductor met the quota guard
     assert [r["providerID"] for r in seen] == ["openai"]                     # only the worker went to OpenCode's catalog
+    assert run(oc_quick.check_runtimes, "quick-sol61-fast-high", "anthropic/claude-fable-5-1", "high")[0] == "opencode"
+    assert [r["providerID"] for r in seen] == ["openai", "openai"]           # a Fable Conductor is admitted on the host
+    seen.pop()
     with pytest.raises(SystemExit):                                          # a Claude Conductor needs a real level
         oc_quick.check_runtimes("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "turbo")
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "opencode")                     # the deliberate API route stays open
@@ -326,6 +343,7 @@ def test_claude_only_agent_files_are_marked_and_never_installed():
     import opencode_server
     claude_only = {p.stem for p in opencode_server.claude_only_agent_files()}
     assert {"quick-opus55-medium", "quick-opus55-high", "quick-opus55-xhigh", "quick-opus55-max"} <= claude_only
+    assert {"quick-fable51-medium", "quick-fable51-high", "quick-fable51-xhigh", "quick-fable51-max"} <= claude_only
     assert not claude_only & set(opencode_server.repo_agents())
     for name in claude_only:
         assert oc_backend.backend_for(name) == "claude"

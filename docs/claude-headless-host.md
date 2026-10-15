@@ -246,8 +246,9 @@ lineage; repeated failure or restart finding an uncertain claimed action escalat
 action or dispositions a blocked/completed one after inspection. Claimed/accepted actions and
 unsettled native work refuse; acknowledgement never blindly cancels/replays an uncertain send.
 
-Launch/control models are `haiku`, `sonnet`, `opus` or explicit `claude-{haiku,sonnet,opus}-VERSION`
-names. Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
+Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
+`claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
+`fable` → `claude-fable-5-1`, effort low…max). Provider aliases and special paid-context/entitlement routes such as `[1m]` refuse until
 separately qualified; this is no automatic billing/fallback promise. Context uses the live native window.
 
 Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
@@ -387,7 +388,7 @@ lives in `oc_client.py`. Two modules:
   Code on Max, everything else (also `openrouter/anthropic/*`) → OpenCode; one loud global switch,
   `.oc_config.json` `"claude_backend": "opencode"` or env `OC_CLAUDE_BACKEND=opencode` (env wins); an
   agent file with front-matter `backend: claude-code` refuses that switch. `claude_launch_choice`
-  maps an agent/`--model`/`--variant` to host model + effort (Fable refused until checked on Max).
+  maps an agent/`--model`/`--variant` to host model + effort (Opus and Fable alike).
   **Ids** `resolve_claude_id`: exact `cc-UUID`, a bare UUID, or `cc-` + a unique ≥8-hex prefix;
   never OpenCode's `resolve_sid`. **Host** `connect()`: `OC_CLAUDE_HOST_SOCKET` overrides the
   default socket; an absent host or one without `seat_interface` refuses (exit 8); it never starts
@@ -403,7 +404,7 @@ lives in `oc_client.py`. Two modules:
   `close_input`; a busy seat is refused), `resolve` (an escalation or recovery), `quota`, `route`.
 
 **`oc_seat` and `oc_quick` on top (callers unchanged).** `oc_seat quick --agent quick-opus55-‹level›`
-(medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
+or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. `--parent-seat`
@@ -411,7 +412,7 @@ takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `
 `resume` (`--variant`/`--window`/`--land-by` refuse: effort is fixed at launch, the target is the
 host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
-`oc_quick --worker quick-opus55-‹level›` admits the worker against the host and the quota guard
+`oc_quick --worker quick-opus55-‹level›` (or `quick-fable51-‹level›`) admits the worker against the host and the quota guard
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
 quota). `create`/`fork` and `--fork-from` stay OpenCode: a `cc-` fork source refuses, and so does an
 `anthropic/*` agent or seat base (forked in OpenCode it would bill the API; a Claude conversation
@@ -478,9 +479,9 @@ the context binding. The seat's own id is only in its first message, so seats of
 system prompt. **D6:** agent files marked `backend: claude-code` are never installed into OpenCode
 (`opencode_server.claude_code_only`; an installed copy is removed) and the config check does not
 expect them: every `anthropic/*` agent file carries it (the cast's `opus55`, `opus55-xhigh`,
-`opus55-max`, `opus5`, `fable51` and the quick `quick-opus55-*`; not the `-or` twins), so a stray
-`subagent(opus55)` in OpenCode fails ("agent not found") instead of billing the Anthropic API.
-`fable51` therefore runs nowhere until Fable is admitted on Max (`fable51-or` does). The `conductor`
+`opus55-max`, `opus5`, `fable51`, `fable51-xhigh`, `fable51-max` and the quick `quick-opus55-*` and
+`quick-fable51-*`; not the `-or` twins), so a stray `subagent(opus55)` in OpenCode fails ("agent not
+found") instead of billing the Anthropic API; per-token Claude through OpenCode is the `-or` twin. The `conductor`
 agent itself denies `subagent` (one permission line in `agents/agent/conductor.md`, removable), so an
 OpenCode Conductor cannot start any subagent at all: every program worker starts by `oc_seat.sh`.
 

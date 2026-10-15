@@ -771,6 +771,9 @@ def test_parse_readback_shapes_and_matching():
     assert controls.parse_readback({'status': 'success', 'response': {'response': {}}}) is None
     assert controls.model_matches('sonnet', 'claude-sonnet-5-5')
     assert controls.model_matches('opus', 'claude-opus-4-6')
+    assert controls.model_matches('fable', 'claude-fable-5-1')               # Claude Code's `fable` alias on Max
+    assert controls.model_matches('claude-fable-5-1', 'claude-fable-5-1')
+    assert not controls.model_matches('claude-fable-5-1', 'claude-fable-5')
     assert controls.model_matches('claude-sonnet-5-5', 'claude-sonnet-5-5')
     assert not controls.model_matches('son', 'claude-sonnet-5-5')
     assert not controls.model_matches('sonnet', 'claude-haiku-5-5')

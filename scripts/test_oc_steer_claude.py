@@ -339,7 +339,7 @@ def test_a_claude_cast_row_must_name_its_level_and_be_admitted(monkeypatch):
     r, out = run_report(oc_preflight.thinking_level_check, "cast impl · opus55", "opus55", "xhigh", seat=False)
     assert r.fail == 0 and "→ Claude Code on Max" in out and "claude-opus-5-5 · xhigh" in out
     r, out = run_report(oc_preflight.thinking_level_check, "cast spec · fable51", "fable51", "high", seat=False)
-    assert r.fail == 1 and "Fable" in out                                      # D7: not admitted on Max yet
+    assert r.fail == 0 and "→ Claude Code on Max" in out and "claude-fable-5-1 · high" in out   # Fable on Max
     r, out = run_report(oc_preflight.thinking_level_check, "cast audit · opus55-or", "opus55-or", "", seat=False)
     assert r.fail == 0 and r.claude == [] and "NOT NAMED" in out               # OpenRouter twin: OpenCode, a note
     monkeypatch.setenv("OC_CLAUDE_BACKEND", "opencode")

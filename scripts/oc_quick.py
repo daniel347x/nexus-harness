@@ -14,8 +14,8 @@ Everything is checked before the first write:
            the Board and (when given) the Project Map resolve · on the fork route the Manager session exists and the fork
            boundary is found: the first message after its latest user message (or --before), so the fork holds Dan's
            request and none of the turn in progress. --map is optional: omitted, the policy records `map: null`.
-           A Claude worker (--worker quick-opus55-medium|high|xhigh|max: Claude Code on Dan's Max subscription, id
-           cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
+           A Claude worker (--worker quick-opus55-‹level› or quick-fable51-‹level›, medium|high|xhigh|max: Claude Code on
+           Dan's Max subscription, id cc-…) is checked against the Claude host instead of OpenCode's catalog: its model and level, its composed
            prompt, a usable host and the Max quota guard and seat cap. A Claude Conductor (--model anthropic/claude-…
            --variant LEVEL: Claude Code on Max, id cc-…, bound as `execution:` in the registry) is checked the same way:
            its level, the composed Conductor prompt, the host and the quota guard.

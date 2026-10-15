@@ -28,8 +28,8 @@ Policy this module implements:
   stays reachable through the host's existing ``control_receipt`` (same ``controls`` index).
 * **Readbacks are strict.** The native ``applied.model`` AND ``applied.effort`` are both
   required; an ``effective``-only or incomplete reply is acknowledged but unverified, never
-  applied. An explicit native model name must match exactly; only ``haiku``/``sonnet``/``opus``
-  resolve to a narrower ``claude-*`` name.
+  applied. An explicit native model name must match exactly; only ``haiku``/``sonnet``/``opus``/
+  ``fable`` resolve to a narrower ``claude-*`` name.
 * **The whole choice is verified.** A model operation may not silently alter effort (and vice
   versa): the dimension the request did not name is checked against the unchanged baseline. A
   mismatch sets ``settings_mismatch``, is recorded with both values, and is reported.
@@ -67,7 +67,7 @@ SETTING_METHODS = ('set_model', 'apply_flag_settings', 'apply_effort')
 POLL_SECONDS = 0.25
 """Cadence of the reply poll, never an operation deadline (a missing reply stays pending)."""
 
-MODEL_ALIASES = ('haiku', 'sonnet', 'opus')
+MODEL_ALIASES = ('haiku', 'sonnet', 'opus', 'fable')
 """The documented family aliases; an alias may resolve to a narrower claude-* name, nothing else."""
 
 SETTLED_STATES = ('applied', 'no_op_applied', 'superseded', 'replied', 'refused', 'unsupported')
@@ -132,7 +132,7 @@ def _reject_leftovers(params):
 def model_matches(requested, applied):
     """A requested model matches the native applied model exactly, or through a known alias.
 
-    Only the documented family aliases (``haiku``/``sonnet``/``opus``) may resolve to a narrower
+    Only the documented family aliases (``haiku``/``sonnet``/``opus``/``fable``) may resolve to a narrower
     ``claude-<alias>…`` native name. An explicit native name must match exactly: a suffixed
     remap such as ``claude-haiku-4-5-remap`` never satisfies ``claude-haiku-4-5``.
     """

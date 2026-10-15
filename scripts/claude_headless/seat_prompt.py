@@ -90,8 +90,8 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   retyped. `bash {OC_SEAT}` routes `cc-` ids to the Claude host (`quick --parent-seat`, `wait`,
   `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
 - **Helpers, when your instructions let you start them:** quick agents run on OpenCode
-  (`quick-ds41-flash`, `quick-sol61-…`) or on Claude Code (`quick-opus55-‹level›`); the start command
-  prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
+  (`quick-ds41-flash`, `quick-sol61-…`) or on Claude Code (`quick-opus55-‹level›`,
+  `quick-fable51-‹level›`); the start command prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
   start a native subagent.
 """ + _SEAT_TOOLS_BASH_WAIT
 
@@ -293,7 +293,8 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     instructions describe. A Claude agent's lead seat is always fresh.
   - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
-    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`).
+    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`,
+    `quick-fable51-‹level›`).
   - **A follow-up** to an idle script-started worker, in its own session (a second job, or a retry
     after a transient failure, with a continuation written at the bottom of its socket):
     `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.

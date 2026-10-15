@@ -75,7 +75,7 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
   claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
              Code (anthropic/*): the Claude host answers with the seat interface, the Max quota guard would admit a
              launch now, busy seats vs the cap (a note); each Claude row names its level (❌ if not: fixed at launch)
-             and is admitted by the Claude launch (e.g. Fable refuses until checked on Max)
+             and is admitted by the Claude launch (haiku/sonnet/opus/fable model names)
 
 Read-only. Never sends, never writes.
 """

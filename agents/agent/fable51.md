@@ -1,5 +1,5 @@
 ---
-description: 'Claude Fable 5.1 for CLAUDE CODE on Dan''s Max subscription, NOT YET ADMITTED: Fable is refused on Max until it has been checked there, and this file is never installed into OpenCode, so use fable51-or for now. 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable).'
+description: '[THINKING LEVEL HIGH, the house default; -xhigh / -max siblings exist where listed on the CAST page] Claude Fable 5.1 on CLAUDE CODE on Dan''s Max subscription (a top-level session started by oc_seat dispatch, id cc-…; never installed into OpenCode, so never dispatched by subagent; per-token Claude through OpenCode is the -or twin, fable51-or) — 1M window. Strong author/reviewer; mandatory-reasoning model (adaptive thinking, effort settable).'
 mode: subagent
 model: anthropic/claude-fable-5-1#high
 backend: claude-code
