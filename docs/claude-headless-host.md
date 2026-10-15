@@ -69,6 +69,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `reconnect` | Registered Manager only: exact `execution_id`, expected integer `generation`. Per-conversation serialized; reuse a live owner or resume the stored conversation only after the old witness/drains/lock are proved gone. Ten concurrent old-generation requests return one new process/generation. Returns current record, not readiness or a Send; never a message replay. One rule with the pane, `settlement.reconnect_blockers` (plain-words reasons naming the way out): refuses only a live/unknown/unproved owner, an unknown PID identity, a still-alive witness or a recovery already claimed. Once the owner is proved gone, the dead generation's `protocol_attention`, `settings_mismatch`/pending settings and infrastructure markers are released, uncertain inputs are marked `released_by_reconnect` (still uncertain, never replayed, no longer gating Send) and a still-scheduled recovery is cancelled as superseded, all in one `dead_generation_holds_released` incident. Every `state`/`list` record carries `reconnect_policy` so a reader applies exactly this host's rule. |
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
+| `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived: generation, ready, stdout EOF, settings, native retry, recovery and a seat's escalation gates all hold; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
 | `state`, `list` | `state`: `execution_id`; `list`: `{}`. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
@@ -275,8 +276,8 @@ and strict explicit Workflowy + session-bound context MCP. No shell string, arbi
 read without upgrading. No credentials, email/account IDs or inherited env values enter launch logs.
 
 Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
-coding prompt, explicitly selects ten built-ins (including Grep/Glob, background Bash/TaskStop and Agent),
-and disables skills; MCP tools remain strict/eager. Seat roles name their tools too, so settled seats
+coding prompt, explicitly selects eleven built-ins (including Grep/Glob, background Bash/TaskStop, Agent
+and SendMessage for its own native subagents), and disables skills; MCP tools remain strict/eager. Seat roles name their tools too, so settled seats
 are collectable: `conductor` replaces the coding prompt with `[Bash,Read,Grep,Glob,TaskStop]`;
 `worker`/`helper`/`base` append to it with `[Bash,Read,Edit,Write,Grep,Glob,TaskStop]`; none has
 Agent, WebFetch/WebSearch or Monitor, and all disable skills. `config/claude-headless-settings.json` carries
@@ -291,8 +292,8 @@ Every Manager launch/resume also generates `agents.json` from `quick-worker/AGEN
 `claude_headless.quick_agent.manager_quick_definition`, supplying its file with native `--agents`.
 The private snapshot/source hashes are recorded; no inline doctrine enters argv. This is
 launch-local, never a `~/.claude` or project agent install. The child's `model:inherit`, omitted
-`tools` and `disallowedTools:[Agent]` inherit native model/MCP tools while preventing native
-grandchildren. Inherited child-model override/force environment variables are sanitized. Primary
+`tools` and `disallowedTools:[Agent,SendMessage]` inherit native model/MCP tools while preventing native
+grandchildren and keeping SendMessage the Manager's own. Inherited child-model override/force environment variables are sanitized. Primary
 prompt/settings/role policy and non-URL MCP bytes still remain immutable on resume; refreshed child doctrine does
 not retrofit Agent availability or the primary overlay into an old Manager. Restart composition
 preflight checks the quick doctrine before host contact, and actual launch regenerates it again.
@@ -460,12 +461,17 @@ background `oc_seat.sh wait … --max
 its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended and no
 background wait remains, and prints its last word from a background wake-up (a host
 `synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` reaches a
-Claude target between turns only (the host's Send gate, `oc_steer.claude_gate`): an idle Conductor, or
-one waiting in background, gets the message at once and Claude's echo confirms it; a collected one is
-resumed first; a still-scheduled recovery is superseded; a Conductor mid-turn is refused unless
-`--queue`, which watches in the script and sends when its own turn ends (`--max`, default 3000 s;
-exit 2 = still mid-turn, nothing sent); a Claude worker mid-turn is refused with the plain limit, an
-idle one unless `--force`. `oc_seal` counts every Claude session of the program on the host (its
+Claude target through the host (`oc_steer.claude_gate`): a steer reaches a busy Claude session at
+its next tool step; one long-running command delays it until that command ends. A Conductor, worker,
+lead seat or helper mid-turn is steered at once through the host `steer` (prints `queued`, then
+`delivered` when Claude's echo arrives; still queued after `--deliver-wait`, default 120 s, it says
+so and exits 0 with the receipt id, never resent); an idle Conductor, or one waiting in background,
+gets an ordinary Send and Claude's echo confirms it; a collected one is resumed first; a
+still-scheduled recovery is superseded. `--queue` instead watches in the script and sends when its
+own turn ends (`--max`, default 3000 s; exit 2 = still mid-turn, nothing sent; a worker also needs
+`--force`). Starting, closing, a settings readback, a native retry or a recovery's `continue` in
+flight still withhold every message; an idle Claude worker is refused unless `--force`; a host
+started before the steer keeps the between-turns rule until its guarded restart. `oc_seal` counts every Claude session of the program on the host (its
 program label, or started by one of its sessions): running, background waits, a scheduled recovery,
 unknown ownership or a silent host block the seal. `oc_preflight` checks the host and the quota guard
 when the Conductor (`--model`, else a Claude newest row) or a cast/seats row runs on Claude, requires

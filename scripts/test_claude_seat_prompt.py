@@ -150,7 +150,7 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "--max 3000", "never above 3300", "confirm that a background waiter is registered for every in-flight",
                  "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
                  f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
-                 "no Edit or Write tool", "between turns", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
+                 "no Edit or Write tool", "a steer reaches a busy Claude\n  session at its next tool step", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
                  "the same command with `--lead`", "A Claude agent's lead seat is always fresh",
                  f"bash {sp.OC_SEAT} resume ‹id›", "execution: {backend: claude"):
         assert rule in text, rule

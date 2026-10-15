@@ -1,10 +1,10 @@
 """Steering, sealing and preflighting a program whose Conductor or workers run on Claude Code (overnight build U2b),
 offline. A Claude-conducted program is built with U2a's own `launch()` against a fake Workflowy root and a scripted fake
-Claude host; OpenCode is patched. Covers: the steer gate read off a host record (the host's own Send gate: idle or
-waiting in background → now; mid-turn → refused or --queue; a collected process → resumed first; a scheduled recovery
-superseded; a Manager, unknown ownership or an escalation → refused), the plain limit for a busy Claude worker, the
-seal's union across both backends, and the preflight's Claude host / quota / level checks. Nothing reaches a live
-service."""
+Claude host; OpenCode is patched. Covers: the steer gate read off a host record (idle or waiting in background → sent
+now; mid-turn → steered at once through the host steer, queued then delivered, or --queue after its turn; a collected
+process → resumed first; a scheduled recovery superseded; a Manager, unknown ownership or an escalation → refused; a
+host that predates the steer → between turns only), busy Claude workers steered mid-turn, the seal's union across both
+backends, and the preflight's Claude host / quota / level checks. Nothing reaches a live service."""
 import asyncio
 import functools
 import io
@@ -35,6 +35,7 @@ def steer_env(env, tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "verify_manager_session", _verified)
     monkeypatch.setattr(oc_steer, "CLAUDE_POLL", 0.0)
     monkeypatch.setattr(oc_claude, "deliver", functools.partial(oc_claude.deliver, sleep=lambda s: None))
+    monkeypatch.setattr(oc_claude, "steer", functools.partial(oc_claude.steer, sleep=lambda s: None))
     monkeypatch.setattr(oc_claude, "wait_ready", functools.partial(oc_claude.wait_ready, sleep=lambda s: None))
     env.recorded = []
 
@@ -54,7 +55,7 @@ async def _verified(nnn, source, **k):
 def steer(env, **kw) -> tuple[int, str]:
     base = dict(program=PROG, file=str(env.steer_file), rules=True, asks=False, sid=None, session="183",
                 remember=False, record=False, socket=None, force=False, no_reminder=False, queue=False, max=3000.0,
-                dry_run=False)
+                dry_run=False, deliver_wait=120.0)
     base.update(kw)
     out = io.StringIO()
     with redirect_stdout(out):
@@ -85,10 +86,14 @@ def test_the_gate_mirrors_the_hosts_send_gate():
     waiting = {**base, "native_session_state": "running", "background_tasks": {"t": {}}}   # own turn closed
     verdict, why = g(waiting)
     assert verdict == "open" and "waiting in the background on 1 task" in why
-    assert g({**base, "native_session_state": "running", "primary_turn_open": True})[0] == "wait"
-    assert g({**base, "native_session_state": "requires_action", "primary_turn_open": None})[0] == "wait"
-    assert g({**base, "native_session_state": None})[0] == "wait"                            # state not known yet
-    assert g({**base, "pending_message_uuids": ["m2"]}) == ("wait", "mid-turn: answering an accepted message")
+    assert g({**base, "native_session_state": "running", "primary_turn_open": True})[0] == "steer"
+    assert g({**base, "native_session_state": "requires_action", "primary_turn_open": None})[0] == "steer"
+    assert g({**base, "native_session_state": None})[0] == "steer"                           # state not known yet
+    assert g({**base, "pending_message_uuids": ["m2"]}) == ("steer", "mid-turn: answering an accepted message")
+    verdict, why = g({**base, "pending_message_uuids": ["m2"]}, steers=False)                # a host before the steer
+    assert verdict == "wait" and "predates mid-turn steering" in why
+    assert g({**base, "pending_message_uuids": ["m2"], "native_retry_active": True})[0] == "wait"
+    assert g({**base, "pending_message_uuids": ["m2"], "setting_control_pending": True})[0] == "wait"
     assert g({**base, "state": "initializing"})[0] == "wait"
     assert g({**base, "state": "input_closing"})[0] == "wait"
     assert g({**base, "owner": "draining"})[0] == "wait"
@@ -142,12 +147,49 @@ def test_opencode_down_still_reaches_a_claude_newest_row_but_never_past_an_openc
     assert "OpenCode unavailable" in str(e.value.code)
 
 
-def test_a_conductor_mid_turn_is_refused_and_nothing_is_sent(steer_env):
+def test_a_conductor_mid_turn_is_steered_at_once_queued_then_delivered(steer_env):
+    eid, rec = conductor(steer_env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    code, out = steer(steer_env, record=True)
+    assert code == 0, out
+    assert steer_env.host.steered == [MESSAGE] and steer_env.host.sent == []         # the host steer, not a Send
+    assert out.index("⏳ queued") < out.index("✅ delivered") and "(mid-turn)" in out
+    (args, _), = steer_env.recorded
+    assert args[5] == "mid-turn → steered" and args[6].startswith("delivered: Claude received message")
+
+
+def test_a_steer_still_queued_after_the_watch_exits_0_with_its_receipt_and_is_never_resent(steer_env):
     _, rec = conductor(steer_env)
     rec.update(native_session_state="running", primary_turn_open=True)
+    steer_env.host.deliver_steers = False
+    code, out = steer(steer_env, deliver_wait=0.0)
+    assert code == 0, out
+    mid = list(steer_env.host.receipts)[-1]                                   # the steer (the ignition came first)
+    assert "queued, not yet delivered: it lands when the current command finishes" in out and mid in out
+    assert steer_env.host.steered == [MESSAGE] and steer_env.host.methods().count("steer") == 1
+
+
+def test_a_steer_that_became_uncertain_is_reported_not_resent(steer_env):
+    eid, rec = conductor(steer_env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    steer_env.host.deliver_steers = False
+    real = steer_env.host.m_receipt
+
+    def uncertain(execution_id, message_uuid):
+        steer_env.host.receipts[message_uuid]["status"] = "uncertain"
+        return real(execution_id, message_uuid)
+    steer_env.host.m_receipt = uncertain
     code, out = steer(steer_env)
-    assert code == 1 and steer_env.host.sent == []
-    assert "NOT SENT" in out and "only between turns" in out and "--queue" in out
+    assert code == 1 and "uncertain before delivery" in out and steer_env.host.methods().count("steer") == 1
+
+
+def test_a_host_that_predates_the_steer_keeps_the_between_turns_rule(steer_env):
+    _, rec = conductor(steer_env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    steer_env.host.health["implemented"] = ["send", "receipt", "state"]
+    code, out = steer(steer_env)
+    assert code == 1 and steer_env.host.sent == [] and steer_env.host.steered == []
+    assert "NOT SENT" in out and "predates mid-turn steering" in out and "--queue" in out
 
 
 def test_queue_watches_until_its_turn_ends_then_sends(steer_env):
@@ -173,12 +215,20 @@ def test_a_turn_that_starts_between_look_and_send_is_never_delivered_twice(steer
     eid, rec = conductor(steer_env)
     busy = oc_backend.SeatError("❌ Claude host send: RuntimeError: busy: the Manager is working on its own turn; "
                                 "wait or interrupt")
-    steer_env.host.fail["send"] = busy
+    steer_env.host.fail["send"] = busy                                       # refused, nothing delivered: steer instead
     code, out = steer(steer_env)
-    assert code == 1 and "NOT SENT" in out and "Re-run with --queue" in out and steer_env.host.sent == []
+    assert code == 0 and "steering it instead" in out and steer_env.host.sent == []
+    assert steer_env.host.steered == [MESSAGE]
+    steer_env.host.steered.clear()
+    rec.update(pending_message_uuids=[])                                     # that steer's turn has ended
     steer_env.host.fail["send"] = busy                                       # with --queue it watches again, then sends
     code, out = steer(steer_env, queue=True)
     assert code == 0 and "watching again" in out and steer_env.host.sent == [MESSAGE]
+    steer_env.host.sent.clear()
+    steer_env.host.health["implemented"] = ["send"]                          # a host before the steer: the old rule
+    steer_env.host.fail["send"] = busy
+    code, out = steer(steer_env)
+    assert code == 1 and "NOT SENT" in out and "Re-run with --queue" in out and steer_env.host.sent == []
 
 
 def test_a_collected_conductor_is_resumed_then_steered(steer_env):
@@ -215,6 +265,9 @@ def test_dry_run_sends_nothing_and_says_what_would_happen(steer_env):
     rec.update(native_session_state="running", primary_turn_open=True)
     code, out = steer(steer_env, dry_run=True, queue=True)
     assert code == 0 and "DRY RUN" in out and "wait here up to 3000s" in out and steer_env.host.sent == []
+    code, out = steer(steer_env, dry_run=True)
+    assert code == 0 and "steer it now: queued at once, delivered at its next tool step" in out
+    assert steer_env.host.steered == []
 
 
 # ------------------------------------------------------------------------------------ steering a Claude worker
@@ -227,12 +280,23 @@ def worker(env, n=7, **kw) -> str:
     return rec["execution_id"]
 
 
-def test_a_busy_claude_worker_gets_the_plain_limit_even_with_queue(steer_env):
+def test_a_busy_claude_worker_is_steered_mid_turn_without_force(steer_env):
     wid = worker(steer_env, native_session_state="running", primary_turn_open=True)
-    for queue in (False, True):
-        code, out = steer(steer_env, sid=wid, queue=queue)
-        assert code == 1 and "can only be steered between turns" in out and "oc.sh seat resume" in out
-    assert steer_env.host.sent == []
+    code, out = steer(steer_env, sid=wid, record=True)
+    assert code == 0, out
+    assert len(steer_env.host.steered) == 1 and oc_steer.WORKER_REMINDER in steer_env.host.steered[0]
+    assert "✅ delivered" in out and steer_env.host.sent == []
+    assert steer_env.recorded[0][1] == {"worker_socket": "[ap:SOCK01]", "is_worker": True}
+
+
+def test_queue_on_a_busy_worker_needs_force_and_a_withheld_worker_is_not_sent(steer_env):
+    wid = worker(steer_env, native_session_state="running", primary_turn_open=True)
+    code, out = steer(steer_env, sid=wid, queue=True)
+    assert code == 1 and "its run's end" in out and "add --force" in out
+    steer_env.host.records[wid].update(native_retry_active=True)
+    code, out = steer(steer_env, sid=wid)
+    assert code == 1 and "NOT SENT" in out and "native API retry" in out and "oc.sh seat resume" in out
+    assert steer_env.host.sent == [] and steer_env.host.steered == []
 
 
 def test_an_idle_claude_worker_is_refused_unless_force_and_its_socket_places_the_record(steer_env):

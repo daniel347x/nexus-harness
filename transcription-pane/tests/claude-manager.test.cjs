@@ -126,8 +126,33 @@ test('storage quota/corrupt originals/oversize journal refuse before native Send
     await f.api.send();assert.equal(posts(f).length,0);assert.ok(f.box.value);assert.equal(f.api.state.sending,false);
   }
 });
-test('busy Wait preserves text and sends nothing; explicit Interrupt is separate control, no hidden queue',async()=>{
-  const f=setup();f.box.value='waiting draft';f.server.live.pending_message_uuids=['busy'];
+test('busy Manager: Send is one host steer, queued then delivered at its next tool step',async()=>{
+  const f=setup();f.box.value='steer draft';f.server.live.pending_message_uuids=['busy'];f.server.live.native_session_state='running';
+  await f.api.send();assert.equal(posts(f).length,1);assert.equal(posts(f)[0].body.steer,true);
+  const op=f.api.state.claudeSend;assert.equal(op.steer,true);assert.equal(f.box.value,'steer draft');   // not queued yet
+  assert.match(f.el('status').textContent,/Queued for the busy Manager: it lands at its next tool step/);
+  f.server.receipts.get(op.messageUuid).queued=true;await f.api.pollClaudeManager();
+  assert.equal(f.box.value,'');assert.match(f.el('status').textContent,/Queued for the Manager: it lands at its next tool step/);
+  assert.match(f.el('claude-send-receipt').textContent,/^Steer .* queued yes · delivered no/);
+  f.box.value='second thought';await f.api.send();assert.equal(posts(f).length,1);   // one steer in flight at a time
+  assert.match(f.el('status').textContent,/previous message is queued for the Manager, not delivered yet/);assert.equal(f.box.value,'second thought');
+  Object.assign(f.server.receipts.get(op.messageUuid),{acknowledged:true,delivered:true,status:'delivered'});await f.api.pollClaudeManager();
+  assert.match(f.el('status').textContent,/Delivered to the busy Manager at its next tool step/);
+  assert.match(f.el('claude-send-receipt').textContent,/queued yes · delivered yes/);
+  Object.assign(f.server.live,{pending_message_uuids:[],native_session_state:'idle'});f.server.receipts.get(op.messageUuid).completed=true;await f.api.pollClaudeManager();
+  await f.api.send();assert.equal(posts(f).length,2);assert.equal('steer' in posts(f)[1].body,false);   // idle: an ordinary Send
+});
+test('a queued steer an interrupt cancelled is settled: the next Send goes, nothing is resent',async()=>{
+  const f=setup();f.box.value='steer draft';Object.assign(f.server.live,{pending_message_uuids:['busy'],native_session_state:'running'});
+  await f.api.send();const op=f.api.state.claudeSend;
+  Object.assign(f.server.receipts.get(op.messageUuid),{queued:true});await f.api.pollClaudeManager();
+  Object.assign(f.server.receipts.get(op.messageUuid),{status:'cancelled',cancelled:true});await f.api.pollClaudeManager();
+  assert.match(op.note,/cancelled before delivery/);assert.equal(f.api.pendingConversationSend(f.api.state.claudeTarget),null);
+  f.box.value='after the interrupt';await f.api.send();assert.equal(posts(f).length,2);
+  assert.equal(posts(f).filter(c=>c.body.messageUuid===op.messageUuid).length,1);
+});
+test('a retry or recovery still refuses: draft kept, nothing sent; explicit Interrupt is separate control, no hidden queue',async()=>{
+  const f=setup();f.box.value='waiting draft';f.server.live.pending_message_uuids=['busy'];f.server.live.native_retry_active=true;
   await f.api.send();assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');assert.match(f.el('status').textContent,/Not sent — the Manager is busy: the Manager is still answering your previous message\. Your draft is kept and nothing was queued\./);
   await f.api.controlClaude('set_model','claude-opus-5-5');assert.equal(controlPosts(f).length,0);
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');

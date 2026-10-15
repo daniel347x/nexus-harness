@@ -914,6 +914,11 @@ class Handler(BaseHTTPRequestHandler):
             allowed = common | {'schemaVersion', 'backend'}
             if action == 'send':
                 allowed |= {'messageUuid', 'original', 'submitted'}
+                if 'steer' in args:
+                    # Optional: a Send while the Manager is busy goes through the host steer.
+                    if type(args['steer']) is not bool:
+                        raise ReaderError(400, 'schema', 'steer must be true or false')
+                    allowed.add('steer')
             elif action == 'reconnect':
                 # A reconnect is identity only: no text, no message UUID and no launch
                 # arguments (cwd/model/effort/UUID) ever come from the browser.

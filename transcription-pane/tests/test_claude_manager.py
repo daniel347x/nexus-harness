@@ -27,6 +27,19 @@ class ManagerHost(InertHost):
         self.lose_reply = False
 
     def call(self, method, **params):
+        if method == 'steer':
+            if not getattr(self, 'steers', True):
+                raise ValueError('unknown method')
+            self.calls.append((method, params))
+            if params['generation'] != self.record['generation']:
+                raise ValueError('wrong generation')
+            receipt = {'execution_id': EX, 'generation': params['generation'], 'message_uuid': params['mid'],
+                'submitted': params['submitted'], 'original': params['original'], 'durable': True, 'kind': 'steer',
+                'queued': False, 'delivered': False, 'acknowledged': False, 'started': False, 'completed': False,
+                'status': 'accepted', 'results': []}
+            self.receipts.setdefault(params['mid'], copy.deepcopy(receipt))
+            self.writes.append(copy.deepcopy(params))
+            return copy.deepcopy(self.receipts[params['mid']])
         if method not in ('send', 'begin_control', 'control_receipt'):
             return super().call(method, **params)
         self.calls.append((method, params))
@@ -109,6 +122,23 @@ class ManagerTests(unittest.TestCase):
 
     def query(self, action, **fields):
         return self.request('/api/claude/' + action + '?' + urlencode({**self.identity, **fields}))
+
+    def test_a_busy_manager_send_with_steer_goes_through_the_host_steer(self):
+        self.host.record['pending_message_uuids'] = ['busy']
+        self.assertEqual(self.request('/api/claude/send', 'POST', self.send_body())[0], 409)   # plain Send: busy
+        body = self.send_body(steer=True)
+        code, reply = self.request('/api/claude/send', 'POST', body)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(self.host.calls[-1][0], 'steer')
+        self.assertEqual(reply['receipt']['kind'], 'steer')
+        self.assertTrue(reply['receipt']['accepted'])
+        self.assertEqual(self.request('/api/claude/send', 'POST', body)[0], 200)            # same UUID: same receipt
+        self.assertEqual(len(self.host.writes), 1)
+        self.assertEqual(self.request('/api/claude/send', 'POST', self.send_body(steer='yes'))[0], 400)
+        self.host.steers = False
+        code, reply = self.request('/api/claude/send', 'POST', self.send_body(steer=True))
+        self.assertEqual(code, 409)
+        self.assertIn('predates Send while the Manager is busy', reply['error'])
 
     def test_exact_long_unicode_durable_receipt_ack_states_duplicate_and_busy(self):
         original = '  \r\n🌈雪\x00\t' * 40000 + 'TAIL\r\n '

@@ -126,7 +126,7 @@ async def subscription_preflight():
 #   id=opc@own_turn_busy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Send gate on the Manager's OWN turn only: native running/requires_action blocks unless the primary result already closed the turn (then it is background agents/tasks, which never block Send). Unknown state still withholds.,
+#   comment=Ordinary Send gate on the session's OWN turn only: native running/requires_action blocks unless the primary result already closed the turn (then it is background agents/tasks, which never block Send). Unknown state still withholds. A steer waives this gate (Claude Code queues it for the next tool step).,
 # ]
 def own_turn_busy(record):
     """Plain-words reason the Manager's own turn blocks a new message, or None.
@@ -512,8 +512,11 @@ class NativeSession:
                 # Do not acknowledge an ID-only echo or a differing submission.
                 if content == receipt['submitted']:
                     receipt.update(acknowledged=True, acknowledgement_cursor=cursor)
+                    if receipt.get('kind') == 'steer':
+                        # A queued message is echoed only when the model receives it: delivery.
+                        receipt.update(delivered=True, delivered_cursor=cursor, delivered_at=time.time())
                     if receipt['status'] not in ('completed', 'started'):
-                        receipt['status'] = 'acknowledged'
+                        receipt['status'] = 'delivered' if receipt.get('kind') == 'steer' else 'acknowledged'
                 else:
                     receipt['echo_mismatch'] = True
                     self.event('receipt_mismatch', {'message_uuid': mid, 'frame_cursor': cursor})
@@ -522,9 +525,22 @@ class NativeSession:
             mid = event.get('command_uuid') or event.get('user_message_uuid') or event.get('uuid')
             receipt = self.store.get('receipts', self.sid, mid)
             if receipt:
-                receipt.setdefault('lifecycle', []).append({'state': event.get('state'), 'cursor': cursor})
-                if event.get('state') == 'started':
+                state = event.get('state')
+                receipt.setdefault('lifecycle', []).append({'state': state, 'cursor': cursor})
+                if state == 'queued' and not receipt.get('queued'):
+                    receipt.update(queued=True, queued_cursor=cursor, queued_at=time.time())
+                    if receipt.get('kind') == 'steer' and receipt['status'] == 'accepted':
+                        receipt['status'] = 'queued'
+                if state == 'started':
                     receipt.update(started=True, status='started')
+                if (state == 'cancelled' and receipt.get('kind') == 'steer' and not receipt.get('started')
+                        and not receipt.get('delivered') and not receipt.get('completed')):
+                    # Dropped from the native queue before the model saw it (an interrupt's
+                    # cancel_queued): no result will ever name it, so it stops gating input.
+                    receipt.update(status='cancelled', cancelled=True, cancelled_cursor=cursor)
+                    self.pending.discard(mid)
+                    self.update(pending_message_uuids=sorted(self.pending))
+                    self.event('steer_cancelled', {'message_uuid': mid, 'frame_cursor': cursor})
                 self.store.put('receipts', self.sid, receipt, mid)
         elif typ == 'result':
             self.reset_settlement()
@@ -822,7 +838,13 @@ class NativeSession:
             if not self.infrastructure_error:
                 self.host.supervisor.exited(self, exit_cursor)
 
-    async def send(self, mid, submitted, original, recovery_id=None):
+    # @beacon[
+    #   id=opc@NativeSession.send,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer (steer=True) is accepted mid-turn and Claude Code queues it for the next tool step. Every other gate holds for both.,
+    # ]
+    async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
@@ -836,10 +858,14 @@ class NativeSession:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
             if self.record.get('stdout_eof'):
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
-            if self.pending:
-                raise RuntimeError('busy: the Manager is still answering the previous message; wait or interrupt')
+            # A steer is the native queued message (no priority field = "next"): written while the
+            # turn runs, Claude Code hands it to the model at its next tool step in the same turn, or
+            # it starts the next turn if this one ends first. Only the open turn is waived for it.
             busy = own_turn_busy(self.record)
-            if busy:
+            turn_open = bool(self.pending or busy)
+            if self.pending and not steer:
+                raise RuntimeError('busy: the Manager is still answering the previous message; wait or interrupt')
+            if busy and not steer:
                 raise RuntimeError('busy: ' + busy + '; wait or interrupt')
             if self.record.get('setting_control_pending') or self.record.get('settings_mismatch'):
                 raise RuntimeError('settings pending/unverified or effective choice mismatch; Send withheld '
@@ -868,6 +894,11 @@ class NativeSession:
                 'submitted_sha256': hashlib.sha256(submitted.encode()).hexdigest(),
                 'status': 'accepted', 'durable': True, 'written': False, 'acknowledged': False,
                  'started': False, 'completed': False, 'results': []}
+            if steer:
+                # Two moments of its own: `queued` (native command_lifecycle queued: Claude Code
+                # holds it) and `delivered` (its replay echo, which arrives only when the model
+                # receives it). One result may name it beside the input whose turn it joined.
+                receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
             if self.record.get('pending_escalations'):
@@ -1507,7 +1538,7 @@ class Host:
             from .collection import NATIVE_PROOF
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
-                     'implemented': ['launch', 'send', 'receipt', 'state', 'list', 'replay', 'subscribe',
+                     'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'replay', 'subscribe',
                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
@@ -1545,10 +1576,12 @@ class Host:
             records = {row['native_uuid']: {**row, 'reconnect_policy': RECONNECT_POLICY} for row in self.store.sessions()}
             records.update({sid: self.state(sid) for sid in self.sessions})
             return list(records.values())
-        if method == 'send':
+        if method in ('send', 'steer'):
             session = self.session(params.pop('execution_id'), params.pop('generation'))
+            if 'steer' in params:
+                raise ValueError('a steer is its own method, never a send parameter')
             try:
-                return await session.send(**params)
+                return await session.send(**params, steer=method == 'steer')
             except (OSError, sqlite3.Error) as error:
                 session.failed_storage(error)
                 raise

@@ -19,7 +19,7 @@ def test_one_source_verbatim_and_inherited_tools_model():
     assert definition['prompt'] == quick_agent.PREAMBLE + raw.decode('utf-8')
     assert definition['model'] == 'inherit'
     assert 'tools' not in definition  # inherited MCP, not a built-ins-only allow-list
-    assert definition['disallowedTools'] == ['Agent']
+    assert definition['disallowedTools'] == ['Agent', 'SendMessage']
     assert evidence['source_sha256'] == hashlib.sha256(raw).hexdigest()
     for text in ('## Result', 'absolute path', '--helper', 'cannot start subagents',
                  'do NOT call it', 'never pass', 'No OpenCode'):
@@ -239,7 +239,7 @@ def test_effort_variants_share_the_one_doctrine():
     for level in ('medium', 'high', 'xhigh', 'max'):
         variant = definitions['manager-quick-' + level]
         assert variant['effort'] == level and variant['prompt'] == definitions['manager-quick']['prompt']
-        assert variant['model'] == 'inherit' and variant['disallowedTools'] == ['Agent'] and 'tools' not in variant
+        assert variant['model'] == 'inherit' and variant['disallowedTools'] == ['Agent', 'SendMessage'] and 'tools' not in variant
         assert level in variant['description']
     assert evidence['effort_variants'][-1] == 'manager-quick-max'
     assert 'manager-quick-xhigh' in manager.compose_manager_prompt()['text']

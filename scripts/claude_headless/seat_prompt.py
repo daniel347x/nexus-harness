@@ -310,16 +310,17 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
   4. End your turn. A waiter's completion notification wakes you with its output: exit 0 done,
      2 still running (start the next background wait and end the turn again), and for a `cc-…`
      worker 4 needs attention and 5 UNKNOWN (read what it printed; never treat either as done).
-  Why: a Claude session takes a message only between turns, so while you wait in the background
-  Dan's or the Manager's message reaches you at once, and context is spent only on wake-ups. A
-  foreground wait keeps you busy for its whole length; use one only for a short `--max 540` whose
-  result you act on at once (Bash `timeout: 600000`). **Never `cmd &`, `nohup`, `setsid` or any
+  Why: while you wait in the background, Dan's or the Manager's message reaches you at once, and
+  context is spent only on wake-ups. A foreground wait is one long-running command: a message for you
+  waits until it ends, so use one only for a short `--max 540` whose result you act on at once (Bash
+  `timeout: 600000`). **Never `cmd &`, `nohup`, `setsid` or any
   other detached process**: the host cannot see it, nothing wakes you when it ends, and your session
   may be closed while it runs. There is no Monitor tool and no sleep loop: a pause your instructions
   ask for (a retry backoff) is a background `sleep N` whose completion wakes you. TaskStop ends a
   background task you no longer need; it never stops a worker.
-- **Messages from Dan or the Manager** (`Dan rules:` / `Dan asks:`) reach you between turns, never
-  mid-turn. Treat each exactly as your instructions say: a brief by other means.
+- **Messages from Dan or the Manager** (`Dan rules:` / `Dan asks:`): a steer reaches a busy Claude
+  session at its next tool step; one long-running command delays it until that command ends. Treat
+  each exactly as your instructions say: a brief by other means.
 - **Context and handoff.** `mcp__context__context_status` (no arguments) gives your own target; a
   Conductor hands off at it. Claude Code never compacts this conversation. Seat your successor as
   your instructions say, with `bash {OC_SELF_RESUME} "[ap:‹PROGRAM ROOT›]"`: it starts a new Claude

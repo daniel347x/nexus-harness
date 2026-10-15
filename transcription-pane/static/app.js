@@ -1456,8 +1456,9 @@ function pendingConversationSend(t = state.claudeTarget) {
     if (!candidate || candidate.refused || candidate.target?.executionId !== t.executionId) continue;
     // A native result for that exact UUID settles it too: an echo that never matched byte for byte
     // (no replay ACK) must not hold every later Send forever once its turn has completed.
-    if (candidate.target.generation === t.generation ? !(candidate.acknowledged || candidate.receipt?.completed === true) :
-        candidate.receipt?.durable !== true) return candidate;
+    // A steer an interrupt dropped from Claude's queue is settled too (never delivered, never resent).
+    if (candidate.target.generation === t.generation ? !(candidate.acknowledged || candidate.receipt?.completed === true ||
+        candidate.receipt?.cancelled === true) : candidate.receipt?.durable !== true) return candidate;
   }
   return null;
 }
@@ -1565,6 +1566,17 @@ function claudeBusy(s) {
     ownPermission ? 'the Manager is waiting for a permission answer' : '';
 }
 // @beacon[
+//   id=opc-pane@claudeSteerBlock,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Send while the Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step); only what the host withholds every message for still refuses: a native retry or a pending recovery.,
+// ]
+function claudeSteerBlock(s) {
+  if (!s) return 'the Manager’s state is not known yet';
+  return s.native_retry_active ? 'Claude Code is retrying a failed request' :
+    s.pending_recovery ? 'a crash recovery is pending' : '';
+}
+// @beacon[
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
@@ -1593,7 +1605,8 @@ function renderClaudeManager() {
   const observation = $('claude-manager-observation');
   if (observation) observation.textContent = !manager ? '' : observed?.error ? 'Observation unavailable: '+observed.error :
     state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
-    (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. Send waits for it; ■ Interrupt stops it. ' : '')+
+    (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. '+(claudeSteerBlock(s) ? 'Send waits for it' :
+      'Send reaches it at its next tool step (one long-running command delays it until that command ends)')+'; ■ Interrupt stops it. ' : '')+
     (!verified ? 'Settings pending / unverified — press Re-check settings. ' : '')+
     (s.pending_escalations?.length ? s.pending_escalations.length+' open incident(s) for you (see the session details).' : '');
   const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
@@ -1608,8 +1621,9 @@ function renderClaudeManager() {
   $('claude-model').disabled = !manager; $('claude-effort').disabled = !manager;
   $('claude-wait').disabled = !manager;
   const op = state.claudeSend, r = op?.receipt;
-  $('claude-send-receipt').textContent = !op ? 'No pane Send receipt' : 'Send '+op.messageUuid+' · '+op.target.uuid+' / g'+op.target.generation+
-    ' · accepted '+(r?.durable === true ? 'yes' : 'not proved')+' · replay-acknowledged '+(op.acknowledged ? 'yes' : 'no')+
+  $('claude-send-receipt').textContent = !op ? 'No pane Send receipt' : (op.steer ? 'Steer ' : 'Send ')+op.messageUuid+' · '+op.target.uuid+' / g'+op.target.generation+
+    ' · accepted '+(r?.durable === true ? 'yes' : 'not proved')+(op.steer ? ' · queued '+(r?.queued === true ? 'yes' : 'no')+' · delivered '+(op.acknowledged ? 'yes' : 'no') :
+    ' · replay-acknowledged '+(op.acknowledged ? 'yes' : 'no'))+
     ' · started '+(r?.started === true ? 'yes' : 'no')+' · completed '+(r?.completed === true ? 'yes (receipt, not task acceptance)' : 'no')+
     ' · uncertain '+(op.uncertain || r?.uncertain || r?.status === 'uncertain' ? 'yes' : 'no')+
     (op.refused ? ' · refused: '+op.error : '')+(op.note ? ' · '+op.note : '');
@@ -1634,13 +1648,22 @@ function applyClaudeSendReceipt(op, data) {
   // Exact strings were just compared to the immutable journal, not stored again.
   op.receipt = {receiptRef:op.messageUuid,durable:true,acknowledged:r.acknowledged === true,
     started:r.started === true,completed:r.completed === true,uncertain:r.uncertain === true,
+    queued:r.queued === true,delivered:r.delivered === true,cancelled:r.cancelled === true,
     status:typeof r.status === 'string' ? r.status.slice(0,128) : null};
   op.acknowledged = r.acknowledged === true; op.uncertain = r.uncertain === true || r.status === 'uncertain';
-  op.note = op.acknowledged ? 'exact replay ACK' : 'durably accepted; awaiting exact replay ACK';
+  // A steer's echo is its delivery: the Manager received it at its next tool step.
+  const queued = op.steer && !op.acknowledged && op.receipt.queued && !op.uncertain && !op.receipt.cancelled;
+  op.note = op.acknowledged ? (op.steer ? 'delivered (exact replay ACK)' : 'exact replay ACK') :
+    op.receipt.cancelled ? 'cancelled before delivery (an interrupt dropped it); never resent' :
+    queued ? 'queued: Claude Code hands it to the Manager at its next tool step' : 'durably accepted; awaiting exact replay ACK';
   saveClaudeJournal(K.claudeSend, op);
   // Durable acceptance is confirming evidence: an "uncertain" line about this Send gives way.
-  if (!op.acknowledged) resolveStatus('send:'+op.messageUuid, 'Manager Send accepted by the host (durable receipt); awaiting its replay ACK · draft retained', 'ok', true);
-  if (op.acknowledged && !op.handledAck) {
+  if (!op.acknowledged) resolveStatus('send:'+op.messageUuid, queued ?
+    'Queued for the Manager: it lands at its next tool step (one long-running command delays it until that command ends) · not resent' :
+    'Manager Send accepted by the host (durable receipt); awaiting its replay ACK · draft retained', 'ok', true);
+  // A queued steer is held by Claude Code itself, so its unchanged draft clears now; a plain
+  // Send's draft still waits for the exact replay ACK.
+  if ((op.acknowledged || queued) && !op.handledAck) {
     let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
     const unchanged = sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
     if (saved && unchanged) {
@@ -1654,7 +1677,8 @@ function applyClaudeSendReceipt(op, data) {
     // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
     copyText(op.submitted);
   }
-  if (op.acknowledged) resolveStatus('send:'+op.messageUuid, 'Manager Send delivered: the host acknowledged message '+op.messageUuid.slice(0,8)+' · '+
+  if (op.acknowledged) resolveStatus('send:'+op.messageUuid, (op.steer ? 'Delivered to the busy Manager at its next tool step: message ' :
+    'Manager Send delivered: the host acknowledged message ')+op.messageUuid.slice(0,8)+' · '+
     (/unchanged draft cleared/.test(op.note || '') ? 'the sent draft was cleared (↩ last sent restores it)' : 'the retained draft WAS sent — do not resend it'), 'ok');
 }
 
@@ -1692,7 +1716,7 @@ async function pollClaudeManager() {
     }
     rememberClaudeJournals();
     for (const op of state.claudeSends.values()) {
-    if (op && !op.refused && (!op.receipt?.completed || !op.acknowledged)) {
+    if (op && !op.refused && !op.receipt?.cancelled && (!op.receipt?.completed || !op.acknowledged)) {
       try { applyClaudeSendReceipt(op,await claudeRequest('/api/claude/receipt?'+claudeQuery(op.target,{messageUuid:op.messageUuid}))); }
       catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend'; }
     }
@@ -1754,7 +1778,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Idle-only Manager Send saves exact full original and caller UUID before one POST; a collected/ended conversation reconnects first (idempotent, never a resend — an earlier Send on the same conversation still needs its exact durable receipt before a new UUID), every await is bracketed by the frozen-then-rebound target revision, and only exact replay ACK and unchanged revisions permit clearing the draft.,
+//   comment=Manager Send (a host steer when the Manager is busy with its own turn: it lands at its next tool step) saves exact full original and caller UUID before one POST; a collected/ended conversation reconnects first (idempotent, never a resend — an earlier Send on the same conversation still needs its exact durable receipt before a new UUID), every await is bracketed by the frozen-then-rebound target revision, and only exact replay ACK and unchanged revisions permit clearing the draft.,
 // ]
 async function sendClaude() {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
@@ -1769,7 +1793,10 @@ async function sendClaude() {
   if (prior && !reconnectableManager(selected)) {
     status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err','send:'+prior.messageUuid);
     await pollClaudeManager();
-    if (pendingConversationSend(selected)) return;    // still unresolved: never a blind new UUID
+    prior = pendingConversationSend(selected);
+    if (prior?.steer && prior.receipt?.queued && !prior.uncertain && !prior.receipt?.cancelled)
+      return status('Your previous message is queued for the Manager, not delivered yet: it lands at its next tool step. Send this one once it is delivered · draft kept','info','send:'+prior.messageUuid);
+    if (prior) return;    // still unresolved: never a blind new UUID
   }
   const frozen = freezeRefineTarget(), full = $('transcript').value, text = full.trim();
   if (!text) return status('nothing to send','err');
@@ -1828,20 +1855,26 @@ async function sendClaude() {
     (rebound ? reboundExact : original)();
     const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
     state.claudeManager = data;
-    const busy = claudeBusy(data.liveState);
-    if (busy) { status('Not sent — the Manager is busy: '+busy+'. Your draft is kept and nothing was queued. Press Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.','err'); return; }
+    const busy = claudeBusy(data.liveState), blocked = busy && claudeSteerBlock(data.liveState);
+    if (blocked) { status('Not sent — the Manager is busy: '+busy+'. Your draft is kept and nothing was queued. Press Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.','err'); return; }
+    // Busy with its own turn: the message goes now as a host steer and reaches the Manager at its
+    // next tool step, in the same turn (one long-running command delays it until that command ends).
+    const steer = !!busy;
     if (!retainOriginal(full,'Claude Send')) return;
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
     // the unchanged draft exactly as an ordinary live Send does.
     op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,
-      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true};
+      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true,...(steer ? {steer:true} : {})};
     saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
     (rebound ? reboundExact : original)();
-    const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text});
+    const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text,...(steer ? {steer:true} : {})});
     applyClaudeSendReceipt(op,result);
-    status('Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
+    status(steer ? (op.acknowledged ? 'Delivered to the busy Manager at its next tool step' : op.receipt?.durable ?
+      'Queued for the busy Manager: it lands at its next tool step (one long-running command delays it until that command ends); draft kept until it is queued' :
+      'acceptance uncertain; querying same UUID only') :
+      'Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
       'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err',
       op.acknowledged ? null : 'send:'+op.messageUuid);
   } catch (e) {

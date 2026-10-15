@@ -49,8 +49,8 @@ _TOOL_DESCRIPTION = (
     'Report the bound session\'s context status: occupancy, window, role, target and advice. '
     'This adapter is bound to exactly one native execution; the tool takes no parameters and '
     'cannot address another session, model or threshold. Unknown/stale data is refused, never '
-    'zeroed. Installed CLI 2.1.299 has not qualified measured tool-time occupancy; unattended '
-    'roles remain disabled.'
+    'zeroed. It measures the input of the previous completed model call, not exact tool-time '
+    'occupancy; every role (Manager, Conductor, worker, helper) measures this way.'
 )
 _TOOL_SCHEMA = {'type': 'object', 'properties': {}, 'additionalProperties': False}
 

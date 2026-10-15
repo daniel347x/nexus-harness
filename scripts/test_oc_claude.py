@@ -56,10 +56,11 @@ class FakeHost:
 
     def __init__(self, tmp_path, *records):
         self.socket_path = tmp_path / "fake-host.sock"
-        self.health = {"protocol_version": 1, "seat_interface": 1}
+        self.health = {"protocol_version": 1, "seat_interface": 1, "implemented": ["send", "steer", "receipt", "state"]}
         self.records = {r["execution_id"]: r for r in records}
         self.sequence, self.receipts, self.recs, self.incs = {}, {}, {}, {}
         self.calls, self.fail, self.auto_ack, self.context, self.sent = [], {}, True, None, []
+        self.steered, self.deliver_steers = [], True
 
     def call(self, method, **p):
         self.calls.append((method, p))
@@ -100,9 +101,23 @@ class FakeHost:
         self.records[execution_id].update(last_input_uuid=mid, pending_message_uuids=[mid])
         return dict(self.receipts[mid])
 
+    def m_steer(self, execution_id, generation, mid, submitted, original):
+        assert submitted == original
+        self.steered.append(submitted)
+        rec = self.records[execution_id]
+        self.receipts[mid] = {"message_uuid": mid, "submitted": submitted, "status": "queued", "kind": "steer",
+                              "queued": True, "delivered": False, "acknowledged": False, "completed": False,
+                              "turn_open_at_send": bool(rec.get("pending_message_uuids") or rec.get("primary_turn_open")),
+                              "results": []}
+        rec.update(last_input_uuid=mid, pending_message_uuids=[*(rec.get("pending_message_uuids") or []), mid])
+        return dict(self.receipts[mid])
+
     def m_receipt(self, execution_id, message_uuid):
         r = self.receipts.get(message_uuid)
-        if r and self.auto_ack and not r["acknowledged"]:
+        if r and r.get("kind") == "steer":
+            if self.deliver_steers and not r["delivered"]:
+                r.update(delivered=True, acknowledged=True, status="delivered")
+        elif r and self.auto_ack and not r["acknowledged"]:
             r.update(acknowledged=True, status="acknowledged")
         return dict(r) if r else None
 

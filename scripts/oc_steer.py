@@ -30,15 +30,21 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       ConductorState `in_flight` rows are matched to the worker's @agent; else the program root, with a printed warning
 
   CLAUDE CODE targets (a registry row bound `execution: {backend: claude, id: cc-…}`, or --sid cc-…): the same command,
-  through the Claude host. A Claude session takes a message only BETWEEN turns (the host's Send gate; no mid-turn steer):
+  through the Claude host. A steer reaches a busy Claude session at its next tool step; one long-running command delays
+  it until that command ends:
+    · mid-turn (a Conductor, worker, lead seat or helper) → steered at once through the host's steer: prints `queued`
+      (Claude Code holds it), then `delivered` when Claude's echo shows the model received it; watched up to
+      --deliver-wait seconds (default 120), else "queued, not yet delivered" with its receipt id, exit 0 (never resent)
     · its own turn closed (idle, or a Conductor waiting on its workers in background Bash) → sent now, then confirmed by
       Claude's exact echo of the message (acknowledged); a still-scheduled automatic recovery is superseded by it
     · its process ended (collected, or closed) → the host resumes the same conversation (same id), then the send
-    · a CONDUCTOR mid-turn → refused, nothing sent; --queue instead watches HERE (no hidden host queue) and sends the
-      moment its own turn ends, printing as it waits (--max seconds, default 3000; exit 2 = still mid-turn, nothing sent)
-    · a WORKER/helper mid-turn → refused with the plain limit: follow it up after it lands, or steer its Conductor (an
-      idle Claude worker is refused unless --force, as on OpenCode; interrupting a seat is not wired)
-    · a Manager conversation, unknown ownership or an escalation awaiting a disposition → refused (nothing a wait fixes)
+    · --queue: deliver only after its current turn ends instead: watches HERE (no hidden host queue) and sends the
+      moment its own turn ends, printing as it waits (--max seconds, default 3000; exit 2 = still mid-turn, nothing
+      sent); a worker's turn end is its run's end, so a queued worker steer also needs --force
+    · starting, closing, a settings readback, a native API retry or a recovery's `continue` in flight → not sent (the
+      host withholds every message then); a Conductor's --queue waits it out
+    · an idle Claude worker is refused unless --force, as on OpenCode; a Manager conversation, unknown ownership or an
+      escalation awaiting a disposition → refused (nothing a wait fixes)
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
@@ -84,6 +90,7 @@ from oc_backend import is_claude_handle
 STEER_TAG = "prog-steer--expand"   # decision 1: a new prog-family row, not the brief family
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
+CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery is watched (observation only)
 WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
     "if it conflicts with your contract, follow it and record a forced deviation. See [ap:UP7YVO].)"
@@ -323,15 +330,17 @@ def _turn_reason(record: dict) -> str | None:
 #   kind=ast,
 #   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (Manager, unknown ownership, escalation).,
 # ]
-def claude_gate(record: dict, recovery: dict | None = None) -> tuple[str, str]:
+def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now: the host's own Send gate (NativeSession.send) read
     off one host record, plus what waiting would or would not fix. → (verdict, plain reason):
       open    the host accepts a message now: idle, or its own turn closed while it waits on background tasks (a
               Conductor's `oc_seat.sh wait`; they never block a message), or a still-scheduled automatic recovery,
               which the message supersedes (the host cancels that `continue`)
       resume  its process has ended: the host resumes the same conversation (same id), then the message is sent
-      wait    its own turn is open, an input is being answered, or it is starting, closing or sending a recovery's
-              `continue`: --queue waits for this to clear (nothing reaches a Claude session mid-turn)
+      steer   its own turn is open (an input is being answered): the host's steer queues the message for its next
+              tool step (`steers=False`, a host that predates the steer, turns this into `wait`)
+      wait    it is starting, closing, reading back settings, inside a native API retry or sending a recovery's
+              `continue`: the host withholds every message until that clears; --queue waits for it
       refuse  nothing a wait fixes: a Manager, unknown ownership, an escalation awaiting a disposition, a failed launch."""
     eid = record.get("execution_id")
     owner, state = record.get("owner"), record.get("state")
@@ -362,19 +371,20 @@ def claude_gate(record: dict, recovery: dict | None = None) -> tuple[str, str]:
         return "wait", "starting (native initialize and settings readback)"
     if state != "ready":
         return "refuse", f"state {state}, owner {owner}"
-    if record.get("pending_message_uuids"):
-        return "wait", "mid-turn: answering an accepted message"
-    turn = _turn_reason(record)
-    if turn:
-        return "wait", turn
     if record.get("setting_control_pending"):
         return "wait", "a settings readback is pending"
     if record.get("native_retry_active"):
-        return "wait", "mid-turn: a native API retry is unsettled"
+        return "wait", "mid-turn: a native API retry is unsettled (the host withholds every message until its turn ends)"
+    status = (recovery or {}).get("status")
+    if rid and status in ("claimed", "accepted"):
+        return "wait", f"an automatic recovery ({rid}) is sending its `continue` right now"
+    turn = "mid-turn: answering an accepted message" if record.get("pending_message_uuids") else _turn_reason(record)
+    if turn:
+        if not steers:
+            return "wait", (f"{turn} (this Claude host predates mid-turn steering: it activates at Dan's next guarded "
+                            "host restart)")
+        return "steer", turn
     if rid:
-        status = (recovery or {}).get("status")
-        if status in ("claimed", "accepted"):
-            return "wait", f"an automatic recovery ({rid}) is sending its `continue` right now"
         return "open", (f"an automatic recovery ({rid}, {status or '?'}) is scheduled: this message supersedes it (the "
                         "host cancels that `continue`), and the session reads the message instead")
     tasks = record.get("background_tasks") or {}
@@ -399,7 +409,7 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
     t0 = clock()
     while True:
         record = host.call("state", execution_id=eid)
-        verdict, reason = claude_gate(record, claude_recovery(host, eid, record))
+        verdict, reason = claude_gate(record, claude_recovery(host, eid, record))   # `steer` = still mid-turn here
         if verdict in ("open", "resume"):
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
@@ -445,15 +455,15 @@ def claude_quota(host) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc_steer to a Claude Code target: the same composition and --record; deliver now when its own turn is closed, resume a collected session, refuse mid-turn (a Conductor's --queue watches here and sends when the turn ends; a worker gets the plain limit).,
+#   comment=oc_steer to a Claude Code target: the same composition and --record; mid-turn it steers at once through the host steer (queued, then delivered at the next tool step); idle → send now, collected → resume first; --queue holds it here until the turn ends.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
-    verdict, reason = claude_gate(record, claude_recovery(host, eid, record))
-    labels = record.get("labels") or {}
+    steers = oc_claude.host_steers(host)
+    verdict, reason = claude_gate(record, claude_recovery(host, eid, record), steers=steers)
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:
@@ -462,7 +472,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         elif record.get("socket"):
             worker_socket, socket_note = str(record["socket"]), "its host record"
     status = {"open": "waiting in background" if in_background else "idle", "resume": "process ended",
-              "wait": "mid-turn", "refuse": "refused"}[verdict]
+              "steer": "mid-turn", "wait": "not taking messages yet", "refuse": "refused"}[verdict]
     if record.get("pending_recovery") and verdict == "open":
         status = "recovery scheduled"
 
@@ -490,11 +500,16 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         print(f"REFUSED: {reason}. Nothing sent.")
         return 1
     resume_hint = f"`oc.sh seat resume {eid} --socket \"{record.get('socket') or '[ap:SOCKET]'}\"`"
-    if is_worker and verdict == "wait":
-        print(f"REFUSED: this Claude Code {role} is {reason}. A Claude seat can only be steered between turns: nothing "
-              "reaches it mid-turn, and a message held until its turn ends would land after its run, with nobody "
-              f"awaiting it. Follow it up once it lands ({resume_hint}), or steer its Conductor. (Interrupting a seat "
-              "is not wired.) Nothing sent.")
+    if verdict == "steer" and args.queue:
+        verdict, status = "wait", "mid-turn (--queue)"   # the explicit option: deliver after its turn ends
+    if is_worker and verdict == "wait" and not (args.queue and args.force):
+        if args.queue:
+            print(f"REFUSED: --queue holds the message until this {role}'s turn ends, which is its run's end: nobody "
+                  "would be awaiting it. Drop --queue to steer it now (it lands at its next tool step), or add --force "
+                  "if its Conductor will wait on it again. Nothing sent.")
+        else:
+            print(f"NOT SENT: this Claude Code {role} is {reason}. Try again in a moment, follow it up once it lands "
+                  f"({resume_hint}), or steer its Conductor. Nothing sent.")
         return 1
     worker_idle = is_worker and (verdict == "resume" or (verdict == "open" and not in_background
                                                           and not record.get("pending_recovery")))
@@ -504,15 +519,16 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
               "will wait on it again.")
         return 1
     if verdict == "wait" and not args.queue:
-        print(f"NOT SENT: the Conductor is {reason}. A Claude Code session takes a message only between turns (there "
-              "is no mid-turn steer on Claude, unlike OpenCode). Re-run with --queue: the command then watches and "
-              f"sends the moment its own turn ends, printing as it waits (up to --max {args.max:.0f}s).")
+        print(f"NOT SENT: the Conductor is {reason}. Re-run with --queue: the command then watches and sends the moment "
+              f"this clears, printing as it waits (up to --max {args.max:.0f}s).")
         return 1
 
     if args.dry_run:
         print("DRY RUN — nothing sent, nothing written. A real run would "
               + {"open": "send now and confirm Claude's acknowledgement.",
                  "resume": "resume the same conversation through the host, then send and confirm.",
+                 "steer": "steer it now: queued at once, delivered at its next tool step (watched up to "
+                          f"{args.deliver_wait:.0f}s).",
                  "wait": f"wait here up to {args.max:.0f}s for its own turn to end, then send and confirm."}[verdict])
         return 0
 
@@ -521,7 +537,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "wait":
         print(f"⏳ --queue: held HERE (never in a hidden host queue) until its own turn ends; watching up to "
               f"{args.max:.0f}s. Ctrl-C = nothing sent.")
-    while True:
+    while verdict != "steer":
         if verdict == "wait":
             got = claude_queue(host, eid, deadline=deadline)
             if got is None:
@@ -539,6 +555,11 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                       "watching again")
                 verdict = "wait"
                 continue
+            if _host_refused_busy(e) and steers:
+                print("   ↺ it began a new turn just before the send (nothing delivered); steering it instead")
+                verdict, status = "steer", "mid-turn (a turn began as it was sent)"
+                record = host.call("state", execution_id=eid)
+                break
             if _host_refused_busy(e):
                 print(f"NOT SENT: it began a new turn just before the send ({str(e).splitlines()[0][:200]}). Nothing "
                       "was delivered. Re-run with --queue.")
@@ -547,15 +568,31 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
             return 1
 
-    acknowledged = bool(receipt.get("acknowledged") or receipt.get("completed"))
-    mid = receipt.get("message_uuid")
-    if acknowledged:
-        detail = f"acknowledged: Claude echoed message {mid}; it is reading it now"
-        print(f"✅ {detail}")
+    if verdict == "steer":
+        try:
+            receipt = oc_claude.steer(host, eid, record["generation"], message, budget=args.deliver_wait)
+        except oc_backend.SeatError as e:
+            print(f"❌ {e}")
+            print("NOT confirmed. Inspect `oc.sh seat info " + eid + "` before retrying; do not send twice blindly.")
+            return 1
+        mid = receipt.get("message_uuid")
+        if receipt.get("delivered") or receipt.get("acknowledged") or receipt.get("completed"):
+            detail = f"delivered: Claude received message {mid} at its next tool step"
+        else:
+            detail = (f"queued, not yet delivered: it lands when the current command finishes (receipt {mid}; never "
+                      "resent)")
+            print(f"⏳ {detail}. `oc.sh seat info {eid}` shows it later.")
+        status = f"{status} → steered"
     else:
-        detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was NOT "
-                  "resent")
-        print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
+        acknowledged = bool(receipt.get("acknowledged") or receipt.get("completed"))
+        mid = receipt.get("message_uuid")
+        if acknowledged:
+            detail = f"acknowledged: Claude echoed message {mid}; it is reading it now"
+            print(f"✅ {detail}")
+        else:
+            detail = (f"accepted and durable on the host (message {mid}) but not yet acknowledged by Claude; it was "
+                      "NOT resent")
+            print(f"⚠️  {detail}. Check `oc.sh seat info {eid}` before anything else.")
 
     if args.record:
         try:
@@ -743,10 +780,13 @@ def main() -> None:
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
     ap.add_argument("--queue", action="store_true", help="deliver only after the session's current turn ends (default: steer, taken at its next step boundary). "
-                                                          "A Claude Code Conductor mid-turn: watch here and send the moment its own turn ends")
+                                                          "A Claude Code session mid-turn: watch here and send the moment its own turn ends (a worker also needs --force)")
     ap.add_argument("--max", type=float, default=CLAUDE_QUEUE_MAX,
                     help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
                          "exit 2 = still mid-turn, nothing sent")
+    ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT,
+                    help=f"Claude Code targets steered mid-turn: seconds to watch for delivery (default "
+                         f"{CLAUDE_DELIVER_WAIT:.0f}); still queued after it = exit 0 with the receipt id, never resent")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))

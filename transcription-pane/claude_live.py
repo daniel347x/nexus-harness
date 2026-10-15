@@ -115,7 +115,7 @@ class PaneHostClient:
 #   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'begin_control', 'reconnect', 'get_settings'))
+    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings'))
 
 
 @dataclass
@@ -2176,7 +2176,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.manager_operation,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Opaque target authority checks Manager role/exact identity/generation, refuses Send/control from an archived ended authority, preserves old scoped receipts and delegates one idempotent native intent.,
+    #   comment=Opaque target authority checks Manager role/exact identity/generation, refuses Send/control from an archived ended authority, preserves old scoped receipts and delegates one idempotent native intent (a Send with steer:true is the host steer, accepted while the Manager's turn runs).,
     # ]
     @reader_operation
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
@@ -2195,8 +2195,17 @@ class ClaudeFacade:
                     raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
             else:
                 self.validate_target(targetRef)
-                value = self._command('send', execution_id=executionId, generation=generation,
-                    mid=mid, original=fields['original'], submitted=fields['submitted'])
+                # A steer goes to the busy Manager now: Claude Code queues it and hands it to the
+                # model at its next tool step. Same receipt journal, never a resend.
+                method = 'steer' if fields.get('steer') is True else 'send'
+                try:
+                    value = self._command(method, execution_id=executionId, generation=generation,
+                        mid=mid, original=fields['original'], submitted=fields['submitted'])
+                except ReaderError as error:
+                    if method == 'steer' and 'unknown method' in str(error):
+                        raise ReaderError(409, 'refused', 'this Claude host predates Send while the Manager '
+                            'is busy (its guarded restart enables it); nothing was sent') from error
+                    raise
         elif action == 'receipt':
             mid = fields['messageUuid']
             if not canonical_uuid(mid):

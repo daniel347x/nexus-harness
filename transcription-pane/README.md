@@ -436,9 +436,16 @@ strict selected-path behavior.
 
 The editor's ordinary Send button/hotkeys dispatch by backend; no native identifier enters
 OpenCode. For a registered Manager, Send first observes state and freezes UUID/generation plus
-target/draft/page revisions. Busy keeps the draft, says why in plain words and points to **■ Interrupt**,
-shown beside Send for a live Manager (lit while its own turn runs; also under the Manager controls).
-Wait never queues/sends, and interrupt never rolls back tool effects. No hidden queue.
+target/draft/page revisions. **Send while the Manager is busy with its own turn** goes through the
+host's steer (`steer: true` on `POST /api/claude/send`): a steer reaches a busy Claude session at its
+next tool step; one long-running command delays it until that command ends. The status and receipt
+line say **queued** (Claude Code holds it; the unchanged draft clears then) and **delivered** (its
+replay echo: the Manager has it). One steer is in flight at a time: a second Send waits until the
+first is delivered, draft kept. A native retry or a pending recovery still refuses, keeps the draft,
+says why in plain words and points to **■ Interrupt**, shown beside Send for a live Manager (lit while
+its own turn runs; also under the Manager controls); interrupt never rolls back tool effects. A host
+started before the steer refuses it in plain words until its guarded restart. `priority: "now"`
+(which ends the turn and cancels a pending permission request) is not used.
 
 Host Send binds to the registered **executionId + generation, role and current
 capabilities**, not a selection-time history leaf. New records and per-block
@@ -485,7 +492,8 @@ The existing originals bound remains 2 MiB.
 
 **Accepted, exact replay-acknowledged, started, completed and uncertain are separate labels.**
 POST success or pipe write never clears the editor. Only the exact durable UUID/text/original
-replay ACK can clear the unchanged draft on the same target/revisions/page. An edit (even away
+replay ACK (for a steer: its durable native `queued` receipt) can clear the unchanged draft on the
+same target/revisions/page. An edit (even away
 and back), retarget, backend change or reload keeps it. Last-sent/full originals remain available.
 Draft clear is itself persisted/read back before clearing the visible box. Completion is a turn
 receipt, not task acceptance or proof that background tools stopped.
@@ -930,8 +938,9 @@ and `claude-manager.html` add registered Manager receipt/control/recovery/race c
 `claude-reconnect.test.cjs` adds the batch B pane flow: Send to a sleeping Manager reconnects,
 waits for readiness and delivers one new journaled Send to the rebounded generation; a refused
 reconnect, an edited draft, an edit away/back, a retarget (including away/back and after the
-rebind), a never-writable generation, a native-origin turn/queued-turn/permission busy refusal
-and an unreconciled earlier Send each leave nothing sent and the draft intact; ownership-unknown,
+rebind), a never-writable generation, a native retry/pending-recovery busy refusal and an
+unreconciled earlier Send each leave nothing sent and the draft intact (a native-origin turn,
+queued turn or permission takes the message as one host steer); ownership-unknown,
 worker and history targets gain no reconnect. `test_claude_reconnect.py` adds the identity-only
 facade and HTTP contract, the sleeping/ended lifecycle, expected-generation pass-through (live
 newer reuse; stale expectation against an ended transport refuses) and ten-concurrent-reconnect

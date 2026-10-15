@@ -87,6 +87,12 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
   OpenCode. Watch programs with `oc.sh view` (it lists OpenCode sessions; a Claude seat is read
   with `oc.sh seat info cc-…`), `oc.sh steer` and `oc.sh session list`.
+- **Steering:** `oc.sh steer` reaches Conductors and seats on either backend; a steer reaches a busy
+  Claude session at its next tool step; one long-running command delays it until that command ends.
+  Your own native `manager-quick` children are steered with **SendMessage**, addressed by the name or
+  id their `Agent` result gives: a running child gets the message at its next tool round, a finished
+  one is resumed with it. Use SendMessage only for your own native subagents, never for a Conductor or
+  seat (those go through `oc.sh steer`, which records them).
 - **Toolkit workers and Conductors** belong to the scripts, on either backend: a Conductor starts
   every program worker and lead seat with `oc_seat.sh dispatch` (or `fork`, `quick`), never a
   subagent (Dan's rule: no subagent inside a program). `manager-quick` is only the

@@ -606,3 +606,123 @@ def test_exit_is_visible_before_descendant_pipe_eof_and_lock_release(tmp_path):
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+async def steer(client, row, text, mid=None):
+    mid = mid or str(uuid.uuid4())
+    result = await client.acall('steer', execution_id=row['execution_id'], generation=row['generation'],
+                                mid=mid, submitted=text, original=text)
+    return mid, result
+
+
+def _seq(cursor):
+    return int(cursor.rsplit(':', 1)[1])
+
+
+def test_steer_mid_turn_is_queued_then_delivered_and_shares_the_turn_result(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            with pytest.raises(HostError, match='busy'):
+                await send(client, row, 'an ordinary Send still waits for the turn')
+            with pytest.raises(HostError, match='its own method'):
+                await client.acall('send', execution_id=row['execution_id'], generation=1, mid=str(uuid.uuid4()),
+                                   submitted='x', original='x', steer=True)
+            mid, accepted = await steer(client, row, 'steer: stop now, reply PINEAPPLE')
+            assert accepted['kind'] == 'steer' and accepted['turn_open_at_send'] is True
+            assert accepted['status'] == 'accepted' and accepted['durable'] and not accepted['delivered']
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            receipt = await client.acall('receipt', execution_id=row['execution_id'], message_uuid=mid)
+            assert receipt['queued'] and receipt['delivered'] and receipt['acknowledged'] and receipt['started']
+            assert _seq(receipt['queued_cursor']) < _seq(receipt['delivered_cursor'])
+            assert receipt['status'] == 'completed'
+            assert receipt['results'][0]['user_message_uuids'] == [held, mid]
+            assert host.store.get('receipts', session.sid, held)['completed']
+            assert session.record['pending_message_uuids'] == [] and session.record['last_input_uuid'] == mid
+            before = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            _, again = await steer(client, row, 'steer: stop now, reply PINEAPPLE', mid=mid)
+            assert again == receipt and before == host.store.path(session.sid, 1, 'stdin').read_bytes()
+            line = [json.loads(x) for x in before.splitlines() if json.loads(x).get('uuid') == mid]
+            assert len(line) == 1 and 'priority' not in line[0]  # native default "next"
+            after, _ = await send(client, row, 'an ordinary Send once the turn closed')
+            await until(lambda: host.store.get('receipts', session.sid, after)['completed'])
+            assert 'kind' not in host.store.get('receipts', session.sid, after)
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_steer_to_an_idle_session_starts_its_turn(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            mid, accepted = await steer(client, row, 'steer while idle')
+            assert accepted['turn_open_at_send'] is False
+            await until(lambda: host.store.get('receipts', session.sid, mid)['completed'])
+            receipt = host.store.get('receipts', session.sid, mid)
+            assert receipt['queued'] and receipt['delivered'] and receipt['status'] == 'completed'
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_steer_cancelled_by_interrupt_stops_gating_and_is_never_resent(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            mid, _ = await steer(client, row, 'steer-hold')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['status'] == 'queued')
+            assert sorted(session.record['pending_message_uuids']) == sorted([held, mid])
+            await client.acall('interrupt', execution_id=row['execution_id'], generation=1, authority='fixture')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['status'] == 'cancelled')
+            receipt = host.store.get('receipts', session.sid, mid)
+            assert receipt['cancelled'] and not receipt['delivered'] and not receipt['completed']
+            await until(lambda: not session.record['pending_message_uuids'])
+            assert [e for e in host.store.replay(sid=session.sid, limit=500)['events'] if e['kind'] == 'steer_cancelled']
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_steer_lost_with_its_process_is_uncertain(tmp_path):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            mid, _ = await steer(client, row, 'steer-crash')
+            await until(lambda: host.store.get('receipts', session.sid, mid)['status'] == 'uncertain')
+            receipt = host.store.get('receipts', session.sid, mid)
+            assert receipt['queued'] and not receipt['delivered'] and not receipt['completed']
+            stdin = host.store.path(session.sid, 1, 'stdin').read_bytes()
+            assert sum(1 for x in stdin.splitlines() if json.loads(x).get('uuid') == mid) == 1
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('hold,match', [
+    ({'pending_escalations': ['incident-1']}, 'pending escalation'),
+    ({'setting_control_pending': True}, 'settings pending'),
+    ({'native_retry_active': True}, 'native retry'),
+])
+def test_steer_keeps_every_other_send_guard(tmp_path, hold, match):
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            session.record.update(hold)
+            with pytest.raises(HostError, match=match):
+                await steer(client, row, 'steer: refused')
+            with pytest.raises(HostError, match='requested generation'):
+                await client.acall('steer', execution_id=row['execution_id'], generation=99,
+                                   mid=str(uuid.uuid4()), original='x', submitted='x')
+            session.record.update({key: None for key in hold})
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())

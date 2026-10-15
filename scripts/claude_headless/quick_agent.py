@@ -61,7 +61,9 @@ def manager_quick_definition() -> tuple[dict, dict]:
         'description': 'Manager-controlled quick work on a socket; read its prompt and write ## Result. Use this agent, never general-purpose, for real quick work. Thinking effort: the session default.',
         'prompt': PREAMBLE + body,
         'model': 'inherit',
-        'disallowedTools': ['Agent'],  # No native grandchildren; MCP inheritance remains intact.
+        # No native grandchildren, and the Manager's SendMessage (its own steering of these children)
+        # stays the Manager's; MCP inheritance remains intact.
+        'disallowedTools': ['Agent', 'SendMessage'],
     }
     definition = {'manager-quick': base}
     for level in EFFORT_VARIANTS:
@@ -71,4 +73,4 @@ def manager_quick_definition() -> tuple[dict, dict]:
     return definition, {'source_path': str(SOURCE),
         'source_sha256': hashlib.sha256(raw).hexdigest(), 'model': 'inherit',
         'effort_variants': ['manager-quick-' + level for level in EFFORT_VARIANTS],
-        'tools': 'inherited shell/file and MCP; only Agent excluded'}
+        'tools': 'inherited shell/file and MCP; Agent and SendMessage excluded'}

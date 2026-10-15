@@ -326,6 +326,59 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
     return receipt
 
 
+def host_steers(host: HostConnection) -> bool:
+    """The host accepts a steer mid-turn (its `steer` method); a host started before it refuses one."""
+    return "steer" in ((getattr(host, "health", None) or {}).get("implemented") or [])
+
+
+# @beacon[
+#   id=oc-claude@steer,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=One host steer with a caller UUID, accepted while the session's turn runs: prints queued (Claude Code holds it), then delivered (its echo: the model has it, at its next tool step); a bounded watch, never a resend; a lost IPC reply reads the same receipt.,
+# ]
+def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
+          out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
+          clock: Callable = time.monotonic) -> dict:
+    """→ the receipt as last observed: `delivered` true once Claude echoed it, else still queued after `budget`
+    seconds of watching (it lands when the command in flight finishes). Raises SeatError when the host refused it,
+    or when it became uncertain (its process ended) or was cancelled (an interrupt dropped it) before delivery."""
+    mid = str(uuid.uuid4())
+    try:
+        receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text)
+    except SeatError as e:
+        if not e.lost:
+            raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
+        try:
+            receipt = host.call("receipt", execution_id=eid, message_uuid=mid)
+        except SeatError:
+            receipt = None
+        if not receipt:
+            raise SeatError(f"❌ {eid}: the steer's outcome is unknown (IPC reply lost; message {mid}). It was NOT "
+                            f"repeated. Check `{HINT} info {eid}` before anything else.", EXIT_UNKNOWN) from None
+    t0 = clock()
+    said_queued = False
+    while True:
+        delivered = bool(receipt.get("delivered") or receipt.get("acknowledged") or receipt.get("completed"))
+        if receipt.get("queued") and not said_queued:
+            out(f"⏳ queued: Claude Code holds message {mid} for its next tool step")
+            said_queued = True
+        if delivered:
+            out(f"✅ delivered: Claude received message {mid}" + (" (mid-turn)" if receipt.get("turn_open_at_send")
+                                                                   else ""))
+            return receipt
+        if receipt.get("status") == "uncertain":
+            raise SeatError(f"❌ {eid}: steer {mid} became uncertain before delivery (the process ended); it was NOT "
+                            f"resent. Inspect `{HINT} info {eid}`", EXIT_ATTENTION)
+        if receipt.get("status") == "cancelled":
+            raise SeatError(f"❌ {eid}: steer {mid} was dropped from Claude's queue before the model saw it (an "
+                            f"interrupt cancelled it); it was NOT resent", EXIT_ATTENTION)
+        if clock() - t0 >= budget:
+            return receipt
+        sleep(poll)
+        receipt = host.call("receipt", execution_id=eid, message_uuid=mid) or receipt
+
+
 def new_execution_id() -> str:
     """A fresh `cc-<uuid>` for start(execution_id=…): a quick worker's first message names its own id (its helpers
     get it as --parent-seat), so the caller composes that message before the launch."""

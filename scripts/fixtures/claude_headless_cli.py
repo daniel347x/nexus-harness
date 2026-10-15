@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import subprocess
+import time
 import uuid
 
 
@@ -13,6 +14,7 @@ def emit(value):
 
 pending = None
 held_mid = None
+queued_steers = []  # steers Claude Code holds for the held turn's next tool step
 permission_count = 0
 pending_context = None
 model, effort = os.environ.get('FIXTURE_MODEL', 'claude-haiku-5-5'), 'low'
@@ -50,6 +52,9 @@ for line in sys.stdin.buffer:
             emit({'type': 'control_response', 'response': {'subtype': 'success',
                   'request_id': event['request_id'], 'response': {'still_queued': [], 'cancelled': []}}})
             if request['subtype'] == 'interrupt' and held_mid:
+                for queued in queued_steers:  # cancel_queued drops them before the model sees them
+                    emit({'type': 'command_lifecycle', 'command_uuid': queued, 'state': 'cancelled'})
+                queued_steers.clear()
                 emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'error_during_execution',
                     'is_error': True, 'terminal_reason': 'aborted_tools', 'errors': ['interrupted'],
                     'user_message_uuid': held_mid, 'result_index': 0})
@@ -70,6 +75,27 @@ for line in sys.stdin.buffer:
     elif event['type'] == 'user':
         mid = event['uuid']
         text = event['message']['content']
+        if text.startswith('steer'):
+            # The native queue: accepted at once, handed to the model at the next tool step.
+            emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'queued'})
+            if text == 'steer-crash':
+                sys.exit(0)
+            if held_mid and text == 'steer-hold':
+                queued_steers.append(mid)
+                continue
+            if held_mid:
+                time.sleep(.2)  # the running tool call finishes first
+                emit({'type': 'user', 'uuid': str(uuid.uuid4()), 'message': {'role': 'user', 'content': [
+                    {'type': 'tool_result', 'tool_use_id': 'tool-held', 'content': 'tick1'}]}})
+                emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
+                emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
+                emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'completed'})
+                emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
+                      'terminal_reason': 'completed', 'result': 'PINEAPPLE', 'user_message_uuid': held_mid,
+                      'user_message_uuids': [held_mid, mid], 'result_index': 0})
+                emit({'type': 'command_lifecycle', 'command_uuid': held_mid, 'state': 'completed'})
+                held_mid = None
+                continue
         emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
         emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
         if text == 'hold':

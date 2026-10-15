@@ -204,12 +204,23 @@ test('a retarget after the deliberate rebind but before the reply cancels the fi
   assert.match(f.el('status').textContent,/target\/draft changed after reconnect; message not sent/);
 });
 
-test('a native-origin turn or unverified native state visibly blocks ordinary Send with no queue',{timeout:20000},async()=>{
-  for(const [liveExtra,reason] of [[{native_session_state:'running'},'working on its own turn'],
-                          [{native_session_state:'running',primary_turn_open:true},'working on its own turn'],
-                          [{native_session_state:'requires_action'},'waiting for a permission answer'],
-                          [{native_session_state:'unknown',native_state_required:true},'state is not known yet'],
-                          [{native_queued_turns:1},'queued message'],[{pending_native_requests:{req:'permission'}},'waiting for a permission answer']]){
+test('the Manager\'s own turn (native-origin, a permission, unknown state, a queued turn) takes Send as one host steer',{timeout:20000},async()=>{
+  for(const liveExtra of [{native_session_state:'running'},{native_session_state:'running',primary_turn_open:true},
+                          {native_session_state:'requires_action'},{native_session_state:'unknown',native_state_required:true},
+                          {native_queued_turns:1},{pending_native_requests:{req:'permission'}}]){
+    const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
+    f.server.liveExtra=liveExtra;f.box.value='steer draft';
+    await f.api.send();
+    assert.equal(sends(f).length,1,JSON.stringify(liveExtra));
+    assert.equal(sends(f)[0].steer,true);
+    assert.equal(f.box.value,'steer draft');                          // cleared only once Claude Code holds it
+    assert.match(f.el('status').textContent,/Queued for the busy Manager: it lands at its next tool step/);
+  }
+});
+
+test('a native retry or a pending recovery still refuses Send with no queue',{timeout:20000},async()=>{
+  for(const [liveExtra,reason] of [[{native_session_state:'running',native_retry_active:true},'retrying a failed request'],
+                                   [{pending_recovery:'rec-1'},'crash recovery is pending']]){
     const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
     f.server.liveExtra=liveExtra;f.box.value='held draft';
     await f.api.send();
@@ -324,13 +335,14 @@ test('a sleeping target enables Send with the sleeping wording; a live one keeps
   assert.equal(g.api.endedManagerText(g.api.state.claudeTarget),'This Manager has ended. The live Manager is Manager-Session-182. Send to it reconnects the conversation.');
 });
 
-test('a busy reconnected Manager keeps the ordinary refusal: draft retained, nothing queued',{timeout:20000},async()=>{
+test('a busy reconnected Manager takes the message as one host steer to the new generation',{timeout:20000},async()=>{
   const f=setup();f.box.value='busy draft';
   const sending=f.api.send();await settle(f);f.server.ready=true;f.server.busy=true;
   await f.fireTimers();await settle(f);await sending;
-  assert.equal(sends(f).length,0);                                // reconnect happened, no message was queued
+  assert.equal(sends(f).length,1);
+  assert.equal(sends(f)[0].steer,true);
+  assert.equal(sends(f)[0].generation,2);
   assert.equal(f.box.value,'busy draft');
-  assert.match(f.el('status').textContent,/Not sent — the Manager is busy: .*nothing was queued/);
   assert.equal(f.api.state.claudeTarget.generation,2);
 });
 

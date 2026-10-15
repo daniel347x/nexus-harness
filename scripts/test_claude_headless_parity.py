@@ -15,7 +15,7 @@ def test_manager_persona_tools_and_settings(tmp_path):
     argv = result['argv']
     assert '--system-prompt-file' in argv and '--append-system-prompt-file' not in argv
     assert pair(argv, '--tools').split(',') == [
-        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent']
+        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage']
     assert '--disable-slash-commands' in argv
     assert '--allowedTools' not in argv
     assert result['env']['ENABLE_TOOL_SEARCH'] == 'false'
