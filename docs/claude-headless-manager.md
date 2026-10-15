@@ -267,6 +267,49 @@ restart/resume does this preflight too, even though resume then preserves the ol
 and generation. The launcher never sends, never re-sends and never answers for Dan, and every
 success payload says `"sent": false`.
 
+## Claude Code updates, known-good and rollback
+
+Claude Code stays on automatic updates (Dan's ruling); `scripts/claude_version.sh` makes an update
+safe to accept. From PowerShell, each a single line:
+
+```powershell
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh status"
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh mark-good"
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh rollback"
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh unfreeze"
+```
+
+* **How updating works here:** `~/.local/bin/claude` is a symlink into
+  `~/.local/share/claude/versions/<version>`; the host spawns through it (`launch.CLI`), so the
+  symlink decides every new launch. The background updater runs in the **interactive** `claude`
+  UI (at startup and periodically), not in the host's headless processes. It obeys
+  `DISABLE_AUTOUPDATER` (process environment or the `env` block of `~/.claude/settings.json`),
+  `DISABLE_UPDATES` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`. `autoUpdates: false` in
+  `~/.claude.json` is ignored on a native install while `autoUpdatesProtectedForNative` is true:
+  the installer writes that pair itself to switch off the legacy npm updater. After an install it
+  keeps the launcher's version, any version a running process locks, and the two newest others,
+  and deletes the rest. `claude install <version>` re-downloads any published version.
+* **`status`:** current version, versions on disk (current · known-good · running), the
+  known-good record, who governs updates, the channel, and the version the host's settlement
+  readback is qualified on (`launch.QUALIFIED_CLI_VERSION`; on any other version the idle-process
+  collection simply never closes a process).
+* **`mark-good [VERSION] [--note …]`:** records the version (default: current) in
+  `~/.local/state/opencode-companion/claude-code-known-good.json` with its sha256, and keeps a hard
+  link of the binary in `claude-code-known-good/` beside it (the newest two good versions keep one),
+  so the installer's pruning cannot take a known-good version away. `unmark VERSION` removes one.
+* **`rollback [VERSION]`:** freezes first, then points the launcher at VERSION (default: the newest
+  known-good version older than the current one; else the newest older version on disk), restoring
+  it from the kept copy or with `claude install VERSION` if it is gone; it checks
+  `claude --version` and prints the next step: restart the host at a settled moment
+  (`claude_restart.sh --close-idle --launch-manager …`), since running processes keep the binary
+  they started with, then reload the pane. `--no-freeze` switches without freezing.
+* **`freeze` / `unfreeze`:** set / remove `env.DISABLE_AUTOUPDATER = "1"` in
+  `~/.claude/settings.json`, nothing else (the file is backed up to
+  `settings.json.bak-claude-version-<time>` first; an `env` left empty is removed). After
+  `unfreeze`, the next interactive `claude` start updates to the newest release.
+* Every mutating command takes `--dry-run`. Refusals exit 3 and change nothing. Tests:
+  `python3 -m pytest scripts/test_claude_version.py -q` (WSL; a scratch HOME, never the live install).
+
 ## Limitations and what is not claimed
 
 * **Controls are host operations, not launcher flags:** `interrupt`, `set_model`, `apply_effort`,
