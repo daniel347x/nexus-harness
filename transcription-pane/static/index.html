@@ -13,6 +13,7 @@
 
   <div id="pane-layout">
   <div id="pane-editor">
+  <div id="editor-main">
   <section id="target-row" class="row">
     <label for="backend-select">backend</label>
     <select id="backend-select" aria-label="Conversation backend"><option value="opencode">OpenCode / CodeNomad</option><option value="claude">Claude / live and history</option></select>
@@ -20,9 +21,9 @@
     <span id="target-pill" class="pill pill-none">no session</span>
     <select id="target-select" title="Which session Send and Refine use"></select>
   </section>
-  <div id="backend-status" class="small dim" role="status">OpenCode / CodeNomad</div>
+  <div id="backend-status" class="small dim fold" role="status">OpenCode / CodeNomad</div>
   <button id="claude-reselect" class="mini" hidden>Reselect current Manager</button>
-  <section id="claude-new-manager-row" class="small" aria-label="Start a new Manager" hidden>
+  <section id="claude-new-manager-row" class="small fold" aria-label="Start a new Manager" hidden>
     <button id="claude-new-manager" class="mini" title="Start a fresh, named Manager conversation and select it for Send. The current Manager keeps running untouched; nothing is sent.">＋ New Manager</button>
     <span id="claude-new-manager-form" hidden>
       <label>name <input id="claude-new-name" type="text" maxlength="80" size="22" spellcheck="false" placeholder="Manager-Session-NNN"></label>
@@ -33,38 +34,39 @@
     </span>
     <div id="claude-new-status" class="dim" role="status"></div>
   </section>
-  <div id="native-context-choice" class="small" hidden>
+  <div id="native-context-choice" class="small fold" hidden>
     <label><input id="native-no-context" type="checkbox"> Refine without conversation context</label>
     <span class="dim">Explicit choice only. A failed required context read blocks Refine and keeps the full original. Refine uses your independent provider, not native subscription inference.</span>
   </div>
   <section id="claude-manager-panel" class="small" aria-label="Native Manager controls" hidden>
     <div id="claude-effective" role="status">Model unknown · thinking unknown · pending</div>
-    <div id="claude-manager-observation" role="status"></div>
-    <div class="row">
+    <div id="claude-manager-observation" class="fold" role="status"></div>
+    <div class="row claude-choices">
       <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option></select></label>
       <button id="claude-model-apply" class="mini">Apply model</button>
       <label>thinking <select id="claude-effort"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
       <button id="claude-effort-apply" class="mini">Apply thinking</button>
     </div>
-    <div class="row">
+    <div class="row fold">
       <button id="claude-state-refresh" class="mini">Refresh state / receipts</button>
       <button id="claude-settings-recheck" class="mini" title="Ask Claude Code for the applied model and thinking now. A matching readback clears a stale settings hold; nothing is changed or sent.">Re-check settings</button>
       <button id="claude-wait" class="mini">Wait (keep draft)</button>
-      <button id="claude-interrupt" class="mini">■ Interrupt</button>
     </div>
-    <div class="dim">Next turns only · model changes may invalidate cache · no global defaults changed. Max native inference; Refine keeps its independent API billing. Context is the last completed model call’s input. Inspector, subagent and context notices do not revoke Send.</div>
-    <div id="claude-send-receipt" role="status">No pane Send receipt</div>
-    <div id="claude-control-receipt" role="status">No pane control receipt</div>
+    <div class="dim fold">Next turns only · model changes may invalidate cache · no global defaults changed. Max native inference; Refine keeps its independent API billing. Context is the last completed model call’s input. Inspector, subagent and context notices do not revoke Send.</div>
+    <div id="claude-send-receipt" class="fold" role="status">No pane Send receipt</div>
+    <div id="claude-control-receipt" class="fold" role="status">No pane control receipt</div>
   </section>
 
-  <section class="row small">
+  <section id="ctx-row" class="row small">
     <span class="label">context</span>
     <span id="ctx-info" class="dim">—</span>
     <button id="ctx-refresh" class="mini" title="Re-read the context now">↻</button>
     <button id="ctx-view" class="mini" title="Show exactly what Refine will send as context">view</button>
+    <span class="spacer"></span>
+    <button id="claude-fold" class="mini" aria-expanded="false" aria-controls="claude-manager-panel" title="Show or hide the session details: receipts, status, refresh/wait, Re-check settings, Refine-without-context, New Manager">▸ details</button>
   </section>
 
-  <section class="row small">
+  <section class="row small fold">
     <span class="label">cache</span>
     <span id="cache-info" class="dim">—</span>
   </section>
@@ -179,6 +181,10 @@
   </dialog>
 
   </div>
+  <div id="tool-divider" class="column-divider" role="separator" tabindex="0" aria-label="Resize transcription and tool columns" aria-orientation="vertical"></div>
+  <div id="tool-column" aria-label="Selected tool call column"></div>
+  </div>
+  <div id="main-divider" class="column-divider" role="separator" tabindex="0" aria-label="Resize transcription control and conversation" aria-orientation="vertical"></div>
   <aside id="claude-viewer" aria-label="Claude live sessions and history" hidden>
     <iframe id="claude-sessions-frame" title="Claude sessions and live timeline"></iframe>
   </aside>

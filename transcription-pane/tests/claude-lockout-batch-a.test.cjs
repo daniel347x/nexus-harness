@@ -47,7 +47,7 @@ test('Dan: old pending Send and control remain visible/query-only but new Manage
     if(url.includes('receipt?')){queries.push(url);return response({...t,receipt:null,controlReceipt:null});}throw new Error(url);};
   await f.api.send();await f.api.controlClaude('set_model','claude-sonnet-5-5');const oldSend=f.api.state.claudeSend,oldControl=f.api.state.claudeControl;
   f.api.state.claudeTarget=fresh;extra.selectClaudeJournals(fresh);f.api.invalidateTarget();f.api.renderTarget();f.box.value='new deliberate intent';
-  assert.equal(f.el('send-btn').disabled,false);assert.equal(f.el('claude-interrupt').disabled,false);
+  assert.equal(f.el('send-btn').disabled,false);assert.equal(f.el('claude-interrupt-now').disabled,false);
   await f.api.send();await f.api.controlClaude('interrupt');await f.api.pollClaudeManager();
   assert.equal(posts.filter(p=>p.executionId===fresh.executionId&&p.messageUuid).length,1);assert.equal(posts.filter(p=>p.executionId===fresh.executionId&&p.operation==='interrupt').length,1);
   assert.equal(f.api.state.claudeSends.get(old.executionId+'/1'),oldSend);assert.equal(f.api.state.claudeControls.get(old.executionId+'/1'),oldControl);

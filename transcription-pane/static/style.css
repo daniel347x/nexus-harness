@@ -114,16 +114,50 @@ dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monos
 
 /* OpenCode retains the original flex surface. Claude embeds the ONE sessions
    component at the same origin; hiding it never remounts editor or inspector. */
-#pane-layout, #pane-editor { display: contents; }
+#pane-layout, #pane-editor, #editor-main { display: contents; }
 #claude-viewer[hidden] { display: none; }
-body.claude-mode #pane-layout { display: grid; grid-template-columns: minmax(360px, 38%) minmax(0, 1fr); gap: 12px; flex: 1; min-height: 0; }
-body.claude-mode #pane-editor { display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; }
-body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px; border-left: 1px solid var(--line); }
+#tool-divider, #tool-column, #main-divider, #claude-fold { display: none; }
+/* Claude mode: [transcription column | tool column] | conversation, with two draggable
+   dividers (positions remembered in this browser). The tool column exists only while a
+   call is held; collapsing the inspector shrinks it to its header. */
+body.claude-mode { --claude-small: 11.5px; }
+body.claude-mode #pane-layout { display: grid; grid-template-columns: var(--main-split, 40%) 8px minmax(0, 1fr); gap: 0 4px; flex: 1; min-height: 0; }
+body.claude-mode #pane-editor { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
+body.claude-mode #editor-main { display: flex; flex-direction: column; gap: 6px; flex: 1 1 0; min-width: 0; min-height: 0; }
+body.claude-mode #tool-column { display: flex; flex-direction: column; flex: 0 0 var(--tool-split, 45%); min-width: 0; min-height: 0; }
+body.claude-mode #tool-column > #tool-inspector { flex: 1 1 auto; min-height: 0; }
+body.claude-mode #tool-column:has(> #tool-inspector.collapsed) { flex-basis: auto; max-width: 45%; }
+body.claude-mode #tool-divider { display: block; flex: 0 0 8px; margin: 0 3px; }
+body.claude-mode #pane-editor:not(:has(#tool-column > #tool-inspector:not([hidden]))) > :is(#tool-divider, #tool-column),
+body.claude-mode #pane-editor:has(#tool-column > #tool-inspector.collapsed) > #tool-divider { display: none; }
+body.claude-mode #work-area > #inspector-outer-divider { display: none; }
+body.claude-mode #main-divider { display: block; }
+.column-divider { width: 8px; cursor: col-resize; touch-action: none; border-inline: 1px solid var(--line); background: var(--panel); }
+.column-divider:hover, .column-divider.dragging { background: color-mix(in srgb, var(--blue) 25%, var(--panel)); }
+.column-divider:focus-visible { outline: 2px solid var(--blue); }
+/* An iframe swallows pointer moves: while a divider drags, the conversation ignores them. */
+body.column-dragging #claude-sessions-frame { pointer-events: none; }
+body.column-dragging { cursor: col-resize; user-select: none; }
+body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px; }
 #claude-sessions-frame { display: block; width: 100%; height: 100%; min-height: 600px; border: 0; background: var(--bg); }
+/* Fold: in Claude mode only the controls Dan uses stay visible (backend, session, the
+   model/thinking pill, Manager model/thinking/Apply, the context line); everything else
+   above the edit area sits behind "details", collapsed by default. */
+body.claude-mode #claude-fold { display: inline-block; }
+body.claude-mode.fold-closed .fold { display: none !important; }
+body.claude-mode #target-row, body.claude-mode #ctx-row, body.claude-mode .claude-choices { font-size: var(--claude-small); gap: 6px; }
+body.claude-mode #target-row .label, body.claude-mode #ctx-row .label { font-size: var(--claude-small); min-width: 0; }
+body.claude-mode #target-row .pill { padding: 1px 8px; border-width: 1px; }
+body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.mini { font-size: 11px; padding: 0 6px; }
 @media (max-width: 800px) {
   body.claude-mode #pane-layout { grid-template-columns: minmax(0, 1fr); }
-  body.claude-mode #claude-viewer { border-left: 0; border-top: 1px solid var(--line); height: 80vh; }
+  body.claude-mode #main-divider { display: none; }
+  body.claude-mode #pane-editor { flex-direction: column; }
+  body.claude-mode #tool-divider { display: none; }
+  body.claude-mode #tool-column { flex: 0 0 auto; min-height: 450px; }
+  body.claude-mode #claude-viewer { border-top: 1px solid var(--line); height: 80vh; }
 }
 #claude-effective { display:inline-block; margin:4px 0 8px; padding:6px 10px; border:1px solid #8392aa; border-radius:6px; background:#252d3b; color:#e1e5eb; font-size:15px; font-weight:650; overflow-wrap:anywhere; }
 #claude-effective[data-state="pending"] { border-color:#d7b77a; }
+body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-size:12.5px; }
 #claude-manager-observation { margin-bottom:6px; font-size:14px; overflow-wrap:anywhere; }

@@ -110,8 +110,15 @@
     // only host/provider IO and browser-local storage are inert.
     check('actual pane Manager functions and scripts initialize cleanly',inert.errors.length===0);
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
-     check('New Manager control is visible in Claude mode, its form closed until opened',!el('claude-new-manager-row').hidden&&el('claude-new-manager-form').hidden&&!el('claude-new-manager').disabled&&el('claude-new-manager').getBoundingClientRect().width>0);
-     check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied'&&getComputedStyle(el('claude-effective')).fontSize==='15px');
+     // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
+     const shown=id=>el(id).getBoundingClientRect().width>0;
+     check('round 5: the always-visible controls show; receipts, status, Wait/Refresh and New Manager are folded away by default',
+       ['backend-select','target-select','claude-effective','claude-model','claude-effort','claude-model-apply','claude-effort-apply','ctx-info','ctx-refresh','ctx-view','claude-fold','send-btn','claude-interrupt-now'].every(shown)&&
+       !['claude-send-receipt','claude-control-receipt','claude-state-refresh','claude-wait','claude-settings-recheck','claude-new-manager','backend-status','claude-manager-observation'].some(shown)&&
+       !el('claude-interrupt')&&getComputedStyle(el('claude-effective')).fontSize==='12.5px');
+     el('claude-fold').click();await sleep(20);
+     check('New Manager control is visible in Claude mode once details are open, its form closed until opened',!el('claude-new-manager-row').hidden&&el('claude-new-manager-form').hidden&&!el('claude-new-manager').disabled&&el('claude-new-manager').getBoundingClientRect().width>0&&shown('claude-send-receipt'));
+     check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();
     draft('  dictated Manager words 😀\nsecond paragraph  ');box.focus();
@@ -174,7 +181,7 @@
     await ack();draft('busy Manager keeps this draft');inert.busy=true;await api.pollClaudeManager();const busyPosts=posts().length;
     await api.sendClaude();el('claude-wait').click();await sleep(20);
     check('busy Send and explicit Wait preserve draft with no hidden queue',posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
-    const controlsBefore=controlPosts().length,providerBefore=JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')));box.focus();el('claude-interrupt').click();
+    const controlsBefore=controlPosts().length,providerBefore=JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')));box.focus();el('claude-interrupt-now').click();
     await until(()=>controlPosts().length===controlsBefore+1&&!api.state.claudeControlSending);
     check('Interrupt is a deliberate native control, never draft Send',controlPosts().at(-1).body.operation==='interrupt'&&posts().length===busyPosts&&box.value==='busy Manager keeps this draft');
     check('native control completion leaves dictation focus intact',d.activeElement===box);
@@ -194,7 +201,7 @@
     check('later native applied readback settles the same durable control',api.state.claudeControl.settled&&/claude-opus-5-5/.test(el('claude-effective').textContent)&&controlPosts().length===pendingCount+1);
     for(const t of [worker,history]){
       await select(t);const count=posts().length,controlCount=controlPosts().length;draft('view-only draft');
-      check(t.source+' '+(t.role||'history')+' has no Send/native controls',el('send-btn').disabled&&el('claude-model').disabled&&el('claude-effort').disabled&&el('claude-model-apply').disabled&&el('claude-effort-apply').disabled&&el('claude-interrupt').disabled);
+      check(t.source+' '+(t.role||'history')+' has no Send/native controls',el('send-btn').disabled&&el('claude-model').disabled&&el('claude-effort').disabled&&el('claude-model-apply').disabled&&el('claude-effort-apply').disabled&&el('claude-interrupt-now').disabled);
       api.state.claudeTarget.capabilities={nativeInput:true,controls:true};api.renderTarget();await api.sendClaude();await api.controlClaude('set_model','claude-opus-5-5');
       check(t.source+' '+(t.role||'history')+' spoofed capabilities cannot authorize transport',posts().length===count&&controlPosts().length===controlCount&&box.value==='view-only draft');
     }

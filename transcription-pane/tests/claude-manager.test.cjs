@@ -75,6 +75,21 @@ test('lost Send POST response reconciles same ID; repeated hotkeys never duplica
   await f.api.send();assert.equal(posts(f).length,1);assert.equal(f.api.state.claudeSend.messageUuid,id);
   ack(f);await f.api.pollClaudeManager();assert.equal(f.box.value,'');assert.equal(posts(f).length,1);
 });
+test('round 5: an uncertain Send status line gives way to the receipt that confirms it, and says the draft was sent',async()=>{
+  const f=setup();f.box.value='dictated';f.server.losePost=true;await f.api.send();
+  assert.match(f.el('status').textContent,/Manager Send uncertain/);
+  await f.api.pollClaudeManager();
+  assert.match(f.el('status').textContent,/accepted by the host/);assert.doesNotMatch(f.el('status').textContent,/uncertain/);
+  ack(f);await f.api.pollClaudeManager();
+  assert.match(f.el('status').textContent,/Manager Send delivered.*sent draft was cleared/);assert.equal(f.box.value,'');assert.equal(posts(f).length,1);
+  // Dan edited the box after the uncertain Send: the receipt still says the earlier text WAS sent.
+  const g=setup();g.box.value='first';g.server.losePost=true;await g.api.send();g.box.value='first plus more';g.api.draftChanged();
+  ack(g);await g.api.pollClaudeManager();
+  assert.match(g.el('status').textContent,/retained draft WAS sent/);assert.equal(g.box.value,'first plus more');
+  // A newer line is never overwritten by an older Send's evidence.
+  const h=setup();h.box.value='third';h.server.losePost=true;await h.api.send();h.api.status('something newer','info');
+  ack(h);await h.api.pollClaudeManager();assert.equal(h.el('status').textContent,'something newer');
+});
 test('receipt null after lost response remains uncertain, never becomes permission to resend',async()=>{
   const f=setup();f.box.value='keep';f.server.losePost=true;await f.api.send();f.server.receipts.clear();
   for(let i=0;i<3;i++)await f.api.send();assert.equal(posts(f).length,1);assert.equal(f.box.value,'keep');

@@ -35,6 +35,10 @@ const K = {
   claudeSend: 'pane_claude_send_v1',
   claudeControl: 'pane_claude_control_v1',
   claudeLaunch: 'pane_claude_launch_v1',
+  // display only: Claude-mode column widths (percent) and the details fold
+  mainSplit: 'pane_main_split_v1',
+  toolSplit: 'pane_tool_split_v1',
+  detailsOpen: 'pane_claude_details_open_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -64,7 +68,18 @@ const ls = {
   set: (k, v) => localStorage.setItem(k, v),
   del: (k) => localStorage.removeItem(k),
 };
-function status(msg, kind = '') { const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; }
+// @beacon[
+//   id=opc-pane@paneStatusSubjects,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives.,
+// ]
+// `subject` ties an uncertain line to the operation it is about ('send:<uuid>', 'control:<id>').
+// Any newer line clears the tie, so evidence only ever replaces the line it is about.
+let statusSubject = null;
+function status(msg, kind = '', subject = null) { const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject; }
+// `keep` leaves the line tied to its subject when the evidence is partial (accepted, not yet acknowledged).
+function resolveStatus(subject, msg, kind = 'ok', keep = false) { if (subject && statusSubject === subject) status(msg, kind, keep ? subject : null); }
 function kb(bytes) { return (bytes / 1024).toFixed(1) + ' KB'; }
 function utf8len(s) { return new TextEncoder().encode(s).length; }
 function utf8Tail(s, maxBytes) {
@@ -573,10 +588,70 @@ async function resolveTarget() {
 //   comment=Lazy same-origin sessions embed in Claude mode; retain dictation/inspector and iframe scroll on switches with no OpenCode layout or transport changes.,
 // ]
 function renderClaudeLayout(native) {
+  // Read the inspector's reading positions before any layout change: a reader inside a
+  // container that stops rendering loses them.
+  const readers = ['inspector-input', 'inspector-output'].map(id => $(id)), kept = readers.map(r => [r?.scrollTop, r?.scrollLeft]);
   document.body?.classList?.toggle('claude-mode', native);
+  document.body?.classList?.toggle('fold-closed', ls.get(K.detailsOpen, 'false') !== 'true');
   const viewer = $('claude-viewer'), frame = $('claude-sessions-frame');
   if (viewer) viewer.hidden = !native;
   if (native && frame && !frame.getAttribute?.('src')) frame.setAttribute?.('src', '/sessions?embedded=1');
+  if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
+}
+// @beacon[
+//   id=opc-pane@placeToolInspector,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Claude mode gives the held tool inspector its own full-height column right of the transcription column; OpenCode mode puts it back under dictation. Same node moved, reader scroll kept.,
+// ]
+function placeToolInspector(native) {
+  const inspector = $('tool-inspector'), home = native ? $('tool-column') : $('work-area');
+  if (!inspector || typeof home?.append !== 'function' || inspector.parentNode === home) return false;
+  home.append(inspector);
+  return true;
+}
+// @beacon[
+//   id=opc-pane@columnDivider,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Draggable vertical divider (pointer capture, arrow keys, Home/End) writing one percent width to a CSS variable, remembered in this browser; used for the main split and the tool column.,
+// ]
+function columnDivider(divider, container, property, key, initial, minimum, maximum, fromRight = false) {
+  if (!divider?.addEventListener || typeof container?.style?.setProperty !== 'function') return;
+  let percentage = Number(ls.get(key, String(initial))), dragging = null;
+  const apply = (value, save = false) => {
+    percentage = Math.max(minimum, Math.min(maximum, Number.isFinite(value) ? value : initial));
+    container.style.setProperty(property, percentage + '%');
+    divider.setAttribute?.('aria-valuenow', String(Math.round(percentage)));
+    if (save) try { ls.set(key, String(Math.round(percentage * 10) / 10)); } catch (_) { /* display preference only */ }
+  };
+  divider.setAttribute?.('aria-valuemin', String(minimum)); divider.setAttribute?.('aria-valuemax', String(maximum));
+  apply(percentage);
+  const finish = () => { if (!dragging) return; dragging = null; divider.classList?.remove('dragging'); document.body?.classList?.remove('column-dragging'); apply(percentage, true); };
+  divider.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault(); divider.focus?.(); try { divider.setPointerCapture?.(event.pointerId); } catch (_) { /* synthetic or ended pointer: drag still works inside the divider */ }
+    dragging = { id: event.pointerId, x: event.clientX, percentage };
+    divider.classList?.add('dragging'); document.body?.classList?.add('column-dragging');
+  });
+  divider.addEventListener('pointermove', event => {
+    if (!dragging || dragging.id !== event.pointerId) return;
+    const width = container.getBoundingClientRect().width;
+    if (width) apply(dragging.percentage + (event.clientX - dragging.x) / width * 100 * (fromRight ? -1 : 1));
+  });
+  divider.addEventListener('pointerup', finish); divider.addEventListener('pointercancel', finish);
+  divider.addEventListener('lostpointercapture', finish);
+  divider.addEventListener('keydown', event => {
+    const step = (fromRight ? -1 : 1) * 2;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); apply(percentage + (event.key === 'ArrowLeft' ? -step : step), true); }
+    else if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); apply(event.key === 'Home' ? minimum : maximum, true); }
+  });
+}
+function toggleClaudeDetails(open = ls.get(K.detailsOpen, 'false') !== 'true') {
+  try { ls.set(K.detailsOpen, String(open)); } catch (_) { /* display preference only */ }
+  document.body?.classList?.toggle('fold-closed', !open);
+  const button = $('claude-fold');
+  if (button) { button.textContent = (open ? '▾' : '▸') + ' details'; button.setAttribute?.('aria-expanded', String(open)); }
 }
 
 function renderTarget() {
@@ -1502,7 +1577,6 @@ function renderClaudeManager() {
   const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
   const pendingControl = pendingClaudeControl();
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
-  $('claude-interrupt').disabled = blocked || !!pendingControl;
   if ($('claude-settings-recheck')) $('claude-settings-recheck').disabled = blocked;
   // The visible Interrupt beside Send: shown for a live Manager target, lit while its own turn runs.
   const quick = $('claude-interrupt-now');
@@ -1542,6 +1616,8 @@ function applyClaudeSendReceipt(op, data) {
   op.acknowledged = r.acknowledged === true; op.uncertain = r.uncertain === true || r.status === 'uncertain';
   op.note = op.acknowledged ? 'exact replay ACK' : 'durably accepted; awaiting exact replay ACK';
   saveClaudeJournal(K.claudeSend, op);
+  // Durable acceptance is confirming evidence: an "uncertain" line about this Send gives way.
+  if (!op.acknowledged) resolveStatus('send:'+op.messageUuid, 'Manager Send accepted by the host (durable receipt); awaiting its replay ACK · draft retained', 'ok', true);
   if (op.acknowledged && !op.handledAck) {
     let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
     const unchanged = sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
@@ -1556,6 +1632,8 @@ function applyClaudeSendReceipt(op, data) {
     // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
     copyText(op.submitted);
   }
+  if (op.acknowledged) resolveStatus('send:'+op.messageUuid, 'Manager Send delivered: the host acknowledged message '+op.messageUuid.slice(0,8)+' · '+
+    (/unchanged draft cleared/.test(op.note || '') ? 'the sent draft was cleared (↩ last sent restores it)' : 'the retained draft WAS sent — do not resend it'), 'ok');
 }
 
 // @beacon[
@@ -1667,7 +1745,7 @@ async function sendClaude() {
   if (state.refineAbort || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
   let prior = pendingConversationSend(selected);
   if (prior && !reconnectableManager(selected)) {
-    status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err');
+    status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err','send:'+prior.messageUuid);
     await pollClaudeManager();
     if (pendingConversationSend(selected)) return;    // still unresolved: never a blind new UUID
   }
@@ -1742,7 +1820,8 @@ async function sendClaude() {
     const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text});
     applyClaudeSendReceipt(op,result);
     status('Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
-      'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err');
+      'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err',
+      op.acknowledged ? null : 'send:'+op.messageUuid);
   } catch (e) {
     if (op) {
       op.refused = [400,403,404,405,409,413].includes(e.status); op.uncertain = !op.refused; op.error = e.message;
@@ -1751,7 +1830,8 @@ async function sendClaude() {
     }
     if (e.reconnectRefused) status('Not sent — Claude would not reconnect '+(selected?.title || 'this Manager')+': '+e.message+
       (/New Manager/.test(e.message) ? '' : ' Way out: ＋ New Manager starts a fresh conversation (this one stays in the list).')+' Your draft is kept.','err');
-    else status((op ? 'Manager Send '+(op.refused ? 'not submitted' : 'uncertain') : 'Manager Send not submitted')+': '+e.message+' · draft retained','err');
+    else status((op ? 'Manager Send '+(op.refused ? 'not submitted' : 'uncertain') : 'Manager Send not submitted')+': '+e.message+' · draft retained','err',
+      op && !op.refused ? 'send:'+op.messageUuid : null);
     if (!op && !e.reconnectRefused && (e.targetValidation || [400,403,404,409].includes(e.status))) await blockClaudeTarget(e);
   } finally { state.sending = false; renderTarget(); }
 }
@@ -1783,6 +1863,7 @@ function applyClaudeControlReceipt(op,r) {
   op.settled = r.applied === true || ['refused','failed','unverified','mismatch','mismatched','unsupported','superseded'].includes(r.state) ||
     (op.operation === 'interrupt' && r.state === 'replied');
   op.error = null; saveClaudeJournal(K.claudeControl,op);
+  if (op.settled) resolveStatus('control:'+op.requestId, 'native control '+op.operation+' receipt: '+(r.applied === true ? 'applied and verified' : String(r.state || 'settled')), r.applied === true || op.operation === 'interrupt' ? 'ok' : 'info');
 }
 
 // @beacon[
@@ -1813,10 +1894,11 @@ async function controlClaude(operation,value) {
     const result = claudeEnvelope(await claudeRequest('/api/claude/control',{...claudeIdentity(t),requestId:op.requestId,operation,
       ...(operation === 'set_model' ? {model:value} : operation === 'apply_effort' ? {effort:value} : {reason:'Explicit pane operator Interrupt'})}),t);
     applyClaudeControlReceipt(op,result.controlReceipt);
-    status('native control '+(op.receipt?.applied === true ? 'applied and verified' : 'pending; inspect native receipt/effective readback'),'info');
+    status('native control '+(op.receipt?.applied === true ? 'applied and verified' : 'pending; inspect native receipt/effective readback'),'info',
+      op.settled ? null : 'control:'+op.requestId);
   } catch (e) {
     if (op) { op.refused = [400,403,404,405,409,413].includes(e.status); op.error = e.message; try { saveClaudeJournal(K.claudeControl,op); } catch (_) {} }
-    status('native control '+(op && !op.refused ? 'uncertain — query only' : 'not submitted')+': '+e.message,'err');
+    status('native control '+(op && !op.refused ? 'uncertain — query only' : 'not submitted')+': '+e.message,'err',op && !op.refused ? 'control:'+op.requestId : null);
     if (!op && (e.targetValidation || [400,403,404,409].includes(e.status))) await blockClaudeTarget(e);
   } finally { state.claudeControlSending = false; renderTarget(); }
 }
@@ -2002,6 +2084,9 @@ function wire() {
     box.value = last; draftChanged(); saveDraft(); box.focus();
   };
   $('recovery-btn').onclick = showRecovery;
+  if ($('claude-fold')) { $('claude-fold').onclick = () => toggleClaudeDetails(); toggleClaudeDetails(ls.get(K.detailsOpen, 'false') === 'true'); }
+  columnDivider($('main-divider'), $('pane-layout'), '--main-split', K.mainSplit, 40, 20, 80);
+  columnDivider($('tool-divider'), $('pane-editor'), '--tool-split', K.toolSplit, 45, 20, 70, true);
   $('recovery-close').onclick = () => $('recovery-dialog').close();
   $('backend-select').onchange = (e) => setBackend(e.target.value);
   $('claude-state-refresh').onclick = pollClaudeManager;
@@ -2014,7 +2099,6 @@ function wire() {
   if ($('claude-new-name')) $('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
-  $('claude-interrupt').onclick = () => controlClaude('interrupt');
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
   $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
   $('target-select').onchange = (e) => {
@@ -2034,6 +2118,8 @@ function wire() {
     $('ctx-pre').textContent = ctx ? ctx.text : state.backend === 'claude' ?
       (ls.get(K.nativeNoContext, 'false') === 'true' ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
     $('ctx-dialog').showModal();
+    // The newest context is at the end: open on it. (Escape closes a modal dialog natively.)
+    const pre = $('ctx-pre'); if (pre) pre.scrollTop = pre.scrollHeight || 0;
   };
   $('ctx-close').onclick = () => $('ctx-dialog').close();
   document.addEventListener('keydown', (e) => {
