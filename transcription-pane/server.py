@@ -40,6 +40,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from claude_live import ClaudeFacade  # noqa: E402
+import claude_launch  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -59,7 +60,7 @@ def configured_claude_reader():
     stores = [{"id": "native", "root": os.environ.get("CLAUDE_HISTORY_ROOT", "/home/daniel347x/.claude/projects"), "native": True}]
     if os.environ.get("CLAUDE_WINDOWS_HISTORY_ROOT"):
         stores.append({"id": "windows", "root": os.environ["CLAUDE_WINDOWS_HISTORY_ROOT"], "native": False})
-    return ClaudeFacade(ClaudeReader(stores))
+    return ClaudeFacade(ClaudeReader(stores), names=claude_launch.SessionNames())
 
 
 _claude_reader = configured_claude_reader()
@@ -797,6 +798,8 @@ class Handler(BaseHTTPRequestHandler):
             if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
+            if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults'):
+                return self._claude_launch_route(path, query)
             if path == "/api/claude/inspect":
                 if self.command != "POST":
                     raise ReaderError(405, "method", "native Inspect requires POST")
@@ -945,6 +948,38 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(502 if mutation else 413, 'response-limit',
                 'receipt exceeds 8 MiB; retained host data is not cropped; query same receipt, never resend')
         return self._send(200, body)
+
+    # @beacon[
+    #   id=opc-pane@Handler._claude_launch_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=New Manager routes: GET defaults (next Manager-Session name, model, thinking) and POST one named launch with a browser-allocated UUID through the operator launcher; no paths, prompt or argv from the browser.,
+    # ]
+    def _claude_launch_route(self, path, query):
+        reader = getattr(self.server, 'claude_reader', _claude_reader)
+        names = getattr(reader, 'names', None)
+        if not isinstance(reader, ClaudeFacade) or names is None:
+            raise ReaderError(409, 'unavailable', 'New Manager needs the host-backed Claude reader')
+        if path == '/api/claude/launch-defaults':
+            if self.command != 'GET' or query:
+                raise ReaderError(405, 'method', 'GET launch defaults takes no query')
+            labels = [label for _, label in getattr(reader.history, 'label_cache', {}).values() if label]
+            return self._json(200, envelope(name=claude_launch.next_session_name(names.all().values(), labels),
+                model=claude_launch.DEFAULT_MODEL, effort=claude_launch.DEFAULT_EFFORT,
+                models=list(claude_launch.MODELS), efforts=['low', 'medium', 'high', 'xhigh', 'max']))
+        if self.command != 'POST' or query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+            raise ReaderError(403, 'origin', 'same-origin JSON New Manager request only')
+        args = self._bounded_json(64 * 1024)
+        if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                or args.get('backend') != 'claude'
+                or set(args) != {'schemaVersion', 'backend', 'nativeUuid', 'name', 'model', 'effort'}
+                or any(not isinstance(args[k], str) or not args[k] or len(args[k]) > 256 for k in ('nativeUuid', 'name', 'model', 'effort'))):
+            raise ReaderError(400, 'schema', 'New Manager needs exactly schemaVersion, backend, nativeUuid, name, model, effort')
+        result = claude_launch.launch_manager(native_uuid=args['nativeUuid'], name=args['name'], model=args['model'],
+            effort=args['effort'], names=names, client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
+            start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
+            run_launch=getattr(self.server, 'claude_run_launch', None))
+        return self._json(200, envelope(**result))
 
     # ---- OpenCode proxy
     def _proxy(self):

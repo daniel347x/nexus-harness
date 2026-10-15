@@ -110,6 +110,7 @@
     // only host/provider IO and browser-local storage are inert.
     check('actual pane Manager functions and scripts initialize cleanly',inert.errors.length===0);
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
+     check('New Manager control is visible in Claude mode, its form closed until opened',!el('claude-new-manager-row').hidden&&el('claude-new-manager-form').hidden&&!el('claude-new-manager').disabled&&el('claude-new-manager').getBoundingClientRect().width>0);
      check('actual Manager badge displays verified model and thinking level as applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied'&&getComputedStyle(el('claude-effective')).fontSize==='15px');
      el('claude-model').value='claude-opus-5-5';el('claude-effort').value='high';api.renderClaudeManager();check('changing dropdowns cannot claim requested settings applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · applied');
      inert.controlApplied=false;await api.pollClaudeManager();check('pending native control readback is plainly pending not applied',el('claude-effective').textContent==='claude-haiku-5-5 · thinking medium · pending');inert.controlApplied=true;await api.pollClaudeManager();

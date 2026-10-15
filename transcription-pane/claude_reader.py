@@ -1000,8 +1000,9 @@ class ClaudeReader:
         """
         with self.lock:
             for row in rows:
-                if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
-                    continue
+                if (not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent"
+                        or row.get("sessionLabel")):
+                    continue  # children are named by their parent; a launch name already wins
                 try:
                     if row.get("source") == "host":
                         uuid = row.get("uuid")

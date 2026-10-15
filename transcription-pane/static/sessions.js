@@ -364,6 +364,12 @@
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
+    async function browseUuid(uuid) {
+      const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
+      let row=find();
+      if(!row && !state.listCursor){await list();row=find();}
+      if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
+    }
     function address(cursor) {
       const q=new URLSearchParams({sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef});
       if(state.epoch)q.set('fileEpoch',state.epoch);
@@ -1061,6 +1067,9 @@
       try{if(typeof BroadcastChannel==='function'){state.channel=new BroadcastChannel('pane-target-v1');state.channel.onmessage=targetMessage;}}catch(_){/* visible failure on deliberate action */}
       view?.addEventListener?.('message',targetMessage);
       view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 && event.data?.type==='host-launch')state.inventoryNextPoll=0;});
+      // The editor launched a New Manager and selected it: show that conversation here too.
+      view?.addEventListener?.('message',event=>{if(event.source===parentEditor && event.origin===origin && event.data?.schemaVersion===1 &&
+        event.data?.type==='browse-session' && typeof event.data.uuid==='string')void browseUuid(event.data.uuid);});
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);

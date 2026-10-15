@@ -164,8 +164,10 @@ def reader_operation(fn):
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
-                 summary_limit=INDEX_SUMMARY_BYTES):
+                 summary_limit=INDEX_SUMMARY_BYTES, names=None):
         self.history = history
+        # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
+        self.names = names
         self.client = host_client or PaneHostClient()
         self.command_client = command_client or host_client or PaneManagerClient()
         self.lock = history.lock  # one lock covers original native seams and facade dispatch
@@ -209,11 +211,23 @@ class ClaudeFacade:
             value = self.client.call(method, **params)
             if deadline is not None and time.monotonic() > deadline:
                 raise TimeoutError('pane observer deadline')
+            if method in ('state', 'list') and self.names is not None:
+                self._attach_names(value)
             return value
         except ReaderError:
             raise
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+
+    def _attach_names(self, value):
+        """Copy the launch name onto host records as `label` (display only, never identity)."""
+        try:
+            names = self.names.all()
+        except Exception:  # noqa: BLE001 - a name is cosmetic; never fail a read for it
+            return
+        for record in (value if isinstance(value, list) else [value]):
+            if isinstance(record, dict) and not record.get('label') and names.get(record.get('native_uuid')):
+                record['label'] = names[record['native_uuid']]
 
     @classmethod
     def _capabilities(cls, record=None):
@@ -434,6 +448,8 @@ class ClaudeFacade:
     def _inventory_record(self, record, successor=None):
         summary = {k: record[k] for k in ('execution_id', 'native_uuid', 'generation', 'role', 'cwd') if k in record}
         summary['title'] = self._label(record)
+        if isinstance(record.get('label'), str) and record['label'].strip():
+            summary['sessionLabel'] = summary['title']  # the name chosen at launch wins in the sidebar
         if not isinstance(summary.get('cwd'), str) or len(summary['cwd'].encode()) > 4096:
             summary['cwd'] = 'unknown/label-limit'
         summary.update(self._live_state(record))

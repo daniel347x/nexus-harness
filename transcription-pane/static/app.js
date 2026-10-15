@@ -34,6 +34,7 @@ const K = {
   nativeNoContext: 'pane_claude_no_context_v1',
   claudeSend: 'pane_claude_send_v1',
   claudeControl: 'pane_claude_control_v1',
+  claudeLaunch: 'pane_claude_launch_v1',
 };
 const IMPORTABLE = /^refine_(provider|think_level|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
 const PROVIDERS = {
@@ -163,6 +164,7 @@ const state = {
   claudeManager: null, claudeSend: null, claudeControl: null, claudeJournalError: null,
   claudeObserving: false, claudeControlSending: false,
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
+  claudeLaunch: null,
 };
 
 // @beacon[
@@ -447,6 +449,11 @@ async function handleTargetMessage(event) {
   const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
   try {
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
+    if (state.claudeLaunch && state.claudeTarget?.uuid !== state.claudeLaunch.uuid) {
+      // Dan chose another target while a New Manager was starting: his choice wins.
+      newManagerStatus(state.claudeLaunch.name+' keeps starting and stays in the list; it was not selected because you chose '+state.claudeTarget.title+'.');
+      state.claudeLaunch = null; saveLaunch(null);
+    }
     status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
     ack(true, state.nativeTargetStatus);
   } catch (e) {
@@ -476,6 +483,7 @@ async function initializeTargetState() {
       await acceptClaudeTarget(stored.targetRef, state.targetRevision, () => true, true);
     }
   } catch (e) { await blockClaudeTarget(e); await recoverClaudeTarget(); }
+  restoreLaunch();
   renderTarget();
 }
 
@@ -585,7 +593,7 @@ function renderTarget() {
     (state.sending && reconnectableManager(state.claudeTarget)) ? 'Claude · Reconnecting to '+state.claudeTarget.title+' … · the message follows when the Manager is ready; draft retained' :
     (state.claudeTarget?.lifecycle === 'ended' || state.claudeTarget?.lifecycle === 'sleeping') ? endedManagerText(state.claudeTarget) :
     'Claude · '+state.nativeTargetStatus+' · Send unavailable until a live Manager is selected · Refine may use history or explicitly omit context') : 'OpenCode / CodeNomad';
-  renderClaudeManager();
+  renderClaudeManager(); renderNewManager();
   const reselect = $('claude-reselect');
   if (reselect) { reselect.hidden = !native || (!state.claudeReselect && !state.claudeSuccessor); reselect.disabled = !!state.sending || !!state.refineAbort || !!state.claudeControlSending;
     reselect.textContent = state.claudeSuccessor ? 'Select live Manager: '+state.claudeSuccessor.title : 'Reconnect to selected Manager'; }
@@ -1183,6 +1191,141 @@ function endedManagerText(t) {
   if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
   return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
+// ---------------------------------------------------------------- New Manager (the escape hatch)
+function newManagerStatus(text, error = false) {
+  const node = $('claude-new-status'); if (!node) return;
+  node.textContent = text || ''; if (node.dataset) node.dataset.state = error ? 'error' : 'info';
+}
+function saveLaunch(launch) {
+  try { if (launch) ls.set(K.claudeLaunch, JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase}));
+    else ls.del(K.claudeLaunch); } catch (_) { /* cosmetic resume only; the inventory still shows the row */ }
+}
+function restoreLaunch() {
+  try {
+    const saved = JSON.parse(ls.get(K.claudeLaunch, 'null'));
+    if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(saved.uuid || '') &&
+        typeof saved.name === 'string' && saved.phase === 'waiting' && Date.now() - saved.started < 15 * 60 * 1000)
+      state.claudeLaunch = {...saved};
+    else if (saved) saveLaunch(null);
+  } catch (_) { saveLaunch(null); }
+}
+function notifySessions(message) {
+  try { const frame = $('claude-sessions-frame'); frame?.contentWindow?.postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*'); }
+  catch (_) { /* the list also refreshes on its own cadence */ }
+}
+function renderNewManager() {
+  const row = $('claude-new-manager-row'); if (!row) return;
+  row.hidden = state.backend !== 'claude';
+  const launching = state.claudeLaunch?.phase === 'launching';
+  if ($('claude-new-manager')) $('claude-new-manager').disabled = launching;
+  if ($('claude-new-launch')) $('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
+}
+async function openNewManager() {
+  const form = $('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
+  form.hidden = false;
+  const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
+  newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
+    'A fresh conversation with today’s Manager prompt. The current Manager keeps running untouched; nothing is sent.');
+  try {
+    const d = await claudeRequest('/api/claude/launch-defaults');
+    if (!$('claude-new-name').value) $('claude-new-name').value = typeof d.name === 'string' ? d.name : '';
+    if (typeof d.model === 'string' && !$('claude-new-model').dataset?.chosen) $('claude-new-model').value = d.model;
+    if (typeof d.effort === 'string' && !$('claude-new-effort').dataset?.chosen) $('claude-new-effort').value = d.effort;
+  } catch (e) { if (!$('claude-new-name').value) newManagerStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.'); }
+  $('claude-new-name').focus?.();
+}
+// @beacon[
+//   id=opc-pane@launchNewManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=New Manager: one named fresh conversation through the host's own launch path with a browser-allocated UUID (a repeat answers the first launch, never a second); the current Manager is never touched and the new one becomes the Send target once ready.,
+// ]
+async function launchNewManager() {
+  if (state.claudeLaunch?.phase === 'launching') return;
+  const name = String($('claude-new-name').value || '').trim(), model = $('claude-new-model').value || 'claude-opus-5-5',
+    effort = $('claude-new-effort').value || 'high';
+  if (!name) return newManagerStatus('Type a name first, e.g. Manager-Session-183.', true);
+  if (!globalThis.crypto?.randomUUID) return newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true);
+  const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
+  state.claudeLaunch = launch; saveLaunch(launch); renderNewManager();
+  const previous = isClaudeManager() ? state.claudeTarget.title : null;
+  newManagerStatus('Launching '+name+' …'+(previous ? ' '+previous+' keeps running untouched.' : ''));
+  try {
+    const data = await claudeRequest('/api/claude/launch-manager',
+      {schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort}, 150000);
+    if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
+    launch.phase = 'waiting';
+    newManagerStatus(name+' launched'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
+      ' · starting up; it becomes the Send target automatically when ready. Your draft is kept; nothing was sent.');
+  } catch (e) {
+    if (e.status === 502 || e.name === 'AbortError') {
+      // The request may be with the host already; the browser UUID makes a repeat harmless.
+      launch.phase = 'waiting';
+      newManagerStatus('No reply yet ('+e.message+'). If the launch went through, '+name+' appears in the list and is selected automatically.');
+    } else {
+      launch.phase = 'failed';
+      newManagerStatus('New Manager not launched: '+e.message+' · nothing changed; your draft and current target are kept.', true);
+    }
+  }
+  if (state.claudeLaunch === launch) { saveLaunch(launch.phase === 'waiting' ? launch : null); if (launch.phase !== 'waiting') state.claudeLaunch = null; }
+  notifySessions({type:'host-launch'});
+  renderTarget();
+  if (launch.phase === 'waiting') void adoptLaunchedManager();
+}
+async function launchedManagerRow(uuid) {
+  const seen = new Set(); let cursor = null;
+  do {
+    const data = await claudeRequest('/api/claude/sessions'+(cursor ? '?cursor='+encodeURIComponent(cursor) : ''));
+    if (data?.schemaVersion !== 1 || data.backend !== 'claude' || !Array.isArray(data.sessions)) throw new Error('session inventory schema invalid');
+    const row = data.sessions.find(r => r.source === 'host' && r.uuid === uuid);
+    if (row) return row;
+    if (!data.hasMore) return null;
+    cursor = data.nextCursor;
+    if (!targetRefValid(cursor) || seen.has(cursor)) return null;
+    seen.add(cursor);
+  } while (true);
+}
+// @beacon[
+//   id=opc-pane@adoptLaunchedManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Selects a pane-launched Manager as the Send target once its row is ready, through the ordinary validated target path; Dan choosing another target first cancels it, and a failed launch shows the host's own reason.,
+// ]
+async function adoptLaunchedManager() {
+  const launch = state.claudeLaunch;
+  if (!launch || launch.phase !== 'waiting' || launch.adopting || state.backend !== 'claude') return;
+  if (state.sending || state.refineAbort || state.claudeControlSending || state.targetValidationAbort) return; // next poll
+  launch.adopting = true;
+  try {
+    const row = await launchedManagerRow(launch.uuid);
+    if (state.claudeLaunch !== launch) return;
+    if (!row) {
+      if (Date.now() - launch.started > 10 * 60 * 1000) { state.claudeLaunch = null; saveLaunch(null);
+        newManagerStatus(launch.name+' did not appear in the session list; check: bash scripts/claude_host.sh call list', true); }
+      return;
+    }
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state)) {
+      state.claudeLaunch = null; saveLaunch(null);
+      return newManagerStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and target are unchanged.', true);
+    }
+    if (row.capabilities?.nativeInput !== true) { newManagerStatus(launch.name+' is starting ('+String(row.state)+') · it is selected automatically when ready.'); return; }
+    const scope = row.scopes?.find(s => s.label === 'main');
+    if (!targetRefValid(row.sessionRef) || !targetRefValid(scope?.scopeRef)) return;
+    const data = await claudeRequest('/api/claude/events?'+new URLSearchParams({sessionRef:row.sessionRef,scopeRef:scope.scopeRef}));
+    if (state.claudeLaunch !== launch) return;
+    const target = validatedClaudeTarget(data, data.targetRef);
+    if (!isClaudeManager(target) || target.uuid !== launch.uuid) return;
+    const previous = isClaudeManager() && state.claudeTarget.uuid !== launch.uuid ? state.claudeTarget.title : null;
+    await acceptClaudeTarget(target.targetRef, state.targetRevision, () => state.claudeLaunch === launch);
+    state.claudeLaunch = null; saveLaunch(null);
+    status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
+    newManagerStatus(launch.name+' is ready and selected for Send.');
+    if ($('claude-new-manager-form')) $('claude-new-manager-form').hidden = true;
+    if ($('claude-new-name')) $('claude-new-name').value = '';
+    notifySessions({type:'browse-session', uuid:launch.uuid});
+  } catch (e) { launch.lastError = e.message; /* the next poll tries again; nothing launched or sent */ }
+  finally { launch.adopting = false; renderTarget(); }
+}
 function claudeOperationKey(t) { return t?.executionId+'/'+t?.generation; }
 function journalMap(key) { return key === K.claudeSend ? state.claudeSends : state.claudeControls; }
 function rememberClaudeJournals() {
@@ -1421,6 +1564,7 @@ async function pollClaudeManager() {
         state.claudePendingSelection = null; status(state.nativeTargetStatus,'ok'); selection.ack(true,state.nativeTargetStatus);
       } catch (_) { /* Retry only target validation, never an intent. */ }
     }
+    if (state.claudeLaunch?.phase === 'waiting') await adoptLaunchedManager();
     if (!state.claudePendingSelection && state.backend === 'claude' && (state.claudeTargetError || (!isClaudeManager() && (state.claudeTargetHint || state.claudeTarget)?.role === 'Manager'))) await recoverClaudeTarget();
     const t = state.backend === 'claude' && isClaudeManager() && !state.claudeTargetError ? {...state.claudeTarget} : null;
     if (t) {
@@ -1821,6 +1965,11 @@ function wire() {
   $('backend-select').onchange = (e) => setBackend(e.target.value);
   $('claude-state-refresh').onclick = pollClaudeManager;
   $('claude-reselect').onclick = reselectCurrentManager;
+  if ($('claude-new-manager')) $('claude-new-manager').onclick = () => void openNewManager();
+  if ($('claude-new-launch')) $('claude-new-launch').onclick = () => void launchNewManager();
+  if ($('claude-new-cancel')) $('claude-new-cancel').onclick = () => { $('claude-new-manager-form').hidden = true; };
+  for (const id of ['claude-new-model','claude-new-effort']) if ($(id)) $(id).onchange = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
+  if ($('claude-new-name')) $('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   $('claude-interrupt').onclick = () => controlClaude('interrupt');
