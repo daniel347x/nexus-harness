@@ -57,9 +57,33 @@ textarea { padding: 8px 10px; resize: vertical; width: 100%; }
 .inspector-size { color: color-mix(in srgb, #ff8080 var(--tool-size-warmth, 0%), #a6adb9); font-size: calc(15px + var(--tool-size-lift, 0px)); font-variant-numeric: tabular-nums; }
 .inspector-document { display: block; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; margin: 4px 0 4px 12px; background: color-mix(in srgb, var(--blue) 6%, var(--panel)); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
 .inspector-document-index { color: var(--dim); font-size: 10px; user-select: none; }
+/* Markdown reading blocks: display only, sanitized by message-markdown.js; Source shows the exact text. */
+.inspector-md-modes { float: right; display: inline-flex; gap: 2px; margin: -4px -6px 2px 8px; user-select: none; }
+.inspector-md-mode { font: 10px/1.2 system-ui, sans-serif; padding: 1px 6px; border-radius: 3px; color: var(--dim); background: transparent; cursor: pointer; }
+.inspector-md-mode[aria-pressed=true] { color: var(--text); background: color-mix(in srgb, var(--blue) 22%, var(--panel)); border-color: var(--blue); }
+.inspector-md-mode:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.inspector-md-rendered { white-space: normal; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; overflow-wrap: anywhere; }
+.inspector-md-rendered[hidden], .inspector-md-source[hidden] { display: none; }
+.inspector-md-head { white-space: pre-wrap; font: 11px/1.4 ui-monospace, Consolas, monospace; color: var(--dim); padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+.inspector-md-head:empty { display: none; }
+.inspector-md-rendered > :first-child { margin-top: 0; } .inspector-md-rendered > :last-child { margin-bottom: 0; }
+.inspector-md-rendered p { margin: 0.5em 0; }
+.inspector-md-rendered h1, .inspector-md-rendered h2, .inspector-md-rendered h3, .inspector-md-rendered h4, .inspector-md-rendered h5, .inspector-md-rendered h6 { margin: 0.9em 0 0.35em; line-height: 1.25; }
+.inspector-md-rendered h1 { font-size: 1.35em; } .inspector-md-rendered h2 { font-size: 1.2em; } .inspector-md-rendered h3 { font-size: 1.08em; } .inspector-md-rendered h4, .inspector-md-rendered h5, .inspector-md-rendered h6 { font-size: 1em; }
+.inspector-md-rendered ul, .inspector-md-rendered ol { padding-left: 1.6em; margin: 0.4em 0; }
+.inspector-md-rendered blockquote { margin: 0.6em 0; padding: 0.1em 0.8em; border-left: 3px solid var(--line); color: var(--dim); }
+.inspector-md-rendered code { font: 0.92em/1.4 ui-monospace, Consolas, monospace; background: var(--bg); padding: 0.05em 0.3em; border-radius: 3px; }
+.inspector-md-rendered pre { white-space: pre; overflow: auto; max-width: 100%; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+.inspector-md-rendered pre code { padding: 0; background: transparent; }
+.inspector-md-rendered table { display: block; overflow: auto; max-width: 100%; border-collapse: collapse; margin: 0.6em 0; }
+.inspector-md-rendered th, .inspector-md-rendered td { border: 1px solid var(--line); padding: 3px 8px; }
+.inspector-md-rendered hr { border: 0; border-top: 1px solid var(--line); margin: 0.8em 0; }
+.inspector-md-rendered a { color: var(--blue); }
 .inspector-region pre { flex: 1; min-width: 0; min-height: 0; margin: 0; padding: 5px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.4 ui-monospace, Consolas, monospace; background: var(--panel); user-select: text; }
 .inspector-region pre.inspector-nowrap { white-space: pre; overflow-wrap: normal; word-break: normal; }
 .inspector-nowrap .inspector-document { white-space: pre; overflow-wrap: normal; word-break: normal; width: max-content; min-width: calc(100% - 12px); }
+/* Rendered Markdown always flows its prose; its code blocks scroll. Source follows Word wrap. */
+.inspector-nowrap .inspector-markdown[data-view=rendered] { white-space: normal; width: auto; min-width: 0; }
 /* At narrow split-view widths, wrap the options instead of squeezing readers away.
    The existing page may scroll vertically; long documents never widen it. */
 @media (max-width: 640px) { #tool-inspector:not(.collapsed) { min-height: 450px; } }
