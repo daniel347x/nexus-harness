@@ -6,16 +6,21 @@
 <header><h1>Claude live and stored history</h1><a href="/" target="pane-editor">Open the existing editor</a>
 <p>In the integrated pane, selecting a live Manager targets Send/Refine automatically. History and native subagents stay read-only. Browsing never launches/resumes a process; Inspect never changes the target.</p></header>
 <main>
-<aside aria-label="Session inventory"><div class="controls"><button id="sessions-refresh">Refresh list</button><button id="sessions-prev">Previous sessions</button><button id="sessions-more">More sessions</button></div>
-<label>Session role <select id="sessions-role"><option value="all">All roles / history</option><option value="manager">Manager</option><option value="conductor">Conductor</option><option value="worker">Worker</option><option value="helper">Helper</option><option value="subagent">Native subagent</option><option value="base">Base</option><option value="history">History</option><option value="unknown">Unknown host role</option></select></label>
-<p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p>
-<section aria-label="Selected parent subagents"><h3>Native subagents of the selected parent</h3><p id="subagents-status">Choose a primary session to watch its subagents.</p><div id="subagents-list"></div><button id="subagents-refresh">Refresh subagents</button><button id="subagents-more" disabled>More subagents</button></section><div id="sessions-list"></div></aside>
+<aside aria-label="Session inventory">
+<div class="side-bar"><select id="sessions-role" aria-label="Session role" title="Session role filter (this inventory page only)"><option value="all">All roles / history</option><option value="manager">Manager</option><option value="conductor">Conductor</option><option value="worker">Worker</option><option value="helper">Helper</option><option value="subagent">Native subagent</option><option value="base">Base</option><option value="history">History</option><option value="unknown">Unknown host role</option></select>
+<button id="sessions-refresh" class="icon" title="Refresh list" aria-label="Refresh list">⟳</button><button id="sessions-prev" class="icon" title="Previous sessions" aria-label="Previous sessions">‹</button><button id="sessions-more" class="icon" title="More sessions" aria-label="More sessions">›</button></div>
+<details class="mini-more" id="sessions-info"><summary>list info</summary><p id="sessions-status" role="status"></p><p id="sessions-filter-status"></p></details>
+<div id="sessions-list"></div>
+<section id="subagents-block" class="session-children" aria-label="Selected parent subagents" hidden><div id="subagents-list" class="child-list"></div>
+<div class="children-foot"><span id="subagents-status" role="status">Choose a primary session to watch its subagents.</span><button id="subagents-refresh" class="link" title="Refresh subagents">refresh</button><button id="subagents-more" class="link" disabled>more</button></div></section>
+</aside>
 <section id="history" aria-label="Stored conversation">
 <div id="history-activity" role="status" aria-live="off">Choose a session · activity unknown</div>
+<details id="history-more-info"><summary><span class="more-label">more info &amp; options</span><span class="more-alert" title="A status line below reports a problem">●</span></summary>
+<div class="more-body">
 <h2 id="history-title">Choose a session to browse</h2>
 <p id="history-source"></p>
 <p id="history-capabilities">Select a live Manager for Send, or a main history target for Refine.</p>
-<button id="history-successor" hidden>Select live Manager</button>
 <p id="history-observation" role="status">Choose a session; unknown is not idle.</p>
 <details id="history-evidence"><summary>Host state / incidents / settings evidence</summary><pre id="history-live">Choose a session; unknown is not idle.</pre></details>
 <div class="controls"><label>Scope / trace <select id="history-scope"></select></label><label>Main leaf <select id="history-leaf"></select></label>
@@ -25,8 +30,18 @@
 <button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>
 <label>Preview lines <select id="history-density"><option value="3">3</option><option value="5">5</option></select></label></div>
 <p id="history-status" role="status"></p><p id="inspect-status" role="status">Inspect selects one held call in the existing editor.</p>
-<div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>
 <p id="history-window">History is paged; this page is not an archive or a second editor.</p>
+</div></details>
+<div id="history-ribbon" role="toolbar" aria-label="Conversation controls">
+<button id="history-follow" type="button" aria-pressed="true" title="Follow: keep the newest turn in view. Scrolling up pauses it; scrolling back to the bottom resumes."><span class="follow-dot"></span><span id="history-follow-label">Following</span></button>
+<span class="ribbon-group" aria-label="Jump between your messages"><span class="ribbon-caption you">You</span><button id="nav-user-prev" class="nav" type="button" title="Previous message of yours">↑</button><button id="nav-user-next" class="nav" type="button" title="Next message of yours">↓</button></span>
+<span class="ribbon-group" aria-label="Jump between final answers"><span class="ribbon-caption final">Answers</span><button id="nav-final-prev" class="nav" type="button" title="Previous final answer">↑</button><button id="nav-final-next" class="nav" type="button" title="Next final answer">↓</button></span>
+<button id="ribbon-thinking" class="chip" type="button" aria-pressed="false" title="Open or close every thinking block on screen">Thinking</button>
+<button id="ribbon-tools" class="chip" type="button" aria-pressed="false" title="Show only turns with tool calls (same as Tools only under more info)">Tools only</button>
+<button id="history-successor" hidden>Select live Manager</button>
+<span id="ribbon-session" class="ribbon-session"></span>
+</div>
+<div id="history-viewport" tabindex="0" aria-label="Scrollable stored events"><div id="history-events"></div></div>
 </section>
 </main>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>

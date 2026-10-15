@@ -56,7 +56,7 @@
     el('history-tools').checked=false;el('history-tools').dispatchEvent(new w.Event('change'));el('history-density').value='5';el('history-density').dispatchEvent(new w.Event('change'));
     check('full messages and five-line choice use same mounted events',getComputedStyle(el('history-events').querySelector('.event-prose')).display!=='none'&&getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='5');
     const row=api.state.rows.get('r0'),article=row.node,prose=row.prose,button=row.calls[0].node,preview=button.children[1],scroll=el('history-viewport');
-    scroll.scrollTop=35;const before=scroll.scrollTop;button.focus();api.reconcile([{...w.fixture.tool(0,'streaming','changed input'),text:'changed prose'}],'delta','epoch');
+    api.setFollow(false,{byScroll:true});scroll.scrollTop=35;const before=scroll.scrollTop;button.focus();api.reconcile([{...w.fixture.tool(0,'streaming','changed input'),text:'changed prose'}],'delta','epoch');
     check('changed live event preserves article/prose/tool focus and scroll',row.node===article&&row.prose===prose&&row.calls[0].node===button&&d.activeElement===button&&scroll.scrollTop===before);
     const range=d.createRange();range.setStart(preview.firstChild,1);range.setEnd(preview.firstChild,8);w.getSelection().addRange(range);const selected=w.getSelection().toString(),old=preview.textContent;
     const final={...w.fixture.tool(0,'stored','Final 😀 input'),text:'Final prose'};final.calls[0].outputBytes=262144;w.fixture.data=w.fixture.page([],{eventUpdates:[final]});await api.page('delta','delta');
@@ -128,7 +128,7 @@
        const nativeChild={...w.fixture.host,sessionRef:'native-child',source:'native',role:'subagent',parentUuid:w.fixture.host.uuid,
          title:'Manager-Session-181 ▸ manager-quick · Fixture task',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a1',scopeRef:'child-scope'}]};
        w.fixture.children=[nativeChild];await api.children();
-       check('actual session list shows parent-labelled native subagent without changing main selection',el('subagents-list').textContent.includes(nativeChild.title)&&api.state.session.sessionRef==='host');
+       check('actual session list shows parent-labelled native subagent without changing main selection',el('subagents-list').textContent.includes('manager-quick')&&el('subagents-list').querySelector('button').title.includes(nativeChild.title)&&el('subagents-list').closest('.session-item')?.querySelector('.session-open')?.getAttribute('aria-pressed')==='true'&&api.state.session.sessionRef==='host');
        w.fixture.data=w.fixture.page([{...w.fixture.tool(700,'pending-or-missing','child tool'),text:'Native child work',scope:'agent:a1',thinking:[{blockIndex:1,text:'Native child thinking',availability:'stored',streaming:false}]}],{sessionRef:'native-child',scopeRef:'child-scope',targetRef:null});
        el('subagents-list').querySelector('button').click();await sleep(30);
        check('actual child click shows messages thinking tools but cannot target or Send',api.state.session.sessionRef==='native-child'&&api.state.target===null&&el('history-target').disabled&&el('history-events').textContent.includes('Native child thinking')&&el('history-events').textContent.includes('Native child work')&&el('history-events').querySelector('.tool-bar')&&api.pollDelay()===600&&e('transcript').value==='dictation untouched\n🌈');

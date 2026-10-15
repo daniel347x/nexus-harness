@@ -20,17 +20,31 @@ busy/idle or task acceptance. Browsing cannot launch/resume/control a process; o
 explicit Send reconnects a collected/ended registered Manager conversation.
 The selected-session banner stays visible above the viewer: Idle, Thinking (observed
 tokens), Writing, Running tool, Retrying or Waiting for permission, with a ticking
-last-event age. Missing evidence/history/offline is explicitly unknown; silence
+last-event age and the context figure. It is the only status line always shown: the
+session details, scope/leaf, target, paging controls, Tools only, preview lines, status
+lines and evidence sit under the tiny **more info & options** expander (a red dot on it
+means one of those lines reports a problem). A thin ribbon above the conversation holds
+the **Following / Paused** toggle, jumps between your messages and between final
+answers, a thinking open/close switch and Tools only. Following (the default) lands a
+selection on the newest turn (it traverses later pages like Jump to latest) and pins
+every arrival into view; scrolling up by hand pauses it, and scrolling back to the
+bottom resumes it. Paused never moves the reading position and counts new turns.
+Turns are told apart: your messages green, final answers (assistant prose with no tool
+call before the next user turn) red, prose inside a tool-using round a gentle orange,
+tool calls a gentle blue. Claude Code stores every tool result as a `user` record whose
+content is already shown under its call; those records fold away. Other records without
+prose (meta messages, attachments, system records) collapse to a one-line flag whose
+disclosure lists their metadata. Event ids/kinds/statuses stay on each row, small and dim. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
 rows until their final replacements. Host replay drains 500 raw events per host
 page within a two-second refresh budget; tail-only indexing continuations follow
 back to back with UI yields and a neutral loading/event-count label. They automatically
 finish scanning the indexed tail, including an already-completed last reply on
 first opening; later pages carry replacements for earlier streaming rows too.
-Unloaded conversation history still requires More/Jump to latest. Thinking summaries are separate safe-text
+While paused, unloaded conversation history still requires More/Jump to latest. Thinking summaries are separate safe-text
 disclosures above the reply, initially expanded while streaming and collapsed for
 stored history; updates retain your disclosure state, selection and viewport.
-Omitted/redacted/body-limit summaries are labeled, not reconstructed. Summaries are
+Omitted/redacted/body-limit summaries are a small dim parenthetical on the header, not reconstructed. Summaries are
 display-only and never enter assistant prose, Refine or conversation context.
 User messages and final assistant reply text render as Markdown by default:
 headings, emphasis, lists, tables, code, links and blockquotes. Streaming replies
@@ -82,9 +96,11 @@ Workers, Conductors and unmanaged history remain view-only, including direct hot
 and **never fall through to OpenCode Send** or provider context. All OpenCode
 Send/Refine/inspection behavior in this pane is unchanged.
 
-Native Claude subagents also appear in this same session list. Select a primary
-session: its **Native subagents** section discovers new children every three seconds
-(paused while hidden), labelled `Manager-Session-181 ▸ manager-quick · description`.
+Native Claude subagents appear nested under their parent session in the same list,
+with a ▸/▾ toggle per session. The selected primary session expands and discovers new
+children every three seconds (paused while hidden), each shown as its agent type and
+description (the full `Manager-Session-181 ▸ manager-quick · description` on hover);
+expanding another session reads its children once.
 Click one to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
 native transcripts record completed message blocks, not every streaming token.
@@ -141,8 +157,10 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. Role filters distinguish Manager, Conductor,
 workers and unmanaged history. Live writable Managers lead the inventory, newest first,
-with `live`/`sleeping (reconnects on Send)`/`ended` labels and a recorded name when available
-(otherwise the native UUID).
+with `live`/`sleeping (reconnects on Send)`/`ended` labels. A session is named by the
+`Manager-Session-NNN` (or `-NNN-a`) token in its first human messages when one exists
+(a display-only bounded head read of its transcript), otherwise its recorded title, otherwise
+a short UUID; the full UUID is on hover and behind a small copy button.
 The first inventory page refreshes every ten seconds while visible, and after an observed
 launch/readiness transition; deliberate later-page browsing stays put until Refresh list.
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a

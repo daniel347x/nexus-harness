@@ -48,6 +48,12 @@ def unwrap_paste(text):
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 AGENT_FILE = re.compile(r"agent-([A-Za-z0-9_-]{1,256})\.jsonl\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
+# Display-only session names: the Manager-Session number Dan's launch prompt carries.
+MANAGER_SESSION = re.compile(r"Manager-Session-[0-9]{1,6}(?:-[a-z])?(?![A-Za-z0-9])")
+LABEL_SCAN_BYTES = 512 * 1024
+LABEL_PROSE_MESSAGES = 3
+LABEL_CACHE_FILES = 4096
+LABEL_MISS_SECONDS = 60
 
 
 class ReaderError(Exception):
@@ -399,6 +405,8 @@ class ClaudeReader:
         self.inventory_revision = 0
         self.context_cache = OrderedDict()
         self.subagent_scans = OrderedDict()
+        self.label_cache = OrderedDict()
+        self.label_paths = OrderedDict()
         self.lock = threading.RLock()
 
     def _agent(self, sid, path):
@@ -902,6 +910,99 @@ class ClaudeReader:
                 continue
         return None, None
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.session_label,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Display-only sidebar name: the Manager-Session-NNN token from a transcript's first human messages, one bounded contained head read cached per file size; never identity or authority.,
+    # ]
+    def session_label(self, sid, path):
+        """The `Manager-Session-NNN[-x]` token of a transcript's first human messages, or None.
+
+        Display only. One bounded head read (LABEL_SCAN_BYTES) through open_contained; a
+        found label is cached for the file, a miss is cached until the file grows.
+        """
+        with self.lock:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return None
+            cached = self.label_cache.get(path)
+            if cached is not None and (cached[1] is not None or cached[0] == size):
+                self.label_cache.move_to_end(path)
+                return cached[1]
+            try:
+                with open_contained(self.stores[sid]["root"], path) as source:
+                    head = source.read(LABEL_SCAN_BYTES)
+            except ReaderError:
+                return None
+            label, seen = None, 0
+            for line in head.split(b"\n"):
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeError, RecursionError):
+                    continue  # the bounded head may end mid-record
+                if not isinstance(record, dict) or record.get("type") != "user" or record.get("isMeta") is True:
+                    continue
+                message = record.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, str):
+                    prose = content
+                elif isinstance(content, list):
+                    prose = "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                                      and isinstance(b.get("text"), str))
+                else:
+                    continue
+                if not prose.strip() or prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>")):
+                    continue  # tool results and command echoes are not the launch message
+                seen += 1
+                match = MANAGER_SESSION.search(prose)
+                if match:
+                    label = match.group(0)
+                    break
+                if seen >= LABEL_PROSE_MESSAGES:
+                    break
+            self.label_cache[path] = (size, label)
+            self.label_cache.move_to_end(path)
+            while len(self.label_cache) > LABEL_CACHE_FILES:
+                self.label_cache.popitem(last=False)
+            return label
+
+    def label_sessions(self, rows):
+        """Attach `sessionLabel` to primary inventory rows in place (display only).
+
+        Native rows use their own contained transcript; host rows locate the native
+        transcript of their UUID (cwd hint first; a miss is retried after a minute).
+        Children are named by their parent in the sidebar and are skipped.
+        """
+        with self.lock:
+            for row in rows:
+                if not isinstance(row, dict) or row.get("parentUuid") or row.get("role") == "subagent":
+                    continue
+                try:
+                    if row.get("source") == "host":
+                        uuid = row.get("uuid")
+                        if not isinstance(uuid, str) or not UUID.fullmatch(uuid):
+                            continue
+                        found = self.label_paths.get(uuid)
+                        if found is None or (found[0] is None and time.monotonic() - found[2] > LABEL_MISS_SECONDS):
+                            sid, path = self.transcript_path(uuid, row.get("cwd"))
+                            found = (sid, path, time.monotonic())
+                            self.label_paths[uuid] = found
+                            while len(self.label_paths) > LABEL_CACHE_FILES:
+                                self.label_paths.popitem(last=False)
+                        sid, path = found[0], found[1]
+                        if sid is None:
+                            continue
+                    else:
+                        sid, path = self._get(row.get("sessionRef"), "session")
+                    label = self.session_label(sid, path)
+                except (ReaderError, OSError, KeyError, TypeError):
+                    continue  # a name is cosmetic: never fail the inventory page for it
+                if label:
+                    row["sessionLabel"] = label
+            return rows
+
     def _compose_context(self, record, usage, measured_at, *, source, window=None, windows=None,
                          model=None, message_id=None, timestamp=None, now=None, witness=None):
         """One honest report from a completed model call's usage (shared function only).
@@ -1357,7 +1458,13 @@ class ClaudeReader:
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
                 "calls": calls, "thinking": thinking, "partial": False,
-                "orphanResults": orphans, "replays": record.replay}
+                "orphanResults": orphans, "replays": record.replay,
+                # Display-only record facts: a user record that only carries tool
+                # results (already shown under their calls) can be folded away.
+                "toolResults": len(record.results),
+                "isMeta": scalar(fields, "isMeta", default=False) is True,
+                "originKind": (scalar(fields["origin"].members(), "kind", "string") if "origin" in fields
+                               and fields["origin"].kind == "object" else None)}
 
     def validate_target(self, targetRef):
         with self.lock:

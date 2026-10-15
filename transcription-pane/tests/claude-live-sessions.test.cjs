@@ -54,7 +54,7 @@ test('native children appear live under their parent; child clicks/polls/Inspect
     if(url.startsWith('/api/claude/events?sessionRef=child'))return page([{...tool(9,'pending-or-missing'),scope:'agent:a1',text:++childReads===1?'child working':'child done',thinking:[{blockIndex:1,text:'child thinking',availability:'stored',streaming:false}]}],{sessionRef:'child',scopeRef:'child-scope',targetRef:null});
   });
   await f.api.browse(parent);await f.api.poll();assert.equal(f.api.state.children.length,0);
-  ready=true;f.api.state.childNextPoll=0;await f.api.poll();assert.match(f.el('subagents-list').textContent,/Manager-Session-181 ▸ manager-quick/);
+  ready=true;f.api.state.childNextPoll=0;await f.api.poll();assert.match(f.el('subagents-list').textContent,/manager-quick.*fixture task/);assert.match(f.el('subagents-list').children[0].title,/Manager-Session-181 ▸ manager-quick/);
   assert.equal(f.api.state.session,parent);assert.equal(f.api.state.target,'target');
   await f.el('subagents-list').children[0].onclick();await f.flush();
   assert.equal(f.api.state.session.sessionRef,'child');assert.equal(f.api.state.target,null);assert.equal(f.el('history-target').disabled,true);
@@ -69,7 +69,7 @@ test('forty dense bars consume only event summaries; long Unicode preview tails 
 });
 test('partial→final updates the mounted article/prose/button in place with focus/scroll and exact click identity',async()=>{
   const f=fixture();await f.api.browse(host);f.api.reconcile([event(2),event(3)],'forward','epoch');const row=f.api.state.rows.get('r1'),prose=row.prose,button=row.calls[0].node;
-  f.doc.activeElement=button;f.el('history-viewport').scrollTop=25;const before=f.el('history-viewport').scrollTop;
+  f.api.setFollow(false,{byScroll:true});f.doc.activeElement=button;f.el('history-viewport').scrollTop=25;const before=f.el('history-viewport').scrollTop;
   const final={...tool(1,'stored','Final 😀 input'),text:'Final prose'};final.calls[0].outputBytes=262144;f.api.reconcile([final],'delta','epoch');
   assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose,prose);assert.equal(row.calls[0].node,button);assert.equal(f.doc.activeElement,button);assert.equal(f.el('history-viewport').scrollTop,before);assert.equal(prose.textContent,'Final prose');assert.match(button.textContent,/Final.*256.0 KiB/s);
   button.onclick();await f.flush();await f.flush();const post=f.requests.find(([u])=>u==='/api/claude/inspect');assert.equal(JSON.parse(post[1].body).callRef,'call1');assert.equal(f.api.state.accepted.callRef,'call1');assert.equal(f.api.state.order.filter(k=>k==='r1').length,1);
@@ -98,7 +98,7 @@ test('every server call status, including not-final-fragment, survives summary u
 });
 test('same uuid+scope is mounted once even when a page or resident update re-keys its recordRef',async()=>{
   let delta=false;const f=fixture(()=>delta?page([{...event(1,'re-keyed'),recordRef:'replacement'}],{eventUpdates:[{...event(1,'final'),recordRef:'replacement'}]}):page([event(1),event(2),event(3)]));
-  await f.api.browse(host);const row=f.api.state.rows.get('r1');f.el('history-viewport').scrollTop=25;const scroll=f.el('history-viewport').scrollTop;
+  await f.api.browse(host);const row=f.api.state.rows.get('r1');f.api.setFollow(false,{byScroll:true});f.el('history-viewport').scrollTop=25;const scroll=f.el('history-viewport').scrollTop;
   delta=true;await f.api.page('delta','delta');assert.equal(f.api.state.rows.size,3);assert.equal(f.el('history-events').children.length,3);assert.equal(f.api.state.rows.get('r1'),row);assert.equal(row.prose.textContent,'final');assert.equal(f.el('history-viewport').scrollTop,scroll);
   f.api.reconcile([{...event(1),recordRef:'other-scope',scope:'worker'}],'forward','epoch');assert.equal(f.api.state.rows.size,4); // no text-only/uuid-only dedup
   assert.throws(()=>f.api.reconcile([{...event(2),recordRef:'r1'}],'delta','epoch'),/conflicting event identity/);
@@ -192,13 +192,13 @@ test('a live delta replay backlog continues after hasMore instead of stranding t
   f.select(null);assert.equal(row.prose.textContent,reply);assert.equal(row.deferred,null);assert.equal(f.api.state.order.filter(k=>k==='r1').length,1);
   assert.match(f.requests[1][0],/cursor=delta/);assert.match(f.requests[2][0],/cursor=live-scan/);
 });
-test('scan observation respects hidden/no-overlap/backoff and never auto traverses ordinary later history',async()=>{
+test('scan observation respects hidden/no-overlap/backoff and, with follow paused, never auto traverses ordinary later history',async()=>{
   let fail=false,hold=false,release,stage=0;const f=fixture(async url=>{
     if(!url.startsWith('/api/claude/events'))return;
     if(fail)throw new Error('offline replay');if(hold)await new Promise(r=>release=r);
     return stage++===0?page([event(1)],{status:'indexing',hasMore:true,nextCursor:'scan',indexingContinuation:'scan'}):page([event(2)],{hasMore:true,nextCursor:'older-history'});
   });
-  await f.api.browse(host);f.setNow(f.api.state.nextPoll);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,1);f.doc.hidden=false;
+  await f.api.browse(host);f.api.setFollow(false,{byScroll:true});f.setNow(f.api.state.nextPoll);f.doc.hidden=true;await f.api.poll();assert.equal(f.requests.length,1);f.doc.hidden=false;
   hold=true;const pending=f.api.poll();await f.flush();await f.api.poll();assert.equal(f.requests.length,2);release();await pending;hold=false;
   f.setNow(f.api.state.nextPoll);await f.api.poll();assert.equal(f.requests.length,2); // ordinary history remains explicit
   f.api.state.indexingContinuation='scan';fail=true;await f.api.poll();assert.equal(f.requests.length,3);
@@ -328,4 +328,32 @@ test('the next live page updates the context figure after a completed turn witho
   second={state:'measured',occupancy_tokens:298875,window_tokens:1000000,measured_at:1792005364.917};
   await f.api.page('delta','delta');assert.match(f.el('history-activity').textContent,/context 299K/);
   assert.equal(f.requests.length,2); // the figure rides the existing page, never a request of its own
+});
+
+test('Dan: follow on lands a reload on the newest turn, pins arrivals, and pauses without moving the reading position',async()=>{
+  let delta=false;const f=fixture(url=>{
+    if(!url.startsWith('/api/claude/events'))return;
+    const cursor=new URLSearchParams(url.split('?')[1]).get('cursor');
+    if(delta)return page([event(9,'newest')],{change:'append'});
+    return cursor==='p2'?page([event(3)]):cursor==='p1'?page([event(2)],{hasMore:true,nextCursor:'p2'}):page([event(1)],{hasMore:true,nextCursor:'p1'});
+  });
+  await f.api.browse(host);assert.equal(f.api.state.follow,true);assert.equal(f.api.state.nextPoll,0);
+  await f.api.poll();assert.equal(f.api.state.next,null);assert.ok(f.api.state.rows.has('r3'));
+  const viewport=f.el('history-viewport');assert.equal(viewport.scrollTop,viewport.scrollHeight);
+  delta=true;f.setNow(f.api.state.nextPoll);await f.api.poll();assert.ok(f.api.state.rows.has('r9'));assert.equal(viewport.scrollTop,viewport.scrollHeight);
+  f.api.setFollow(false,{byScroll:true});viewport.scrollTop=40;f.api.reconcile([event(10,'later')],'delta','epoch');
+  assert.equal(viewport.scrollTop,40);assert.equal(f.api.state.newCount,1);assert.match(f.el('history-follow-label').textContent,/Paused · 1 new/);
+  f.api.setFollow(true);await f.flush();assert.equal(f.api.state.newCount,0);assert.equal(f.el('history-follow').attributes['aria-pressed'],'true');
+});
+test('Dan: turns are told apart and tool-result carrier records fold away',async()=>{
+  const user={...event(1,'Dan asks'),kind:'user'},mid={...event(2,'Let me look')},calls=tool(3,'stored'),carrier={...event(4,''),kind:'user',toolResults:1},
+    meta={...event(5,''),kind:'user',toolResults:0,isMeta:true},answer={...event(6,'Here is the answer')},hostCarrier={...event(7,''),kind:'user'};
+  const f=fixture(()=>page([user,mid,calls,carrier,meta,answer]));await f.api.browse(host);
+  const cls=n=>{const row=f.api.state.rows.get('r'+n).node;return ['turn-user','turn-mid','turn-tools','turn-final','event-silent','event-flagged'].filter(c=>row.classList.contains(c));};
+  assert.deepEqual(cls(1),['turn-user']);assert.deepEqual(cls(2),['turn-mid']);assert.deepEqual(cls(3),['turn-tools']);
+  assert.deepEqual(cls(4),['event-silent']);assert.deepEqual(cls(5),['event-flagged']);assert.deepEqual(cls(6),['turn-final']);
+  assert.match(f.api.state.rows.get('r5').flag.textContent,/meta message/);
+  f.api.reconcile([tool(8,'stored'),hostCarrier].map((e,i)=>({...e,recordRef:'h'+i,uuid:'host-'+i})),'forward','epoch'); // host rows carry no toolResults
+  assert.equal(f.api.state.rows.get('h1').node.classList.contains('event-silent'),true);
+  assert.equal(f.api.state.rows.get('r6').node.classList.contains('turn-mid'),true); // a later tool call reopens the round
 });

@@ -73,7 +73,7 @@
     check('readable one-layer JSON documents and raw Copy remain separate',el('inspector-input').querySelector('.inspector-document')?.textContent==='line\n\tsecond 😀');
     el('inspector-copy-input').click();await sleep(20);check('readable mode raw Copy remains exact',inert.copies.at(-1)===input);
     const outputNode=el('inspector-output');outputNode.scrollTop=140;const range=d.createRange();range.setStart(outputNode.firstChild,5);range.setEnd(outputNode.firstChild,15);w.getSelection().addRange(range);const selected=w.getSelection().toString();
-    const hf=he('history-viewport');hf.scrollTop=50;const before=hf.scrollTop;
+    const hf=he('history-viewport');hw.fixture.api.setFollow(false,{byScroll:true});hf.scrollTop=50;const before=hf.scrollTop;
     hw.fixture.api.reconcile([{recordRef:'new',uuid:'new',kind:'assistant',status:'stored',text:'later prose',calls:[]}],'delta',t.fileEpoch);
     check('append preserves selected inspector text/scroll and scrolled-up timeline',w.getSelection().toString()===selected&&outputNode.scrollTop===140&&hf.scrollTop===before);
     w.getSelection().removeAllRanges();await w.fixture.api.refreshContext();check('common Refine context contains genuine prose and no tool JSON',w.fixture.api.state.ctx.text.includes('genuine prose')&&!w.fixture.api.state.ctx.text.includes('900719925'));

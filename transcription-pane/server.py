@@ -832,6 +832,14 @@ class Handler(BaseHTTPRequestHandler):
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
             try:
                 result = method(**args)
+                if path == "/api/claude/sessions" and isinstance(result.get("sessions"), list):
+                    # Display-only sidebar names (Manager-Session-NNN); never fails the page.
+                    native_reader = reader.history if isinstance(reader, ClaudeFacade) else reader
+                    try:
+                        if hasattr(native_reader, "label_sessions"):
+                            native_reader.label_sessions(result["sessions"])
+                    except Exception:  # noqa: BLE001
+                        pass
                 if path == "/api/claude/events":
                     self._claude_summary_updates(reader, args, result)
                 if path == "/api/claude/events" and result.get("targetRef"):

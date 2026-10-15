@@ -66,6 +66,7 @@ test('exhaustive cursor navigation beyond 100/200 with bounded viewport, checkpo
 test('unchanged keyed rows remain mounted; prepend pixel anchor and scrolled-up append/new count/Jump latest',async()=>{
   const f=fixture();await f.api.browse(session);f.api.reconcile([event(2),event(3)],'forward','epoch');
   const original=f.api.state.rows.get('r1').node;f.api.reconcile([event(1)],'delta','epoch');assert.equal(f.api.state.rows.get('r1').node,original);
+  f.api.setFollow(false,{byScroll:true}); // Dan scrolls up: following pauses and the view must hold still
   f.el('history-viewport').scrollTop=25;const y=original.getBoundingClientRect().top;
   f.api.reconcile([event(0)],'older','epoch');assert.equal(original.getBoundingClientRect().top,y);
   const top=f.el('history-viewport').scrollTop;f.api.reconcile([event(4)],'delta','epoch');assert.equal(f.el('history-viewport').scrollTop,top);assert.equal(f.api.state.newCount,1);
@@ -229,7 +230,7 @@ test('Jump-to-latest continuation cannot paint stale error after A→B→A with 
   release(page([event(2)]));await old;assert.equal(f.el('history-status').textContent,status);assert.equal(f.api.state.rows.has('r2'),false);assert.equal(f.api.state.next,'later');
 });
 test('Jump-to-latest clears the displayed new-event counter as well as viewport state',async()=>{
-  let delta=false;const f=fixture(()=>page([event(delta?2:1)]));await f.api.browse(session);
+  let delta=false;const f=fixture(()=>page([event(delta?2:1)]));await f.api.browse(session);f.api.setFollow(false,{byScroll:true});
   f.api.reconcile([event(3),event(4)],'forward','epoch');f.el('history-viewport').scrollTop=0;delta=true;
   await f.api.page('delta','delta');assert.match(f.el('history-status').textContent,/1 new events/);await f.api.latest();assert.match(f.el('history-status').textContent,/0 new events/);
 });

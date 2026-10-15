@@ -55,6 +55,7 @@
     // Restore call row after an intentional changed-event projection, then check unchanged keyed path.
     api.reconcile([w.fixture.call],'delta','epoch');const mounted=el('history-events').firstChild;api.reconcile([w.fixture.call],'delta','epoch');
     check('unchanged keyed event stays mounted',mounted===el('history-events').firstChild);
+    api.setFollow(false,{byScroll:true}); // Dan scrolled up: following pauses
     scroll.scrollTop=20;const anchor=el('history-events').firstChild,y=anchor.getBoundingClientRect().top;
     api.reconcile([w.fixture.event(-1,'older\npage')],'older','epoch');
     check('prepend preserves actual pixel anchor',Math.abs(anchor.getBoundingClientRect().top-y)<1);
@@ -90,6 +91,18 @@
     check('prefix continuation enabled without pretending incomplete history is a target',!el('history-more').disabled&&el('history-target').disabled);
     w.fixture.data={...w.fixture.data,events:[w.fixture.event(10)],hasMore:false,nextCursor:null};await api.page(api.state.next);
     check('whole indexed prefix pages exhaust but retain later-history warning',api.state.rows.has('r9')&&api.state.rows.has('r10')&&api.state.next===null&&/Later history not indexed/.test(el('history-status').textContent));
+    frame.style.width='900px';await sleep(30);
+    w.fixture.data=w.fixture.page([{...w.fixture.event(20,'Dan asks'),kind:'user'},w.fixture.event(21,'Working on it'),{...w.fixture.call,recordRef:'r22',uuid:'uuid-22'},
+      {...w.fixture.event(23,''),kind:'user',toolResults:1},{...w.fixture.event(24,''),kind:'user',toolResults:0,isMeta:true},w.fixture.event(25,'Final answer')]);
+    api.setFollow(true);await api.browse(w.fixture.session);await sleep(30);
+    const turn=n=>api.state.rows.get('r'+n).node,edge=n=>getComputedStyle(turn(n)).borderLeftColor;
+    check('actual turns: yours green, final red, mid-round prose and tools gentle; tool-result carriers fold, meta becomes a flag',
+      edge(20)==='rgb(63, 207, 122)'&&edge(25)==='rgb(255, 107, 97)'&&turn(21).classList.contains('turn-mid')&&turn(22).classList.contains('turn-tools')&&
+      getComputedStyle(turn(23)).display==='none'&&!!turn(24).querySelector('.event-flag')&&getComputedStyle(turn(24).querySelector('.event-label')).display==='none');
+    check('top collapses to the status ribbon: retained controls sit behind the expander, the follow ribbon stays visible',
+      !el('history-more-info').open&&!el('history-target').checkVisibility()&&!el('history-latest').checkVisibility()&&el('history-follow').checkVisibility()&&el('history-activity').checkVisibility()&&el('history-follow').getAttribute('aria-pressed')==='true');
+    el('history-more-info').open=true;await sleep(10);
+    check('the expander reveals every retained control',['history-latest','history-target','history-reload','history-tools','history-scope'].every(id=>el(id).checkVisibility()));
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));
