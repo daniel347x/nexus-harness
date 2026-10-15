@@ -70,21 +70,20 @@
     <button id="claude-interrupt-now" class="btn btn-interrupt" hidden title="Stop the Manager’s current turn. Your draft stays.">■ Interrupt</button>
     <button id="restore-btn" class="btn btn-quiet" title="Put the last sent message back in the box">↩ last sent</button>
     <button id="recovery-btn" class="btn btn-quiet" title="View/restore recent full originals saved before Refine and Send">↩ originals</button>
-    <span class="spacer"></span>
     <span id="cost-info" class="dim small"></span>
   </section>
 
   </section>
   <div id="inspector-outer-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize dictation and tool inspector" aria-orientation="horizontal" hidden></div>
-  <section id="tool-inspector" aria-label="Selected tool call" hidden>
-    <div class="row inspector-toolbar">
-      <strong id="inspector-title">Tool inspector</strong><span class="spacer"></span>
-      <button id="inspector-retry" class="mini">refresh</button>
+  <section id="tool-inspector" aria-label="Selected tool call">
+    <div class="row small inspector-head">
+      <details id="inspector-details">
+        <summary title="Source details and read status of the selected call"><span id="inspector-title">No tool call selected · click a tool in the conversation</span> <span id="inspector-time" class="dim"></span></summary>
+        <div id="inspector-origin" class="small dim"></div>
+        <button id="inspector-retry" class="mini" title="Read the selected call again">refresh</button>
+      </details>
       <button id="inspector-artifact-read" class="mini" hidden>Read saved artifact</button>
-      <button id="inspector-collapse" class="mini" aria-expanded="true">collapse</button>
-      <button id="inspector-close" class="mini">close</button>
     </div>
-    <div id="inspector-origin" class="small dim"></div>
     <div id="inspector-note" class="small" role="status"></div>
     <div id="inspector-content">
       <section id="inspector-input-region" class="inspector-region">

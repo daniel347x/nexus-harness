@@ -680,8 +680,11 @@ function renderTarget() {
   if (native) {
     const t = state.claudeTarget;
     pill.className = 'pill pill-manual';
-    pill.textContent = 'Claude · ' + (t ? (t.role ? t.role + ' · ' : 'history · ') + (t.title === t.uuid ? t.uuid : t.title + ' · ' + t.uuid) + ' · ' + t.source : 'no validated target') + ' · ' + state.nativeTargetStatus;
-    pill.title = t ? [t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
+    // Round 9a: name only (the UUID and source are on hover); the status text shows only while
+    // it is not plain "Ready", which the title bar's status already says.
+    const ready = !!t && isClaudeManager() && !state.claudeTargetError && !state.targetValidationAbort;
+    pill.textContent = 'Claude · ' + (t ? (t.role ? t.role + ' · ' : 'history · ') + t.title : 'no validated target') + (ready ? '' : ' · ' + state.nativeTargetStatus);
+    pill.title = t ? [t.title + ' · ' + state.nativeTargetStatus,t.uuid,t.source,t.sessionRef,t.scopeRef,t.leafRef,t.fileEpoch,'TargetRevision '+state.targetRevision].join('\n') : state.nativeTargetStatus;
     if (ls.get(K.nativeNoContext, 'false') === 'true') $('ctx-info').textContent = 'Conversation context omitted by explicit choice';
     else if (!state.ctx || state.ctx.backend !== 'claude') $('ctx-info').textContent = '— · select a main Claude target / refresh context';
     $('cache-info').textContent = '— · native metric unavailable';

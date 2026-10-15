@@ -2471,7 +2471,7 @@ class ClaudeFacade:
                 outputAvailability='stored' if out is not None else status, caption='stored', artifactRef=None,
                 inputFinal=call['input_path'] == 'final', live=True,
                 terminal=status in ('stored', 'error', 'ambiguous') or idx.status == 'index-limit' or blocked,
-                liveState=self._live_state(state),
+                liveState=self._live_state(state), time=row.get('time'),
                 provenance='host-durable-feed', outputProvenance='native model-facing tool_result; diagnostic payload is not output')
 
     def artifact(self, artifactRef, callRef, fileEpoch):

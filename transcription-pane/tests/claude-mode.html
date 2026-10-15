@@ -60,6 +60,10 @@
       .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id);he('sessions-list').querySelector('button').click();await sleep(80);
+    // Round 9a: the tool pane is there from page load, before any tool is clicked; the OpenCode dropdown is not.
+    check('round 9a: the tool column is visible with nothing selected and says how to fill it',el('tool-column').getBoundingClientRect().width>40&&el('tool-inspector').getBoundingClientRect().height>100&&
+      /No tool call selected/.test(el('inspector-title').textContent)&&!el('inspector-close')&&!el('inspector-collapse'));
+    check('round 9a: no Follow CodeNomad dropdown in Claude mode',w.getComputedStyle(el('target-select')).display==='none');
     check('ONE existing viewer renders all forty compact calls without tool-record storm',he('history-events').querySelectorAll('.tool-bar').length===40&&!inert.requests.some(([u])=>u.startsWith('/api/tool-record')));
     check('full Unicode prose remains available',he('history-events').textContent.includes('🌈'.repeat(100001)));
     check('full-width layout puts same-origin live browser to the right',inner.getBoundingClientRect().left>=el('pane-editor').getBoundingClientRect().right&&inner.clientWidth>600);
@@ -72,9 +76,12 @@
       !!he('claude-new-model').querySelector('option[value="claude-fable-5-1"]')&&he('claude-new-effort').value==='high'&&he('claude-new-status').textContent.includes('nothing is sent'));
     he('claude-new-cancel').click();check('Close folds the form back to the button',he('claude-new-manager-form').hidden&&!he('claude-new-manager-row').hidden);
     he('history-target').click();await sleep(1700);check('direct parent relay validates exact host Refine target',w.fixture.api.state.claudeTarget?.executionId===t.executionId);
+    const pill=el('target-pill'),backendBox=el('backend-select').getBoundingClientRect(),pillBox=pill.getBoundingClientRect();
+    check('round 9a: the session badge shows no UUID or ready status, one line on the backend row, smaller',!pill.textContent.includes(t.uuid)&&!/Ready/.test(pill.textContent)&&pill.title.includes(t.uuid)&&
+      pillBox.top<backendBox.bottom&&pillBox.bottom>backendBox.top&&parseFloat(w.getComputedStyle(pill).fontSize)<=10);
     await w.fixture.api.pollWatcher();check('CodeNomad watcher never retargets Claude',w.fixture.api.state.backend==='claude'&&w.fixture.api.state.claudeTarget.uuid===t.uuid);
     he('history-events').querySelectorAll('.tool-bar')[17].click();box.focus();await sleep(900);
-    check('deliberate bar opens existing inspector without stealing dictation focus',!el('tool-inspector').hidden&&d.activeElement===box&&/tool17/.test(el('inspector-origin').textContent));
+    check('deliberate bar opens existing inspector without stealing dictation focus',el('tool-inspector').classList.contains('held')&&d.activeElement===box&&/tool17/.test(el('inspector-origin').textContent));
     check('full output survives native preview caps',el('inspector-output').textContent===output);
     // Round 5: the held call gets its own full-height column right of the transcription column.
     const ed=el('editor-main').getBoundingClientRect(),col=el('tool-column').getBoundingClientRect(),pe=el('pane-editor').getBoundingClientRect();

@@ -289,6 +289,14 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(sorted(c["status"] for e in page["events"] for c in e["calls"]), ["stored"] * 3)
         self.assertEqual(page["events"][0]["time"], 1792026123.0)
         self.assertEqual(self.reader.context(page["targetRef"], 0)["text"], "[USER]\ngo\n\n---\n\n[ASSISTANT]\nall three read")
+        # Round 9a: the inspector's head row shows the call's own record time; none recorded = None.
+        self.assertTrue(all(self.reader.snapshot(c["callRef"], page["fileEpoch"])["time"] is None
+                            for e in page["events"] for c in e["calls"]))
+        self.write(rows[:1] + [record(2, 1, "assistant", [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}],
+                                      timestamp="2026-10-15T01:02:09.000Z")])
+        page = self.events()
+        call = [c for e in page["events"] for c in e["calls"]][0]
+        self.assertEqual(self.reader.snapshot(call["callRef"], page["fileEpoch"])["time"], 1792026129.0)
 
     def test_reused_tool_id_across_branches_not_global_join(self):
         rows = [record(1), record(2, 1, "assistant", [{"type": "tool_use", "id": "same", "name": "tool", "input": "A"}]),

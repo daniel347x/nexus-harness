@@ -92,7 +92,7 @@
     const beforeSend=f.providers.length;box.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));await sleep(20);
     check('Ctrl+Enter Claude Send shortcut refuses explicitly with text retained, no inference, no transport',f.providers.length===beforeSend&&box.value===f.result&&/unavailable/.test(el('status').textContent));
     check('narrow controls stay inside page and dictation readable',d.documentElement.scrollWidth<=frame.clientWidth+1&&box.clientHeight>=100&&el('native-context-choice').getBoundingClientRect().right<=frame.clientWidth);
-    check('held inspection remains independent and not opened by Refine',el('tool-inspector').hidden);
+    check('held inspection remains independent and not opened by Refine',!el('tool-inspector').classList.contains('held'));
     check('no OpenCode/live/provider network was exercised; Claude Send stays unavailable',f.errors.length===0&&el('send-btn').disabled);
   }catch(e){rows.push({name:'fixture error: '+e.message,passed:false});}
   const failed=rows.filter(r=>!r.passed).length;

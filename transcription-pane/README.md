@@ -12,16 +12,23 @@ CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden pol
 pause. `/sessions` remains an optional standalone read-only convenience.
 **Layout (round 5):** `[transcription column | tool column] | conversation`. One draggable
 divider sets the transcription/conversation split, another the tool column's width (pointer or
-Left/Right arrows, Home/End; both remembered in this browser). The held tool inspector lives in
-its own full-height column right of the transcription column while a call is held (input above
-output; collapse shrinks it to its header) and moves back under dictation in OpenCode mode,
-keeping its reading position. Above the edit area only the backend, session, model/thinking
-pill, Manager model/thinking/Apply and the context line stay visible, in smaller type; receipts,
+Left/Right arrows, Home/End; both remembered in this browser). The tool inspector lives in
+its own full-height column right of the transcription column, present from page load (round 9a:
+"No tool call selected" until a tool is clicked; input above output) and moves back under
+dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
+and the call's own date and time (the record time the conversation shows); clicking it unfolds
+the source details, the read status and **refresh**. A read error always shows. There is no
+Close or Collapse: the pane cannot be hidden. Above the edit area only the backend, the session
+badge (on the backend row: role and name only, two points smaller, its status text only while
+not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thinking/Apply and
+the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
 status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
 conversation view's session list, always visible (round 6). The only Interrupt is the
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
-closes it (native dialog). A status line set while a Send or control is uncertain names its
+closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
+originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
+A status line set while a Send or control is uncertain names its
 subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
 retained draft was sent) unless a newer line already did.
 
@@ -605,8 +612,11 @@ raw stored snapshot sizes for unselected rows.
 The pane shows the latest deliberately selected call while CodeNomad's live history stays visible. Full
 available stored input is above output, with two independent scrollers and a movable internal divider.
 Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
-dictation; **collapse** frees space without losing the call, **close** clears it. On small windows the page can
-scroll rather than squash dictation or the reading regions to nothing. No incoming selection steals focus.
+dictation. The inspector appears with the first deliberate click and is never closed or collapsed (round 9a):
+the next click replaces the call. Its thin head row names the tool and the call's start time (OpenCode
+`state.time.start`, Claude record time); unfolding it shows the source details, read status and **refresh**.
+On small windows the page can scroll rather than squash dictation or the reading regions to nothing.
+No incoming selection steals focus.
 
 Raw OpenCode V2 results are stored in `state.content`, not CodeNomad's normalized `state.output` field.
 The reader preserves text blocks in order as plain text, retains non-text blocks as readable JSON,
@@ -647,8 +657,8 @@ survives repaints until the next deliberate Inspect. Rendered prose always wraps
 governs Source. Rendering is bounded (1 MiB per text, 200 blocks / 1 MiB per region) and falls back to plain
 text if the renderer is unavailable.
 
-Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections,
-collapse/close and refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
+Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections and
+refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
 and provides a horizontal scrollbar **inside that input/output reader**, for raw, Pretty JSON and Readable
 text blocks alike. The other reader's wrapping/scrolling/divider is untouched. Native labeled checkboxes work
 with Tab/Space; focused readers support keyboard scrolling. Wrap changes are CSS-only, without reparsing,
@@ -722,7 +732,7 @@ available result, not recoverable originals. Streaming input is explicitly a **n
 empty/falsy/string values, running output, error and missing output remain distinct. Response reads are bounded
 to 16 MiB, selected parts to 8 MiB UTF-8, and pretty-rendered input/output to 8 MiB combined. Oversize is refused,
 never silently cropped. Only one selected snapshot is retained; no pins, durable history or all-history polling.
-A pane reload can reread the server's current selection (scroll/collapse state is page-local); server restart
+A pane reload can reread the server's current selection (scroll state is page-local); server restart
 loses the mailbox, and an already-open pane labels any last snapshot until another deliberate Inspect click.
 
 **Activate:** reload the unpacked extension in `chrome://extensions`, reload CodeNomad, then (when no

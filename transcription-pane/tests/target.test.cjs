@@ -84,7 +84,10 @@ test('explicit validated native target has full server identity, ACK, versioned 
   assert.equal(saved.events,undefined); assert.equal(saved.text,undefined); assert.equal(saved.bindingRef,null);
   assert.equal(f.storage.get('pane_backend_v1'),'claude'); assert.equal(f.box.value,'draft remains');
   assert.equal(f.el('send-btn').disabled,true); assert.equal(f.el('refine-btn').disabled,false);
-  assert.match(f.el('target-pill').textContent,/Claude.*11111111.*windows-history.*read-only/);
+  // Round 9a: the badge shows the name; the UUID and source are on hover.
+  assert.match(f.el('target-pill').textContent,/Claude.*Native history.*read-only/);
+  assert.doesNotMatch(f.el('target-pill').textContent,/11111111/);
+  assert.match(f.el('target-pill').title,/11111111[\s\S]*windows-history/);
   assert.match(f.el('cache-info').textContent,/—/);
 });
 test('target channel presence is explicit, schema bounded, duplicate actions rejected and absent editor never applies a target', async () => {

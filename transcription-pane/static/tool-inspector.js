@@ -18,7 +18,7 @@
   const sizeLabels = new WeakMap();
   let cursor = null, selected = null, snapshot = null, generation = 0;
   let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
-  let recordController = null, collapsed = false, artifactController = null, artifactSnapshot = null;
+  let recordController = null, artifactController = null, artifactSnapshot = null;
 
   async function json(url, options = {}) {
     const response = await fetch(url, { cache: 'no-store', ...options,
@@ -55,6 +55,13 @@
   function note(text, error = false) {
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
+  }
+  // The call's own time (the time the conversation shows), human-readable; unknown stays blank.
+  function callTime(stamp) {
+    const time = new Date(stamp);
+    if (!Number.isFinite(stamp) || stamp <= 0 || Number.isNaN(time.getTime())) return '';
+    return time.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
+      hour: 'numeric', minute: '2-digit', second: '2-digit' });
   }
   // @beacon[
   //   id=opc-pane@prettyJSON,
@@ -324,6 +331,8 @@
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
     $('inspector-artifact-read').hidden = snapshot.backend !== 'claude' || !snapshot.artifactRef;
+    const time = callTime(snapshot.time);
+    if ($('inspector-time').textContent !== (time && '· ' + time)) $('inspector-time').textContent = time && '· ' + time;
   }
 
   function sameNativeIdentity(a, b) {
@@ -344,7 +353,8 @@
       throw Object.assign(new Error('Selected native source/identity changed'), { status: 409 });
     }
     const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef,
-      live:host && raw.live, terminal:!host || raw.terminal };
+      live:host && raw.live, terminal:!host || raw.terminal,
+      time: typeof raw.time === 'number' ? raw.time * 1000 : null };
     for (const kind of ['input', 'output']) {
       const available = raw[kind + 'Availability'] === 'stored', count = raw[kind + 'Bytes'];
       if (available ? typeof raw[kind] !== 'string' || !Number.isSafeInteger(count) || count < 0 || bytes(raw[kind]) !== count :
@@ -402,7 +412,7 @@
   //   id=opc-pane@selectInspection,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call; close and stale reads cannot resurrect it.,
+  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call; stale reads cannot resurrect an old one. The panel never closes.,
   // ]
   function selectInspection(mail) {
     const key = `${mail.epoch}:${mail.revision}`;
@@ -420,8 +430,8 @@
     snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
     painted.delete(input); painted.delete(output);
     sourceChoice.input.clear(); sourceChoice.output.clear();
-    panel.hidden = false;
-    $('inspector-outer-divider').hidden = collapsed;
+    panel.classList.toggle('held', true);
+    $('inspector-outer-divider').hidden = false;
     $('inspector-title').textContent = selected.toolName || selected.association?.toolName || 'Tool inspector';
     $('inspector-origin').textContent = selected.backend === 'claude' ?
       `Claude · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
@@ -430,6 +440,7 @@
     input.scrollLeft = output.scrollLeft = 0;
     $('inspector-input-label').textContent = 'Input'; $('inspector-output-label').textContent = 'Output';
     sizeLabels.delete($('inspector-input-label')); sizeLabels.delete($('inspector-output-label'));
+    $('inspector-time').textContent = '';
     note('Reading selected stored call…'); // Incoming selections never focus an element.
   }
 
@@ -451,7 +462,8 @@
       const native = held.backend === 'claude';
       if (!native && (data.backend === 'claude' || data.part?.id !== held.partId || data.part?.type !== 'tool'))
         throw Object.assign(new Error('Selected tool association changed'), {status:409});
-      const rawSnapshot = native ? nativeSnapshot(data, held) : toolSnapshotText(data.part.state || {}, data.rawState), status = rawSnapshot.status;
+      const rawSnapshot = native ? nativeSnapshot(data, held) : { ...toolSnapshotText(data.part.state || {}, data.rawState),
+        time: data.part.state?.time?.start ?? null }, status = rawSnapshot.status;
       const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Budget for the largest combination of independent ON/OFF states. Optional
@@ -493,20 +505,6 @@
       if (selected) note(`Selection relay unavailable: ${error.message} · held call retained`, true);
     } finally { polling = false; }
   }
-  async function closeInspection() {
-    const held = selected;
-    generation++; recordController?.abort(); resetArtifact(); selected = null; snapshot = null;
-    panel.hidden = true; $('inspector-outer-divider').hidden = true;
-    input.textContent = ''; output.textContent = '';
-    painted.delete(input); painted.delete(output);
-    if (!held) return;
-    // Compare-and-clear cannot erase a click that arrived after this one.
-    try {
-      await json('/api/tool-selection/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ epoch: held.epoch, revision: held.revision }) });
-    } catch { /* Local consumed cursor still prevents reopening the old revision. */ }
-  }
-
   function resize(divider, container, property, initial, minimum, maximum) {
     let percentage = initial, dragging = null;
     const apply = value => {
@@ -540,7 +538,6 @@
   }
   resize($('inspector-divider'), $('inspector-content'), '--inspector-input-height', 45, 15, 85);
   resize($('inspector-outer-divider'), $('work-area'), '--inspector-height', 55, 25, 70);
-  $('inspector-close').onclick = closeInspection;
   $('inspector-artifact-read').onclick = readArtifact;
   $('inspector-artifact-copy').onclick = async () => {
     if (!artifactSnapshot) return;
@@ -549,12 +546,6 @@
     catch { if (version === generation) note('Saved-artifact clipboard unavailable; select the separate saved text manually.', true); }
   };
   $('inspector-retry').onclick = () => { terminal = false; nextRead = 0; failures = 0; void pollInspection(); };
-  $('inspector-collapse').onclick = () => {
-    collapsed = !collapsed; panel.classList.toggle('collapsed', collapsed);
-    $('inspector-outer-divider').hidden = collapsed;
-    $('inspector-collapse').textContent = collapsed ? 'expand' : 'collapse';
-    $('inspector-collapse').setAttribute('aria-expanded', String(!collapsed));
-  };
   for (const kind of ['input', 'output']) {
     const wrapToggle = $('inspector-wrap-' + kind), region = kind === 'input' ? input : output;
     wrapToggle.checked = true;

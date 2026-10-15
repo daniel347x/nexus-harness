@@ -1732,7 +1732,8 @@ class ClaudeReader:
                             inputBytes=counts[0], outputBytes=counts[1], status=status,
                             inputAvailability="stored" if inp is not None else "missing",
                             outputAvailability="stored" if out is not None else status,
-                            caption="stored", artifactRef=artifact, provenance="recorded-jsonl")
+                            caption="stored", artifactRef=artifact, provenance="recorded-jsonl",
+                            time=getattr(record, "time", None))
 
     def artifact(self, artifactRef, callRef, fileEpoch):
         with self.lock:

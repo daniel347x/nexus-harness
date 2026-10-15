@@ -59,7 +59,7 @@ function fixture() {
     },
   };
   // No production page globals: expose closure state only in this isolated fixture.
-  const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, closeInspection, render,
+  const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, render,
       prettyJSON, rawMembers, readArtifact, markdownLike, readingView, numberedNote,
      state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
    vm.runInNewContext(shared, ctx);
@@ -164,15 +164,15 @@ test('native complete backend/record/block/call/FileEpoch/source/count discrimin
   assert.equal(f.api.state().snapshot,null); assert.equal(f.api.state().terminal,true);
 });
 
-test('native delayed read cannot repaint after Close or another-backend selection; both orderings', async () => {
-  for (const action of ['close','opencode']) {
+test('native delayed read cannot repaint after a newer native or another-backend selection; both orderings', async () => {
+  for (const action of ['native','opencode']) {
     const f = fixture(); let resolve;
     f.mailbox(nativeMail()); f.hook(()=>new Promise(r=>resolve=r));
     const pending = f.api.pollInspection(); await new Promise(setImmediate);
-    if (action==='close') await f.api.closeInspection(); else f.api.selectInspection(mail(2));
+    f.api.selectInspection(action==='native' ? nativeMail(2) : mail(2));
     resolve(nativeRecord('late native','late output')); await pending;
     assert.equal(f.api.state().snapshot,null); assert.ok(!f.el('inspector-input').textContent.includes('late native'));
-    assert.equal(f.el('tool-inspector').hidden,action==='close');
+    assert.equal(f.el('tool-inspector').classList.contains('held'),true);
   }
   const f = fixture(); f.mailbox(nativeMail()); f.response(nativeRecord('first','output')); await f.api.pollInspection();
   f.api.selectInspection(mail(2)); assert.equal(f.api.state().snapshot,null);
@@ -202,13 +202,13 @@ test('saved artifact is explicit separate raw/count/view with stale-generation g
   await f.el('inspector-artifact-copy').onclick(); assert.equal(f.copies.at(-1),'saved 🌈');
   await f.el('inspector-copy-output').onclick(); assert.equal(f.copies.at(-1),'recorded stub');
   let resolve; f.artifactHook(()=>new Promise(r=>resolve=r));
-  const pending=f.api.readArtifact(); await new Promise(setImmediate); await f.api.closeInspection();
+  const pending=f.api.readArtifact(); await new Promise(setImmediate); f.api.selectInspection(nativeMail(2));
   resolve({schemaVersion:1,backend:'claude',artifactRef:'artifact-ref',callRef:'call-ref',fileEpoch:'file-epoch',
     text:'late',bytes:4,availability:'stored',completeness:'full'}); await pending;
   assert.equal(f.el('inspector-artifact').hidden,true); assert.equal(f.el('inspector-artifact-text').textContent,'');
 });
 
-test('Word wrap is independent, CSS-only with active selections, page-local and retained across calls/close', async () => {
+test('Word wrap is independent, CSS-only with active selections, page-local and retained across calls', async () => {
   const f = fixture(); f.response(record({status:'completed',input:'{"doc":"first\\nsecond"}',output:'line1\nline2'}));
   await f.api.pollInspection();
   const input = f.el('inspector-input'), output = f.el('inspector-output');
@@ -227,7 +227,7 @@ test('Word wrap is independent, CSS-only with active selections, page-local and 
     await f.el('inspector-copy-input').onclick(); assert.equal(f.copies.at(-1),'{"doc":"first\\nsecond"}');
   }
   f.api.selectInspection(mail(2,'prt_b')); assert.ok(input.classList.contains('inspector-nowrap'));
-  await f.api.closeInspection(); f.api.selectInspection(mail(3,'prt_c')); assert.equal(f.el('inspector-wrap-input').checked,false);
+  f.api.selectInspection(mail(3,'prt_c')); assert.equal(f.el('inspector-wrap-input').checked,false);
   assert.equal(fixture().el('inspector-wrap-input').checked,true);
 });
 
@@ -368,21 +368,34 @@ test('delayed old response cannot overwrite a later deliberate click, including 
   f.api.selectInspection(mail(3, 'prt_b')); assert.equal(f.api.state().snapshot, null);
 });
 
-test('close rejects pending results, clears memory, ignores consumed revision, accepts newer deliberate click', async () => {
-  const f = fixture(); let release;
-  f.hook(() => new Promise(resolve => { release = resolve; }));
-  const pending = f.api.pollInspection(); await new Promise(setImmediate);
-  await f.api.closeInspection(); release(record({ status: 'completed', output: 'old', input: {} })); await pending;
-  assert.equal(f.api.state().selected, null); assert.equal(f.api.state().snapshot, null);
-  assert.equal(f.el('tool-inspector').hidden, true);
-  f.mailbox(mail()); await f.api.pollInspection(); assert.equal(f.el('tool-inspector').hidden, true);
-  f.hook(null); f.mailbox(mail(3, 'prt_b')); f.response(record({ status: 'completed', input: {}, output: 'new' }, 3, 'prt_b'));
-  await f.api.pollInspection(); assert.equal(f.el('tool-inspector').hidden, false);
+test('round 9a: the pane never closes; it holds a call from the first click and clears nothing on the server', async () => {
+  const f = fixture();
+  assert.equal(f.el('tool-inspector').classList.contains('held'), false);
+  await f.api.pollInspection(); assert.equal(f.el('tool-inspector').classList.contains('held'), true);
+  assert.equal(f.el('inspector-outer-divider').hidden, false);
+  assert.ok(!f.requests.some(([url]) => url === '/api/tool-selection/clear'));
+  assert.equal(f.el('inspector-close').onclick, undefined); assert.equal(f.el('inspector-collapse').onclick, undefined);
+  f.mailbox({ epoch: 'epoch', revision: 2, selection: null }); f.advance(); await f.api.pollInspection();
+  assert.equal(f.el('tool-inspector').classList.contains('held'), true); assert.ok(f.api.state().snapshot);
 });
 
-test('compare-and-clear never erases a newer click arriving before close POST; polling never overlaps', async () => {
+test('round 9a: the head row shows the call time (OpenCode part start, native record seconds); unknown stays blank', async () => {
+  const f = fixture(), start = Date.UTC(2026, 9, 15, 20, 10, 3);
+  f.response(record({ status: 'completed', input: {}, output: 'x', time: { start, end: start + 900 } })); await f.api.pollInspection();
+  const shown = f.el('inspector-time').textContent;
+  assert.match(shown, /^· .*2026/); assert.ok(shown.includes(new Date(start).toLocaleString('en-US', { second: '2-digit' }).slice(-2)));
+  f.api.selectInspection(mail(2)); assert.equal(f.el('inspector-time').textContent, '');
+  f.response(record({ status: 'completed', input: {}, output: 'x' }, 2)); await f.api.readInspection();
+  assert.equal(f.el('inspector-time').textContent, '');
+  const g = fixture(), data = nativeRecord('in', 'out'); data.snapshot.time = start / 1000;
+  g.mailbox(nativeMail()); g.response(data); await g.api.pollInspection();
+  assert.equal(g.el('inspector-time').textContent, shown);
+  assert.equal(g.el('inspector-title').textContent, 'mcp__workflowy__anchor');
+});
+
+test('a newer click is always taken; polling never overlaps', async () => {
   const f = fixture(); await f.api.pollInspection();
-  f.mailbox(mail(2, 'prt_b')); await f.api.closeInspection();
+  f.mailbox(mail(2, 'prt_b'));
   f.response(record({ status: 'completed', input: {}, output: 'B' }, 2, 'prt_b')); await f.api.pollInspection();
   assert.equal(f.api.state().selected.partId, 'prt_b');
   let release; f.hook(() => new Promise(resolve => { release = resolve; }));
@@ -406,7 +419,7 @@ test('offline/missing/mismatched records retain labeled snapshot, throttle retri
 test('restart/clear does not erase held snapshot or read a different service until another click', async () => {
   const f = fixture(); await f.api.pollInspection(); const n = f.reads.length;
   f.mailbox({ epoch: 'new_epoch', revision: 0, selection: null }); f.advance(); await f.api.pollInspection();
-  assert.equal(f.api.state().disconnected, true); assert.equal(f.el('tool-inspector').hidden, false);
+  assert.equal(f.api.state().disconnected, true); assert.equal(f.el('tool-inspector').classList.contains('held'), true);
   assert.match(f.el('inspector-note').textContent, /restarted.*snapshot retained/);
   f.advance(); await f.api.pollInspection(); assert.equal(f.reads.length, n);
 });
@@ -432,14 +445,12 @@ test('text selection, scroll and divider survive streaming updates; reading neve
   f.advance(); await f.api.pollInspection(); assert.equal(divider.attributes['aria-valuenow'], 35);
 });
 
-test('collapse retains selection; copy is explicit and never modifies transcript, context or target', async () => {
+test('copy is explicit, keeps the selection and never modifies transcript, context or target', async () => {
   const f = fixture(); await f.api.pollInspection();
   const selection = f.api.state().selected;
-  f.el('inspector-collapse').onclick(); assert.equal(f.el('tool-inspector').classList.contains('collapsed'), true);
-  assert.equal(f.el('inspector-outer-divider').hidden, true); assert.equal(f.api.state().selected, selection);
   await f.el('inspector-copy-input').onclick(); assert.equal(f.copies[0], f.api.state().snapshot.input);
   f.denyClipboard(); await f.el('inspector-copy-output').onclick(); assert.match(f.el('inspector-note').textContent, /Clipboard unavailable/);
-  f.el('inspector-collapse').onclick(); assert.equal(f.el('inspector-outer-divider').hidden, false);
+  assert.equal(f.api.state().selected, selection);
 });
 
 test('oversized snapshots fail visibly without a falsely full cropped display', async () => {
