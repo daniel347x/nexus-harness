@@ -28,7 +28,7 @@
     const identity=t=>env({targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,capabilities:t.capabilities});
      const live=()=>({state:'ready',owner:'live',pending_message_uuids:inert.busy?['busy-turn']:[],controls_effective:{...inert.effective},
        setting_control_state:inert.controlApplied?'applied':'pending',
-      setting_control_pending:false,settings_mismatch:false,background_unsettled:false,native_retry_active:false,pending_escalations:[],pending_recovery:null});
+      setting_control_pending:false,settings_mismatch:false,background_unsettled:false,native_retry_active:false,pending_escalations:[],pending_recovery:inert.pendingRecovery||null});
     const response=(data,status=200)=>new Response(JSON.stringify(data),{status});
     inert.transport=async(url,opts={})=>{
       url=String(url);const body=opts.body?JSON.parse(opts.body):null,q=new URL(url,'http://inert').searchParams,path=url.split('?')[0];
@@ -52,7 +52,8 @@
       }
       if(path==='/api/claude/send'){
         if(t.role!=='Manager'||t.source!=='host')return response({error:'view-only'},409);
-        if(inert.busy)return response({error:'busy: idle-only; Wait or Interrupt explicitly'},409);
+        // Like the real host: a plain Send needs an idle Manager; a steer joins its open turn.
+        if(inert.busy&&body.steer!==true)return response({error:'busy: idle-only; Wait or Interrupt explicitly'},409);
         const saved=JSON.parse(inert.store.get('pane_claude_send_v1:'+t.executionId+'/'+t.generation)||'null');
         inert.durability.push({saved,body,originals:JSON.parse(inert.store.get('pane_originals_v1')||'[]'),draft:inert.store.get('pane_draft')});
         const receipt={execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
@@ -178,14 +179,35 @@
     check('lost POST response preserves draft and uncertain visible receipt',box.value==='lost POST response must reconcile same UUID'&&api.state.claudeSend.uncertain&&/uncertain yes/i.test(el('claude-send-receipt').textContent));
     await api.pollClaudeManager();await api.sendClaude();
     check('lost POST recovery queries same UUID, never duplicates Send',posts().length===lostCount&&inert.requests.some(r=>r.url.startsWith('/api/claude/receipt?')&&new URL(r.url,'http://inert').searchParams.get('messageUuid')===lostId));
-    await ack();draft('busy Manager keeps this draft');inert.busy=true;await api.pollClaudeManager();const busyPosts=posts().length;
-    await api.sendClaude();el('claude-wait').click();await sleep(20);
-    check('busy Send and explicit Wait preserve draft with no hidden queue',posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
+    // Mid-turn steering (38485af): Send to a busy Manager is one host steer, queued then delivered
+    // at its next tool step in the same turn; never the after-the-turn queue, never resent.
+    await ack();draft('busy Manager steer 😀');inert.busy=true;await api.pollClaudeManager();const steerPosts=posts().length;
+    await api.sendClaude();
+    check('busy Send is one host steer journaled before its POST, draft kept until queued, no after-the-turn queue',
+      posts().length===steerPosts+1&&posts().at(-1).body.steer===true&&api.state.claudeSend.steer===true&&
+      inert.durability.at(-1).saved?.messageUuid===posts().at(-1).body.messageUuid&&inert.durability.at(-1).saved?.steer===true&&
+      box.value==='busy Manager steer 😀'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
+    Object.assign(lastReceipt(),{queued:true,status:'queued'});await api.pollClaudeManager();
+    check('queued steer clears the unchanged draft and reads queued, not delivered',
+      box.value===''&&/^Steer .* queued yes · delivered no/.test(el('claude-send-receipt').textContent));
+    draft('second thought while queued');await api.sendClaude();
+    check('one steer in flight: a second busy Send waits for delivery, draft kept, nothing posted',
+      posts().length===steerPosts+1&&box.value==='second thought while queued'&&/previous message is queued for the Manager, not delivered yet/.test(el('status').textContent));
+    await ack({delivered:true,status:'delivered'});
+    check('the steer\'s exact echo confirms delivery and never clears the newer draft',
+      /queued yes · delivered yes/.test(el('claude-send-receipt').textContent)&&box.value==='second thought while queued'&&posts().length===steerPosts+1);
+    // What the host withholds every message for still refuses: a pending crash recovery.
+    draft('busy Manager keeps this draft');inert.pendingRecovery='rec-1';await api.pollClaudeManager();const busyPosts=posts().length;
+    await api.sendClaude();
+    check('a pending recovery still refuses a busy Send: draft kept, nothing posted or queued',
+      posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&/Not sent — the Manager is busy/.test(el('status').textContent));
+    el('claude-wait').click();await sleep(20);
+    check('explicit Wait preserves the draft and sends nothing, no hidden queue',posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
     const controlsBefore=controlPosts().length,providerBefore=JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')));box.focus();el('claude-interrupt-now').click();
     await until(()=>controlPosts().length===controlsBefore+1&&!api.state.claudeControlSending);
     check('Interrupt is a deliberate native control, never draft Send',controlPosts().at(-1).body.operation==='interrupt'&&posts().length===busyPosts&&box.value==='busy Manager keeps this draft');
     check('native control completion leaves dictation focus intact',d.activeElement===box);
-    inert.busy=false;await api.pollClaudeManager();
+    inert.busy=false;inert.pendingRecovery=null;await api.pollClaudeManager();
     el('claude-model').value='claude-sonnet-5-5';box.focus();el('claude-model-apply').click();await until(()=>controlPosts().length===controlsBefore+2&&!api.state.claudeControlSending);await api.pollClaudeManager();
     check('actual labeled Apply model gets native applied effective readback',controlPosts().at(-1).body.model==='claude-sonnet-5-5'&&/claude-sonnet-5-5/.test(el('claude-effective').textContent));
     el('claude-effort').value='high';box.focus();el('claude-effort-apply').click();await until(()=>controlPosts().length===controlsBefore+3&&!api.state.claudeControlSending);await api.pollClaudeManager();
