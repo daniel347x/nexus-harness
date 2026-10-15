@@ -160,6 +160,14 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .glance-id { font-family:var(--mono); user-select:all; }
 .glance-copy { cursor:pointer; user-select:none; padding:0 3px; border-radius:3px; color:var(--side-meta); }
 .glance-copy:hover { color:var(--text); background:var(--surface-3); } .glance-copy.copied { color:var(--side-live); }
+/* "Open in CodeNomad" and what became of it */
+.glance-focus { display:flex; flex-wrap:wrap; gap:6px; align-items:baseline; margin-top:4px; }
+.focus-open { font:inherit; padding:1px 8px; border:1px solid var(--backend-opencode); border-radius:3px; background:transparent; color:var(--backend-opencode); cursor:pointer; }
+.focus-open:hover:not(:disabled) { background:var(--surface-3); } .focus-open:disabled { opacity:.5; cursor:default; }
+.focus-status { color:var(--side-meta); overflow-wrap:anywhere; }
+.focus-status[data-state=done] { color:var(--side-live); }
+.focus-status[data-state=failed], .focus-status[data-state=expired] { color:var(--error-text); }
+.focus-status[data-missing-tab=true] { color:var(--text); }
 .role-badge { display:inline-block; margin-right:5px; padding:0 5px; border:1px solid currentColor; border-radius:8px; font-size:var(--badge-fs); font-weight:650; line-height:14px; color:var(--badge-other); vertical-align:1px; }
 .role-badge[data-role=manager] { color:var(--badge-manager); } .role-badge[data-role=conductor] { color:var(--badge-conductor); }
 .role-badge[data-role=quick-worker] { color:var(--badge-quick); } .role-badge[data-role=helper] { color:var(--badge-helper); }

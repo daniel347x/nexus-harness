@@ -15,6 +15,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/tool-selection        pane-only independent inspector epoch/revision/selection (memory only)
   POST /api/tool-selection/clear  pane-only JSON compare-and-clear; retain click ordering watermark
   GET  /api/tool-record           pane-only revision-bound, locally associated selected tool part; bounded read
+  POST /api/focus-request         pane-only JSON "Open in CodeNomad" {sessionId, directory, title, parentId, nonce}
+  GET  /api/focus-request         the current request and its state (pane, or a CodeNomad page with ?watcherId=)
+  POST /api/focus-request/claim   CodeNomad text/plain compare-and-claim {nonce, watcherId, visible}
+  POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
 """
 from __future__ import annotations
 
@@ -42,6 +46,7 @@ from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCod
 from claude_live import ClaudeFacade  # noqa: E402
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
+from codenomad_focus import FocusRequests  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -55,6 +60,9 @@ TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
 _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
+_focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
+FOCUS_BODY_LIMIT = 8 * 1024
+FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 
 
 def configured_claude_reader():
@@ -1033,6 +1041,52 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, {"schemaVersion": 1, "backend": "opencode", "status": e.status, "error": str(e)})
 
+    # @beacon[
+    #   id=opc-pane@Handler._focus_route,
+    #   slice_labels=opc-pane,opc-codenomad-tools,
+    #   kind=ast,
+    #   comment="Open in CodeNomad" routes: the pane (same-origin JSON) posts and polls one request; a CodeNomad page (exact origin, text/plain simple requests, CORS to that origin only) polls with its watcherId, claims and reports. Bounded bodies, strict fields, memory only.,
+    # ]
+    def _focus_route(self, path, query):
+        origin = self.headers.get("Origin")
+        watcher = origin in CODENOMAD_ORIGINS and len(self.headers.get_all("Origin", [])) == 1
+        cors = origin if watcher else False
+        focus = getattr(self.server, "focus_requests", _focus_requests)
+        try:
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if path == "/api/focus-request" and self.command == "GET":
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), max_num_fields=2)
+                except ValueError:
+                    q = None
+                if watcher:
+                    if q is None or set(q) != {"watcherId"} or len(q["watcherId"]) != 1:
+                        raise ToolError(400, "a CodeNomad page polls with exactly one watcherId")
+                    return self._json(200, focus.snapshot(q["watcherId"][0]), cors=cors)
+                self._claude_origin()
+                if q:
+                    raise ToolError(400, "the pane polls without a query")
+                return self._json(200, focus.snapshot())
+            if path == "/api/focus-request" and self.command == "POST":
+                self._claude_origin()
+                if query or ctype != "application/json":
+                    raise ToolError(403, "pane JSON request only")
+                return self._json(200, focus.request(self._bounded_json(FOCUS_BODY_LIMIT)))
+            if path in ("/api/focus-request/claim", "/api/focus-request/report") and self.command == "POST":
+                if not watcher:
+                    raise ToolError(403, "exact CodeNomad origin required")
+                if query or ctype != "text/plain":
+                    raise ToolError(403, "CodeNomad text/plain only")
+                d = self._bounded_json(FOCUS_BODY_LIMIT)
+                return self._json(200, focus.claim(d) if path.endswith("/claim") else focus.report(d), cors=cors)
+            raise ToolError(405, "method not allowed")
+        except ToolError as e:
+            return self._json(e.code, {"error": str(e)}, cors=cors)
+        except ValueError as e:
+            return self._json(400, {"error": str(e)}, cors=cors)
+        except ReaderError as e:
+            return self._json(e.code, {"error": str(e)})
+
     # ---- OpenCode proxy
     def _proxy(self):
         path = self.path[len("/oc"):] or "/"
@@ -1058,6 +1112,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tool_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/opencode/"):
             return self._opencode_route(parsed.path, parsed.query)
+        if parsed.path in FOCUS_PATHS:
+            return self._focus_route(parsed.path, parsed.query)
         if self.path == "/api/send":
             # Only the pane submits here, not the cross-origin watcher. No CORS
             # grant and no arbitrary browser-control/model mutation endpoint.
@@ -1127,6 +1183,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "OpenCode sidebar routes grant no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
+        if urlsplit(self.path).path in FOCUS_PATHS:
+            return self._json(403, {"error": "Open in CodeNomad grants no cross-origin preflight"})
         if self.path == "/api/send":
             return self._json(403, {"error": "pane same-origin Send only"})
         self.send_response(204)

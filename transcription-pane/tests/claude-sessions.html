@@ -165,6 +165,17 @@
     program.querySelector('.oc-item .session-open').click();await sleep(80);
     check('round 7: clicking an OpenCode row opens a glance under it and never changes the conversation view',
       d.querySelector('.oc-glance')?.textContent.includes('all done.')&&d.querySelector('.oc-glance').textContent.includes('ses_glance0001')&&w.fixture.glance===1&&api.state.session===selectedBefore&&api.state.generation===generationBefore);
+    // ---- round 8: Open in CodeNomad on the glance (real markup): one request with the session's folder, then its state
+    const focusPosts=[];const glanceFetch=w.fetch;w.fetch=async(url,opts)=>{if(String(url)==='/api/focus-request'){const b=opts?.body?JSON.parse(opts.body):null;if(b)focusPosts.push(b);
+      return new Response(JSON.stringify({schemaVersion:1,request:{nonce:(b || focusPosts.at(-1)).nonce,state:'pending',missingTab:null,noPage:false,outcome:null}}));}return glanceFetch(url,opts);};
+    const focusButton=d.querySelector('.oc-glance .focus-open');
+    check('round 8: the glance offers Open in CodeNomad, disabled while OpenCode gave no folder',focusButton?.textContent==='Open in CodeNomad'&&focusButton.disabled===true);
+    api.state.oc.rows[0].directory='/mnt/e/repos/quick-worker';api.inventory();
+    d.querySelector('.oc-glance .focus-open').click();await sleep(80);
+    check('round 8: a click posts the session and its folder and says it is waiting, the conversation view unchanged',
+      focusPosts.length===1&&focusPosts[0].sessionId==='ses_glance0001'&&focusPosts[0].directory==='/mnt/e/repos/quick-worker'&&
+      /waiting for CodeNomad/.test(d.querySelector('.oc-glance .focus-status')?.textContent || '')&&d.querySelector('.oc-glance .focus-open').disabled===true&&
+      api.state.session===selectedBefore&&api.state.generation===generationBefore);
     w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);

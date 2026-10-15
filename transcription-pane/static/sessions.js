@@ -11,6 +11,8 @@
   // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 400, OC_POLL_MS = 15000;
+  // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
+  const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
@@ -46,6 +48,7 @@
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map() };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
@@ -459,11 +462,64 @@
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         box.append(list);
       }
+      box.append(focusLine(id,d));
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
       copy.title='Copy '+id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
       foot.append(element('span',id,'glance-id'),copy,refresh,element('span','· whole transcript: CodeNomad','glance-who'));box.append(foot);
       return box;
+    }
+    // The glance's "Open in CodeNomad" button and what became of the latest request for this session.
+    function focusLine(id,d) {
+      const row=state.oc.rows.find(r=>r.id===id),directory=d?.directory || row?.directory || null;
+      const line=element('div',undefined,'glance-focus'),button=element('button','Open in CodeNomad','focus-open');button.type='button';
+      const f=state.focus?.sessionId===id?state.focus:null,busy=!!f && !FOCUS_FINAL.includes(f.state);
+      button.disabled=!directory || busy;
+      button.title=directory?'Show this session in the CodeNomad page beside the pane: its workspace tab for '+directory+', then its row in the session list':'OpenCode did not say which folder this session runs in';
+      button.onclick=event=>{event?.stopPropagation?.();void openInCodeNomad(id,{directory,title:d?.title || row?.title || null,parentId:d?.parentId || row?.parentId || null});};
+      line.append(button);
+      if(f){const status=element('span',focusText(f),'focus-status');status.dataset.state=f.state;if(f.missingTab)status.dataset.missingTab='true';line.append(status);}
+      return line;
+    }
+    function focusText(f) {
+      if(f.state==='posting')return 'asking CodeNomad …';
+      if(f.state==='pending')return f.missingTab?(f.missingTab.message?'✗ '+f.missingTab.message:'Open the CodeNomad tab for '+f.directory+': this finishes by itself once it is open (waiting up to a minute)'):
+        f.noPage?'No CodeNomad page is answering yet: is the CodeNomad tab open and the extension loaded? (still waiting)':'waiting for CodeNomad …';
+      if(f.state==='claimed')return 'CodeNomad is switching to it …';
+      if(f.state==='done')return '✓ shown in CodeNomad';
+      return '✗ '+(f.outcome?.message || f.error || f.state);
+    }
+    // @beacon[
+    //   id=opc-pane@openInCodeNomad,
+    //   slice_labels=opc-pane,opc-codenomad-tools,
+    //   kind=ast,
+    //   comment=The glance's Open in CodeNomad: posts one focus request (session id, folder, title) to the pane server, then follows it (pending → claimed → done / failed / expired; a missing workspace tab says which folder to open and waits); never touches the Claude conversation view.,
+    // ]
+    async function openInCodeNomad(id,{directory,title=null,parentId=null}) {
+      if(!directory)return;
+      const nonce=globalThis.crypto?.randomUUID?.() || ('focus-'+Date.now()+'-'+Math.random().toString(36).slice(2));
+      state.focus={sessionId:id,nonce,directory,state:'posting'};inventory();
+      try {
+        const data=await json('/api/focus-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:id,directory,title:title?String(title).slice(0,400):null,parentId,nonce})});
+        focusAccept(data,nonce);
+      } catch(e) {if(state.focus?.nonce===nonce)state.focus={...state.focus,state:'failed',error:'the pane server refused: '+e.message};}
+      state.focusNextPoll=Date.now()+FOCUS_POLL_MS;inventory();
+    }
+    function focusAccept(data,nonce) {
+      const r=data?.request;
+      if(!data || data.schemaVersion!==1 || !r || r.nonce!==nonce)throw new Error('the pane server no longer holds this request');
+      if(state.focus?.nonce!==nonce)return false;
+      const missingTab=r.missingTab && typeof r.missingTab==='object'?{message:typeof r.missingTab.message==='string'?r.missingTab.message:null}:null;
+      const next={...state.focus,state:String(r.state),missingTab,noPage:r.noPage===true,outcome:r.outcome || null},changed=focusText(next)!==focusText(state.focus);
+      state.focus=next;return changed;
+    }
+    async function focusPoll() {
+      const f=state.focus;if(!f || state.focusBusy || f.state==='posting' || FOCUS_FINAL.includes(f.state))return;
+      state.focusBusy=true;let changed=false;
+      try {changed=focusAccept(await json('/api/focus-request'),f.nonce);}
+      catch(e) {if(state.focus?.nonce===f.nonce){state.focus={...state.focus,state:'failed',error:e.message};changed=true;}}
+      finally {state.focusBusy=false;state.focusNextPoll=Date.now()+FOCUS_POLL_MS;}
+      if(changed)inventory();
     }
     function ocItem(it,crumb=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale;
@@ -514,7 +570,8 @@
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'});
       const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[],newest:0};groups.set(g.key,group);}return group;};
       if(filter==='all') {
-        for(const p of tree.programs){const group=groupFor(programGroup(p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;}
+        for(const p of tree.programs){const group=groupFor(programGroup(p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
+          if(p.live)group.liveNewest=Math.max(group.liveNewest || 0,p.newest);}
       } else {
         for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
       }
@@ -526,8 +583,12 @@
         const group=groupFor(groupOf(row));
         group.rows.push(row);group.newest=Math.max(group.newest,created(row));matching++;
       }
-      const rank=g=>g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:3;
-      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || b.newest-a.newest);
+      // Live programs first: a program group holding a running program comes before one that holds none (the
+      // newest running program first), so today's live work never sits below a page of ended programs. Within a
+      // group, live programs lead too (programBlock order below). Without a live one: Full, then Quick.
+      const rank=g=>g.key==='managers'?0:g.programs?(g.liveNewest?1:2):3;
+      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || (rank(a)===1?b.liveNewest-a.liveNewest:0) ||
+        (rank(a)===2?Number(a.key==='programs:quick')-Number(b.key==='programs:quick'):0) || b.newest-a.newest);
       function item(row,{node=null,crumb=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         item.classList.toggle('selected',state.session?.sessionRef===key);item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
@@ -1623,6 +1684,7 @@
         if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
         if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+        if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
@@ -1750,7 +1812,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,shortTitle,setSideWidth};
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

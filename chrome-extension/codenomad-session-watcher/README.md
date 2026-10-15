@@ -21,11 +21,12 @@ Nothing was reloaded/restarted; final U2 checks/handoff and Manager/Dan idle
 authorization must precede activation. Extension reload + CodeNomad reload is
 distinct from a pane-server restart/page reload, with no OpenCode/proxy restart.
 
-Loaded unpacked in Chrome, this extension adds four small features to CodeNomad's loopback page:
+Loaded unpacked in Chrome, this extension adds five small features to CodeNomad's loopback page:
 
 - `watcher.js` reads the visible session labels and reports the open session to the transcription pane.
   In 0.1.7 it also reports that session's scoped model identity and thinking-selector choice.
-  It never clicks, types, switches models or sends prompts itself.
+  It only reads: it never clicks, types, switches models or sends prompts.
+- `session-focus.js` (0.1.13) is **"Open in CodeNomad"**, the extension's only clicks. See below.
 - `message-format.css` gives user and assistant Markdown paragraphs and top-level lists/quotes a full text-line
   gap. Double newlines become paragraph boundaries in CodeNomad; this makes that separation clearly visible.
   It does not rewrite message text or alter nested lists and code blocks.
@@ -66,6 +67,32 @@ Loaded unpacked in Chrome, this extension adds four small features to CodeNomad'
   inspection is independent and is not cleared by session switching. Pending selection is marked immediately;
   an accepted source error stays marked, but a failed relay cannot claim acceptance and removes the highlight.
   This is the current shared local OpenCode service / single-CodeNomad-tab workflow, not remote routing.
+
+## Open in CodeNomad (0.1.13): the only clicks
+
+The pane's OpenCode glance card has an **Open in CodeNomad** button. It posts one request (session id, the
+session's folder, its title) to the pane server. `session-focus.js` polls `GET /api/focus-request` about once a
+second (every 2 s while the page is hidden). A page whose workspace tab matches the folder claims the request
+(nonce + its own watcher id, compare-and-claim; a hidden page waits 1.5 s so a visible one acts first), then:
+
+1. clicks that workspace tab, `button.tab-base[role=tab]` whose `title` is the folder. The folder match is
+   normalized (`E:\…` = `/mnt/e/…`, no trailing slash), and a parent folder matches a subfolder or worktree
+   (the most specific tab wins);
+2. clicks the session row, `.session-item-base[data-session-id=‹id›] button.session-item-select`. A subagent's
+   row first needs its parent's expander. A row the list has not loaded is found with CodeNomad's own session
+   search (the title is typed into "Search sessions", and the box is put back as it was afterwards);
+3. confirms the session is shown (the same visible stream / active row the watcher reports) and reports
+   `done`, or `failed` with a message naming what was missing.
+
+A page with no matching tab says `no-tab` without claiming. The pane then says "Open the CodeNomad tab for
+‹folder›", and the request waits up to a minute, completing by itself once that tab is open. The extension
+never opens a workspace itself.
+
+**The contract.** The extension clicks only to select a workspace tab and a session (plus a subagent's parent
+expander and the session search, to find its row), only when the user asked from the pane. It never types or
+sends a prompt, never switches models or thinking levels, and never changes stored messages. Selectors are
+pinned to CodeNomad 0.20.1 (`SELECTORS` in `session-focus.js`, English "Search sessions" label). After an
+upgrade, a changed control fails visibly in the pane, never silently.
 
 ## Activate an update
 
@@ -159,6 +186,10 @@ and unchanged literal blank lines in code.
 
 Run `node --test tests/tool-previews.test.cjs` for record lookup/cache/lifecycle checks.
 Run `node --test tests/watcher.test.cjs` for session/thinking observation and ordered-report checks.
+Run `node --test tests/session-focus.test.cjs` for Open in CodeNomad's folder matching and pinned selectors;
+`tests/session-focus.html` is a CodeNomad 0.20.1 DOM fixture (tabs, delegated clicks, a virtualized row found
+by search, a missing tab, a changed UI) with mocked pane requests. Headless Chrome
+`--virtual-time-budget=60000 --dump-dom` must report `data-test-passed="true"`.
 Run `node --test tests/tool-inspect.test.cjs` for deliberate selection, stale work, bounded source reads,
 association validation, whole-row replacement/new arrivals, selected identity rehydration, session/instance
 switching, Toggle isolation and native-control preservation. `tests/tool-inspect.html`

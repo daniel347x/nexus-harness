@@ -602,3 +602,58 @@ test('role word first on line 1 and the script prefixes stripped; a name chosen 
   const g=fixture(sessionsOf(s));await g.api.list();
   assert.match(find(g.el('sessions-list'),'session-item')[0].textContent,/^Quick worker:My chosen name/);
 });
+
+// ---------------------------------------------------------------- round 8: Open in CodeNomad, live programs first
+test('Open in CodeNomad on the glance: posts the session, its folder and title, then follows the request (missing tab → which folder to open → done) without touching the conversation view',async()=>{
+  const c=cond(1,'FFFFFF',1),oc=ocRow('focus1',{program:'FFFFFF',kind:'seat',quick:true,conductorN:1,busy:true,directory:'/r/quick-worker',title:'[ap:FFFFFF]-001 ▸ ⚡ quick worker · focus'});
+  const glance={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,title:oc.title,busy:true,directory:'/r/quick-worker',parentId:null,messages:[]};
+  const posts=[];let served={state:'pending',missingTab:null};
+  const transport=(url,opts)=>{
+    if(url==='/api/focus-request' && opts?.method==='POST'){const body=JSON.parse(opts.body);posts.push(body);return {schemaVersion:1,request:{nonce:body.nonce,state:'pending',missingTab:null,noPage:false,outcome:null}};}
+    if(url==='/api/focus-request')return {schemaVersion:1,request:{nonce:posts.at(-1).nonce,...served}};
+    return sessionsOf(c)(url);
+  };
+  const f=fixture(transport,{opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv([oc])});
+  await f.api.list();await f.api.browse(c);await f.flush();const before={session:f.api.state.session,generation:f.api.state.generation,events:f.el('history-events').children.length};
+  await f.api.ocList();find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();await f.flush();
+  const button=()=>find(f.el('sessions-list'),'focus-open')[0],status=()=>find(f.el('sessions-list'),'focus-status')[0]?.textContent || '';
+  assert.equal(button().textContent,'Open in CodeNomad');assert.equal(button().disabled,false);
+  button().onclick({stopPropagation(){}});await f.flush();await f.flush();
+  assert.deepEqual({...posts[0],nonce:undefined},{sessionId:oc.id,directory:'/r/quick-worker',title:oc.title,parentId:null,nonce:undefined});
+  assert.match(status(),/waiting for CodeNomad/);assert.equal(button().disabled,true,'one request at a time');
+  served={state:'pending',missingTab:{folders:['/home/dan']},noPage:false};await f.api.focusPoll();
+  assert.match(status(),/Open the CodeNomad tab for \/r\/quick-worker: this finishes by itself once it is open/);
+  served={state:'claimed'};await f.api.focusPoll();assert.match(status(),/CodeNomad is switching to it/);
+  served={state:'done',outcome:{code:'done',message:'shown in CodeNomad'}};await f.api.focusPoll();
+  assert.match(status(),/✓ shown in CodeNomad/);assert.equal(button().disabled,false);
+  const polls=f.requests.filter(([u])=>u==='/api/focus-request').length;await f.api.focusPoll();
+  assert.equal(f.requests.filter(([u])=>u==='/api/focus-request').length,polls,'a finished request is not polled again');
+  served={state:'failed',outcome:{code:'failed',message:'Clicked the session row in CodeNomad, but the session did not open'}};
+  button().onclick({stopPropagation(){}});await f.flush();await f.flush();await f.api.focusPoll();
+  assert.match(status(),/✗ Clicked the session row/);
+  assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);
+  assert.equal(f.el('history-events').children.length,before.events);assert.equal(f.messages.length,0);
+});
+test('Open in CodeNomad is disabled when OpenCode gave no folder, and a refused request says so',async()=>{
+  const c=cond(1,'GGGGGG',1),oc=ocRow('focus2',{program:'GGGGGG',kind:'seat',quick:true,conductorN:1,busy:true});
+  const f=fixture(url=>url==='/api/focus-request'?(()=>{throw new Error('pane server refused');})():sessionsOf(c)(url),
+    {opencode:url=>url.startsWith('/api/opencode/glance?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,messages:[]}:ocEnv([oc])});
+  await f.api.list();await f.api.ocList();find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();await f.flush();
+  assert.equal(find(f.el('sessions-list'),'focus-open')[0].disabled,true);
+  await f.api.openInCodeNomad(oc.id,{directory:'/r/x'});
+  assert.match(find(f.el('sessions-list'),'focus-status')[0].textContent,/✗ the pane server refused/);
+});
+test('live programs first: a group holding a running program leads, newest running first; with none running, Full then Quick',async()=>{
+  const live={lifecycle:'live',state:'ready'};
+  const fullOld=cond(1,'HHHHHH',1,{lineage:{quickProgram:false}}),quickLive=cond(2,'IIIIII',1,live);
+  const f=fixture(sessionsOf(fullOld,quickLive));await f.api.list();
+  const heads=()=>f.el('sessions-list').children.map(g=>g.children[0].children[0].textContent);
+  assert.deepEqual(heads(),['Quick programs','Full programs'],'the Quick group with the live program comes first');
+  const g=fixture(sessionsOf(fullOld,cond(2,'IIIIII',1)));await g.api.list();
+  assert.deepEqual(g.el('sessions-list').children.map(x=>x.children[0].children[0].textContent),['Full programs','Quick programs']);
+  const fullLive=cond(3,'JJJJJJ',1,{lineage:{quickProgram:false},...live,createdAt:900}),quickNewer=cond(4,'KKKKKK',1,{...live,createdAt:2000});
+  const h=fixture(sessionsOf(fullLive,quickNewer,fullOld));await h.api.list();
+  assert.deepEqual(h.el('sessions-list').children.map(x=>x.children[0].children[0].textContent),['Quick programs','Full programs'],'both running: the newest running program first');
+  const fullPrograms=find(h.el('sessions-list').children[1],'program-head').map(n=>n.textContent);
+  assert.match(fullPrograms[0],/JJJJJJ/,'within a group, the running program leads');
+});

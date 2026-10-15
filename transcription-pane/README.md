@@ -253,13 +253,22 @@ wrong parent.** Expanders per program, Conductor and seat are remembered in this
 (`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
 once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
 filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
-…`) under each match; a program group's "Show more" counts programs (12 at a time). **OpenCode
+…`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
+first** (round 8): a program group holding a running program comes before one that holds none (if
+both do, the one with the newest running program first; with none running, Full then Quick), and
+within a group running programs lead, then newest. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
 outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
 cost, its last five text messages (each clipped) and its `ses_…` id with a copy button — and never
 selects, browses or targets anything in the conversation view; the whole transcript stays in
-CodeNomad. Warm forks and OpenCode sessions that belong to no program are not listed; only program
+CodeNomad. The glance's **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
+beside the pane: the pane server holds one request (`codenomad_focus.FocusRequests`), and our Chrome
+extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the session's folder
+claims it, clicks that tab and the session's row, and reports back. The button reads pending →
+"✓ shown in CodeNomad" or "✗ ‹what was missing›". With no tab for that folder it says "Open the
+CodeNomad tab for ‹folder›", and the request waits up to a minute, completing by itself once the tab
+is open. With no CodeNomad page answering, it says so. Warm forks and OpenCode sessions that belong to no program are not listed; only program
 sessions created in the last 45 days are. OpenCode is read by the pane server (below), beside the
 Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
 with an "OpenCode unavailable" line (and earlier OpenCode rows marked "last known").
@@ -300,7 +309,16 @@ handling; no cross-origin OPTIONS grant; no-store):
   (Basic auth stays in the server), 4 s bound, cached 8 s, returned as program-tree rows
   (`opencode_programs.program_rows`); OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost
-  and its last five text messages (text parts only, 1200 characters each); never a write.
+  and its last five text messages (text parts only, 1200 characters each); never a write. Rows and
+  glances carry the session's `directory` (OpenCode's `location.directory`).
+- `POST /api/focus-request` — same-origin JSON only: `sessionId` (`ses_…`), absolute `directory`,
+  optional `title`/`parentId`, a fresh `nonce`; replaces any earlier request (`superseded`).
+  `GET /api/focus-request` returns it (`pending` → `claimed` → `done`/`failed`; `expired` after 60 s
+  unclaimed or 25 s claimed but silent; `missingTab`, `noPage`). The CodeNomad page polls the same GET
+  with `?watcherId=` (exact CodeNomad origin; CORS to that origin only) and posts text/plain
+  `/api/focus-request/claim` (nonce + watcherId compare-and-claim; a hidden page waits 1.5 s for a
+  visible one) and `/api/focus-request/report` (`done`/`failed` from the claimer only; `no-tab` from any
+  page, without claiming). Memory only, 8 KiB bodies, no preflight; no prompt, model or OpenCode call.
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.

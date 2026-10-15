@@ -90,6 +90,14 @@ def _model(value) -> str | None:
     return name[:200] or None
 
 
+def _directory(session: dict) -> str | None:
+    """The session's working folder (OpenCode's location.directory): what "Open in CodeNomad" matches a workspace tab on."""
+    location = session.get("location") if isinstance(session.get("location"), dict) else {}
+    value = location.get("directory", session.get("directory"))
+    return value if isinstance(value, str) and 0 < len(value) <= 1024 and (
+        value.startswith("/") or re.match(r"[A-Za-z]:[\\/]", value)) else None
+
+
 def _identity(value) -> str | None:
     return value if isinstance(value, str) and (SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value)) else None
 
@@ -183,7 +191,7 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
                    cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
                    createdAt=created, updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
                    outcome=_text(s.get("outcome"), 40) if isinstance(s.get("outcome"), str) else None,
-                   busy=sid in busy)
+                   directory=_directory(s), busy=sid in busy)
         out.append({k: v for k, v in row.items() if v is not None})
     out.sort(key=lambda r: r.get("createdAt") or 0, reverse=True)
     return out[:MAX_ROWS]
@@ -295,6 +303,8 @@ class OpenCodePrograms:
                 "title": _text(session.get("title"), 300) or sid, "busy": busy,
                 "outcome": _text(session.get("outcome"), 40) if isinstance(session.get("outcome"), str) else None,
                 "model": _model(session.get("model")), "agent": _text(session.get("agent"), 80),
+                "directory": _directory(session),
+                "parentId": session["parentID"] if isinstance(session.get("parentID"), str) and SESSION_ID.fullmatch(session["parentID"]) else None,
                 "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
                 "updatedAt": _ms(times.get("updated")), "idleAt": _ms(times.get("idle")),
                 "messages": list(reversed(messages))}
