@@ -10,6 +10,19 @@ editor. OpenCode mode hides the embed and preserves the original split-view rout
 Switches retain drafts, provider settings, the held inspector and browser scroll;
 CodeNomad heartbeats never retarget Claude. The embed is lazy and its hidden polls
 pause. `/sessions` remains an optional standalone read-only convenience.
+**Layout (round 5):** `[transcription column | tool column] | conversation`. One draggable
+divider sets the transcription/conversation split, another the tool column's width (pointer or
+Left/Right arrows, Home/End; both remembered in this browser). The held tool inspector lives in
+its own full-height column right of the transcription column while a call is held (input above
+output; collapse shrinks it to its header) and moves back under dictation in OpenCode mode,
+keeping its reading position. Above the edit area only the backend, session, model/thinking
+pill, Manager model/thinking/Apply and the context line stay visible, in smaller type; receipts,
+status lines, Refresh/Wait/Re-check settings, Refine-without-context and ＋ New Manager sit
+behind one **▸ details** toggle (collapsed by default, remembered). The only Interrupt is the
+one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
+closes it (native dialog). A status line set while a Send or control is uncertain names its
+subject; the confirming receipt replaces it (accepted, then delivered, saying whether the
+retained draft was sent) unless a newer line already did.
 
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
 headless host's **durable event feed** through `claude_live.py`; unmanaged sessions
@@ -25,7 +38,18 @@ session details, scope/leaf, target, paging controls, Tools only, preview lines,
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). A thin ribbon above the conversation holds
 the **Following / Paused** toggle, jumps between your messages and between final
-answers, a thinking open/close switch and Tools only. Following (the default) lands a
+answers, a thinking open/close switch and Tools only. **Following lit always means pinned to
+the last pixel**: every growth path pins, and a one-second check re-pins anything else.
+Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
+selection or leaving the conversation frame resumes it (a selection used to hold the view
+silently behind a lit Following). Opening a different conversation lands Following. Hovering
+a chat block shows a small **⧉** left of its date that copies only that message's own
+Markdown source (no thinking or tools); rendered code blocks have their own ⧉. A small
+**context pie** at the left of the status bar shows the share of the window used by the
+session's last completed call — for Managers, every subagent (its own sidechain calls from
+its own transcript) and ended sessions — green, then orange, then red by the thresholds in
+the `sessions.css` theme block, exact figures on hover; an unknown newer read keeps the last
+known figure. Following (the default) lands a
 selection on the newest turn (it traverses later pages like Jump to latest) and pins
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
@@ -179,8 +203,9 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 `sessions.html`/`sessions.js` are same-origin, no-store, read-only, shared by the
 embedded and standalone views. Role filters distinguish Manager, Conductor,
-workers and unmanaged history. Live writable Managers lead the inventory, newest first,
-with `live`/`sleeping (reconnects on Send)`/`ended` labels. A session is named by the
+workers and unmanaged history. Live writable Managers lead the inventory, then every
+other session newest created first (`createdAt`: the transcript's first record, else the
+generation start; never the name), with `live`/`sleeping (reconnects on Send)`/`ended` labels. A session is named by the
 `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages when one exists
 (a display-only bounded head read of its transcript), otherwise its recorded title, otherwise
 a short UUID; the full UUID is on hover and behind a small copy button. A thin outline
