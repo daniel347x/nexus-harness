@@ -6,13 +6,15 @@
                                 [--force] [--dry-run]
 
 The four manual steps of fixed shape ([ap:O2QNOF] §6 · [ap:8Z49BK]):
-  1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with opencode_session_id null AND
-     state registered is a RESERVATION (a legacy row with an unknown id is `stopped`, never a reservation) — if the
+  1. read the program root note LIVE. ONE-WRITER RULE ([ap:9R7T6U]): a row with no binding of either kind (no
+     opencode_session_id, no execution) AND state registered is a RESERVATION (a legacy row with an unknown id is
+     `stopped`, never a reservation) — if the
      newest row is one (hand-reserved at seeding) it is ADOPTED (same number, no new row; its
      briefs/authority/entry_action must agree with the flags); otherwise NNN = max(number)+1 (001 when empty).
      Two reservations, or a reservation that is not the newest → OUT OF SYNC, refuse. The registry is the ONE ground truth
-     sanity-glance the OpenCode session list: a top-level title already carrying `[ap:PROG]-NNN` → stop, out of sync
-     refuse while a registry row's session is still busy (no second active conductor) — --force overrides
+     sanity-glance the OpenCode session list and the Claude host's labels: a title already carrying `[ap:PROG]-NNN` →
+     stop, out of sync; refuse while a registry row's session is still busy, on either backend (no second active
+     conductor) — --force overrides
   2. write the reserved row (canonical [ap:O2QNOF] §6 keys, sid null, state registered) via node.edit; read it back — skipped when adopting
   3. compose the FIXED ignition sentence (never varied; the orientation lives in the global system prompt since Manager-Session-069):
        You are the CONDUCTOR. Read [ap:QE4RXD] and follow it. {Seeded program at|Resuming from} [ap:PROG].
