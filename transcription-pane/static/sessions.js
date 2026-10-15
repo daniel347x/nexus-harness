@@ -2,6 +2,8 @@
 (() => {
   'use strict';
   const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 200, BOOKMARKS = 256;
+  // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
+  const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -31,7 +33,7 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       follow:true, followPaused:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
-      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(), activityHidden:storedFlag('pane_subagent_activity_hidden'), parentLive:null };
+      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -40,13 +42,25 @@
     function eventIdentity(event) {return typeof event.uuid==='string'&&event.uuid?JSON.stringify([event.scope ?? state.scope.scopeRef,event.uuid]):null;}
     function resident(event) {const identity=eventIdentity(event);return state.rows.get(event.recordRef) || (identity?state.rows.get(state.identities.get(identity)):[...state.rows.values()].find(row=>JSON.parse(row.signature).recordRef===event.recordRef));}
     function element(tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent=text; if(cls)node.className=cls; return node; }
-    function storedFlag(key) { try{return doc.defaultView?.localStorage?.getItem(key)==='true';}catch(_){return false;} }
-    function storeFlag(key,value) { try{doc.defaultView?.localStorage?.setItem(key,String(!!value));}catch(_){/* display preference only */} }
+    function storedList(key) { try{const v=JSON.parse(doc.defaultView?.localStorage?.getItem(key) || '[]');return Array.isArray(v)?v.filter(x=>typeof x==='string'):[];}catch(_){return [];} }
+    function storeList(key,values) { try{doc.defaultView?.localStorage?.setItem(key,JSON.stringify(values));}catch(_){/* display preference only */} }
     // Human-readable time for an epoch-seconds stamp: 21:58:03 today, otherwise Oct 14 21:58.
     function clock(seconds) {
       if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return '';
       const d=new Date(seconds*1000),hms=d.toTimeString().slice(0,8);
       return d.toDateString()===new Date(Date.now()).toDateString()?hms:d.toLocaleDateString('en-US',{month:'short',day:'numeric'})+' '+hms.slice(0,5);
+    }
+    // Dan's full turn time: "Mon, Dec 4th, 2026 3:07 PM ET" in the browser's zone (US zones
+    // read ET/CT/MT/PT, others keep their short name). timeOnly drops the date part.
+    function fullTime(seconds,{timeOnly=false,timeZone}={}) {
+      if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return '';
+      try {
+        const parts={};for(const p of new Intl.DateTimeFormat('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short',...(timeZone?{timeZone}:{})}).formatToParts(new Date(seconds*1000)))parts[p.type]=p.value;
+        const day=Number(parts.day),suffix=day%100>=11&&day%100<=13?'th':['th','st','nd','rd'][day%10]||'th';
+        const zone=String(parts.timeZoneName || '').replace(/^([ECMP])[SD]T$/,'$1T');
+        const time=parts.hour+':'+parts.minute+' '+String(parts.dayPeriod || '').toUpperCase()+(zone?' '+zone:'');
+        return timeOnly?time:`${parts.weekday}, ${parts.month} ${day}${suffix}, ${parts.year} ${time}`;
+      } catch(_) {return clock(seconds);}
     }
     async function json(url, options = {}) {
       const ctrl = new AbortController(), abort = () => ctrl.abort();
@@ -181,8 +195,9 @@
     function childButton(row) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
-      const button=element('button');button.type='button';button.append(element('span',type,'child-type'));
-      if(desc)button.append(element('span',desc,'child-desc'));
+      // What the subagent is doing leads (bright); its agent name, which carries the thinking level, sits dim below.
+      const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
+      if(desc)button.append(element('span',type,'child-sub'));
       button.title=(row.title || type)+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
       if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
@@ -483,7 +498,7 @@
       validateThinking(event);
       const node=row.node;
       // A readable time where the UUID used to be; the UUID stays on hover only.
-      const when=clock(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
+      const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
       text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
       row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
       const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
@@ -587,9 +602,9 @@
       const kind=event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
         event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
         event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
-      text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(clock(event.time)?' · '+clock(event.time):''));
+      text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(fullTime(event.time)?' · '+fullTime(event.time):''));
       const list=doc.createDocumentFragment();
-      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',clock(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',event.toolResults],
+      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',event.toolResults],
         ['detail',event.kind==='task'?event.text:null],
         ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
         if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
@@ -638,20 +653,28 @@
       }
       item.node.classList.toggle('running',running);item.node.classList.toggle('error',e.status==='error' || e.taskStatus==='failed');
     }
+    function groupKey(after,agent) {return (state.session?.uuid || state.session?.sessionRef || '')+'|'+after+'|'+agent;}
+    // Expanded by default; a group Dan folds (or reopens) by hand keeps that choice across reloads.
+    function rememberGroup(key,closed) {
+      state.groupClosed.delete(key);if(closed)state.groupClosed.add(key);
+      const kept=[...state.groupClosed].slice(-GROUPS_CLOSED_MAX);state.groupClosed=new Set(kept);storeList(GROUPS_CLOSED,kept);
+    }
     function renderGroup(run,after,agent,list) {
-      const key=after+'|'+agent;let g=run.groups.get(agent);
+      const key=groupKey(after,agent);let g=run.groups.get(agent);
       if(!g) {
         const node=element('details',undefined,'subagent-group'),summary=element('summary'),body=element('div',undefined,'sg-entries');
         summary.append(element('span','⚑','sg-mark'),element('span',undefined,'sg-name'),element('span',undefined,'sg-count'),element('span',undefined,'sg-time'));
         node.append(summary,body);node.open=!state.activityHidden && !state.groupClosed.has(key);
-        node.addEventListener?.('toggle',()=>{if(state.activityHidden)return;if(node.open)state.groupClosed.delete(key);else state.groupClosed.add(key);});
+        // Only Dan's own click on the summary records a choice; programmatic opens/folds never do.
+        summary.addEventListener?.('click',()=>{if(!state.activityHidden)setTimeout(()=>rememberGroup(key,!node.open),0);});
         g={node,summary,body,entries:new Map()};run.groups.set(agent,g);
       }
-      const info=agentInfo(agent),calls=list.filter(e=>e.type==='call').length,first=clock(list[0].time),last=clock(list.at(-1).time);
+      const info=agentInfo(agent),calls=list.filter(e=>e.type==='call').length,first=fullTime(list[0].time);
+      const sameDay=new Date(list[0].time*1000).toDateString()===new Date(list.at(-1).time*1000).toDateString(),last=fullTime(list.at(-1).time,{timeOnly:sameDay});
       g.node.style.setProperty('--agent-color',agentColor(agent));
       text(g.summary.children[1],agentName(agent));
       text(g.summary.children[2],calls+' call'+(calls===1?'':'s')+(list.length>calls?' · '+(list.length-calls)+' other':''));
-      text(g.summary.children[3],first+(last && last!==first?' – '+last:''));
+      text(g.summary.children[3],first+(last && !first.endsWith(last)?' – '+last:''));
       g.node.title=(info?.subagentType || 'subagent')+' · '+agentName(agent)+' · '+(info?.state==='running'?'running':info?.state || 'state unknown')+' · subagent activity, display only';
       g.node.classList.toggle('running',info?.state==='running');
       const nodes=[];
@@ -701,9 +724,10 @@
       for(const [after,run] of state.runs)if(!keep.has(after)){run.node.remove();state.runs.delete(after);}
     }
     function setActivityHidden(hidden) {
-      state.activityHidden=!!hidden;storeFlag('pane_subagent_activity_hidden',state.activityHidden);
+      // The chip folds every group for this page view only: a reload starts expanded again.
+      state.activityHidden=!!hidden;
       const saved=anchor();
-      for(const run of state.runs.values())for(const [agent,g] of run.groups)g.node.open=!state.activityHidden && !state.groupClosed.has(run.after+'|'+agent);
+      for(const run of state.runs.values())for(const [agent,g] of run.groups)g.node.open=!state.activityHidden && !state.groupClosed.has(groupKey(run.after,agent));
       if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();
     }
     // Agent IDs of the selected Manager's (or the watched parent's) running subagents,
@@ -826,9 +850,10 @@
       if(mode==='older'){for(const key of [...added].reverse())host.prepend(state.rows.get(key).node);}else for(const key of added)host.append(state.rows.get(key).node);
       trim(saved,mode);classify();renderActivity();
       if(mode==='delta' && !state.follow)state.newCount+=added.length;
-      // Follow on: every arrival or change pins the newest turn into view (an explicit
-      // text selection still holds it). Follow off: the reading position never moves.
-      const stick=state.follow && mode!=='older' && (added.length || updated || ['initial','latest'].includes(mode));
+      // Follow on: every page pins the newest content into view, including pages that only
+      // grew a subagent group or reclassified a row (no added/updated record); an explicit
+      // text selection still holds it. Follow off: the reading position never moves.
+      const stick=state.follow && mode!=='older';
       if((stick || mode==='latest') && !selected(host) && (state.follow || !contains(host,doc.activeElement)))stickToLatest();else restoreAnchor(saved);
       mark(); controls();
     }
@@ -1067,7 +1092,10 @@
       viewport.addEventListener?.('wheel',intent,{passive:true});viewport.addEventListener?.('touchmove',intent,{passive:true});
       viewport.addEventListener?.('pointerdown',intent);viewport.addEventListener?.('keydown',e=>{if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '].includes(e.key))intent();});
       // The view changes height when the expander opens or the window resizes: keep following.
-      if(typeof view?.ResizeObserver==='function')new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();}).observe(viewport);
+      // So does the content itself: any growth (a new row, a streaming row, a subagent group
+      // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session && !selected($('history-events')))stickToLatest();});
+        observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         if(Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();if(state.follow && !at)setFollow(false,{byScroll:true});else if(!state.follow && state.followPaused && at)setFollow(true,{byScroll:true});
@@ -1086,7 +1114,7 @@
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify,jump,renderActivity,setActivityHidden,clock};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,classify,jump,renderActivity,setActivityHidden,clock,fullTime};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-SHOTS = ('collapsed', 'expanded', 'sidebar', 'paused', 'activity', 'folded')
+SHOTS = ('collapsed', 'expanded', 'sidebar', 'paused', 'activity', 'folded', 'hover', 'child')
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):

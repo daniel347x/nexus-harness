@@ -54,7 +54,9 @@ test('native children appear live under their parent; child clicks/polls/Inspect
     if(url.startsWith('/api/claude/events?sessionRef=child'))return page([{...tool(9,'pending-or-missing'),scope:'agent:a1',text:++childReads===1?'child working':'child done',thinking:[{blockIndex:1,text:'child thinking',availability:'stored',streaming:false}]}],{sessionRef:'child',scopeRef:'child-scope',targetRef:null});
   });
   await f.api.browse(parent);await f.api.poll();assert.equal(f.api.state.children.length,0);
-  ready=true;f.api.state.childNextPoll=0;await f.api.poll();assert.match(f.el('subagents-list').textContent,/manager-quick.*fixture task/);assert.match(f.el('subagents-list').children[0].title,/Manager-Session-181 ▸ manager-quick/);
+  ready=true;f.api.state.childNextPoll=0;await f.api.poll();assert.match(f.el('subagents-list').textContent,/fixture task.*manager-quick/);
+  const label=f.el('subagents-list').children[0].children;assert.equal(label[0].textContent,'fixture task');assert.equal(label[0].className,'child-title');assert.equal(label[1].textContent,'manager-quick');assert.equal(label[1].className,'child-sub'); // Dan: what it is doing leads, the agent name sits dim below
+  assert.match(f.el('subagents-list').children[0].title,/Manager-Session-181 ▸ manager-quick/);
   assert.equal(f.api.state.session,parent);assert.equal(f.api.state.target,'target');
   await f.el('subagents-list').children[0].onclick();await f.flush();
   assert.equal(f.api.state.session.sessionRef,'child');assert.equal(f.api.state.target,null);assert.equal(f.el('history-target').disabled,true);

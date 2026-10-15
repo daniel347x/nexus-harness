@@ -120,6 +120,19 @@
     el('ribbon-subagents').click();await sleep(10);
     check('the Subagents chip folds each group to its header row',!groups[0].open&&groups[0].querySelector('summary').checkVisibility()&&!groups[0].querySelector('.sg-entry').checkVisibility());
     el('ribbon-subagents').click();await sleep(10);
+    // Round 3: a group Dan folds by hand stays folded (remembered per group); every other group opens expanded.
+    groups[1].querySelector('summary').click();await sleep(20);
+    const closedKey='native-uuid|r22|B',stored=()=>{try{return w.localStorage.getItem('pane_subagent_groups_closed');}catch(_){return null;}};
+    check('folding one group by hand is remembered for that group only',!groups[1].open&&groups[0].open&&api.state.groupClosed.has(closedKey)&&(stored()===null||stored().includes(closedKey)));
+    await api.browse(w.fixture.session);await sleep(30);
+    const again=[...d.querySelector('.subagent-run').children];
+    check('after a reload of the conversation the folded group stays folded and the others open',again[0].open&&!again[1].open);
+    again[1].querySelector('summary').click();await sleep(20);
+    check('reopening it by hand forgets the fold',again[1].open&&!api.state.groupClosed.has(closedKey));
+    const label=turn(22).querySelector('.event-label');
+    check('round 3: tool turn headers always shown, a little faded; mid-round prose on a dim red ground',
+      getComputedStyle(label).display==='flex'&&Number(getComputedStyle(label).opacity)<1&&getComputedStyle(turn(21)).backgroundColor!=='rgba(0, 0, 0, 0)'&&
+      getComputedStyle(turn(21)).backgroundColor!==getComputedStyle(turn(25)).backgroundColor);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);
   window.testResults={passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length};document.body.dataset.testPassed=String(results.every(x=>x.passed));
