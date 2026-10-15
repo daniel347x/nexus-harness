@@ -265,7 +265,9 @@ class Supervisor:
                 detail={'background_tasks': stale.get('background_tasks'),
                         'reason': 'proved process exit with background tasks unsettled; stale markers '
                                   'cleared, child exit/effects require review'})
-        elif session.process.returncode and not session.record.get('last_result_cursor'):
+        elif (session.process.returncode and not session.record.get('last_result_cursor')
+                and session.record.get('close_reason') != 'restart_process_stop'):
+            # A guarded restart's proved stop (collection.settle_for_restart) is no startup failure.
             self.incident(session.record, 'startup_failure', 'alert_no_retry', session.record.get('last_stderr_cursor') or cursor,
                           detail={'exit_code': session.process.returncode}, attention=True)
 

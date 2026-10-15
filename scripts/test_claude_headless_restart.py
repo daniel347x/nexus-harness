@@ -141,6 +141,8 @@ class Harness:
         self.new_supervision_error = None
         self.state_record = state_record
         self.launch_params = []
+        self.implemented = None         # health's implemented list (None = an older host's health)
+        self.settle_effect = None       # (row, harness) -> the host's settle_for_restart answer
         self.client = FakeClient(self.dispatch)
 
     # -- injection seams ----------------------------------------------------------------
@@ -190,9 +192,12 @@ class Harness:
                 self.old_health_reads += 1
                 pid = self.old_health_pids[min(self.old_health_reads - 1,
                                                len(self.old_health_pids) - 1)]
-                return {"host_pid": pid,
-                        "process_witness": self.recorded.get(pid) or self.witnesses.get(pid),
-                        "state_root": self.state_root, "supervision_error": self.supervision_error}
+                health = {"host_pid": pid,
+                          "process_witness": self.recorded.get(pid) or self.witnesses.get(pid),
+                          "state_root": self.state_root, "supervision_error": self.supervision_error}
+                if self.implemented is not None:
+                    health["implemented"] = self.implemented
+                return health
             self.new_health_reads += 1
             if self.new_health_reads <= self.new_health_refusals:
                 raise ConnectionRefusedError("fresh endpoint not bound yet")
@@ -209,6 +214,10 @@ class Harness:
                         row.update(state="exited", owner="gone")
                         self.witnesses.pop(row["pid"], None)
             return {"status": "input_close_queued", "settlement": "not_claimed"}
+        if method == "settle_for_restart":
+            assert self.settle_effect is not None, "this test did not script a settle"
+            [row] = [row for row in self.rows if row["execution_id"] == params["execution_id"]]
+            return self.settle_effect(row, self)
         if method == "state":
             assert self.state_record is not None, "this test did not script a state record"
             return self.state_record
@@ -658,3 +667,103 @@ def test_the_module_never_sends_and_never_force_kills():
     assert 'call("send"' not in source and "call('send'" not in source
     assert "SIGKILL" not in source and "SIGTERM" in source
     assert "os.kill(pid, signal.SIGTERM)" in source
+
+
+# ------------------------------------------------------------------------------------------
+# Finished work never blocks: the unknown task level is settled by the host, never killed blindly
+# ------------------------------------------------------------------------------------------
+
+UNKNOWN = "native background task level is unknown"
+SETTLE = ["list", "health", "settle_for_restart", "close_input"]
+
+
+def finished_worker(pid=9001, **fields):
+    """A live, idle, once-tasked worker whose level Claude Code never re-reported (Session 184)."""
+    row = rec(pid, state="ready", owner="host", native_state_required=True,
+              native_session_state="idle", background_level_known=False, last_subagent_cursor=7,
+              labels={"title": "finished worker 184"})
+    row.update(fields)
+    assert fields or restart.settlement_blockers(row) == [UNKNOWN]
+    return row
+
+
+def settled(row, harness):
+    row.update(background_level_known=True)
+    return {"outcome": "settled", "reason": "native readback: idle with an empty task level", "readback": True}
+
+
+def stopped(row, harness):
+    row.update(state="exited", owner="gone", close_reason="restart_process_stop")
+    harness.witnesses.pop(row["pid"], None)
+    return {"outcome": "stopped", "reason": "native readback could not settle it; process-tree proof held",
+            "proof": {"pid": row["pid"], "descendants": []}}
+
+
+def test_a_finished_worker_is_settled_by_the_host_then_closed_through_close_input():
+    h = Harness([finished_worker()])
+    h.implemented, h.settle_effect = ["settle_for_restart"], settled
+    report = h.restart(close_idle=True)
+    assert h.client.params_for("settle_for_restart") == [
+        {"execution_id": SERVER, "generation": 2, "allow_stop": True}]
+    assert h.client.params_for("close_input") == [{"execution_id": SERVER, "generation": 2}]
+    [row] = report["phases"]["settled_unknown_level"]
+    assert row["outcome"] == "settled" and "finished worker 184" in row["session"]
+    assert "stopped_on_process_tree_proof" not in report["phases"]
+    assert h.kills == [HOST_PID] and h.starts == 1
+    assert h.events.index(("call", "settle_for_restart")) < h.events.index(("call", "close_input"))
+
+
+def test_a_worker_the_readback_cannot_settle_is_stopped_on_its_proof_and_reported_by_name():
+    h = Harness([finished_worker()])
+    h.implemented, h.settle_effect = ["settle_for_restart"], stopped
+    report = h.restart(close_idle=True)
+    assert report["phases"]["stopped_on_process_tree_proof"] == [
+        f"{SERVER} (generation 2, role Manager) 'finished worker 184'"]
+    assert h.client.params_for("close_input") == []  # already gone; never closed twice
+    assert h.kills == [HOST_PID]  # the script itself signals only the verified host
+
+
+def test_a_stop_that_never_reaches_a_proved_exit_refuses_and_never_signals_the_host():
+    def stop_without_exit(row, harness):
+        row.update(state="input_closing")
+        return {"outcome": "stopped", "reason": "proof held"}
+    h = Harness([finished_worker()])
+    h.implemented, h.settle_effect = ["settle_for_restart"], stop_without_exit
+    with pytest.raises(restart.RestartRefused, match="process-tree proof did not reach a proved exit"):
+        h.restart(close_idle=True, timeout=3)
+    assert h.kills == [] and h.starts == 0
+
+
+def test_a_settle_the_host_refuses_still_refuses_the_restart_with_its_reason():
+    def refused(row, harness):
+        return {"outcome": "refused", "reason": "child process(es) other than the context helper: 77 sleep 300"}
+    h = Harness([finished_worker()])
+    h.implemented, h.settle_effect = ["settle_for_restart"], refused
+    with pytest.raises(restart.RestartRefused) as error:
+        h.restart(close_idle=True)
+    assert UNKNOWN in str(error.value) and "77 sleep 300" in str(error.value)
+    assert "finished worker 184" in str(error.value)
+    assert h.client.params_for("close_input") == [] and h.kills == [] and h.starts == 0
+
+
+def test_real_work_is_never_offered_to_the_settle():
+    h = Harness([finished_worker(background_tasks={"bash": {"task_id": "bash"}}, background_unsettled=True)])
+    h.implemented, h.settle_effect = ["settle_for_restart"], stopped
+    with pytest.raises(restart.RestartRefused, match="background tasks unsettled"):
+        h.restart(close_idle=True)
+    assert "settle_for_restart" not in h.client.methods and h.kills == []
+
+
+def test_without_close_idle_nothing_is_settled_and_the_refusal_names_the_way_out():
+    h = Harness([finished_worker()])
+    h.implemented, h.settle_effect = ["settle_for_restart"], stopped
+    with pytest.raises(restart.RestartRefused, match="With --close-idle the host first settles"):
+        h.restart()
+    assert "settle_for_restart" not in h.client.methods and h.kills == []
+
+
+def test_an_older_host_without_the_settle_refuses_as_before():
+    h = Harness([finished_worker()])
+    with pytest.raises(restart.RestartRefused, match="predates settle_for_restart"):
+        h.restart(close_idle=True)
+    assert "settle_for_restart" not in h.client.methods and h.kills == []

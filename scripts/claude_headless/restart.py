@@ -7,7 +7,12 @@ nothing on a guess and signals nothing on a guess:
    (accepted input awaiting a result, pending/mismatched settings, a native retry, unsettled
    background tasks, a scheduled recovery or a pending escalation) — a restart never drops unsettled
    work. A record whose native owner is **proved dead** (``exited`` or ``launch_failed``: nothing
-   left to close, kill or resume) keeps its markers as reported history only, never as a hold;
+   left to close, kill or resume) keeps its markers as reported history only, never as a hold.
+   With ``--close-idle``, a session held **only** by "native background task level is unknown"
+   (finished work the CLI never re-reported) is first settled by the host (``settle_for_restart``):
+   the collector's native readback, idle with an empty level = closable in step 2; only if the
+   readback cannot settle it, the host's process-tree proof (idle, no recorded task, no child but
+   ``claude_context_mcp.py``) allows one SIGTERM to that process, reported by name. Never a blind kill;
 2. without ``--close-idle``, refuse while **any** native owner with a live or unproved record
    remains; with it, close **only** settled ``ready`` sessions through the host's own
    ``close_input`` (which itself refuses unsettled input) and wait for every native exit;
@@ -107,6 +112,76 @@ def partition_unsettled(rows):
             continue
         (historical if owner_proved_dead(record) else blocking).append((record, reasons))
     return blocking, historical
+
+
+UNKNOWN_LEVEL = "native background task level is unknown"
+
+
+def session_name(record: dict) -> str:
+    """The label plus the launch title (or kind/role) the pane and ``oc.sh`` show for it."""
+    labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    title = labels.get("title") or labels.get("kind") or record.get("socket") or ""
+    return session_label(record) + (f" {title!r}" if title else "")
+
+
+# @beacon[
+#   id=opc@claude_restart_settle_unknown_levels,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit and re-reads the list. Never a blind kill.,
+# ]
+def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, sleep, interval):
+    """Ask the host to settle each session whose only hold is the unknown task level.
+
+    The host runs the collector's native readback (``settle_for_restart``): idle with an empty
+    fresh level settles it (the ``--close-idle`` pass below then closes it through
+    ``close_input``); only if the readback cannot settle it may the host stop it, after its own
+    process-tree proof. Returns the outcome rows, each named; nothing else is touched here."""
+    candidates = [record for record, reasons in unsettled
+                  if reasons == [UNKNOWN_LEVEL] and not owner_proved_dead(record)]
+    if not candidates:
+        return []
+    implemented = (client.call("health") or {}).get("implemented") or []
+    if "settle_for_restart" not in implemented:
+        return [{"session": session_name(record), "outcome": "unavailable",
+                 "reason": "this host predates settle_for_restart (the next restart installs it)"}
+                for record in candidates]
+    outcomes, stopped = [], []
+    for record in candidates:
+        row = {"session": session_name(record)}
+        if not pid_witness_alive(record, witness_fn):
+            row.update(outcome="refused", reason="its recorded PID/start witness is not verifiably alive")
+        else:
+            answer = client.call("settle_for_restart", execution_id=record.get("execution_id"),
+                                 generation=record.get("generation"), allow_stop=True) or {}
+            row.update(outcome=answer.get("outcome") or "refused", reason=answer.get("reason"))
+            if answer.get("proof"):
+                row["proof"] = answer["proof"]
+            if row["outcome"] == "stopped":
+                stopped.append(record)
+        outcomes.append(row)
+    if stopped:
+        wanted = {record.get("execution_id") for record in stopped}
+
+        def stops_proved_gone():
+            current = {row.get("execution_id"): row for row in client.call("list") or []}
+            return all(execution_id in current and owner_proved_dead(current[execution_id])
+                       and not pid_witness_alive(current[execution_id], witness_fn)
+                       for execution_id in wanted)
+
+        poll_until(
+            stops_proved_gone, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
+            error=RestartRefused,
+            message=("a process stopped on its process-tree proof did not reach a proved exit within "
+                     f"{timeout:g}s; the host was not signalled - inspect it (never kill it): "
+                     + "; ".join(session_name(record) for record in stopped)))
+    return outcomes
+
+
+def settle_note(outcomes) -> str:
+    return "settle attempts: " + "; ".join(
+        f"{row['session']}: {row['outcome']}" + (f" ({row['reason']})" if row.get("reason") else "")
+        for row in outcomes)
 
 
 def historical_note(historical) -> str:
@@ -224,9 +299,28 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 
     try:
         unsettled, historical = partition_unsettled(rows)
+        settled = []
+        if unsettled and close_idle:
+            # Finished work never blocks a restart: a session held only by an unknown task level
+            # is settled by the host's native readback (or, failing that, its process-tree proof).
+            settled = settle_unknown_levels(client, unsettled, witness_fn=witness_fn,
+                                            timeout=timeout, clock=clock, sleep=sleep,
+                                            interval=interval)
+            if settled:
+                report["phases"]["settled_unknown_level"] = settled
+                stopped = [row["session"] for row in settled if row["outcome"] == "stopped"]
+                if stopped:
+                    report["phases"]["stopped_on_process_tree_proof"] = stopped
+                rows = list(client.call("list") or [])
+                unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
                 f"{session_label(record)}: {', '.join(reasons)}" for record, reasons in unsettled))
+            if settled:
+                detail += ". " + settle_note(settled)
+            elif not close_idle and any(reasons == [UNKNOWN_LEVEL] for _, reasons in unsettled):
+                detail += (". With --close-idle the host first settles a session held only by an "
+                           "unknown background task level (native readback, then the process-tree proof)")
             if historical:
                 detail += ". " + historical_note(historical)
             raise RestartRefused(detail)
@@ -420,8 +514,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-root", type=Path, default=None,
                         help="operator-only test override for the state root; must match the inspected host")
     parser.add_argument("--close-idle", action="store_true",
-                        help="close settled, ready sessions through close_input before stopping the host; "
-                              "without it any native owner refuses the restart")
+                        help="close settled, ready sessions through close_input before stopping the host "
+                             "(a session held only by an unknown task level is first settled by the host's "
+                             "native readback, or stopped on its process-tree proof); without it any "
+                             "native owner refuses the restart")
     parser.add_argument('--strict', action='store_true',
                         help='reject residual OpenCode warnings in the composition preflight')
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,

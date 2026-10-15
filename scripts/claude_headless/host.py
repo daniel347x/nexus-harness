@@ -1544,7 +1544,7 @@ class Host:
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
                     'state_root': str(self.root), 'socket_path': str(self.socket_path),
                      'implemented': ['launch', 'send', 'steer', 'receipt', 'state', 'list', 'replay', 'subscribe',
-                        'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
+                        'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
@@ -1648,6 +1648,16 @@ class Host:
             async with session.command_lock:
                 session.close_input()
             return {'status': 'input_close_queued', 'settlement': 'not_claimed'}
+        if method == 'settle_for_restart':
+            # The guarded restart's settle: native readback first; a stop only on the explicit
+            # allow_stop AND the process-tree proof (collection.settle_for_restart). Never a blind kill.
+            from .collection import settle_for_restart
+            session = self.session(params['execution_id'], params['generation'])
+            if set(params) - {'execution_id', 'generation', 'allow_stop'}:
+                raise ValueError('unexpected settle_for_restart parameters')
+            if type(params.get('allow_stop', False)) is not bool:
+                raise ValueError('allow_stop must be a boolean')
+            return await settle_for_restart(self, session, allow_stop=params.get('allow_stop', False))
         if method in ('interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings'):
             from .controls import dispatch_control
             session = self.session(params.pop('execution_id'), params.pop('generation'))

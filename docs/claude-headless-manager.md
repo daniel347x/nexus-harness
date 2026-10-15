@@ -92,7 +92,8 @@ deployment; it is not a concurrent-use maintenance lock. Then, at Dan's explicit
 
 ```sh
 C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
-# Refuses unsettled sessions. --close-idle explicitly authorizes EOF for idle owners only.
+# Refuses unsettled sessions. --close-idle explicitly authorizes EOF for idle owners only (a
+# finished session held only by an unknown task level is settled by the host first; see below).
 bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
   --model claude-opus-5-5 --effort high
 # Or restart without launching, then choose the model/effort explicitly:
@@ -534,7 +535,23 @@ After the explicit session-close review, the repository restart script refuses u
 live or unproved owners, and reports markers on proved-dead historical records without blocking
 (`exited`/`launch_failed`; the PID/start witness is still checked). It checks the host PID/start witness,
 waits for its exit, starts a new host and
-health-confirms that exact new process. Without `--close-idle` it closes no native session:
+health-confirms that exact new process. Without `--close-idle` it closes no native session.
+
+**Finished work never blocks it.** With `--close-idle`, a live session whose **only** hold is
+"native background task level is unknown" (it once ran a background command or subagent and Claude
+Code never re-reported the empty level) is first handed to the host's `settle_for_restart`, under
+the Send gate: the collector's own native readback (a journaled `initialize`, this PID's idle answer,
+then a fresh `background_tasks_changed` snapshot). Idle with an empty level settles it, and the
+normal `--close-idle` pass closes it through `close_input`. Only if that readback cannot settle it
+(no answer, or no snapshot, within 30 s; or a malformed answer) does the host check the process-tree
+proof: native state idle, no recorded background task, no other hold, no native work since the
+readback, the exact PID witness alive, and no descendant except `python … claude_context_mcp.py`.
+If it holds, the host sends that one process one SIGTERM (`close_reason: restart_process_stop`,
+event `restart_process_stop_authorized` with the proof), the script awaits its proved exit and
+names it under `stopped_on_process_tree_proof`; every attempt is in `settled_unknown_level`. A
+readback that shows a task, a running state or new work, any other hold, or a failed proof still
+refuses, naming the reason. Never a blind kill. A host older than `settle_for_restart` refuses as
+before (the restart that installs it settles nothing).
 
 ```sh
 bash "$C/scripts/claude_restart.sh"
