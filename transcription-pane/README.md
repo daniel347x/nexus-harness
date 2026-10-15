@@ -27,23 +27,26 @@ means one of those lines reports a problem). A thin ribbon above the conversatio
 the **Following / Paused** toggle, jumps between your messages and between final
 answers, a thinking open/close switch and Tools only. Following (the default) lands a
 selection on the newest turn (it traverses later pages like Jump to latest) and pins
-every arrival into view; scrolling up by hand pauses it, and scrolling back to the
+every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
+scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
-call before the next user turn) red, prose inside a tool-using round a gentle orange,
-tool calls a gentle blue. Claude Code stores every tool result as a `user` record whose
+call before the next user turn) red, prose inside a tool-using round an orange bar on a
+dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
 content is already shown under its call; those records fold away. Other records without
 prose (meta messages, attachments, system records) collapse to a one-line flag whose
 disclosure lists their metadata; native task observations (a background command finished) are such
-one-line flags too. Each turn shows a small, dim **time** (21:58:03 today, otherwise `Oct 14 21:58`)
+one-line flags too. Every turn's header is always shown (a little fainter on tool and thinking
+turns) with its full **date and time** (`Mon, Dec 4th, 2026 3:07 PM ET`, browser time zone)
 where its UUID used to be; the UUID stays on hover. **Next/previous** in You and Answers walk every
 message (next used to stick on the first). **Subagent activity** in a host Manager's view: between two
 primary turns (your message, an assistant message or a Manager tool call) each subagent's work is one
 tiny group in that subagent's own color (index among the Manager's subagents, ten colors cycling):
-a header row (marker, the run's description, number of calls, time span), expanded by default, and one
+a header row (marker, the run's description, number of calls, time span), expanded by default
+(a group you fold or reopen by hand keeps that choice in this browser), and one
 row per call (time, tool, one-line preview), text or background command. Clicking a call opens it in
-the tool inspector. The ribbon's **Subagents** chip folds every group to its header row (remembered in
-this browser). The data is the host's own stream: forwarded child frames (`parent_tool_use_id`) and
+the tool inspector. The ribbon's **Subagents** chip folds every group to its header row (this page view
+only; a reload starts expanded). The data is the host's own stream: forwarded child frames (`parent_tool_use_id`) and
 native task events attributed by `tool_use_id` / `owned_by_subagent` + `parent_task_id`; never main
 rows, leaf, cursor or Refine context. **Running now** (host signals only): the live Manager's
 result-less call in its still-open turn and a running subagent's result-less calls are yellow; the
@@ -113,8 +116,8 @@ Send/Refine/inspection behavior in this pane is unchanged.
 
 Native Claude subagents appear nested under their parent session in the same list,
 with a ▸/▾ toggle per session. The selected primary session expands and discovers new
-children every three seconds (paused while hidden), each shown as its agent type and
-description (the full `Manager-Session-181 ▸ manager-quick · description` on hover);
+children every three seconds (paused while hidden), each shown as its description
+(bright) over its agent type, which carries the thinking level (dim; the full `Manager-Session-181 ▸ manager-quick · description` on hover);
 expanding another session reads its children once.
 Click one to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
@@ -180,7 +183,8 @@ workers and unmanaged history. Live writable Managers lead the inventory, newest
 with `live`/`sleeping (reconnects on Send)`/`ended` labels. A session is named by the
 `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages when one exists
 (a display-only bounded head read of its transcript), otherwise its recorded title, otherwise
-a short UUID; the full UUID is on hover and behind a small copy button.
+a short UUID; the full UUID is on hover and behind a small copy button. A thin outline
+marks the entry (session or subagent) whose conversation is on screen.
 The first inventory page refreshes every ten seconds while visible, and after an observed
 launch/readiness transition; deliberate later-page browsing stays put until Refresh list.
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a

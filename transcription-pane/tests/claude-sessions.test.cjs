@@ -314,7 +314,29 @@ test('Dan: "next" in You/Answers walks forward through every message, not only t
 test('Dan: a readable timestamp replaces the UUID on every turn; the UUID stays on hover',async()=>{
   const f=fixture(()=>page([turn(1,'user','hello')]));await f.api.browse(session);
   const meta=f.api.state.rows.get('r1').meta;
-  assert.equal(meta.textContent,'21:58:04');assert.doesNotMatch(meta.textContent,/uuid-1/);assert.match(meta.title,/Record UUID uuid-1/);
+  assert.match(meta.textContent,/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), [A-Z][a-z]{2} \d{1,2}(st|nd|rd|th), \d{4} 9:58 PM \S+$/);assert.doesNotMatch(meta.textContent,/uuid-1/);assert.match(meta.title,/Record UUID uuid-1/);
+});
+test('Dan: full turn time reads "Fri, Dec 4th, 2026 3:07 PM ET" with ordinals and US zone letters',()=>{
+  const f=fixture(),at=(y,m,d,h,min)=>Date.UTC(y,m-1,d,h,min)/1000,ny={timeZone:'America/New_York'};
+  assert.equal(f.api.fullTime(at(2026,12,4,20,7),ny),'Fri, Dec 4th, 2026 3:07 PM ET');
+  assert.equal(f.api.fullTime(at(2026,7,1,16,0),ny),'Wed, Jul 1st, 2026 12:00 PM ET'); // daylight time reads ET too
+  for(const [day,suffix] of [[2,'nd'],[3,'rd'],[11,'th'],[12,'th'],[13,'th'],[21,'st'],[22,'nd'],[23,'rd'],[31,'st']])
+    assert.match(f.api.fullTime(at(2026,10,day,16,0),ny),new RegExp(', Oct '+day+suffix+', 2026 '));
+  assert.equal(f.api.fullTime(at(2026,12,4,20,7),{...ny,timeOnly:true}),'3:07 PM ET');
+  assert.equal(f.api.fullTime(at(2026,12,4,20,7),{timeZone:'America/Los_Angeles'}),'Fri, Dec 4th, 2026 12:07 PM PT');
+  assert.equal(f.api.fullTime(null),'');
+});
+test('Dan: following pins pages that only grow a subagent group (no new primary row)',async()=>{
+  const agents=[{agent:'toolA',index:0,description:'Long job',subagentType:'manager-quick',state:'running'}];
+  let activity=[act(1,'toolA','r1')];
+  const f=fixture(url=>url.startsWith('/api/claude/events')?page([turn(1,'user','go'),turn(2,'assistant','',{calls:callEvent(2).calls})],{subagentActivity:activity,subagents:agents}):undefined);
+  await f.api.browse(hostSession);const viewport=f.el('history-viewport');assert.equal(f.api.state.follow,true);
+  const before=viewport.scrollHeight;activity=[act(1,'toolA','r1'),act(2,'toolA','r2')];
+  await f.api.page('delta','delta');
+  assert.equal(f.el('history-events').children.filter(n=>n.className==='subagent-run').length,2);assert.ok(viewport.scrollHeight>before);
+  assert.equal(viewport.scrollTop,viewport.scrollHeight,'the view follows the new subagent group');
+  f.api.setFollow(false,{byScroll:true});viewport.scrollTop=40;activity=[act(1,'toolA','r1'),act(2,'toolA','r2'),act(3,'toolA','r2')];
+  await f.api.page('delta','delta');assert.equal(viewport.scrollTop,40,'paused never moves');
 });
 test('Dan: subagent activity groups per subagent between primary turns, colored, expanded, foldable and inspectable',async()=>{
   const agents=[{agent:'toolA',index:0,description:'Opus UI bake-off (blind clone)',subagentType:'manager-quick',state:'running'},
