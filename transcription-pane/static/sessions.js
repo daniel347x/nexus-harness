@@ -29,8 +29,18 @@
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
-      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000 };
-    function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
+      childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
+      follow:true, expectedScroll:null, childExpanded:true };
+    function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); if(name==='history-status'||name==='inspect-status')brief(); }
+    // One slim always-visible mirror of the latest viewer/inspect status line, so a
+    // loading stall or failure shows without opening the collapsed details.
+    function brief() {
+      const bar=$('history-brief');if(!bar)return;
+      const status=$('history-status')?.textContent?.trim() || $('inspect-status')?.textContent?.trim() || '';
+      const line=status.split('\n')[0];
+      bar.hidden=!line;bar.dataset.error=$('history-status')?.dataset.error==='true'&&$('history-status').textContent.trim()?'true':$('inspect-status')?.dataset.error || 'false';
+      text(bar,line);bar.title=status;
+    }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
     function count(value,field) {if(value==null)return null;if(Number.isSafeInteger(value)&&value>=0)return value;warn(field);return null;}
@@ -131,16 +141,59 @@
       banner.dataset.context=state.contextReadout?.state || 'none';
       banner.title=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
     }
+    // A session's primary label is its Manager-Session number when the first user
+    // message carried one; the UUID stays on hover, in a short form in the metadata
+    // line, and one click away on the copy control.
+    function sessionLabel(row) { return row.managerSession || (row.title && row.title!==row.uuid ? row.title : null) || (row.uuid ? row.uuid.slice(0,8) : 'unknown'); }
+    function sessionMeta(row) {
+      return `Claude · ${roleLabel(row)} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}${row.uuid?' · '+row.uuid.slice(0,8):''}`;
+    }
+    function toggleChildren(row) {
+      if(role(row)==='subagent' || row.capabilities?.subagents!==true)return;
+      if(state.childParent?.sessionRef===row.sessionRef && state.childExpanded){state.childExpanded=false;}
+      else {
+        if(state.childParent?.sessionRef!==row.sessionRef){state.childParent=row;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}
+        state.childExpanded=true;void children();
+      }
+      inventory();renderChildren();
+    }
+    async function copyUuid(uuid,node) {
+      try {await (view?.navigator ?? globalThis.navigator)?.clipboard?.writeText(uuid);text(node,'✓');setTimeout(()=>text(node,'⧉'),900);}
+      catch(_) { /* clipboard unavailable: the hover title still carries the full UUID */ }
+    }
     function inventory() {
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0;
        for(const row of [...state.inventory].sort((a,b)=>Number(writable(b))-Number(writable(a)))) {
         if(filter!=='all' && role(row)!==filter)continue;
         const workspace=row.cwd || 'unknown';let group=groups.get(workspace);
         if(!group){group=element('div');group.append(element('h3',workspace));groups.set(workspace,group);fragment.append(group);}
-        const label=row.title && row.title!==row.uuid ? row.title+' · '+row.uuid : row.uuid;
-        const button=element('button',`Claude · ${roleLabel(row)} · ${label} · ${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`);
-        button.type='button';button.dataset.role=role(row);button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
-        button.onclick=()=>void browse(row);group.append(button);shown++;
+        const wrapper=element('div',undefined,'session-row');wrapper.dataset.role=role(row);
+        if(row.capabilities?.subagents===true && role(row)!=='subagent') {
+          const expanded=state.childParent?.sessionRef===row.sessionRef && state.childExpanded;
+          const tri=element('span',expanded?'▾':'▸','session-expander');tri.setAttribute('role','button');tri.tabIndex=0;
+          tri.title=(expanded?'Hide':'Show')+' native subagents of this session';
+          tri.setAttribute('aria-expanded',String(expanded));
+          tri.onclick=()=>toggleChildren(row);
+          tri.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleChildren(row);}};
+          wrapper.append(tri);
+        } else wrapper.append(element('span','','session-expander spacer'));
+        const button=element('button');button.type='button';
+        button.append(element('span',sessionLabel(row),'session-title'),element('span',sessionMeta(row),'session-meta'));
+        button.title=[row.uuid,row.title && row.title!==row.uuid ? row.title : ''].filter(Boolean).join(' · ');
+        button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
+        button.onclick=()=>void browse(row);wrapper.append(button);
+        if(row.uuid) {
+          const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('role','button');copy.tabIndex=0;
+          copy.onclick=()=>void copyUuid(row.uuid,copy);
+          copy.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();void copyUuid(row.uuid,copy);}};
+          wrapper.append(copy);
+        }
+        group.append(wrapper);shown++;
+        if(state.childParent?.sessionRef===row.sessionRef) {
+          wrapper.classList.add('watched');
+          const block=$('subagent-block');
+          if(block && state.childExpanded && row.capabilities?.subagents===true){wrapper.append(block);block.hidden=false;}
+        }
       }
       $('sessions-list').replaceChildren(fragment);
       $('sessions-filter-status').textContent=`${shown} of ${state.inventory.length} on this inventory page · filters do not search unloaded pages; More sessions remains available.`;
@@ -183,6 +236,8 @@
       if($('history-live').textContent!==text)$('history-live').textContent=text;
       const live=state.liveState ?? row.liveState ?? {};
       $('history-observation').textContent=host ? `Host transport: ${evidence(live.state ?? row.state)} · owner: ${evidence(live.owner)} · native retry: ${evidence(live.native_retry_active)} · background unsettled: ${evidence(live.background_unsettled)} · silence: ${evidence(live.silence_observation ?? live.silence)} · incidents shown: ${state.incidentsKnown ? state.incidents.length : 'unknown'}${state.incidentsKnown && state.incidents.length ? ' · '+state.incidents.slice(-3).map(i=>i.category || 'unknown').join(', ') : ''} · task acceptance: unjudged` : 'Stored transcript · live activity and ownership unknown; browsing grants no input authority.';
+      const now=$('history-now');
+      if(now){const label=row.managerSession || row.title || row.uuid || '';if(now.textContent!==label)now.textContent=label;now.title=[row.uuid,row.title && row.title!==row.uuid ? row.title : ''].filter(Boolean).join(' · ');}
       activity();
     }
     function controls() {
@@ -224,14 +279,14 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;
-      $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
+      $('history-events').replaceChildren();scrollView(0);followControl(); controls();
     }
     async function browse(session, scope=null, leaf=null) {
       if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
-        state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        state.childParent=session;state.childExpanded=true;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
         renderChildren();
       } else if(role(session)==='subagent' && state.childParent?.uuid!==session.parentUuid) {
-        state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        state.childParent=session;state.childExpanded=true;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
         renderChildren();
       }
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
@@ -260,6 +315,24 @@
     }
     function restoreAnchor(saved) { const row=saved&&state.rows.get(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
+    // @beacon[
+    //   id=opc-pane@setFollow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Follow/auto-scroll state: pinned-to-bottom live viewing with a guarded programmatic scroll, terminal-style scroll-up pauses and scroll-to-bottom resumes, plus the new-events pill.,
+    // ]
+    function setFollow(on) { state.follow=on; followControl(); }
+    function followControl() {
+      const toggle=$('history-follow');
+      if(toggle){toggle.setAttribute('aria-pressed',String(state.follow));text(toggle,state.follow?'▼ following':'▸ follow');}
+      const pill=$('history-new-pill');
+      if(pill){pill.hidden=state.follow || !state.newCount;text(pill,'↓ '+state.newCount+' new');}
+    }
+    // Programmatic scrolls record their (clamped) target so the scroll listener never
+    // reads them as Dan scrolling away; any scroll landing elsewhere is genuinely his.
+    function scrollView(top) {
+      const v=$('history-viewport');v.scrollTop=top;state.expectedScroll=v.scrollTop;
+    }
     function contains(node,child) { for(let at=child;at;at=at.parentNode)if(at===node)return true;return false; }
     function selected(node) {
       const selection=doc.getSelection?.();if(!selection || selection.isCollapsed || !selection.rangeCount)return false;
@@ -301,10 +374,52 @@
       else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
       return parts.join(' · ');
     }
+    // A user-role record with no displayable message is a tool result, command echo or
+    // system record — Claude Code stores each tool result as a user-role record, and its
+    // content is already shown under its tool call. It is an event, not a turn: it
+    // renders as one slim expandable flag line, never a full-width empty row.
+    function flagEvent(event) {
+      return event.kind==='user' && (typeof event.text!=='string' || event.text==='') &&
+        !(event.calls || []).length && !listField(event.thinking,'thinking').length;
+    }
+    // A stored assistant response with text and/or thinking and no tool call ends a
+    // human-facing round; mid-round text accompanies tool calls.
+    function finalAssistant(event) {
+      return event.kind==='assistant' && event.partial!==true && !(event.calls || []).length &&
+        ((typeof event.text==='string' && event.text!=='') || listField(event.thinking,'thinking').length>0);
+    }
+    function midAssistant(event) {
+      return event.kind==='assistant' && !finalAssistant(event) && typeof event.text==='string' && event.text!=='';
+    }
     function updateRow(row,event,epoch) {
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
       validateThinking(event);
       const node=row.node;
+      const flag=flagEvent(event);
+      if(row.flag!==flag) {
+        for(const block of row.thinking)block.node.remove();
+        for(const call of row.calls)call.node.remove();
+        row.thinking=[];row.calls=[];
+        if(row.orphan){row.orphan.remove();row.orphan=null;}
+        if(row.result){row.result.remove();row.result=null;}
+        node.replaceChildren();
+        node.className='history-event';
+        if(flag) {
+          const details=element('details',undefined,'event-flag-details'),summary=element('summary'),meta=element('div',undefined,'event-flag-meta');
+          details.append(summary,meta);node.append(details);row.flagSummary=summary;row.flagMeta=meta;
+        } else node.append(row.label,row.prose);
+        row.flag=flag;
+      }
+      if(flag) {
+        node.classList.add('event-flag');
+        text(row.flagSummary,'event · '+(event.status || 'unknown'));
+        text(row.flagMeta,'No displayable message — a tool result, command echo or system record; any tool content is shown under its tool call.\n'+
+          `kind ${event.kind} · status ${event.status} · scope ${event.scope || 'main'} · uuid ${event.uuid || event.recordRef} · replays ${event.replays ?? 0}`);
+        return;
+      }
+      node.classList.toggle('event-user',event.kind==='user');
+      node.classList.toggle('event-final',finalAssistant(event));
+      node.classList.toggle('event-mid',midAssistant(event));
       text(row.label,`${event.kind} · ${event.uuid || event.recordRef} · ${event.status}`);
       const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
       if(result) {
@@ -331,8 +446,11 @@
           details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,body,blockIndex:b.blockIndex};
         }
         text(block.summary,'Thinking summary'+(b.streaming?' · streaming':'')+(b.availability==='stored'?'':' · '+b.availability));
-        const unavailable={omitted:'Summary not recorded.',redacted:'Thinking summary redacted.', 'body-limit':'Summary unavailable: body limit (not cropped).'};
-        text(block.body,b.availability==='stored'&&typeof b.text==='string'?b.text:unavailable[b.availability] || 'Summary availability unknown.');
+        // Stub states are small dim parentheticals, never alarming full-bright prose.
+        const stored=b.availability==='stored' && typeof b.text==='string' && b.text!=='';
+        const unavailable={redacted:'(redacted)','body-limit':'(summary over the body limit — not cropped)'};
+        const stub=stored?null:(b.availability==='stored'||b.availability==='omitted')?(b.streaming?'(loading …)':'(no summary recorded)'):unavailable[b.availability] || '(summary availability unknown)';
+        text(block.body,stored?b.text:stub);block.body.classList.toggle('thinking-stub',!stored);
         thinking.push(block);
       }
       for(const block of row.thinking)if(!thinking.includes(block))block.node.remove();
@@ -381,8 +499,8 @@
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
     function makeRow(event,epoch) {
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0};
-      row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
+      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,flag:null};
+      updateRow(row,event,epoch);return row;
     }
     function trim(saved,mode) {
       while(state.order.length>WINDOW_EVENTS || state.used>WINDOW_BYTES){
@@ -414,7 +532,7 @@
     //   comment=Reconcile record and UUID-scope keys without duplicate mounts, defer selected partial-final text and protect focused/selected rows from eviction; preserve pixel anchor and held inspection.,
     // ]
     function reconcile(events, mode, epoch) {
-      const saved=anchor(), follow=atLatest(), added=[];
+      const saved=anchor(), follow=state.follow && atLatest(), added=[];
       for(const event of events) {
         if(!event || !ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity schema');
         const calls=event.calls || [];
@@ -441,8 +559,8 @@
       if(mode==='older'){for(const key of [...added].reverse())host.prepend(state.rows.get(key).node);}else for(const key of added)host.append(state.rows.get(key).node);
       trim(saved,mode);
       if(mode==='delta' && !follow)state.newCount+=added.length;
-      if(((mode==='delta'&&follow)||mode==='latest')&&!selected(host)&&!contains(host,doc.activeElement))$('history-viewport').scrollTop=$('history-viewport').scrollHeight;else restoreAnchor(saved);
-      mark(); controls();
+      if(((follow && mode!=='older')||mode==='latest')&&!selected(host)&&!contains(host,doc.activeElement))scrollView($('history-viewport').scrollHeight);else restoreAnchor(saved);
+      followControl(); mark(); controls();
     }
     function summaryUpdates(updates) {
       const events=[];
@@ -506,6 +624,8 @@
       }} finally {if(generation===state.generation){state.loading=false;controls();}}
     }
     async function latest() {
+      // A deliberate jump to the live edge resumes following, whatever paused it.
+      setFollow(true);
       // A protected range can force newer views off the window. A deliberate jump
       // reloads their durable pages instead of pretending the older held window is latest.
       if(state.tailEvicted && !state.loading && !state.blocked) {
@@ -514,8 +634,9 @@
       const generation=state.generation;state.newCount=0;
       // Yield between bounded pages. No first-N/age cutoff; evicted history stays reloadable.
       while(state.next && !state.blocked && generation===state.generation){const next=state.next;await page(next,'latest');if(generation!==state.generation)return;if(state.next===next){message('history-status','Paging did not advance or is unavailable; last page retained. Reload/reselect before continuing.',true);break;}await new Promise(resolve=>setTimeout(resolve,0));}
-      if(generation===state.generation){$('history-viewport').scrollTop=$('history-viewport').scrollHeight;
+      if(generation===state.generation){scrollView($('history-viewport').scrollHeight);
         $('history-status').textContent=$('history-status').textContent.replace(/\b[0-9]+ new events/,'0 new events');}
+      followControl();
     }
     async function mailbox() {
       const data=await json('/api/tool-selection');
@@ -584,6 +705,8 @@
     }
     function renderChildren() {
       const list=$('subagents-list');if(!list)return;
+      const block=$('subagent-block');
+      if(block && (!state.childParent || !state.childExpanded))block.hidden=true;
       const signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title]));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(state.session?.sessionRef===state.children[i].sessionRef));
@@ -593,7 +716,11 @@
       state.childSignature=signature;
       const fragment=doc.createDocumentFragment();
       for(const row of state.children) {
-        const button=element('button',row.title+' · native subagent · view-only');button.type='button';
+        // The server labels children '<parent label> ▸ <agent> · <description>'; nested
+        // beneath the parent row the parent prefix is noise. The full title stays on hover.
+        const prefix=(row.parentUuid || state.childParent?.uuid || '')+' ▸ ';
+        const label=prefix.length>3 && typeof row.title==='string' && row.title.startsWith(prefix) ? row.title.slice(prefix.length) : row.title;
+        const button=element('button',label+' · native subagent · view-only');button.type='button';if(row.title)button.title=row.title;
         button.setAttribute('aria-pressed',String(state.session?.sessionRef===row.sessionRef));
         button.onclick=()=>void browse(row);fragment.append(button);
       }
@@ -630,7 +757,7 @@
       if(state.pollBusy || doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;state.pollBusy=true;
       try {
         if(!state.inventoryBusy && !state.listCursor && Date.now()>=state.inventoryNextPoll)await list();
-        if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
+        if(!state.childPaged && state.childExpanded!==false && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
         if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
           // Only the server's tail-only scan witness may auto-continue. Ordinary
@@ -660,6 +787,19 @@
       $('history-more').onclick=()=>void page(state.next);
       $('history-older').onclick=()=>{const at=state.pageAt-1;if(at>=0)void page(state.pages[at].cursor,'older',at);};
       $('history-latest').onclick=()=>void latest();
+      $('history-follow').onclick=()=>{if(state.follow)setFollow(false);else void latest();};
+      $('history-jump').onclick=()=>void latest();
+      $('history-new-pill').onclick=()=>void latest();
+      // Terminal-style follow: scrolling away from the bottom pauses it, scrolling
+      // back to the bottom resumes it. Our own programmatic scrolls never flip it.
+      $('history-viewport').addEventListener?.('scroll',()=>{
+        const v=$('history-viewport');
+        if(state.expectedScroll!==null && Math.abs(v.scrollTop-state.expectedScroll)<=2)return;
+        state.expectedScroll=null;
+        const bottom=atLatest();
+        if(bottom!==state.follow)setFollow(bottom);
+      });
+      followControl();
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);restoreAnchor(saved);};
       $('history-density').onchange=()=>$('history-events').style.setProperty('--preview-lines',$('history-density').value==='5'?'5':'3');
       $('history-events').classList.toggle('tools-only',$('history-tools').checked);
@@ -672,7 +812,7 @@
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))activity();},1000);
     }
-    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children};
+    wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,toggleChildren,flagEvent,finalAssistant};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

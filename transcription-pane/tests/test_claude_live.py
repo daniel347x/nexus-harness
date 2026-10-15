@@ -745,6 +745,21 @@ class LiveTests(unittest.TestCase):
         self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
                          ('unavailable', 'no completed model call yet in this generation'))
 
+    def test_host_inventory_rows_gain_the_native_manager_session_label(self):
+        project = Path(self.temp.name) / '-fixture'
+        project.mkdir(parents=True)
+        greeting = {'sessionId': UUID, 'uuid': '22222222-2222-4222-8222-222222222222', 'parentUuid': None,
+                    'type': 'user', 'version': '2.1.299', 'isSidechain': False, 'cwd': '/fixture',
+                    'origin': {'kind': 'human'}, 'message': {'role': 'user', 'content': 'Greetings from Manager-Session-182.'}}
+        (project / (UUID + '.jsonl')).write_text(json.dumps(greeting) + '\n')
+        code, _, inventory = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200, inventory)
+        row = next(r for r in inventory['sessions'] if r.get('source') == 'host')
+        self.assertEqual(row['managerSession'], 'Manager-Session-182')
+        # Display-only: routing handles, title and capabilities are untouched.
+        self.assertEqual(row['uuid'], UUID)
+        self.assertNotEqual(row.get('title'), 'Manager-Session-182')
+
 
 if __name__ == '__main__':
     unittest.main()

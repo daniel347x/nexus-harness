@@ -1033,5 +1033,50 @@ class ContextReadoutTests(unittest.TestCase):
                                                   "kind": "native-transcript"})
 
 
+class SessionLabelTests(unittest.TestCase):
+    """The display-only Manager-Session label rides the first genuine main user message."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.path = self.root / "project" / (SESSION + ".jsonl")
+        self.path.parent.mkdir()
+        self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root), "native": True}])
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, rows):
+        self.path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+
+    def row(self):
+        for _ in range(20):
+            rows = self.reader.sessions()["sessions"]
+            if rows and rows[0]["status"] in ("complete", "incomplete-tail"):
+                return rows[0]
+        self.fail("index did not finish")
+
+    def test_first_genuine_user_message_supplies_the_manager_session_label(self):
+        self.write([record(1, content="Greetings! This is Manager-Session-182 speaking."),
+                    record(2, kind="assistant", content="reply")])
+        self.assertEqual(self.row()["managerSession"], "Manager-Session-182")
+        self.assertEqual(self.reader.session_label(SESSION, "/fixture"), "Manager-Session-182")
+
+    def test_tool_result_records_are_not_the_first_message_and_suffixes_keep(self):
+        tool_result = record(1, content=[{"type": "tool_result", "tool_use_id": "toolu_1", "content": "out"}])
+        tool_result.pop("origin")
+        self.write([tool_result, record(2, content="Working as Manager-Session-181-b here.")])
+        self.assertEqual(self.row()["managerSession"], "Manager-Session-181-b")
+
+    def test_without_a_marker_the_first_message_decides_and_later_mentions_do_not(self):
+        self.write([record(1, content="no marker here"),
+                    record(2, content="mentions Manager-Session-999 later")])
+        self.assertNotIn("managerSession", self.row())
+        self.assertIsNone(self.reader.session_label(SESSION, "/fixture"))
+
+    def test_an_unknown_session_is_simply_unlabeled(self):
+        self.assertIsNone(self.reader.session_label(uid(77), "/nowhere"))
+
+
 if __name__ == "__main__":
     unittest.main()

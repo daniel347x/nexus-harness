@@ -48,6 +48,9 @@ def unwrap_paste(text):
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 AGENT_FILE = re.compile(r"agent-([A-Za-z0-9_-]{1,256})\.jsonl\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
+# A Manager program session names itself in its first genuine user message, e.g.
+# "Manager-Session-182" or "Manager-Session-182-a". Display-only inventory label.
+MANAGER_SESSION = re.compile(r"Manager-Session-[0-9]+(?:-[A-Za-z]{1,8})?")
 
 
 class ReaderError(Exception):
@@ -366,6 +369,8 @@ class FileIndex:
     ambiguous: set = field(default_factory=set)
     cwds: set = field(default_factory=set)
     title: str | None = None
+    # None: first genuine main user message not yet scanned; "": scanned, no marker.
+    manager_session: str | None = None
     revision: int = 0
     status: str = "indexing"
     summary_bytes: int = 0
@@ -726,6 +731,11 @@ class ClaudeReader:
                 record.content_hash = digest(projection(text, message.get("content")).encode("utf-8"))
                 prose = self._prose(fields, message, record, main_only=False)
                 record.prose_bytes = len(prose.encode("utf-8"))
+                if index.manager_session is None and record.kind == "user" and record.scope == "main" and prose:
+                    # The session's display label rides the first genuine human prose;
+                    # tool-result/command records produce none and never reach here.
+                    match = MANAGER_SESSION.search(prose[:65536])
+                    index.manager_session = match.group(0) if match else ""
                 for number, block in blocks:
                     b = block.members()
                     typ = scalar(b, "type", "string")
@@ -1012,6 +1022,30 @@ class ClaudeReader:
     def _scope_ref(self, index, scope):
         return self._ref("scope", (index.store, index.path, scope))
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.session_label,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Display-only Manager-Session marker for one session UUID, extracted while indexing its first genuine main user message; never routing or authority.,
+    # ]
+    def session_label(self, uuid, cwd=None):
+        """The session's Manager-Session marker (e.g. 'Manager-Session-182'), or None.
+
+        Rides the ordinary bounded incremental index of the session's own native
+        transcript; a missing/unreadable transcript or a session without the marker
+        in its first genuine user message is simply unlabeled."""
+        with self.lock:
+            store, path = self.transcript_path(uuid, cwd)
+            if store is None:
+                return None
+            key = (store, path)
+            self.inventory.setdefault(key, {"session": path.stem, "sequence": 0})
+            try:
+                index = self._index(store, path)
+            except (ReaderError, OSError):
+                return None
+            return index.manager_session or None
+
     def sessions(self, cursor=None, storeRef=None, workspace=None):
         with self.lock:
             if not cursor:
@@ -1070,6 +1104,7 @@ class ClaudeReader:
                              "scopes": [{"label": s, "scopeRef": self._scope_ref(index, s)} for s in scopes],
                               "capabilities": {"history": True, "nativeInput": False, "subagents": True},
                              "source": "native" if config.get("native") else "windows-history",
+                             **({"managerSession": index.manager_session} if epoch and index.manager_session else {}),
                              **self._agent_labels(sid, path)})
             more = any(s.get("sequence", 0) > end for s in self.inventory.values()) or not discovery_done
             return envelope(sessions=rows, diagnostics=diagnostics, hasMore=more,
@@ -1091,6 +1126,13 @@ class ClaudeReader:
             parent = path.stem
             if not UUID.fullmatch(parent):
                 raise ReaderError(409, "ambiguous", "subagent discovery requires a primary session")
+            if parent_title is None:
+                self.inventory.setdefault((sid, path), {"session": parent, "sequence": 0})
+                try:
+                    parent_index = self._index(sid, path)
+                    parent_title = parent_index.manager_session or self.inventory.get((sid, path), {}).get("title")
+                except ReaderError:
+                    parent_title = None
             if cursor:
                 token, position, owner = self._get(cursor, "subagent-cursor")
                 scan = self.subagent_scans.get(token)
