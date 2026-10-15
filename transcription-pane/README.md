@@ -621,9 +621,8 @@ models/targets in another client during Send. Nothing edits CodeNomad's installe
 ## Refine
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
-the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, first copied verbatim by
-`tools/extract_refine_defaults.py`; the pane's defaults now add their own guidance, so re-running that extractor
-would drop it), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
+the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
+directly; it began as a verbatim copy of the widget's prompts), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
 levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
 1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind).
 
