@@ -14,6 +14,13 @@
   --activity-dot-idle:#8b93a1; --activity-dot-thinking:#b78cff; --activity-dot-writing:#5fd38d;
   --activity-dot-tool:#7fb2ff; --activity-dot-retrying:#e9c479; --activity-dot-permission:#ff9b6b; --activity-dot-unknown:#5b6372;
 
+  /* context gauge (pie at the left of the status bar): share of the context window used.
+     The fill color moves smoothly: green until --gauge-green-until (%), turning toward
+     orange to be fully orange at --gauge-orange-at, then toward red, fully red at --gauge-red-at. */
+  --gauge-size:15px; --gauge-green:#3fcf7a; --gauge-orange:#f0a030; --gauge-red:#ff4d4d;
+  --gauge-rest:#3a4352; --gauge-unknown:#5b6372; --gauge-ring:#8392aa;
+  --gauge-green-until:40; --gauge-orange-at:58; --gauge-red-at:78;
+
   /* top: tiny "more info" expander */
   --more-fs:10.5px; --more-color:#7d8594; --more-alert:#ff8a80;
 
@@ -113,7 +120,15 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 
 /* ------------------------------------------------------------------ conversation column */
 #history { display:flex; flex-direction:column; min-height:0; }
-#history-activity { flex:none; position:sticky; top:0; z-index:1; padding:6px 10px 6px 26px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
+#history-topbar { flex:none; position:sticky; top:0; z-index:1; }
+.context-gauge { position:absolute; z-index:2; left:24px; top:calc(50% - var(--gauge-size) / 2); width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
+  box-shadow:0 0 0 1px var(--gauge-ring);
+  --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
+    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
+  background:conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
+.context-gauge[data-known=false] { background:var(--gauge-unknown); opacity:.55; }
+.context-gauge[data-known=tokens] { background:repeating-conic-gradient(var(--gauge-unknown) 0 10deg, var(--gauge-rest) 10deg 20deg); }
+#history-activity { flex:none; position:relative; padding:6px 10px 6px 48px; border:1px solid var(--activity-border); border-radius:5px; background:var(--activity-bg); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; }
 #history-activity::before { content:""; position:absolute; left:10px; top:calc(50% - 4px); width:8px; height:8px; border-radius:50%; background:var(--activity-dot-unknown); }
 #history-activity[data-state=idle]::before { background:var(--activity-dot-idle); }
 #history-activity[data-state=thinking]::before { background:var(--activity-dot-thinking); box-shadow:0 0 6px var(--activity-dot-thinking); }

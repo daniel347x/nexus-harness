@@ -116,6 +116,29 @@
       const reason=typeof readout.reason==='string'&&readout.reason?': '+readout.reason.slice(0,160):'';
       return ' · context unknown'+reason;
     }
+    // @beacon[
+    //   id=opc-pane@contextGauge,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The status bar's context pie for every session kind: the newest measured last-call figure the server gave for this session (kept when a later read is unknown), its share of the window colored by the theme thresholds, exact numbers on hover.,
+    // ]
+    function contextGauge() {
+      const node=$('context-gauge');if(!node)return;
+      const readout=state.contextReadout,session=state.session?.sessionRef;
+      if(session && readout?.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0)
+        state.lastContext={...readout,sessionRef:session};
+      const known=session && state.lastContext?.sessionRef===session ? state.lastContext : null;
+      const set=(kind,title,fill)=>{if(node.dataset)node.dataset.known=kind;node.title=title;node.setAttribute?.('aria-label',title);
+        if(fill==null)node.style?.removeProperty?.('--gauge-fill');else node.style?.setProperty?.('--gauge-fill',fill.toFixed(1));};
+      if(!known)return set('false','Context: no figure known yet'+(session && typeof readout?.reason==='string' && readout.reason?' ('+readout.reason.slice(0,160)+')':''),null);
+      const tokens=known.occupancy_tokens,window=Number.isSafeInteger(known.window_tokens) && known.window_tokens>0 ? known.window_tokens : null;
+      const at=typeof known.measured_at==='number' && Number.isFinite(known.measured_at) && known.measured_at>0 ? ' · as of '+clock(known.measured_at) : '';
+      const stale=known!==readout && readout?.state!=='measured' ? ' · newest read unknown'+(readout?.reason?': '+String(readout.reason).slice(0,120):'')+' (showing the last known figure)' : '';
+      const percent=window ? Math.min(100,100*tokens/window) : null;
+      const title='Context '+tokens.toLocaleString('en-US')+' tokens'+(window?' of '+window.toLocaleString('en-US')+' ('+percent.toFixed(1)+'%)':' · window unknown')+
+        at+' · last completed model call (input + cache)'+(known.source?' · '+known.source:'')+stale;
+      set(window?'true':'tokens',title,percent);
+    }
     function sourceText() {
       const progress=state.sourceProgress;
       if(!progress || typeof progress!=='object' || !Number.isSafeInteger(progress.indexedBytes) || progress.indexedBytes<0)return '';
@@ -157,6 +180,7 @@
         if(background)label+=' · ◌ '+background+' in background';
       }
       text(banner,label+contextText());banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
+      contextGauge();
       banner.dataset.context=state.contextReadout?.state || 'none';
       banner.title=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
     }
@@ -313,7 +337,7 @@
         const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       }
-      if(Object.hasOwn(data,'contextReadout'))state.contextReadout=readoutField(data.contextReadout);
+      if(Object.hasOwn(data,'contextReadout')){state.contextReadout=readoutField(data.contextReadout);contextGauge();}
       if(Object.hasOwn(data,'sourceProgress'))state.sourceProgress=progressField(data.sourceProgress);
       if(Object.hasOwn(data,'incidents')){
         const incidents=listField(data.incidents,'incidents').filter(i=>i&&typeof i==='object').slice(-100);

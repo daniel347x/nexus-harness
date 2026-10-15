@@ -40,6 +40,23 @@ class SubagentTests(unittest.TestCase):
         path.with_suffix(".meta.json").write_text(json.dumps({"agentType": "manager-quick", "description": "fixture job"}))
         return path
 
+    def test_round5_subagent_context_is_its_own_last_call_with_the_learned_window(self):
+        def call(n, agent, usage, at):
+            return child_record(n, agent, kind="assistant", content=[{"type": "text", "text": "work"}], timestamp=at,
+                                message={"role": "assistant", "model": "claude-opus-5-5", "stop_reason": "tool_use",
+                                         "usage": usage, "content": [{"type": "text", "text": "work"}]})
+        mine = {"input_tokens": 2, "cache_read_input_tokens": 300000, "cache_creation_input_tokens": 1000, "output_tokens": 9}
+        older = {"input_tokens": 5, "cache_read_input_tokens": 900000, "cache_creation_input_tokens": 0, "output_tokens": 9}
+        self.write_child(rows=[child_record(1, content="task"), call(2, "a123456789abcdef0", older, "2026-10-15T07:43:00.000Z"),
+                               call(3, "a123456789abcdef0", mine, "2026-10-15T07:44:23.880Z")])
+        self.reader.known_windows["claude-opus-5-5"] = 1000000
+        child = self.reader.subagents(self.parent["sessionRef"])["sessions"][0]
+        page = self.reader.events(sessionRef=child["sessionRef"], scopeRef=child["scopes"][0]["scopeRef"])
+        readout = page["contextReadout"]
+        # Its own newest sidechain call (never the parent's figure), with the learned window.
+        self.assertEqual((readout["state"], readout["occupancy_tokens"], readout["window_tokens"], readout["source"]),
+                         ("measured", 301002, 1000000, "subagent-transcript"))
+
     def test_discovery_after_initial_inventory_live_append_thinking_and_exact_isolated_tool(self):
         self.assertEqual(self.reader.subagents(self.parent["sessionRef"])["sessions"], [])
         path = self.write_child(rows=[child_record(1, content="Manager delegated task"),
@@ -53,7 +70,7 @@ class SubagentTests(unittest.TestCase):
         self.assertIsNone(page["targetRef"])
         self.assertEqual(page["events"][0]["text"], "Manager delegated task")
         self.assertEqual(page["events"][1]["thinking"][0]["text"], "Private thinking")
-        self.assertEqual(page["contextReadout"]["state"], "unavailable")
+        self.assertEqual(page["contextReadout"]["state"], "unavailable")  # no completed call of its own yet
         call = page["events"][1]["calls"][0]
         self.assertEqual(self.reader.snapshot(call["callRef"], page["fileEpoch"])["status"], "pending-or-missing")
         with path.open("a") as stream:

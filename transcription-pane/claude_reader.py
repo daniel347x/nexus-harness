@@ -431,6 +431,9 @@ class ClaudeReader:
         self.label_cache = OrderedDict()
         self.label_paths = OrderedDict()
         self.created_cache = OrderedDict()
+        # model -> context window the CLI itself reported (host records' context_windows);
+        # display fallback for transcripts with no host record of their own (subagents, history).
+        self.known_windows = {}
         self.lock = threading.RLock()
 
     def _agent(self, sid, path):
@@ -1133,7 +1136,7 @@ class ClaudeReader:
     #   comment=The pane's context line: one shared bounded witness scan (stat-cached) plus a pure report recomposed every read, so the figure never waits for the viewer index and never goes stale.,
     # ]
     def transcript_context(self, root, path, *, uuid=None, record=None, source="native-transcript",
-                           window=None, windows=None, now=None, not_before=None):
+                           window=None, windows=None, now=None, not_before=None, agent_id=None):
         """One transcript's context report from the SHARED witness scan and report function.
 
         Only the raw witness (shared `latest_transcript_call` result + file signature) is
@@ -1146,7 +1149,9 @@ class ClaudeReader:
         shared = _shared_context()
         if shared is None:
             return self._context_unavailable(record, source, "shared context report unavailable")
-        key = (str(root), str(path), uuid, repr(not_before))
+        key = (str(root), str(path), uuid, repr(not_before), agent_id)
+        if window is None and not windows and self.known_windows:
+            windows = dict(self.known_windows)
         try:
             with open_contained(root, path) as source_file:
                 st = os.fstat(source_file.fileno())
@@ -1157,7 +1162,8 @@ class ClaudeReader:
                 witness = copy.deepcopy(cached[1])
             else:
                 witness = shared.latest_transcript_call(str(path), uuid, not_before,
-                                                        opener=lambda: open_contained(root, path))
+                                                        opener=lambda: open_contained(root, path),
+                                                        **({"agent_id": agent_id} if agent_id else {}))
                 self.context_cache[key] = (signature, copy.deepcopy(witness))
                 self.context_cache.move_to_end(key)
                 while len(self.context_cache) > CONTEXT_CACHE_FILES:
@@ -1532,11 +1538,16 @@ class ClaudeReader:
             # The context line is auxiliary: its bounded tail read must never break
             # history paging, so any failure is an honest unknown, not a failed page.
             try:
-                context_readout = self._context_unavailable({}, "subagent-transcript", "subagent context is separate from the parent") if self._agent(index.store, index.path) else self.transcript_context(
-                    index.root, index.path, uuid=index.session,
-                    record={"role": "history", "execution_id": None, "generation": None,
-                            "native_uuid": index.session},
-                    source="native-transcript" if self.stores[index.store].get("native") else "windows-history")
+                # A subagent's context is its OWN last call, from its own transcript
+                # (sidechain records of that agent only), never the parent's figure.
+                agent = self._agent(index.store, index.path)
+                context_readout = self.transcript_context(
+                    index.root, index.path, uuid=agent[0] if agent else index.session,
+                    record={"role": "subagent" if agent else "history", "execution_id": None, "generation": None,
+                            "native_uuid": agent[0] if agent else index.session},
+                    source="subagent-transcript" if agent else
+                    "native-transcript" if self.stores[index.store].get("native") else "windows-history",
+                    agent_id=agent[1] if agent else None)
             except Exception as error:  # noqa: BLE001
                 context_readout = self._context_unavailable({}, "native-transcript", "context read failed: " + str(error)[:120])
             source_progress = {"indexedBytes": index.offset, "indexedRecords": len(index.records),

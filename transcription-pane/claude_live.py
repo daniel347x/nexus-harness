@@ -491,6 +491,7 @@ class ClaudeFacade:
                             raise ReaderError(413, 'inventory-limit', 'host inventory exceeds 4096 records')
                         # Live ready writable Managers lead the inventory (newest first), and an
                         # ended Manager names its newest ready same-cwd replacement as metadata.
+                        self._learn_windows(records)
                         records = self._order_records(records)
                         successors = self._successors(records)
                         records = [self._inventory_record(r, successors.get(r.get('execution_id'))) for r in records]
@@ -713,6 +714,18 @@ class ClaudeFacade:
         if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
             return float(stamp)
         return 0.0
+
+    def _learn_windows(self, records):
+        """Remember each model's CLI-reported context window from host records (display only)."""
+        known = getattr(self.history, 'known_windows', None)
+        if not isinstance(known, dict):
+            return
+        for record in records:
+            windows = record.get('context_windows') if isinstance(record, dict) else None
+            if isinstance(windows, dict):
+                for model, window in windows.items():
+                    if isinstance(model, str) and len(model) <= 128 and type(window) is int and window > 0:
+                        known[model] = window
 
     def _record_created(self, record):
         """When the session was created (display order only): its transcript's first record,

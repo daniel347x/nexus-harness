@@ -381,3 +381,18 @@ def test_transcript_reader_uses_callers_contained_open_handle_not_a_second_path_
         return io.BytesIO((json.dumps(event)+'\n').encode())
     call = latest_transcript_call('/path/that/must/not/be/opened', identity, opener=contained_open)
     assert call['usage'] == BODY['apiUsage'] and opened == [True]
+
+
+def test_round5_subagent_transcript_reads_only_that_agents_own_sidechain_calls(tmp_path):
+    parent = '50a5f467-19b1-4971-9b0a-afa8ac8819e4'
+    def row(agent, sidechain, tokens, at):
+        return {'type': 'assistant', 'sessionId': parent, 'isSidechain': sidechain, 'agentId': agent, 'timestamp': at,
+                'message': {'model': 'm', 'id': 'x', 'stop_reason': 'tool_use',
+                            'usage': {'input_tokens': tokens, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}}
+    path = tmp_path / 'agent-aa.jsonl'
+    path.write_text(''.join(json.dumps(r) + '\n' for r in [
+        row('aa', True, 111, '2026-10-15T07:00:00Z'), row('bb', True, 222, '2026-10-15T07:01:00Z'),
+        row(None, False, 333, '2026-10-15T07:02:00Z')]))
+    assert latest_transcript_call(path, parent, agent_id='aa')['usage']['input_tokens'] == 111
+    assert latest_transcript_call(path, parent)['usage']['input_tokens'] == 333  # default: main records only
+    assert latest_transcript_call(path, parent, agent_id='cc') is None

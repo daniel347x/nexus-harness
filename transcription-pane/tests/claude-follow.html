@@ -15,7 +15,7 @@
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
     const mock=`
-      window.fixture={errors:[],events:{},epoch:{},generation:{}};
+      window.fixture={errors:[],events:{},epoch:{},generation:{},context:{}};
       addEventListener('error',e=>fixture.errors.push(e.message));
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
       const host=(n,uuid)=>({sessionRef:'s'+n,uuid,title:'Manager-Session-'+n,sessionLabel:'Manager-Session-'+n,cwd:'/work',source:'host',role:'Manager',
@@ -28,7 +28,8 @@
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessions,hasMore:false,status:'complete'});
         else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),ref=q.get('sessionRef'),scope=q.get('scopeRef');
           data=envelope({sessionRef:ref,scopeRef:scope,fileEpoch:fixture.epoch[ref],leafRef:'leaf',targetRef:'target-'+ref,events:fixture.events[ref].slice(-90),
-            branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta'});}
+            branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta',
+            ...(fixture.context[ref]?{contextReadout:fixture.context[ref]}:{})});}
         else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
         else throw new Error('No live request: '+url);
         return new Response(JSON.stringify(data));};
@@ -102,6 +103,25 @@
     check('page reload: opens Following on the last pixel',following()&&gap()<=1);
     await grow(ref());
     check('page reload: growth stays pinned',following()&&gap()<=1);
+
+    // Context gauge: a pie at the left of the status bar, colored by fill, exact on hover.
+    const measured=(tokens,window)=>({state:'measured',occupancy_tokens:tokens,window_tokens:window,measured_at:1792000000,source:'native-transcript',label:'fixture'});
+    const gaugeColor=()=>{const probe=d.createElement('i');probe.style.cssText='display:block;width:1px;height:1px;background-color:var(--gauge-color)';el('context-gauge').append(probe);const c=getComputedStyle(probe).backgroundColor;probe.remove();return c;};
+    w.fixture.context[ref()]=measured(300000,1000000);api.state.nextPoll=0;await until(()=>el('context-gauge').dataset.known==='true');
+    const g=el('context-gauge'),gr=g.getBoundingClientRect(),bar=el('history-activity').getBoundingClientRect();
+    check('the context gauge sits at the left of the status bar, inside it',gr.width>=12&&gr.left>bar.left&&gr.left<bar.left+60&&gr.top>=bar.top&&gr.bottom<=bar.bottom);
+    check('hover gives the exact figure and the window',/Context 300,000 tokens of 1,000,000 \(30\.0%\)/.test(g.title)&&g.style.getPropertyValue('--gauge-fill')==='30.0');
+    const green=gaugeColor();
+    w.fixture.context[ref()]=measured(850000,1000000);api.state.nextPoll=0;await until(()=>g.style.getPropertyValue('--gauge-fill')==='85.0');
+    const red=gaugeColor();
+    w.fixture.context[ref()]=measured(550000,1000000);api.state.nextPoll=0;await until(()=>g.style.getPropertyValue('--gauge-fill')==='55.0');
+    const orange=gaugeColor();
+    check('the fill color moves green -> orange -> red with the share used',green!==orange&&orange!==red&&green!==red);
+    w.fixture.context[ref()]={state:'unavailable',reason:'transcript unavailable: fixture'};api.state.nextPoll=0;await until(()=>/last known figure/.test(g.title));
+    check('an unknown newer read keeps the last known figure on the gauge',g.dataset.known==='true'&&g.style.getPropertyValue('--gauge-fill')==='55.0'&&/550,000/.test(g.title));
+    w.fixture.context[ref()]={...measured(42000,null),window_tokens:null};api.state.nextPoll=0;await until(()=>g.dataset.known==='tokens');
+    check('measured tokens without a window still show, honestly marked window unknown',/42,000 tokens · window unknown/.test(g.title));
+    delete w.fixture.context[ref()];
 
     // B and C: copy buttons on hover.
     const turn=api.state.rows.get('r'+(n-1)).node,copy=turn.querySelector('.event-label > .event-copy');

@@ -130,13 +130,15 @@ def previous_call_report(record, usage, measured_at, window=None, source='native
 #   kind=ast,
 #   comment=Reads an exact session's completed assistant usage backwards without indexing conversation bodies; bounded and generation-cutoff aware.,
 # ]
-def latest_transcript_call(path, native_uuid, not_before=None, max_bytes=16*1024*1024, *, opener=None):
+def latest_transcript_call(path, native_uuid, not_before=None, max_bytes=16*1024*1024, *, opener=None, agent_id=None):
     """Read-only bounded tail. An incomplete final JSONL line is never a call.
 
     A stop_reason certifies a final native assistant record. Per-block duplicate
     records carry the same usage; choose ONE, never add them. Caller owns path
     containment (an opener can supply its verified handle); UUID and optional
-    launch cutoff are checked here as well.
+    launch cutoff are checked here as well. With `agent_id`, the file is that native
+    subagent's own transcript: its sidechain records (sessionId = the parent's UUID,
+    agentId = this subagent) are the subagent's own calls; anything else is skipped.
     """
     cutoff = timestamp_seconds(not_before)
     try:
@@ -173,8 +175,9 @@ def latest_transcript_call(path, native_uuid, not_before=None, max_bytes=16*1024
                     if cutoff is not None and (stamp is None or stamp < cutoff):
                         continue
                     message = row.get('message') or {}
+                    own = (row.get('isSidechain') is True and row.get('agentId') == agent_id) if agent_id else not row.get('isSidechain')
                     if (not isinstance(message, dict) or not message.get('stop_reason')
-                            or row.get('isSidechain') or row.get('parent_tool_use_id')
+                            or not own or row.get('parent_tool_use_id')
                             or input_tokens(message.get('usage')) is None):
                         continue
                     return {'usage': message['usage'], 'measured_at': row.get('timestamp'),
