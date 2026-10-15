@@ -177,6 +177,16 @@ def last_result(receipt: dict | None) -> dict | None:
     return rows[-1] if rows else None
 
 
+def wake_result(record: dict) -> dict | None:
+    """The session's last word when it came from a background-task wake-up (a Conductor's doorbell turn, which has no
+    input of its own, so it is on no receipt): the host keeps such results as `synthetic_results`, and the newest
+    result of all is the one whose cursor is the record's `last_result_cursor`."""
+    last = record.get("last_result_cursor")
+    if not last:
+        return None
+    return next((r for r in reversed(record.get("synthetic_results") or []) if r.get("cursor") == last), None)
+
+
 def _recovery(host: HostConnection, eid: str, record: dict) -> dict | None:
     rid = record.get("pending_recovery")
     if not rid:
@@ -391,7 +401,18 @@ def _escalation_lines(host: HostConnection, eid: str, record: dict) -> list[str]
     return lines
 
 
-def _result_lines(result: dict | None, tail: int) -> list[str]:
+def _result_lines(result: dict | None, tail: int, record: dict | None = None) -> list[str]:
+    """The newest input's result; then, when the session spoke last from a background-task wake-up (a Conductor
+    collecting its worker), that last word too, labelled."""
+    lines = _one_result_lines(result, tail)
+    wake = wake_result(record or {})
+    if wake:
+        lines += [RULE, "   after a background-task wake-up (its last word):"] + [
+            line for line in _one_result_lines(wake, tail) if line != RULE]
+    return lines
+
+
+def _one_result_lines(result: dict | None, tail: int) -> list[str]:
     if not result:
         return []
     lines = []
@@ -450,7 +471,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
                 f"{record.get('generation')} · Max subscription (no per-call charge)")
             out("   " + _quota(host))
-            for line in _escalation_lines(host, eid, record) + _result_lines(result, tail):
+            for line in _escalation_lines(host, eid, record) + _result_lines(result, tail, record):
                 out(line)
             return EXIT_DONE
         if phase == "attention":
@@ -459,7 +480,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
                 out(f"   - {reason}")
             if record.get("pending_recovery") and (recovery or {}).get("status") == "blocked":
                 out(f"   after inspecting: `{HINT} resolve {eid} --recovery {record['pending_recovery']} --note \"…\"`")
-            for line in _escalation_lines(host, eid, record) + _result_lines(last_result(receipt), tail):
+            for line in _escalation_lines(host, eid, record) + _result_lines(last_result(receipt), tail, record):
                 out(line)
             return EXIT_ATTENTION
         key = (phase, reasons[0] if phase in ("recovering", "unknown") else None)
@@ -531,7 +552,7 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         out(f"   - {reason}")
     out("   " + _context_line(context_report(host, eid, record)))
     out("   " + _quota(host))
-    for line in _escalation_lines(host, eid, record) + _result_lines(s["last_result"], tail):
+    for line in _escalation_lines(host, eid, record) + _result_lines(s["last_result"], tail, record):
         out(line)
     return s
 

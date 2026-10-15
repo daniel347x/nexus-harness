@@ -410,3 +410,24 @@ def test_oc_seal_quiescence_asks_the_host_about_a_claude_conductor(env, monkeypa
     rec.update(native_session_state="idle", pending_message_uuids=[])
     clear, notes, blockers = oc_seal.quiescence(rows, PROG)
     assert clear and any(eid2 in n for n in notes)
+
+
+def test_wait_shows_a_conductors_last_word_from_its_background_wake_up(tmp_path):
+    """A Claude Conductor ends its first turn waiting in the background; its doorbell turn has no input of its own, so
+    its result is a host `synthetic_result`. `wait` shows the ignition's result and then that last word, labelled."""
+    from test_oc_claude import done_receipt
+    host = FakeHost(tmp_path, live(6, role="conductor"))
+    eid = eid_of(6)
+    done_receipt(host, eid, text="I'm ending my turn until the waiter wakes me.")
+    host.records[eid].update(last_result_cursor="g1:900",
+                             synthetic_results=[{"cursor": "g1:500", "result": "an older wake-up"},
+                                                {"cursor": "g1:900", "result": "The worker's Result is in; done."}])
+    out = []
+    assert oc_claude.wait(eid, host=host, out=out.append, sleep=lambda s: None) == oc_backend.EXIT_DONE
+    text = "\n".join(out)
+    assert text.index("I'm ending my turn") < text.index("after a background-task wake-up") < text.index(
+        "The worker's Result is in; done.") and "an older wake-up" not in text
+    host.records[eid]["last_result_cursor"] = "g1:950"                                # a newer input-tied result
+    out.clear()
+    oc_claude.wait(eid, host=host, out=out.append, sleep=lambda s: None)
+    assert "background-task wake-up" not in "\n".join(out)

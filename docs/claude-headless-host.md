@@ -435,8 +435,11 @@ a second launch on either backend (`--force` overrides); title clashes are check
 labels too. The runtime tells the Conductor to dispatch every worker by script (`oc_seat.sh quick`,
 either backend; OpenCode seat bases; no `subagent`), to wait with background `oc_seat.sh wait … --max
 3000` (Bash `run_in_background`, timeout one hour), confirm a waiter for every in-flight worker and end
-its turn. `oc_steer` refuses a Claude Conductor (U2b wires it); `oc_seal` and `oc_preflight` ask the host
-about a Claude Conductor's row; `oc_peek` points at `oc.sh seat info cc-…`.
+its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended and no
+background wait remains, and prints its last word from a background wake-up (a host
+`synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` refuses a Claude
+Conductor (U2b wires it); `oc_seal` and `oc_preflight` ask the host about a Claude Conductor's row;
+`oc_peek` points at `oc.sh seat info cc-…`.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`
