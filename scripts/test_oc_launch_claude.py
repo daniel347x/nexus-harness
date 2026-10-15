@@ -385,16 +385,16 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch):
 
 # ------------------------------------------------------------------------------------ the other readers
 
-def test_oc_steer_refuses_a_claude_current_conductor_and_never_falls_back(env, monkeypatch):
+def test_oc_steer_targets_a_claude_current_conductor_and_never_falls_back(env, monkeypatch):
     assert launch()[0] == 0
+    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: env.wf)
     env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x"}]                    # the older OpenCode row is live
-    with pytest.raises(SystemExit) as e:
-        asyncio.run(oc_steer.resolve_conductor(PROG, None, env.sessions))
-    assert "is a Claude Code session" in str(e.value.code) and "follow-up" in str(e.value.code)
-    with pytest.raises(SystemExit) as e:
+    target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, None, env.sessions))
+    assert (target["backend"], target["id"], int(row["number"])) == ("claude", eid2, 2)   # U2b: steered, never -001
+    with pytest.raises(SystemExit) as e:                                                # an id the host does not know
         asyncio.run(oc_steer.resolve_conductor(PROG, eid_of(1), env.sessions))
-    assert "oc_steer does not reach Claude sessions yet" in str(e.value.code)
+    assert "no Claude session" in str(e.value.code) and "nothing sent" in str(e.value.code)
 
 
 def test_oc_seal_quiescence_asks_the_host_about_a_claude_conductor(env, monkeypatch):

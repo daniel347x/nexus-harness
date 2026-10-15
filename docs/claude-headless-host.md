@@ -455,9 +455,18 @@ background `oc_seat.sh wait … --max
 3000` (Bash `run_in_background`, timeout one hour), confirm a waiter for every in-flight worker and end
 its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended and no
 background wait remains, and prints its last word from a background wake-up (a host
-`synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` refuses a Claude
-Conductor (U2b wires it); `oc_seal` and `oc_preflight` ask the host about a Claude Conductor's row;
-`oc_peek` points at `oc.sh seat info cc-…`.
+`synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` reaches a
+Claude target between turns only (the host's Send gate, `oc_steer.claude_gate`): an idle Conductor, or
+one waiting in background, gets the message at once and Claude's echo confirms it; a collected one is
+resumed first; a still-scheduled recovery is superseded; a Conductor mid-turn is refused unless
+`--queue`, which watches in the script and sends when its own turn ends (`--max`, default 3000 s;
+exit 2 = still mid-turn, nothing sent); a Claude worker mid-turn is refused with the plain limit, an
+idle one unless `--force`. `oc_seal` counts every Claude session of the program on the host (its
+program label, or started by one of its sessions): running, background waits, a scheduled recovery,
+unknown ownership or a silent host block the seal. `oc_preflight` checks the host and the quota guard
+when the Conductor (`--model`, else a Claude newest row) or a cast/seats row runs on Claude, requires
+a Claude row's level, and refuses while a Conductor of either backend still runs. `oc_peek` points at
+`oc.sh seat info cc-…`.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`

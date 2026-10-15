@@ -7,6 +7,7 @@ r"""oc_preflight.py — can this program actually be launched? One line per chec
                                    [--conductor-clauses "[ap:C1]" ...] [--no-conductor-clauses]
                                    [--attachments "[ap:N]" "E:\dir\f.md" "uri:https://..." ...] [--no-attachments]
                                    [--brief "[ap:X]" ...] [--authority "[ap:Y]"] [--no-workflowy]
+                                   [--model anthropic/claude-opus-5-5 --variant xhigh]
 
 Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
   server   GET /api/info answers (the version) · GET /api/mcp lists `workflowy` connected (a location boots lazily: an
@@ -68,7 +69,13 @@ Checks (Session-019 was burned exactly here — [ap:AFPPFU]):
              else the StageConfiguration's `standing_attachments`, else none. --no-attachments skips the check.
   program  root resolves and carries a program_interface block · StageConfiguration handle resolves
            brief / authority handles resolve (--brief/--authority, else those named on the newest registry row)
-  prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6)
+  prior    the newest registry row's session is idle (a busy prior conductor must not be superseded — [ap:O2QNOF] §6),
+             on either backend (a Claude Code row is asked on the Claude host: busy, background waits, a scheduled
+             recovery or unknown ownership = not idle), and no OLDER row's session of either backend is still running
+  claude   when the Conductor (--model, else a Claude Code newest registry row) or any cast/seats row runs on Claude
+             Code (anthropic/*): the Claude host answers with the seat interface, the Max quota guard would admit a
+             launch now, busy seats vs the cap (a note); each Claude row names its level (❌ if not: fixed at launch)
+             and is admitted by the Claude launch (e.g. Fable refuses until checked on Max)
 
 Read-only. Never sends, never writes.
 """
@@ -100,8 +107,11 @@ from oc_common import (
     oc_status,
     parse_model_ref,
     registry_from_note,
+    row_binding,
     sessions_by_id,
 )
+import oc_backend
+import oc_claude
 
 REQUIRED_TAB = "Load GLIMPSE"   # no longer required (Load GLIMPSE retired, Manager-Session-060); reported as a note when present
 # Worker clauses addressed to the CONDUCTOR that every program must list in StageConfiguration
@@ -112,6 +122,7 @@ PERMANENT_CONDUCTOR_CLAUSES = ("[ap:H7FOFB]",)   # 📦 seats through the packag
 class Report:
     def __init__(self) -> None:
         self.fail = 0
+        self.claude: list[str] = []   # what in this program runs on Claude Code (then the host and quota are checked)
 
     def ok(self, label: str, detail: str = "") -> None:
         print(f"✅ {label}" + (f" — {detail}" if detail else ""))
@@ -423,15 +434,47 @@ def cast_from_note(note: str) -> list[dict] | None:
     return None
 
 
+def claude_route(agent: str) -> tuple[str, str]:
+    """('claude' | 'opencode' | 'error', why) for a registered agent, by oc_backend.backend_for (decision D1: anthropic/*
+    → Claude Code on Max, everything else and the -or twins → OpenCode; the global switch printed loudly). An agent that
+    cannot be routed (no `model:` line) is left to OpenCode's checks; a Claude-only file under the switch is an error."""
+    try:
+        return oc_backend.backend_for(agent), ""
+    except oc_backend.SeatError as e:
+        text = str(e).lstrip("❌ ").splitlines()[0]
+        return ("error", text[:220]) if "exists only in Claude Code" in text else ("opencode", text)
+
+
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool) -> None:
     """One cast/seat row's thinking level against its agent file. Never fatal unless the agent file is missing or the
-    level is not a level: a defaulted level is a NOTE (Dan: defaults only when it obviously does not matter)."""
+    level is not a level: a defaulted level is a NOTE (Dan: defaults only when it obviously does not matter). A row
+    whose agent runs on CLAUDE CODE (anthropic/*) is recorded in r.claude (the host and quota are then checked), and
+    its level must be named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the Claude launch."""
     exists, fv = agent_file_variant(agent)
     if not exists:
         r.bad(f"{label} agent file", f"no agents/agent/{agent}.md: not a registered agent (CAST [ap:DDXU5A])")
         return
     if variant and variant not in VARIANTS:
         r.bad(f"{label} thinking level", f"'{variant}' is not one of {'|'.join(VARIANTS)}")
+        return
+    route, why = claude_route(agent)
+    if route == "error":
+        r.bad(f"{label} backend", why)
+        return
+    if route == "claude":
+        r.claude.append(f"{label}")
+        if not variant:
+            r.bad(f"{label} thinking level NOT NAMED (Claude Code)",
+                  f"a Claude Code seat's level is fixed at launch and never changed afterwards: name `variant` "
+                  f"(the agent file says {fv or 'none'})")
+            return
+        try:
+            choice = oc_backend.claude_launch_choice(agent=agent, variant=variant)
+        except oc_backend.SeatError as e:
+            r.bad(f"{label} Claude Code launch", str(e).lstrip("❌ ").splitlines()[0][:220])
+            return
+        r.ok(f"{label} → Claude Code on Max", f"{choice['model']} · {choice['effort']}"
+             + (f" (≠ the agent file's {fv}: the dispatch passes the level)" if fv and variant != fv else ""))
         return
     if not variant:
         r.note(f"{label} thinking level NOT NAMED",
@@ -938,6 +981,87 @@ async def check_seats(wf: "Workflowy", r: Report, cfg: dict) -> None:
                    "or make sure the Brief says")
 
 
+def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
+    """--model (as oc_launch takes it): a Claude Code Conductor is recorded in r.claude, and its launch choice (model and
+    a REQUIRED level, as oc_launch requires) is checked here, before any reservation is written."""
+    if not model:
+        return
+    try:
+        if oc_backend.backend_for(model) != "claude":
+            r.note(f"Conductor --model {model}", "runs on OpenCode")
+            return
+        choice = oc_backend.claude_launch_choice(model=model, variant=variant)
+    except oc_backend.SeatError as e:
+        r.claude.append(f"Conductor --model {model}")
+        r.bad(f"Conductor --model {model}", str(e).lstrip("❌ ").splitlines()[0][:220])
+        return
+    r.claude.append(f"Conductor --model {model}")
+    r.ok(f"Conductor --model {model} → Claude Code on Max", f"{choice['model']} · {choice['effort']}")
+
+
+# @beacon[
+#   id=oc_preflight@check_claude_host,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=When the Conductor or any cast/seats row runs on Claude Code: the Claude host answers with the seat interface, and the Max quota guard would admit a launch now (exit-6 lines); busy seats against the cap is a note.,
+# ]
+def check_claude_host(r: Report) -> None:
+    """The Claude half of `server`, run only when something in the program routes to Claude Code (r.claude)."""
+    r.note("Claude Code in this program", "; ".join(r.claude)[:300])
+    try:
+        host = oc_claude.connect(require_seats=True)
+    except oc_backend.SeatError as e:
+        r.bad("Claude host", str(e).lstrip("❌ ").splitlines()[0][:240])
+        return
+    h = host.health or {}
+    r.ok("Claude host", f"{host.socket_path} · seat interface {h.get('seat_interface')} · host pid {h.get('host_pid', '?')}")
+    lines: list[str] = []
+    try:
+        guard = oc_backend.quota_guard(host, role="conductor", out=lines.append)
+    except oc_backend.SeatError as e:
+        r.bad("Max quota guard", str(e).lstrip("❌ ").splitlines()[0][:220] + (f" · {lines[0]}" if lines else ""))
+        return
+    r.ok("Max quota guard admits a launch", lines[0] if lines else "")
+    r.note(f"Claude seats busy now: {guard['busy_seats']} (cap {guard['cap']})",
+           "⚠️ at the cap: a new Claude seat is refused (exit 7) until one finishes" if guard["busy_seats"] >= guard["cap"]
+           else "a new Claude seat is refused at the cap (exit 7) until one finishes")
+
+
+def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, status_ok: bool,
+                          status: dict) -> list[tuple[str, str]]:
+    """Registry rows OTHER than the newest live one whose session may still be running, on either backend → [(label,
+    why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode and the Claude host. A Claude-bound
+    row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); a host
+    that does not answer leaves it unknown, which is not idle."""
+    found: list[tuple[str, str]] = []
+    others = [x for x in rows if row_binding(x) and x is not live_row and row_backend(x) in ("opencode", "claude")]
+    records: dict | None = None
+    problem = ""
+    if any(row_backend(x) == "claude" for x in others):
+        try:
+            records = {rec.get("execution_id"): rec for rec in oc_claude.connect(require_seats=False).call("list")}
+        except oc_backend.SeatError as e:
+            if not oc_backend.host_socket().exists():
+                records = {}
+            else:
+                problem = str(e).lstrip("❌ ").splitlines()[0][:160]
+    for x in others:
+        sid, label = row_session_id(x), f"registry -{int(x.get('number') or 0):03d} {row_session_id(x)}"
+        if row_backend(x) == "opencode":
+            if sid in by_id and status_ok and status.get(sid, "idle") != "idle":
+                found.append((label, f"{status.get(sid)} on OpenCode"))
+            elif sid in by_id and not status_ok:
+                found.append((label, "OpenCode status unavailable — cannot tell idle from busy"))
+        elif records is None:
+            found.append((label + " (Claude Code)", f"the Claude host cannot say ({problem})"))
+        elif sid in records and oc_backend.seat_busy(records[sid]):
+            rec = records[sid]
+            found.append((label + " (Claude Code)", "; ".join(oc_claude.busy_reasons(rec))
+                          or ("a scheduled recovery" if rec.get("pending_recovery")
+                              else f"state {rec.get('state')}, owner {rec.get('owner')}")))
+    return found
+
+
 # @beacon[
 #   id=auto-beacon@run-gg6s,
 #   role=run,
@@ -980,10 +1104,13 @@ async def run(args: argparse.Namespace) -> int:
         sessions = []
     by_id = sessions_by_id(sessions)
     status_ok, status = oc_status()
+    conductor_route(r, args.model, args.variant)
 
     expected = parse_expected_tabs(args.tabs)
     if args.no_workflowy:
         r.note("Workflowy checks skipped (--no-workflowy)")
+        if r.claude:
+            check_claude_host(r)
         print("=" * 96)
         return 1 if r.fail else 0
 
@@ -1248,6 +1375,10 @@ async def run(args: argparse.Namespace) -> int:
             if not rows:
                 r.ok("prior conductor session", "none registered — a fresh -001")
             else:
+                bound = sorted((x for x in rows if row_binding(x)), key=lambda x: int(x.get("number") or 0))
+                if not args.model and bound and row_backend(bound[-1]) == "claude":
+                    r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
+                                    "(a successor presumably too: pass --model to say otherwise)")
                 live_row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
                 if not live_row:
                     r.ok("prior conductor session idle", "no registry row has a live session on the server")
@@ -1256,7 +1387,6 @@ async def run(args: argparse.Namespace) -> int:
                     cid = row_session_id(live_row)
                     label = f"prior conductor -{int(live_row.get('number') or 0):03d} {cid} (Claude Code)"
                     try:
-                        import oc_claude
                         cst = oc_claude.status(cid)
                         (r.bad if cst["busy"] else r.ok)(f"{label} {cst['phase']}",
                                                          "; ".join(cst["reasons"])[:160] or "idle")
@@ -1273,8 +1403,15 @@ async def run(args: argparse.Namespace) -> int:
                     else:
                         kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
                         r.bad(f"{label} is {st}", f"{len(kids)} live worker(s) — do not seat a successor while it may still be running")
+                # one active Conductor across BOTH backends: an older row of either kind may still be running
+                for label, why in other_busy_conductors(rows, live_row, by_id, status_ok, status):
+                    r.bad(f"older conductor {label} still running", f"{why[:160]} — no second active Conductor")
     except Exception as e:  # noqa: BLE001
         r.bad("Workflowy daemon", str(e)[:200])
+
+    # the Claude host and the Max quota, whenever the Conductor or any cast/seats row runs on Claude Code
+    if r.claude:
+        check_claude_host(r)
 
     print("-" * 96)
     print(("❌ PREFLIGHT FAILED: %d check(s)" % r.fail) if r.fail else "✅ PREFLIGHT CLEAR")
@@ -1307,6 +1444,10 @@ def main() -> None:
     ap.add_argument("--no-attachments", action="store_true", help="skip the attachment checks")
     ap.add_argument("--brief", action="append", help="brief handle(s) to resolve (default: the newest registry row's)")
     ap.add_argument("--authority", help="authority handle to resolve (default: the newest registry row's)")
+    ap.add_argument("--model", help="the Conductor model oc_launch will be given, e.g. anthropic/claude-opus-5-5 (a "
+                                    "Claude Code Conductor: its level and the Claude host and quota are checked; default: "
+                                    "a Claude Code newest registry row implies one)")
+    ap.add_argument("--variant", help="the Conductor's thinking level, as oc_launch --variant (required for Claude Code)")
     ap.add_argument("--no-workflowy", action="store_true", help="server checks only")
     ap.add_argument("--no-probe-modes", action="store_true",
                     help="do not read a tab to settle a bare-URL mode (reports '?' and skips the mode check)")
