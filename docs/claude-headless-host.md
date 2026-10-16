@@ -406,7 +406,7 @@ durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_recei
 only that session's events. The first start of this version builds it and moves old records' result
 copies into rows (about 0.5 s on a copy of the live store), journaled in `meta` and `service.log`.
 
-### Durable conversation rows (prepared host interface; pane switch is separate)
+### Durable conversation rows (prepared; operator activation remains gated)
 
 The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose
 bodies: `rows`, append-only `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`.
@@ -456,8 +456,11 @@ An unreadable session stays queued, is named in health, and never stops the rema
 Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,remaining_sessions,
 built_through,unreadable}`. Backfill status is idle/running/complete; complete means the walk finished,
 not that unreadable sessions were silently accepted. remaining_sessions includes those not complete;
-built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane still
-uses its existing replay until its separate rows-first change. Operator activation/restarts remain gated;
+built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane reads
+complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
+use the same full forward replay from event zero. That fallback retains its two-second budget and
+continuations, 32-index LRU and aggregate summary-byte eviction, but no per-conversation refusing bound.
+Native transcripts retain their own reader limits. Operator activation/restarts remain gated;
 never start a Host on a copy containing real records (reconstruction can schedule real recoveries).
 The offline proof tool reads an already-backfilled backup copy and raw files read-only:
 `python3 scripts/claude_rows_compare.py dump --store COPY --raw-root RAW --source replay --out REPLAY`

@@ -391,17 +391,15 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(self.request('/api/claude/events?' + urlencode({'targetRef':livepage['targetRef']}))[0], 502)
         self.assertEqual(self.request('/api/claude/events?' + urlencode({'targetRef':nativepage['targetRef']}))[0], 200)
 
-    def test_bounded_index_and_raw_oversize_are_honest(self):
-        self.reader.index_records = 2
+    def test_unbounded_fallback_and_raw_oversize_are_honest(self):
         for n in range(4):
             self.host.frame('assistant', [{'type':'text','text':str(n)}], 'a'+str(n))
         page = self.page(self.address())
-        self.assertEqual(page['status'], 'index-limit')
-        self.assertEqual(len(page['events']), 2)
-        self.assertTrue(page['targetRef'])  # Registered session target is independent of bounded history.
-        with self.assertRaises(ReaderError):
-            self.reader.context(page['targetRef'], 1)
-        self.assertIn('Later history', page['indexLimit']['message'])
+        self.assertEqual(page['status'], 'complete')
+        self.assertEqual(len(page['events']), 4)
+        self.assertIsNone(page['indexLimit'])
+        self.assertTrue(page['targetRef'])
+        self.assertIn('[ASSISTANT]\n3', self.reader.context(page['targetRef'], 1)['text'])
         self.reader = ClaudeFacade(self.reader.history, self.host)
         self.httpd.claude_reader = self.reader
         self.host.add({'type':'assistant'}, raw=b'x'*(SOURCE_LIMIT+1))
@@ -413,37 +411,19 @@ class LiveTests(unittest.TestCase):
         self.assertIn('replay diagnostic, not in context: source-limit', [e['reason'] for e in context['exclusions']])
         self.assertIn('[ASSISTANT]\n3', context['text'])
 
-    def test_event_bound_is_a_visible_warning_and_keep_indexing_lifts_it_for_that_session(self):
-        # Dan's ruling on audit #1: a count of host events is not memory. Reaching it says why and
-        # offers Keep indexing; a refused Refine names the way through; the memory bounds stay.
-        self.assertEqual(claude_live.HOST_INDEX_EVENTS, 250_000)
-        self.reader.index_events = 3
-        for n in range(6):
-            self.host.frame('assistant', [{'type':'text','text':'answer '+str(n)}], 'a'+str(n))
+    def test_fallback_past_old_event_count_still_drains_and_refines(self):
+        self.host.user('human')
         address = self.address()
+        self.page(address)
+        idx = self.reader.indexes[EX]
+        idx.revision = 250_001  # injection: no real 250K-event drain
+        self.host.frame('assistant', [{'type':'text','text':'beyond the old event count'}], 'new')
         page = self.page(address)
-        self.assertEqual(page['status'], 'index-limit')
-        limit = page['indexLimit']
-        self.assertEqual((limit['reason'], limit['overridable'], limit['eventLimit'], limit['events']), ('events', True, 3, 3))
-        self.assertIn('Keep indexing', limit['message'])
-        with self.assertRaises(ReaderError) as caught:
-            self.reader.context(page['targetRef'], 1)
-        self.assertIn('Keep indexing', str(caught.exception))
-        for bad in ({}, {'schemaVersion': 1, 'backend': 'claude'}, {'schemaVersion': 1, 'backend': 'claude', 'sessionRef': 'x', 'more': 1}):
-            self.assertEqual(self.request('/api/claude/index-override', 'POST', bad)[0], 400)
-        code, _, lifted = self.request('/api/claude/index-override', 'POST',
-                                       {'schemaVersion': 1, 'backend': 'claude', 'sessionRef': address['sessionRef']})
-        self.assertEqual((code, lifted['status'], lifted['memoryBound']), (200, 'lifted', False))
-        page = self.page(address)
-        self.assertEqual((page['status'], page['indexLimit']), ('complete', None))
-        self.assertEqual(len(page['events']), 6)
-        self.assertIn('answer 5', self.reader.context(page['targetRef'], 1)['text'])
-        # A memory bound is not liftable: it says so, and Keep indexing is not offered.
-        self.reader.index_records = 6
-        self.host.frame('assistant', [{'type':'text','text':'answer 6'}], 'a6')
-        page = self.page(address)
-        self.assertEqual((page['indexLimit']['reason'], page['indexLimit']['overridable']), ('memory', False))
-        self.assertIn('memory bound', page['indexLimit']['message'])
+        self.assertEqual((page['rowSource'], page['status'], page['indexLimit']), ('fallback', 'complete', None))
+        self.assertEqual(idx.revision, 250_002)
+        self.assertEqual(idx.cursor, self.host.events[-1]['cursor'])
+        self.assertEqual(len(page['events']), 2)
+        self.assertIn('beyond the old event count', self.reader.context(page['targetRef'], 1)['text'])
 
     def test_read_client_is_whitelisted_and_context_generation_race_refuses(self):
         for method in ('send','resume','launch','interrupt','set_model','close_input'):
@@ -680,22 +660,19 @@ class LiveTests(unittest.TestCase):
             self.reader._refresh(fresh, until=short.now)
             self.assertEqual(len(self.host.calls), calls)  # no IPC after an expired explicit deadline
 
-    def test_drain_respects_retained_index_and_summary_limits(self):
-        self.reader.index_records = 700
-        for n in range(2000):
-            self.host.frame('assistant', [{'type': 'text', 'text': str(n)}], 'a' + str(n))
-        page = self.page(self.address())
-        self.assertEqual(page['status'], 'index-limit')
-        self.assertEqual(len(self.reader.indexes[EX].rows), 700)
-        self.assertIn('Later history', page['indexLimit']['message'])
-        # The summary bound stops the drain the same way.
-        self.reader = ClaudeFacade(self.reader.history, self.host)
-        self.httpd.claude_reader = self.reader
-        self.reader.summary_limit = 3000
-        page = self.page(self.address())
-        self.assertEqual(page['status'], 'index-limit')
-        self.assertLess(len(self.reader.indexes[EX].rows), 50)
-        self.assertEqual(page['indexLimit']['summaryLimitBytes'], 3000)
+    def test_fallback_past_old_row_and_summary_counts_still_drains(self):
+        from test_claude_bounds_retired import inject_retained_prefix
+        self.host.user('seed')
+        address = self.address()
+        self.page(address)
+        idx = self.reader.indexes[EX]
+        count = inject_retained_prefix(idx)
+        self.host.frame('assistant', [{'type':'text','text':'beyond the retained prefix'}], 'new')
+        page = self.page({**address, 'fromSeq': count})
+        self.assertEqual((page['status'], page['indexLimit']), ('complete', None))
+        self.assertEqual(len(idx.rows), count + 1)
+        self.assertEqual(idx.cursor, self.host.events[-1]['cursor'])
+        self.assertEqual([(r['seq'], r['text']) for r in page['events']], [(count, 'beyond the retained prefix')])
 
     def test_events_carry_the_measured_context_and_raw_source_progress(self):
         base = Path(self.temp.name)

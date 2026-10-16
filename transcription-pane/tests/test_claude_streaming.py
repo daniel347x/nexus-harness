@@ -374,9 +374,12 @@ class StreamingTests(unittest.TestCase):
             self.host.record.update(change)
             self.assertNotEqual(self.page()['liveState']['activity']['state'], 'idle')
             self.host.record.clear(); self.host.record.update(old)
-        self.reader.index_records = 1
         for f in self.fixture: self.add(f)
-        self.assertEqual(self.page()['liveState']['activity']['state'], 'unknown')
+        with patch.object(cl, 'DRAIN_BUDGET_SECONDS', 0):
+            incomplete = self.page()
+        self.assertEqual(incomplete['status'], 'indexing')
+        self.assertIsNone(incomplete['indexLimit'])
+        self.assertEqual(incomplete['liveState']['activity']['state'], 'unknown')
 
     def test_long_silence_incident_does_not_reset_native_age_or_activity(self):
         self.add({'type': 'system', 'subtype': 'thinking_tokens', 'estimated_tokens': 42})
@@ -487,12 +490,13 @@ class StreamingTests(unittest.TestCase):
             self.assertNotIn('usage', event['receipt'])
 
     def test_host_activity_covers_incomplete_index_and_validates_schema(self):
-        self.reader.index_records = 1
         for f in self.fixture: self.add(f)
         self.host.record['activity'] = {'state': 'thinking', 'thinkingTokens': 123, 'tool': None,
                                        'attempt': None, 'lastEventAt': 1800000100}
-        page = self.page()
-        self.assertEqual(page['status'], 'index-limit')
+        with patch.object(cl, 'DRAIN_BUDGET_SECONDS', 0):
+            page = self.page()
+        self.assertEqual(page['status'], 'indexing')
+        self.assertIsNone(page['indexLimit'])
         self.assertEqual(page['liveState']['activity']['thinkingTokens'], 123)
         self.host.record['activity'] = {'state': 'invented', 'thinkingTokens': True, 'tool': 'x' * 300,
                                        'attempt': -1, 'lastEventAt': float('inf'), 'signature': 'SECRET'}

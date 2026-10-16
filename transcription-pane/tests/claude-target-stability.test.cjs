@@ -25,9 +25,9 @@ test('specific metadata failure names the field, rather than a generic native id
   const broken=envelope(t);broken.targetInfo={...t,fileEpoch:'wrong'};
   assert.throws(()=>f.api.validatedClaudeTarget(broken,t.targetRef),/fileEpoch response mismatch/);
 });
-test('indexing/bounded history never invalidates existing host Send authority; native targets stay strict',()=>{
+test('indexing host fallback never invalidates Send authority; native targets stay strict',()=>{
   const f=pane(),t=target();
-  for(const status of ['indexing','index-limit']){
+  for(const status of ['indexing']){
     assert.equal(f.api.validatedClaudeTarget({...envelope(t),status},t.targetRef).executionId,t.executionId);
     assert.throws(()=>f.api.validatedClaudeTarget({...envelope({...t,source:'windows-history',leafUuid:uuid}),status},t.targetRef),/history status/);
   }

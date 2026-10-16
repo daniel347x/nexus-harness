@@ -76,7 +76,7 @@ class TargetStabilityTests(unittest.TestCase):
         self.assertTrue(receipt['receipt']['durable'])
         self.assertEqual([w['submitted'] for w in self.host.writes], ['draft'])
 
-    def test_existing_target_survives_bursty_and_saturated_index(self):
+    def test_existing_target_survives_bursty_unbounded_drain(self):
         self.host.user('human', uuid=uid(10))
         self.host.frame('assistant', [{'type': 'text', 'text': 'first'}], uid(11))
         page = self.reader.events(**self.address())
@@ -93,14 +93,13 @@ class TargetStabilityTests(unittest.TestCase):
         for key, value in before.items():
             self.assertEqual(again['targetInfo'][key], value, key)
         self.assertEqual(self.reader.indexes[EX].status, 'indexing')
-        # ... and saturation is honest metadata, never a lost session authority.
-        self.reader.index_records = 40
-        saturated = self.reader.events(targetRef=target)
-        self.assertEqual(saturated['targetRef'], target)
-        self.assertEqual(saturated['status'], 'index-limit')
-        self.assertIn('Later history', saturated['indexLimit']['message'])
+        # ... and the next read drains the whole burst without a refusing bound.
+        complete = self.reader.events(targetRef=target)
+        self.assertEqual(complete['targetRef'], target)
+        self.assertEqual(complete['status'], 'complete')
+        self.assertIsNone(complete['indexLimit'])
         for key, value in before.items():
-            self.assertEqual(saturated['targetInfo'][key], value, key)
+            self.assertEqual(complete['targetInfo'][key], value, key)
         # Send authority never depended on index completeness.
         receipt = self.reader.manager_operation('send', target, EX, 1, messageUuid=uid(20),
                                                 original='x', submitted='x')
@@ -125,9 +124,9 @@ class TargetStabilityTests(unittest.TestCase):
         self.assertEqual(page['status'], 'indexing')
         self.assertTrue(page['targetRef'])
         self.assertTrue(page['targetInfo']['capabilities']['nativeInput'])
-        self.reader.index_records = 40
         again = self.reader.events(**self.address())
-        self.assertEqual(again['status'], 'index-limit')
+        self.assertEqual(again['status'], 'complete')
+        self.assertIsNone(again['indexLimit'])
         self.assertEqual(again['targetRef'], page['targetRef'])
         self.assertEqual(self.reader.validate_target(page['targetRef'])['status'], 'valid')
 
@@ -423,7 +422,7 @@ class TargetWireContractTests(unittest.TestCase):
         status, again = self.request('/api/claude/events?' + urlencode({'targetRef': target}))
         self.assertEqual(status, 200, again)
         self.assertEqual(again['targetRef'], target)
-        self.assertIn(again['status'], ('complete', 'indexing', 'index-limit'))  # host statuses the JS accepts
+        self.assertIn(again['status'], ('complete', 'indexing'))
         self.assertEqual(again['targetInfo']['executionId'], EX)
         self.assertEqual(again['targetInfo']['generation'], 1)
 

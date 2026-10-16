@@ -1036,32 +1036,14 @@
       } else if(state.indexLimit){kind='limit';
         const limit=state.indexLimit;
         line=typeof limit.message==='string'&&limit.message?'⚠ '+limit.message:'Later history is not indexed here (the viewer’s index bound was reached): newer messages are not shown.';
-        // The event bound is a count, not memory: one click lifts it for this session.
-        if(limit.overridable===true&&state.session?.sessionRef)actions=[['Keep indexing',()=>void keepIndexing()]];}
+        // Native transcripts still report their own contained-reader limit.
+      }
       const signature=kind+'|'+line;
       if(node.dataset.signature===signature)return;
       node.dataset.signature=signature;node.dataset.kind=kind;node.hidden=!kind;
       const parts=[element('span',line,'edge-text')];
       for(const [name,act] of actions){const b=element('button',name,'link edge-action');b.type='button';b.onclick=act;parts.push(b);}
       node.replaceChildren(...parts);
-    }
-    // @beacon[
-    //   id=opc-pane@keepIndexing,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Keep indexing: lifts the pane server's 250,000-event index bound for the conversation on screen (POST /api/claude/index-override) and polls on at once; the memory bounds stay.,
-    // ]
-    async function keepIndexing() {
-      const session=state.session;if(!session?.sessionRef)return;
-      try {
-        const data=await json('/api/claude/index-override',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({schemaVersion:1,backend:'claude',sessionRef:session.sessionRef})});
-        envelope(data);if(data.status!=='lifted')throw new Error('unexpected answer '+String(data.status));
-        if(state.session!==session)return;
-        state.indexLimit=null;state.nextPoll=0;edge();
-        notice('Keep indexing: the event bound is lifted for '+sessionName(session)+' · newer messages load now'+
-          (data.memoryBound?' (its index memory bound still holds)':''),!!data.memoryBound);
-      } catch(e) {notice('Keep indexing failed: '+e.message,true);}
     }
     // @beacon[
     //   id=opc-pane@reconnectHistory,

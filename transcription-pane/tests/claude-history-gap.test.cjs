@@ -36,19 +36,17 @@ function server({drain=100000,positions=true}={}) {
     if(url.startsWith('/api/claude/sessions'))return env({sessions:s.listed?[s.row()]:[],status:'complete',hasMore:false});
     if(url.startsWith('/api/claude/subagents'))return q.get('sessionRef')===refs().sessionRef?env({sessions:[],hasMore:false,status:'complete'}):stale;
     if(url==='/api/tool-selection')return env({epoch:'mail',revision:1,selection:null});
-    if(url==='/api/claude/index-override'){s.overrides=(s.overrides||0)+1;s.limit=null;return env({status:'lifted',executionId:s.row().executionId,eventLimit:null,memoryBound:false});}
     if(!url.startsWith('/api/claude/events'))throw new Error('No live network: '+url);
     if(q.get('sessionRef')!==refs().sessionRef)return stale;
     s.indexed=Math.min(s.rows.length,s.indexed+(s.cold?s.drain:1e9));if(s.indexed===s.rows.length)s.cold=false;
-    if(s.limit)s.indexed=Math.min(s.indexed,s.limitAt);
-    const indexing=!s.limit && s.indexed<s.rows.length,cursor=q.get('cursor'),from=q.get('fromSeq');let start=0;
+    const indexing=s.indexed<s.rows.length,cursor=q.get('cursor'),from=q.get('fromSeq');let start=0;
     if(cursor){const [,g,at]=cursor.split('_');if(Number(g)!==s.gen)return stale;start=Number(at);}
     if(from!==null){if(cursor || q.get('leafRef'))throw new Error('fromSeq mixed with a cursor/leaf');start=Math.min(Math.max(0,Number(from)-s.shift),s.indexed);}
     s.reads.push(from!==null?'from:'+from:cursor?'cursor':'first');
     const end=Math.min(s.indexed,start+100),more=end<s.indexed || indexing,next=mode=>'c_'+s.gen+'_'+end+'_'+mode+'_'+s.indexed;
     return env({...refs(),fileEpoch:'epoch'+s.gen,leafRef:'leaf'+s.gen,targetRef:'target'+s.gen,events:s.rows.slice(start,end).map((r,i)=>ev(r,start+i)),
       hasMore:more,nextCursor:more?next('forward'):null,deltaCursor:next('delta'),indexingContinuation:indexing && end===s.indexed?next('forward'):null,
-      status:s.limit?'index-limit':indexing?'indexing':'complete',indexLimit:s.limit||null,change:'snapshot',branches:[],source:'host',liveState:{state:'ready'}});
+      status:indexing?'indexing':'complete',indexLimit:null,change:'snapshot',branches:[],source:'host',liveState:{state:'ready'}});
   };
   return s;
 }
@@ -247,25 +245,15 @@ test('property: random reading against restarts, cold drains and growth never op
   }
 });
 
-test('audit #1: the event bound is a visible warning with Keep indexing, never a silent freeze',async()=>{
-  const srv=server();srv.add(120);srv.limitAt=60;
-  srv.limit={status:'index-limit',reason:'events',overridable:true,events:250000,eventLimit:250000,
-    message:'Later history not indexed: this conversation passed the pane’s 250,000-event index bound (250,000 host events processed). Keep indexing lifts the bound for this session.'};
+test('retired host bounds need no action: fallback continuations reach the newest row',async()=>{
+  const srv=server({drain:40});srv.add(120);srv.restart();
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(4);
-  assert.equal(resident(f).at(-1),59);
+  assert.equal(resident(f).at(-1),119);
   const edge=f.el('history-edge');
-  assert.equal(edge.hidden,false);assert.equal(edge.dataset.kind,'limit');
-  assert.match(edge.textContent,/⚠ Later history not indexed: .*250,000-event index bound/);
-  const button=edge.children.find(c=>c.textContent==='Keep indexing');
-  assert.ok(button,'the warning offers its way through');
-  await button.onclick();await new Promise(r=>setImmediate(r));
-  assert.equal(srv.overrides,1);
-  assert.match(f.el('sessions-notice').textContent,/Keep indexing: the event bound is lifted for Manager-Session-184/);
+  assert.equal(edge.hidden,true);assert.equal(edge.children.some(c=>c.tag==='button'),false);
+  assert.equal(f.api.state.indexLimit,null);
+  srv.add(10);
   await f.tick(6);
-  assert.equal(resident(f).at(-1),119);assert.equal(f.el('history-edge').hidden,true);
-  // A memory bound is shown with its reason but offers no override.
-  srv.limitAt=125;srv.add(10);srv.limit={status:'index-limit',reason:'memory',overridable:false,message:'Later history not indexed: this conversation reached the pane’s index memory bound (125 rows, 256 MiB of index).'};
-  await f.tick(4);
-  assert.match(f.el('history-edge').textContent,/memory bound/);
-  assert.equal(f.el('history-edge').children.some(c=>c.textContent==='Keep indexing'),false);
+  assert.equal(resident(f).at(-1),129);assertContiguous(f,'unbounded fallback');
+  assert.equal(edge.hidden,true);assert.ok(pressed(f));
 });

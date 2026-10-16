@@ -185,6 +185,32 @@ class RowsPaneTests(unittest.TestCase):
         self.assertEqual([r['seq'] for r in tail['events']], list(range(130,230)))
         self.assertFalse(tail['hasMore'])
 
+    def test_rows_less_host_past_both_old_bounds_drains_to_complete(self):
+        from test_claude_bounds_retired import inject_retained_prefix
+        self.host.user('seed')
+        address = self.address()
+        self.page(address)
+        idx = self.reader.indexes[EX]
+        idx.revision = 250_001
+        count = inject_retained_prefix(idx)
+        self.host.frame('assistant', [{'type':'text','text':'the new tail'}], 'new')
+        page = self.page({**address, 'fromSeq': count})
+        self.assertEqual((page['rowSource'], page['status'], page['indexLimit']), ('fallback', 'complete', None))
+        self.assertEqual(idx.revision, 250_002)
+        self.assertEqual(len(idx.rows), count + 1)
+        self.assertEqual(idx.cursor, self.host.events[-1]['cursor'])
+        self.assertEqual([(r['seq'], r['text']) for r in page['events']], [(count, 'the new tail')])
+
+    def test_stored_cold_open_has_no_limit_and_never_drains_whole_history(self):
+        self.seed(600)
+        address = self.address()
+        self.host.calls.clear()
+        with patch.object(self.reader, '_refresh', side_effect=AssertionError('history drain in rows mode')):
+            page = self.page(address)
+        self.assertEqual((page['rowSource'], page['status'], page['indexLimit']), ('host', 'complete', None))
+        self.assertEqual([r['seq'] for r in page['events']], list(range(500, 600)))
+        self.assertIsInstance(self.reader.indexes[EX], live.RowsIndex)
+
     def test_tail_auxiliary_continuations_equal_fallback_until_exhausted(self):
         self.seed(1)
         for n in range(240):

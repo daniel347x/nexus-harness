@@ -64,7 +64,7 @@ the reading position, else the newest, and the view is then *behind*). It used t
 as an island above the live tail, which is how Dan read a 16:18 message directly above 17:47 with nothing
 marked between. A line under the newest message says whenever it is not the live head: *Loading newer
 messages …*, *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
-reads *Paused · newer below*), *Later history is not indexed*, or **⚠ Not updating since ‹time›: ‹reason›**
+reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
 and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
 finds the same conversation by its stable identity (host execution, a newer generation included; else the
@@ -404,9 +404,6 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
-- `POST /api/claude/index-override` — exactly `schemaVersion` 1, `backend:"claude"`, `sessionRef`;
-  same-origin JSON. **Keep indexing**: lifts one host conversation's 250,000-event index bound in this
-  pane-server process (it never reaches the host or grants anything); the memory bounds stay.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
@@ -478,14 +475,13 @@ native inventory 4096 summaries with ≤8 newly discovered files/index refreshes
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
 readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor. The host inventory has no record cap: it reads the host's summary `list` once per
-refresh and pages it 64 rows at a time. A host conversation's **replay fallback** index stops at its memory bounds (the
-rows and summary bytes above; a two-day Manager uses about 0.3 KB per host event) or after **250,000
-host events**, a count of streamed deltas rather than memory (Dan's ruling). Beyond a ceiling the
-line under the newest message says which bound and why (**⚠ Later history not indexed: …**); the event
-bound carries **Keep indexing**, which lifts it for that session in this pane-server process. A Refine
-context read refuses an incomplete index with the way through (Keep indexing, or Refine without
-context), since its newest turns are the ones missing. Complete stored row reads have no event/index-memory
-bound and no Keep indexing step; fallback bounds remain until their separate retirement.
+refresh and pages it 64 rows at a time. Complete host rows read only the addressed page. A host
+conversation's **replay fallback** drains forward from event zero without an event, row-count or
+per-conversation summary-byte refusal. Its existing two-second budget and continuations stay;
+the 32-index LRU and aggregate summary-byte eviction bound total pane memory, not one conversation.
+Refine waits within its existing observer budget for a complete fallback index, refusing with
+`indexing` if it is still catching up. Native transcripts retain their own per-file limits and
+visible later-history warning. Activation and rollback: `docs/claude-headless-host.md` §Verification and activation.
 Detected rewrite/append validates old-prefix witnesses (including same-length
 rewrites) and each referenced record hash at open; index eviction invalidates
 epoch refs; oversize lines drain to their newline in bounded continuations; an

@@ -33,7 +33,7 @@ from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_st
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
-                           HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
+                           HANDLE_LIMIT, INDEX_FILES,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
                            projection, result_projection, scalar, utf8_tail, open_contained,
                            thinking_projection)
@@ -52,12 +52,6 @@ HOST_WINDOW_CACHE_FILES = 8
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
 RECONNECT_OBSERVER_BUDGET = 60.0
-
-# Host events one conversation's index processes before the pane asks (Dan's ruling, Manager
-# Session 185). It counts streamed deltas, not memory: a two-day Manager holds 40k-60k events,
-# about 0.3 KB of index each. Reaching it is a visible warning whose "Keep indexing" lifts it
-# for that session; the row and summary-byte bounds stay the memory limits.
-HOST_INDEX_EVENTS = 250_000
 
 # Host rows per sidebar inventory page (each row is a cheap summary; no history read).
 HOST_INVENTORY_PAGE = 64
@@ -151,8 +145,6 @@ class LiveIndex:
     summary_bytes: int = 0
     indexed_bytes: int = 0
     status: str = 'indexing'
-    # Why status is 'index-limit': 'events' (the event bound, liftable) or 'memory'.
-    limit_reason: str | None = None
     activity: dict = field(default_factory=dict)
     permission_requests: dict = field(default_factory=dict)
     # (generation, native task_id) -> the primary Agent call ID that owns it: a local_agent's
@@ -269,8 +261,8 @@ def reader_operation(fn):
 #   comment=Durable block-scoped streaming and native task progress beside independent parent-labelled child transcripts; exact-generation registered Managers alone Send and control, while an ended session keeps only archived Refine/revalidation authority.,
 # ]
 class ClaudeFacade:
-    def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
-                 summary_limit=INDEX_SUMMARY_BYTES, index_events=HOST_INDEX_EVENTS, names=None):
+    def __init__(self, history, host_client=None, *, command_client=None,
+                 summary_limit=INDEX_SUMMARY_BYTES, names=None):
         self.history = history
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
@@ -279,9 +271,7 @@ class ClaudeFacade:
         self.lock = history.lock  # one lock covers original native seams and facade dispatch
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
-        self.index_records, self.summary_limit, self.index_events = index_records, summary_limit, index_events
-        # Executions whose event bound Dan lifted ("Keep indexing"); this pane-server process only.
-        self.event_overrides = set()
+        self.summary_limit = summary_limit
         # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
         self.inventories = OrderedDict()
         # Open incident bodies by (execution, incident id) for the Manager panel; bounded.
@@ -1241,13 +1231,6 @@ class ClaudeFacade:
             self._refresh(idx, deadline)
         if idx.status == 'indexing':
             raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
-        if idx.status != 'complete':
-            # The newest turns are past the bound, so a context from the indexed prefix would be stale.
-            way = ('press Keep indexing under the conversation, then Refine again' if idx.limit_reason == 'events'
-                   else 'Refine without conversation context, or select its native transcript row')
-            raise ReaderError(409, 'index-limit', 'host Refine context: the newest turns are not indexed ('
-                              + ('the 250,000-event bound' if idx.limit_reason == 'events' else 'the index memory bound')
-                              + ' was reached); ' + way + '. Session Send authority is unchanged')
 
     def _raw(self, cursor, cache):
         if cursor in cache:
@@ -1283,71 +1266,21 @@ class ClaudeFacade:
                 idx.facts_pending.popitem(last=False)
         return {'model': model, 'effort': level}
 
-    def _index_bound(self, idx):
-        """Which bound stops this index now: 'memory' (rows or summary bytes, the real memory
-        limits), 'events' (the host-event bound, unless Dan lifted it for this session) or None."""
-        if len(idx.rows) >= self.index_records or idx.summary_bytes >= self.summary_limit:
-            return 'memory'
-        if idx.revision >= self.index_events and idx.execution not in self.event_overrides:
-            return 'events'
-        return None
-
-    def _stop_at_bound(self, idx):
-        bound = self._index_bound(idx)
-        if bound:
-            idx.status, idx.limit_reason = 'index-limit', bound
-        return bound
-
     def _index_limit(self, idx):
-        """The envelope's visible account of a bound: why, the numbers, and the way through."""
-        if idx.status != 'index-limit':
-            return None
-        events = idx.limit_reason == 'events'
-        message = ('Later history not indexed: this conversation passed the pane’s '
-                   f'{self.index_events:,}-event index bound ({idx.revision:,} host events processed). '
-                   'Keep indexing lifts the bound for this session.' if events else
-                   'Later history not indexed: this conversation reached the pane’s index memory bound '
-                   f'({len(idx.rows):,} rows, {idx.summary_bytes / 2**20:.0f} MiB of index). Durable raw is '
-                   'retained; its native transcript row reads it separately.')
-        return {'status': 'index-limit', 'reason': idx.limit_reason, 'overridable': events, 'message': message,
-                'indexedRecords': len(idx.rows), 'indexedBytes': idx.indexed_bytes, 'sourceBytes': None,
-                'events': idx.revision, 'eventLimit': self.index_events,
-                'summaryBytes': idx.summary_bytes, 'summaryLimitBytes': self.summary_limit,
-                'recordLimit': self.index_records}
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.lift_event_limit,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Keep indexing: Dan lifts the 250,000-event index bound for one session (this pane-server process); the memory bounds stay, and the next read drains on.,
-    # ]
-    @reader_operation
-    def lift_event_limit(self, sessionRef):
-        with self.lock:
-            execution, _ = self._get_live(sessionRef, 'session')
-            self.event_overrides.add(execution)
-            idx = self.indexes.get(execution)
-            if isinstance(idx, RowsIndex):
-                idx = None  # complete stored rows have no replay bound to lift
-            if idx is not None and idx.status == 'index-limit' and self._index_bound(idx) is None:
-                idx.status, idx.limit_reason = 'indexing', None
-            return envelope(executionId=execution, status='lifted', eventLimit=None,
-                            memoryBound=bool(idx and self._index_bound(idx) == 'memory'))
+        """Host indexes never refuse a conversation for its event or retained-row count."""
+        return None
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._refresh,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Bounded durable-replay drain: 500-event continuations until the indexed tail is scanned, the budget is spent or a bound stops it (memory, or the liftable 250,000-event bound), keeping an honest partial index and cursor.,
+    #   comment=Full durable-replay fallback from event zero: 500-event continuations within the existing observer budget; retains its cursor until complete and evicts other indexes by aggregate summary bytes.,
     # ]
     def _refresh(self, idx, until=None):
-        """Bounded durable-replay drain: consume replay continuations (500-event pages)
+        """Full durable-replay drain: consume replay continuations (500-event pages)
         until the indexed tail is reached ('complete'), the time budget is spent
-        ('indexing', resumable from the retained cursor), or a bound stops it
-        ('index-limit', with `limit_reason`). `until` is _settle's absolute observer
+        ('indexing', resumable from the retained cursor). `until` is _settle's absolute observer
         deadline; without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
-        if idx.status == 'index-limit' and self._stop_at_bound(idx):
-            return
         deadline = until if until is not None else time.monotonic() + DRAIN_BUDGET_SECONDS
         if idx.projector is None:
             backend = MemoryRows(idx,
@@ -1356,8 +1289,6 @@ class ClaudeFacade:
             idx.projector = RowProjector(backend)
 
         def stop(event):
-            if self._stop_at_bound(idx):
-                return True
             now = time.monotonic()
             if (now >= deadline if event is None else now > deadline):
                 idx.status = 'indexing'
@@ -1366,8 +1297,7 @@ class ClaudeFacade:
 
         complete = project_through(PaneReplaySource(self), idx.execution[3:], idx.projector, stop=stop)
         if not complete:
-            if idx.status != 'index-limit':
-                idx.status = 'indexing'
+            idx.status = 'indexing'
             return
         idx.status = 'complete'
         while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
@@ -1717,7 +1647,7 @@ class ClaudeFacade:
                 state = self._authority_state(execution, generation, archived)
                 stored = self._rows_available(execution)
                 idx = self._row_set(execution) if stored else self._index_live(execution)
-                # Drain within the normal refresh budget; a still-cold or saturated
+                # Drain within the normal refresh budget; a still-cold
                 # index is honest metadata, never a loss of session Send authority.
                 if stored:
                     pass
@@ -2536,7 +2466,7 @@ class ClaudeFacade:
                 inputAvailability='stored' if inp is not None else 'missing',
                 outputAvailability='stored' if out is not None else status, caption='stored', artifactRef=None,
                 inputFinal=call['input_path'] == 'final', live=True,
-                terminal=status in ('stored', 'error', 'ambiguous') or idx.status == 'index-limit' or blocked,
+                terminal=status in ('stored', 'error', 'ambiguous') or blocked,
                 liveState=self._live_state(state), time=row.get('time'),
                 provenance='host-durable-feed', outputProvenance='native model-facing tool_result; diagnostic payload is not output')
 

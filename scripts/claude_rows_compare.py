@@ -126,8 +126,6 @@ def session_dump(facade, execution, generation):
         while True:
             page = facade.events(**address, **({'cursor': cursor} if cursor else {}))
             pages.append(page)
-            if page['status'] == 'index-limit':
-                raise ValueError('copy proof reached an index bound')
             if not page['hasMore']:
                 break
             next_cursor = page['nextCursor']
@@ -227,7 +225,7 @@ def dump(args):
                         raise ValueError('events have no session record')
                     history = reader.ClaudeReader([])
                     history.host_turn_ledger = lambda *a, **kw: None
-                    options = {'index_records': 10**9, 'summary_limit': 2**60, 'index_events': 10**9}
+                    options = {'summary_limit': 2**60}
                     facade = (stored_facade(live, history, store, **options) if args.source == 'rows' else
                               live.ClaudeFacade(history, StoreClient(store), **options))
                     facade._deadline = float('inf')  # offline, not a live observer request
