@@ -379,7 +379,7 @@ def seat_busy(record: dict) -> bool:
         if record.get("native_session_state") in ("running", "requires_action"):
             return True
         if (record.get("background_unsettled") or record.get("background_tasks") or record.get("native_retry_active")
-                or record.get("native_queued_turns")):
+                or record.get("native_queued_turns") or record.get("native_wake_pending")):
             return True
     return False
 
