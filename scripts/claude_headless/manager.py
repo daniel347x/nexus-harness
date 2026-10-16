@@ -90,8 +90,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   child's authorized helpers use `oc.sh seat quick --helper --no-wait` (OpenCode `quick-ds41-flash`
   or Claude Code `quick-opus55-‹level›` · `quick-fable51-‹level›`); never pass this native identity as `--parent-seat`.
   The `--fork-from` route is unavailable from this Claude Manager: Claude cannot be forked into
-  OpenCode. Watch programs with `oc.sh view` (it lists OpenCode sessions; a Claude seat is read
-  with `oc.sh seat info cc-…`), `oc.sh steer` and `oc.sh session list`.
+  OpenCode. Watch programs with `oc.sh view` (OpenCode and Claude Code sessions alike;
+  `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.
 - **Steering:** `oc.sh steer` reaches Conductors and seats on either backend; a steer reaches a busy
   Claude session at its next tool step; one long-running command delays it until that command ends.
   Your own native `manager-quick` children are steered with **SendMessage**, addressed by the name or
