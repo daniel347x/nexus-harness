@@ -404,7 +404,7 @@ durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_recei
 `resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. The
 `events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
 only that session's events. The first start of this version builds it and moves old records' result
-copies into rows (about 0.5 s on a copy of the live store), journaled in `meta` and `service.log`.
+copies into rows (fresh-copy timings below), journaled in `meta` and `service.log`.
 
 ### Durable conversation rows (prepared; operator activation remains gated)
 
@@ -622,6 +622,75 @@ killed or resent. **Activation:** the host fields above (`labels`, `last_input_u
 the next fresh launch of each seat role.
 
 ## Verification and activation
+
+### Durable conversation history — HALT for the Manager
+
+These are operator instructions, **not actions performed by this program**. No host, pane or
+OpenCode restart, live-store write or live comparison was performed. Keep dictation saved and
+choose a settled moment. Commands below run in WSL from
+`/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion`; `<Manager UUID>` is the exact Manager
+conversation to resume. Use the state root reported by health (normally
+`$HOME/.local/state/opencode-companion/claude-headless`).
+
+1. **Guarded host restart.** Run
+   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
+   (or queue `oc.sh claude_restart`). Respect a refusal: never force a host replacement or kill a
+   session. First start runs both additive migrations before serving. On the U4 fresh backup of
+   **106 sessions / 1,576,063 events**, the first `Store` open took **1.031 s**: events-index work
+   **0.890 s**, result-copy migration **0.020 s** (104 records), rows queue seed **0.113 s**.
+   This measures storage startup, not the whole guarded restart/resume. A second completed-copy
+   open was **0.117 s**, without another migration.
+2. **Wait for backfill; allow its disk growth.** Read health with
+   `bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
+   every set still not complete is named in `rows_backfill.unreadable`; report those execution IDs.
+   The U4 in-process copy walk took **244.546 s (about 4 min 5 s)**; the largest session
+   (56,855 events, 5,083 rows across scopes) took **11.621 s**, including interrupt/reopen/resume.
+   All 106 sets completed: **24,243 rows / 980,159 row_parts, zero unreadable**.
+   Checkpointed DB bytes were **550,690,816 before migration → 622,796,800 after migration →
+   1,048,047,616 after backfill**: **+425,250,816 bytes (425.3 MB)** for backfill alone,
+   **+497,356,800 bytes** including migration. Allow free room for that growth plus SQLite WAL and
+   continued event writes; no pruning or compaction is implied. Compared with U2's smaller copy
+   (98 sessions / 1,398,046 events), its first open was 1.606 s, rows seed 0.098 s, backfill
+   195.850 s, largest 10.843 s, backfill growth 378,707,968 bytes to 934,719,488, second open 0.114 s.
+   The pane continues its full replay fallback for any session still building: no flag day.
+3. **Read-only live check — before restarting the pane.** Run
+   `python3 -B scripts/claude_rows_compare.py --live-read-only --raw-root "$HOME/.local/state/opencode-companion/claude-headless" --sessions all --out-dir /tmp/opencode/dch-activation-$(date +%Y%m%d-%H%M%S)`
+   (substitute health's state root if different). This opens exactly one `mode=ro` connection,
+   never constructs/migrates `Store`, and holds one `BEGIN … ROLLBACK` around both dumps and their
+   comparison. It reports session/scope/row counts, mismatch paths (not values), hashes and a
+   private `snapshot-report.json`. Dumps contain private previews: keep them under `/tmp/opencode/`.
+   The final U4 **copy-only** check took **274 s**, compared **106 sessions / 285 scopes / 24,243
+   rows**, and reported **zero mismatches and zero exclusions**; its DB sha256 was unchanged.
+   Exclusions are named with reasons from the same snapshot's row-set status/watermark, read-only
+   indexed stdout extents, or an unreadable row/body render; both dumps omit the same named session.
+   Reconcile every exclusion with health's unreadable list and report it. An unexpectedly building
+   set means wait, not an equality claim. Require exit 0 and zero mismatches; a check with no
+   comparable sessions fails. On any mismatch or failed check, **do not restart the pane**: use step 6
+   and report to the conductor. This live command is for the Manager at activation, not the implementer.
+4. **Only after a clean check, restart the pane and reload.** Run
+   `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart`,
+   then reload the browser tab to pick up U3/U4's `sessions.js`. The quiet gate waits; do not bypass it.
+   Existing tabs resync by position, but reload is needed for the new static files.
+5. **Cold-open check.** Open the largest Manager (`50a5f467-19b1-4971-9b0a-afa8ac8819e4` on this
+   copy) cold. Its first `/api/claude/events` response must say `rowSource: 'host'` and arrive within
+   seconds; scrolling up and ⤒ First must still reach the beginning. Live latency and this final
+   acceptance remain **unverified until the Manager performs them**.
+6. **Failure branch: guarded rollback to the pre-rows host.** Do not restart the pane on a mismatch.
+   Use the known pre-rows host commit **`ad938be`**, not U4's `c41cee2` base (which already has rows).
+   Without changing the working checkout, prepare its code with
+   `mkdir -p /tmp/opencode/dch-pre-rows-ad938be && git archive ad938be | tar -x -C /tmp/opencode/dch-pre-rows-ad938be`,
+   then run
+   `bash /tmp/opencode/dch-pre-rows-ad938be/scripts/claude_restart.sh --close-idle --resume <Manager UUID>`
+   at a settled moment; honor its guard and keep that exported tree while its host runs. The older
+   host ignores the additive row tables and health lacks `rows`, so every pane build automatically
+   uses replay. Report the mismatch/check failure and rollback outcome; the conductor decides next.
+   A later guarded re-upgrade from the current repository re-queues complete sets left behind their
+   event logs, without changing their epoch/positions. Never delete the row tables or hand-edit the
+   live store. Unit 2's existing rollback safeguards still apply.
+
+**The program now HALTs for activation.** The measured copy proves equality, not that these live
+operator steps have happened. The native reader and its warning remain unchanged; the host fallback
+has no per-conversation event or memory refusal and requires no manual indexing action.
 
 Offline (no inference):
 

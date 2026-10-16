@@ -205,11 +205,21 @@ class RowsPaneTests(unittest.TestCase):
         self.seed(600)
         address = self.address()
         self.host.calls.clear()
-        with patch.object(self.reader, '_refresh', side_effect=AssertionError('history drain in rows mode')):
+        original = self.host.call
+        def long_log(method, **params):
+            result = original(method, **params)
+            if method in ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'):
+                # Inject a complete log past the old event count without generating 250K frames.
+                # The additional events have no display rows; the last 100 rows stay this same page.
+                result.update(as_of=250_001, built_through=250_001)
+            return result
+        with patch.object(self.host, 'call', side_effect=long_log), \
+                patch.object(self.reader, '_refresh', side_effect=AssertionError('history drain in rows mode')):
             page = self.page(address)
         self.assertEqual((page['rowSource'], page['status'], page['indexLimit']), ('host', 'complete', None))
         self.assertEqual([r['seq'] for r in page['events']], list(range(500, 600)))
         self.assertIsInstance(self.reader.indexes[EX], live.RowsIndex)
+        self.assertEqual(self.reader.indexes[EX].revision, 250_001)
 
     def test_tail_auxiliary_continuations_equal_fallback_until_exhausted(self):
         self.seed(1)

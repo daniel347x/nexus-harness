@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private, offline row proofs. Inputs are read-only; dumps contain private previews.
+"""Private row proofs on copies, or one read-only activation snapshot.
 
 Replay and stored-rows sources share the pane's wire renderers, not a second projector.
 Keep dumps and backup-API copies under /tmp/opencode/.
@@ -9,12 +9,14 @@ witnesses, and the main scope's per-page subagent activity/registry.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 
 
 REF_FIELDS = frozenset(('recordRef', 'callRef', 'leafRef', 'sessionRef', 'scopeRef',
@@ -201,24 +203,32 @@ def stored_facade(live, history, store, **kwargs):
     return StoredFacade(history, StoreClient(store), **kwargs)
 
 
-def dump(args):
-    directory = checked_store_dir(args.store)  # before importing or opening any Store
-    tree = args.reference_tree or Path(__file__).resolve().parents[1]
-    reader, live, storage = load_tree(tree)
-    store = open_copy(storage.Store, directory, Path(args.raw_root).expanduser().resolve())
+def session_ids(store, selection):
+    all_sids = {row[0] for row in store.db.execute('SELECT sid FROM sessions UNION SELECT sid FROM events')}
+    sids = all_sids if selection == 'all' else set(selection.split(','))
+    if not sids <= all_sids:
+        raise ValueError('requested session absent from snapshot')
+    return sorted(sids)
+
+
+# @beacon[
+#   id=opc@claude_rows_compare.write_dump,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Walks all public scope pages and context through one replay or stored-source facade per session using the caller's existing read snapshot; records failures without publishing previews.,
+# ]
+def write_dump(reader, live, store, sids, source, out, unreadable=None):
+    """Render one source using an already-open snapshot; never open another connection."""
     failures = 0
+    previous_budget = live.DRAIN_BUDGET_SECONDS
     try:
-        all_sids = {row[0] for row in store.db.execute('SELECT sid FROM sessions UNION SELECT sid FROM events')}
-        sids = all_sids if args.sessions == 'all' else set(args.sessions.split(','))
-        if not sids <= all_sids:
-            raise ValueError('requested session absent from copy')
-        # Offline proof only: no session may be cut by the live viewer's budgets/bounds.
+        # Proof only: no session may be cut by a live viewer request's observer budget.
         live.DRAIN_BUDGET_SECONDS = 24 * 60 * 60
         total_rows, scopes = 0, 0
-        out = Path(args.out)
+        out = Path(out)
         with out.open('w', encoding='utf-8') as output:
             out.chmod(0o600)
-            for sid in sorted(sids):
+            for sid in sids:
                 try:
                     state = store.get('sessions', sid)
                     if not state:
@@ -226,7 +236,7 @@ def dump(args):
                     history = reader.ClaudeReader([])
                     history.host_turn_ledger = lambda *a, **kw: None
                     options = {'summary_limit': 2**60}
-                    facade = (stored_facade(live, history, store, **options) if args.source == 'rows' else
+                    facade = (stored_facade(live, history, store, **options) if source == 'rows' else
                               live.ClaudeFacade(history, StoreClient(store), **options))
                     facade._deadline = float('inf')  # offline, not a live observer request
                     records = session_dump(facade, 'cc-' + sid, state['generation'])
@@ -240,9 +250,134 @@ def dump(args):
                     failures += 1
                     # Name the failed session, not its private raw bytes or preview values.
                     output.write(json.dumps({'sid': sid, 'scope': 'main', 'error': type(error).__name__}) + '\n')
-                    print(f'{sid}: FAILED {type(error).__name__}: {error}', file=sys.stderr, flush=True)
-        print(f'sessions={len(sids)} scopes={scopes} rows={total_rows} failures={failures}')
+                    if unreadable is not None:
+                        unreadable[sid] = source + '-unreadable:' + type(error).__name__
+                        print(f'{sid}: UNREADABLE {type(error).__name__}', file=sys.stderr, flush=True)
+                    else:
+                        print(f'{sid}: FAILED {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+        print(f'source={source} sessions={len(sids)} scopes={scopes} rows={total_rows} failures={failures}')
         return int(bool(failures))
+    finally:
+        live.DRAIN_BUDGET_SECONDS = previous_budget
+
+
+def dump(args):
+    directory = checked_store_dir(args.store)  # before importing or opening any Store
+    tree = args.reference_tree or Path(__file__).resolve().parents[1]
+    reader, live, storage = load_tree(tree)
+    store = open_copy(storage.Store, directory, Path(args.raw_root).expanduser().resolve())
+    try:
+        return write_dump(reader, live, store, session_ids(store, args.sessions), args.source, args.out)
+    finally:
+        store.db.rollback()
+        store.db.close()
+
+
+def rows_eligibility(store, sid):
+    """Name sessions the pane cannot serve from rows in THIS snapshot, including pruned raw."""
+    if not store.get('sessions', sid):
+        return 'session-record-unavailable'
+    # Check indexed stdout extents read-only, including unfinished sets. A pruned file is
+    # reported as unreadable rather than disguising it as a still-running backfill.
+    for generation, extent in store.db.execute(
+            "SELECT generation,MAX(offset+length) FROM events WHERE sid=? "
+            "AND kind='native_frame' AND stream='stdout' GROUP BY generation", (sid,)):
+        try:
+            with store.path(sid, generation, 'stdout').open('rb') as raw:
+                if extent is not None and os.fstat(raw.fileno()).st_size < extent:
+                    return 'raw-unreadable:short-stdout'
+        except OSError as error:
+            return 'raw-unreadable:' + type(error).__name__
+    row = store.db.execute('SELECT body FROM row_sets WHERE sid=?', (sid,)).fetchone()
+    if row is None:
+        return 'rows-absent'
+    try:
+        state = json.loads(row[0])
+        status, built = state['status'], state['built_through']
+    except (ValueError, KeyError, TypeError):
+        return 'rows-state-unreadable'
+    if status != 'complete':
+        return 'rows-' + str(status)
+    newest = store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+    if built != newest:
+        return 'rows-behind'
+    return None
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def omit_unreadable(path, unreadable):
+    """Remove the same explicitly named sessions from BOTH private dumps, never mismatched values."""
+    filtered = path.with_suffix('.filtered')
+    with path.open(encoding='utf-8') as source, filtered.open('w', encoding='utf-8') as output:
+        filtered.chmod(0o600)
+        for line in source:
+            if json.loads(line)['sid'] not in unreadable:
+                output.write(line)
+    filtered.replace(path)
+
+
+# @beacon[
+#   id=opc@claude_rows_compare.live_read_only,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Activation proof only: one mode=ro connection and BEGIN through both dumps and comparison; names unavailable sessions from snapshot row state and read-only raw extents, then rolls back without Store startup or migrations.,
+# ]
+def live_read_only(args):
+    """The ONLY command allowed to read the live database; never Store startup/migration."""
+    raw_root = Path(args.raw_root).expanduser().resolve()
+    directory = Path(args.store).expanduser().resolve() if args.store else raw_root
+    scratch = Path('/tmp/opencode').resolve()
+    if args.out_dir:
+        out_dir = Path(args.out_dir).expanduser().resolve()
+        if not out_dir.is_relative_to(scratch):
+            raise ValueError('--out-dir must be private scratch under /tmp/opencode/')
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        out_dir = Path(tempfile.mkdtemp(prefix='claude-rows-activation-', dir=scratch))
+    reader, live, storage = load_tree(Path(__file__).resolve().parents[1])
+    # open_copy bypasses Store.__init__, opens mode=ro and begins BEFORE its first SELECT.
+    # Both sources get this same Store-shaped read adapter and connection.
+    store = open_copy(storage.Store, directory, raw_root)
+    try:
+        sids = session_ids(store, args.sessions)
+        included, excluded = [], []
+        for sid in sids:
+            reason = rows_eligibility(store, sid)
+            if reason is None:
+                included.append(sid)
+            else:
+                excluded.append({'sid': sid, 'reason': reason})
+                print(f'EXCLUDED {sid}: {reason}', flush=True)
+        replay, rows = out_dir / 'replay.jsonl', out_dir / 'rows.jsonl'
+        unreadable = {}
+        write_dump(reader, live, store, included, 'replay', replay, unreadable)
+        write_dump(reader, live, store, included, 'rows', rows, unreadable)
+        if unreadable:
+            for sid, reason in sorted(unreadable.items()):
+                excluded.append({'sid': sid, 'reason': reason})
+                print(f'EXCLUDED {sid}: {reason}', flush=True)
+            included = [sid for sid in included if sid not in unreadable]
+            for path in (replay, rows):
+                omit_unreadable(path, unreadable)
+        result = compare(replay, rows) if included else 1
+        report = {'requested_sessions': len(sids), 'compared_sessions': len(included),
+                  'excluded': excluded, 'replay_sha256': file_sha256(replay),
+                  'rows_sha256': file_sha256(rows), 'exit': result}
+        report_path = out_dir / 'snapshot-report.json'
+        with report_path.open('w', encoding='utf-8') as output:
+            report_path.chmod(0o600)
+            json.dump(report, output, indent=2)
+            output.write('\n')
+        print('SNAPSHOT ' + json.dumps(report, sort_keys=True), flush=True)
+        print(f'private outputs: {out_dir}', flush=True)
+        return result
     finally:
         store.db.rollback()
         store.db.close()
@@ -298,11 +433,16 @@ def compare(left, right):
 #   id=opc@claude_rows_compare.main,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Offline replay proofs over a backup-API copy and read-only raw files; private JSONL dumps compare every scope and main-page agent placement without publishing bodies.,
+#   comment=Copy proofs and the single-snapshot read-only activation check; private JSONL dumps compare every scope and main-page agent placement without publishing bodies.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest='command', required=True)
+    parser.add_argument('--live-read-only', action='store_true')
+    parser.add_argument('--store', help='activation snapshot DB directory; defaults to --raw-root')
+    parser.add_argument('--raw-root', help='activation snapshot raw state directory')
+    parser.add_argument('--sessions', default='all')
+    parser.add_argument('--out-dir', help='activation dumps/report under /tmp/opencode/ (private)')
+    commands = parser.add_subparsers(dest='command')
     proof = commands.add_parser('dump')
     proof.add_argument('--store', required=True)
     proof.add_argument('--raw-root', required=True)
@@ -314,7 +454,14 @@ def main(argv=None):
     equal.add_argument('a')
     equal.add_argument('b')
     args = parser.parse_args(argv)
+    if args.live_read_only:
+        if args.command or not args.raw_root:
+            parser.error('--live-read-only needs --raw-root and no subcommand')
+    elif args.command is None or args.out_dir:
+        parser.error('choose dump, compare, or --live-read-only')
     try:
+        if args.live_read_only:
+            return live_read_only(args)
         return dump(args) if args.command == 'dump' else compare(args.a, args.b)
     except (OSError, ValueError, sqlite3.Error) as error:
         print(f'row proof failed: {error}', file=sys.stderr)
