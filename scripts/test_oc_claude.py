@@ -71,7 +71,8 @@ class FakeHost:
     def methods(self):
         return [m for m, _ in self.calls]
 
-    def m_list(self):
+    def m_list(self, **params):
+        # Like a host that predates list's summary/filter modes: every full record, parameters ignored.
         return [dict(r) for r in self.records.values()]
 
     def m_state(self, execution_id):

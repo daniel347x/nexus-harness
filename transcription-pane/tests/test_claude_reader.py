@@ -793,7 +793,8 @@ class ReaderTests(unittest.TestCase):
         self.assertCountEqual(found, [("main", "main result"), ("fork", "fork result"), ("agent", "agent result")])
 
     def test_all_supported_provenance_exclusions_and_absent_origin(self):
-        excluded = [" /effort max", " !echo hidden", "<command-name>/help</command-name>",
+        # Bash mode is recorded as <bash-input>; a typed `!` (or a path) is Dan's prose (audit, Unit A).
+        excluded = [" /effort max", " !echo kept", "<command-name>/help</command-name>",
                     "<local-command-stdout>output", "<system-reminder>internal", "<bash-input>ls", "<bash-stdout>shell"]
         rows = [record(1, content="genuine")]
         for n, text in enumerate(excluded, 2):
@@ -805,8 +806,8 @@ class ReaderTests(unittest.TestCase):
         rows.append(missing)
         self.write(rows)
         context = self.reader.context(self.events()["targetRef"], 0)
-        self.assertEqual(context["text"], "[USER]\ngenuine")
-        self.assertEqual(len(context["exclusions"]), 10)
+        self.assertEqual(context["text"], "[USER]\ngenuine\n\n---\n\n[USER]\n !echo kept")
+        self.assertEqual(len(context["exclusions"]), 9)
 
     def test_structural_routing_type_and_duplicate_matrix(self):
         cases = []

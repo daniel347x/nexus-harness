@@ -146,6 +146,44 @@ def own_turn_busy(record):
     return None
 
 
+LIST_SUMMARY_OMITS = ('launch', 'synthetic_results', 'native_effective_settings', 'tools', 'mcp_servers',
+                      'result_identities')
+"""The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, copies of background
+results, the native tool and MCP lists and effective-settings dumps (about two thirds of a Manager's
+record). State, settlement, routing, labels, quota, rate-limit and context fields all stay; `state`
+always answers the full record."""
+
+_AP_CORE = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
+
+
+# @beacon[
+#   id=opc@list_view,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The host list's summary/filtered modes: summary drops the bulky detail fields (marked on the row), execution_ids and socket narrow it; unknown parameters are ignored, so every caller still filters what it gets.,
+# ]
+def list_view(records, params):
+    """``list``'s optional modes over the records it would return.
+
+    ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary: True``; ``execution_ids``
+    (list of cc-ids) and ``socket`` (an AP handle; same AP core, else the same text) narrow the answer.
+    Parameters this host does not know are ignored: callers re-filter, and an older host already
+    answered every full record."""
+    wanted = params.get('execution_ids')
+    if isinstance(wanted, list):
+        wanted = {w for w in wanted if isinstance(w, str)}
+        records = [r for r in records if r.get('execution_id') in wanted]
+    socket_handle = params.get('socket')
+    if isinstance(socket_handle, str) and socket_handle.strip():
+        core = _AP_CORE.search(socket_handle)
+        key = core.group(1) if core else socket_handle.strip()
+        records = [r for r in records if isinstance(r.get('socket'), str) and
+                   ((m.group(1) if (m := _AP_CORE.search(r['socket'])) else r['socket'].strip()) == key)]
+    if params.get('summary') is True:
+        records = [{**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, 'summary': True} for r in records]
+    return records
+
+
 # @beacon[
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
@@ -1580,7 +1618,7 @@ class Host:
         if method == 'list':
             records = {row['native_uuid']: {**row, 'reconnect_policy': RECONNECT_POLICY} for row in self.store.sessions()}
             records.update({sid: self.state(sid) for sid in self.sessions})
-            return list(records.values())
+            return list_view(list(records.values()), params)
         if method in ('send', 'steer'):
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             if 'steer' in params:

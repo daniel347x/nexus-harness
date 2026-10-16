@@ -59,6 +59,14 @@ def unwrap_paste(text):
     """The prompt as pasted: unwraps a prompt that is exactly one Claude Code paste wrapper, else unchanged."""
     match = PASTE_WRAPPER.fullmatch(text) if isinstance(text, str) else None
     return match.group(2) if match else text
+
+
+# A user message that is a slash command (`/compact`, `/model opus`), never a path like `/mnt/e/…`.
+SLASH_COMMAND = re.compile(r"/[A-Za-z][A-Za-z0-9_:.-]*(?=\s|$)")
+# Record kinds that copy conversation without carrying its identity (no uuid, no parentUuid):
+# Claude Code 2.1.300's hash-addressed `api-request-blob` copies of each API request. They are
+# counted on the history page, never listed one diagnostics row each.
+QUIET_COPY_KINDS = frozenset(("api-request-blob",))
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 AGENT_FILE = re.compile(r"agent-([A-Za-z0-9_-]{1,256})\.jsonl\Z")
 OPAQUE = re.compile(r"[A-Za-z0-9_-]{24,64}\Z")
@@ -566,6 +574,8 @@ class FileIndex:
     revision: int = 0
     status: str = "indexing"
     summary_bytes: int = 0
+    # QUIET_COPY_KINDS records seen, by kind: counted, not listed.
+    quiet: dict = field(default_factory=dict)
     # Rolling digest verifies preexisting bytes on a detected rewrite; not body storage.
     prefix_hash: object = field(default_factory=hashlib.sha256)
 
@@ -968,6 +978,9 @@ class ClaudeReader:
                         record.thinking.append({k: v for k, v in summary.items() if k != "text"})
                     elif typ != "text":
                         record.reason = "unsupported-block:" + str(typ)
+            elif kind in QUIET_COPY_KINDS and uuid is None and "parentUuid" not in fields:
+                # A copy of an API request, not conversation: counted on the page, never a row each.
+                index.quiet[kind] = index.quiet.get(kind, 0) + 1
             elif kind not in ("attachment", "system", "ai-title", "custom-title", "last-prompt", "mode",
                               "permission-mode", "bridge-session", "queue-operation", "file-history-snapshot") and (
                     uuid is not None or "parentUuid" in fields or "message" in fields):
@@ -1013,7 +1026,8 @@ class ClaudeReader:
             if not isinstance(value, str):
                 raise ValueError("invalid text block")
             markers = ("<command-", "<local-command-", "<system-reminder>", "<bash-input>", "<bash-stdout>")
-            return not value.lstrip().startswith(markers) and not (record.kind == "user" and value.lstrip().startswith(("/", "!")))
+            # A path (`/mnt/e/…`) or a leading `!` is Dan's prose; only a slash-command-shaped word is a command.
+            return not value.lstrip().startswith(markers) and not (record.kind == "user" and SLASH_COMMAND.match(value.lstrip()))
         if content.kind == "string":
             prose = content.scalar if permitted(content.scalar) else ""
             if record.kind == "user":
@@ -1027,8 +1041,9 @@ class ClaudeReader:
                     if permitted(value):
                         pieces.append(value)
             prose = "\n\n".join(pieces)
-        # Native command/internal output strings are not human conversation context.
-        if record.kind == "user" and (prose.lstrip().startswith(("/", "!", "<command-", "<local-command-", "<system-reminder>"))):
+        # Native command/internal output strings are not human conversation context (a path is).
+        if record.kind == "user" and (SLASH_COMMAND.match(prose.lstrip()) or
+                                      prose.lstrip().startswith(("<command-", "<local-command-", "<system-reminder>"))):
             return ""
         return prose
 
@@ -1796,6 +1811,11 @@ class ClaudeReader:
             boundaries = [r for r in index.records[:snapshot_revision]
                           if r.reason and (r.scope == scope or r.kind == "diagnostic")]
             diagnostic_end = min(diagnostic_start + 100, len(boundaries))
+            if diagnostic_start == 0:
+                for kind, number in sorted(index.quiet.items()):
+                    diagnostics.append({"offset": "counted", "status": f"{number:,} {kind} record(s): copies of API "
+                                        "requests, not conversation; counted here, not listed one by one",
+                                        "quiet": kind, "count": number})
             for record in boundaries[diagnostic_start:diagnostic_end]:
                 diagnostics.append({"offset": record.offset, "status": record.reason,
                                     "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset))})

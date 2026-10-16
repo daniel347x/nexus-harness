@@ -151,12 +151,15 @@ test('a queued steer an interrupt cancelled is settled: the next Send goes, noth
   f.box.value='after the interrupt';await f.api.send();assert.equal(posts(f).length,2);
   assert.equal(posts(f).filter(c=>c.body.messageUuid===op.messageUuid).length,1);
 });
-test('a pending recovery still refuses: draft kept, nothing sent; explicit Interrupt is separate control, no hidden queue',async()=>{
+test('audit #3: a scheduled recovery no longer refuses Send: busy, it goes as one steer and the host decides; Interrupt stays a separate control',async()=>{
   const f=setup();f.box.value='waiting draft';f.server.live.pending_message_uuids=['busy'];f.server.live.native_retry_active=true;f.server.live.pending_recovery='rec-1';
-  await f.api.send();assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');assert.match(f.el('status').textContent,/Not sent — the Manager is busy: the Manager is still answering your previous message\. Your draft is kept and nothing was queued\./);
-  await f.api.controlClaude('set_model','claude-opus-5-5');assert.equal(controlPosts(f).length,0);
+  assert.equal(f.api.claudeSteerBlock(f.server.live),'');
+  assert.match(f.api.claudeRecoveryNote(f.server.live),/your Send replaces its “continue”/);
+  assert.doesNotMatch(f.api.claudeRecoveryNote(f.server.live),/crash recovery is pending/);
+  await f.api.send();assert.equal(posts(f).length,1);assert.equal(posts(f)[0].body.steer,true);
+  await f.api.controlClaude('set_model','claude-opus-5-5');assert.equal(controlPosts(f).length,0);   // still busy with its own turn
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');
-  assert.equal(posts(f).length,0);assert.equal(f.box.value,'waiting draft');
+  assert.equal(posts(f).length,1);
 });
 test('target/draft mutation during state check refuses before POST',async()=>{
   for(const change of [f=>f.api.invalidateTarget(),f=>{f.api.draftChanged();f.box.value='new';},f=>f.api.state.backend='opencode']){

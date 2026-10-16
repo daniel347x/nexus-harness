@@ -286,8 +286,10 @@ class StreamingTests(unittest.TestCase):
         delta = self.page(page)
         self.assertIn('partial-final-identity-conflict', str(delta['diagnostics']))
         self.assertTrue(delta['targetRef'])  # Session-only authority survives replay diagnostics.
-        with self.assertRaises(cr.ReaderError):
-            self.reader.context(delta['targetRef'], 1)
+        # The conflicting join is left out of Refine context and listed, never the whole conversation.
+        context = self.reader.context(delta['targetRef'], 1)
+        self.assertNotIn('wrong type', context['text'])
+        self.assertTrue(any('partial-final-identity-conflict' in e['reason'] for e in context['exclusions']))
         self.host.record['generation'] = 2
         self.host.frame('assistant', [{'type': 'thinking', 'thinking': 'new generation'}], 'new', message_id='fixture-message')
         row = self.reader.sessions()['sessions'][0]

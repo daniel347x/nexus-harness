@@ -30,7 +30,7 @@ if _SCRIPTS not in sys.path:
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
 
-from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
+from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT, SLASH_COMMAND,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
                            parse_record, projection, result_projection,
@@ -51,6 +51,18 @@ HOST_WINDOW_CACHE_FILES = 8
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
 RECONNECT_OBSERVER_BUDGET = 60.0
+
+# Host events one conversation's index processes before the pane asks (Dan's ruling, Manager
+# Session 185). It counts streamed deltas, not memory: a two-day Manager holds 40k-60k events,
+# about 0.3 KB of index each. Reaching it is a visible warning whose "Keep indexing" lifts it
+# for that session; the row and summary-byte bounds stay the memory limits.
+HOST_INDEX_EVENTS = 250_000
+
+# Host rows per sidebar inventory page (each row is a cheap summary; no history read).
+HOST_INVENTORY_PAGE = 64
+
+# Replay diagnostic that is a receipt observation, not a damaged row.
+RESULT_RECEIPT_DIAGNOSTIC = 'result-receipt; task acceptance unjudged'
 
 
 def canonical_uuid(value):
@@ -137,6 +149,8 @@ class LiveIndex:
     summary_bytes: int = 0
     indexed_bytes: int = 0
     status: str = 'indexing'
+    # Why status is 'index-limit': 'events' (the event bound, liftable) or 'memory'.
+    limit_reason: str | None = None
     activity: dict = field(default_factory=dict)
     permission_requests: dict = field(default_factory=dict)
     # (generation, native task_id) -> the primary Agent call ID that owns it: a local_agent's
@@ -175,7 +189,7 @@ def reader_operation(fn):
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None, index_records=INDEX_RECORDS,
-                 summary_limit=INDEX_SUMMARY_BYTES, names=None):
+                 summary_limit=INDEX_SUMMARY_BYTES, index_events=HOST_INDEX_EVENTS, names=None):
         self.history = history
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
@@ -184,7 +198,11 @@ class ClaudeFacade:
         self.lock = history.lock  # one lock covers original native seams and facade dispatch
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
-        self.index_records, self.summary_limit = index_records, summary_limit
+        self.index_records, self.summary_limit, self.index_events = index_records, summary_limit, index_events
+        # Executions whose event bound Dan lifted ("Keep indexing"); this pane-server process only.
+        self.event_overrides = set()
+        # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
+        self.inventories = OrderedDict()
 
     def __getattr__(self, name):
         # Compatibility for callers/tests using the original history inspection seams.
@@ -576,32 +594,44 @@ class ClaudeFacade:
             summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
         return summary
 
+    def _host_list(self):
+        """The host's records in its summary mode (no launch argv, tool lists or result copies).
+
+        A host that predates the mode ignores the parameter and answers full records; every
+        field the pane reads is in both."""
+        records = self._call('list', summary=True)
+        if not isinstance(records, list):
+            raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
+        return records
+
     @reader_operation
     def sessions(self, cursor=None, storeRef=None, workspace=None):
         with self.lock:
             if cursor in self.handles:
-                stage, native_cursor, position, records, filters = self._get_live(cursor, 'inventory')
+                stage, native_cursor, position, snapshot, filters = self._get_live(cursor, 'inventory')
                 if filters != (storeRef, workspace):
                     raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
+                records = self.inventories.get(snapshot)
+                if records is None:
+                    raise ReaderError(409, 'stale', 'the session list was read again meanwhile; reload it')
             else:
                 stage, native_cursor, position, records = 'host', cursor, 0, []
+                snapshot = secrets.token_urlsafe(12)
                 if not cursor:
                     # As with native discovery, a fresh inventory invalidates old
                     # scan cursors. Do not retain full host state across many scans.
                     for old in [h for h, value in self.handles.items() if value[0] == 'inventory']:
                         self.reverse.pop(self.handles.pop(old), None)
+                    self.inventories.clear()
                     try:
-                        records = self._call('list')
-                        if not isinstance(records, list) or len(records) > 4096:
-                            raise ReaderError(413, 'inventory-limit', 'host inventory exceeds 4096 records')
+                        records = self._host_list()
                         # Live ready writable Managers lead the inventory (newest first), and an
                         # ended Manager names its newest ready same-cwd replacement as metadata.
+                        # No record-count cap: the host's own transport bound is the limit.
                         self._learn_windows(records)
                         records = self._order_records(records)
                         successors = self._successors(records)
                         records = [self._inventory_record(r, successors.get(r.get('execution_id'))) for r in records]
-                        if sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in records) > PAGE_LIMIT:
-                            raise ReaderError(413, 'inventory-limit', 'host inventory summaries exceed 8 MiB; not truncated')
                     except ReaderError as error:
                         native = self.history.sessions(storeRef=storeRef, workspace=workspace)
                         for row in native['sessions']:
@@ -612,7 +642,7 @@ class ClaudeFacade:
                         return native
             if stage == 'host' and position < len(records):
                 rows = []
-                end = min(position + 8, len(records))
+                end = min(position + HOST_INVENTORY_PAGE, len(records))
                 for record in records[position:end]:
                     execution, generation = record.get('execution_id'), record.get('generation')
                     if (not isinstance(execution, str) or not execution.startswith('cc-') or
@@ -653,15 +683,16 @@ class ClaudeFacade:
                 more = end < len(records) or storeRef != self.store_ref
                 next_stage = 'host' if end < len(records) else 'native'
                 return envelope(sessions=rows, diagnostics=[], hasMore=more,
-                    nextCursor=self._ref('inventory', (next_stage, None, end, tuple_records(records),
-                                                      (storeRef, workspace))) if more else None,
+                    nextCursor=self._inventory_cursor((next_stage, None, end), snapshot, records,
+                                                      (storeRef, workspace)) if more else None,
                     status='discovering' if more else 'complete')
             if storeRef == self.store_ref:
                 return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete')
             native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
             visible = []
+            owners = {r.get('native_uuid'): r for r in records}
             for row in native['sessions']:
-                owner = next((r for r in records if r.get('native_uuid') == row['uuid']), None)
+                owner = owners.get(row['uuid'])
                 row.update(role=row.get('role', 'history'), executionId=None, generation=None,
                            state='unmanaged-history', capabilities={**row['capabilities'], 'controls': False})
                 if row.get('parentUuid'):
@@ -709,9 +740,18 @@ class ClaudeFacade:
                 visible.append(row)
             native['sessions'] = visible
             if native['hasMore']:
-                native['nextCursor'] = self._ref('inventory', ('native', native['nextCursor'], 0,
-                    tuple_records(records), (storeRef, workspace)))
+                native['nextCursor'] = self._inventory_cursor(('native', native['nextCursor'], 0), snapshot,
+                                                              records, (storeRef, workspace))
             return native
+
+    def _inventory_cursor(self, position, snapshot, records, filters):
+        """A continuation over one inventory snapshot, held by token: hashing every record into
+        each cursor's identity made a long list quadratic. A few concurrent readers fit."""
+        self.inventories[snapshot] = records
+        self.inventories.move_to_end(snapshot)
+        while len(self.inventories) > 8:
+            self.inventories.popitem(last=False)
+        return self._ref('inventory', (*position, snapshot, filters))
 
     @reader_operation
     def subagents(self, sessionRef, cursor=None):
@@ -921,10 +961,8 @@ class ClaudeFacade:
         if state.get('role') != 'Manager':
             return None
         try:
-            records = self._call('list')
+            records = self._host_list()
         except ReaderError:
-            return None
-        if not isinstance(records, list) or len(records) > 4096:
             return None
         return self._successors(records).get(state.get('execution_id'))
 
@@ -991,7 +1029,12 @@ class ClaudeFacade:
         if idx.status == 'indexing':
             raise ReaderError(409, 'indexing', 'host durable index is still catching up; retry in a moment')
         if idx.status != 'complete':
-            raise ReaderError(409, 'index-limit', 'host Refine context exceeds the indexed bound; session Send authority is unchanged')
+            # The newest turns are past the bound, so a context from the indexed prefix would be stale.
+            way = ('press Keep indexing under the conversation, then Refine again' if idx.limit_reason == 'events'
+                   else 'Refine without conversation context, or select its native transcript row')
+            raise ReaderError(409, 'index-limit', 'host Refine context: the newest turns are not indexed ('
+                              + ('the 250,000-event bound' if idx.limit_reason == 'events' else 'the index memory bound')
+                              + ' was reached); ' + way + '. Session Send authority is unchanged')
 
     def _raw(self, cursor, cache):
         if cursor in cache:
@@ -1461,24 +1504,72 @@ class ClaudeFacade:
         idx.content_witnesses.add((typ, scope, uuid, fingerprint))
         self._touch(idx, row)
 
+    def _index_bound(self, idx):
+        """Which bound stops this index now: 'memory' (rows or summary bytes, the real memory
+        limits), 'events' (the host-event bound, unless Dan lifted it for this session) or None."""
+        if len(idx.rows) >= self.index_records or idx.summary_bytes >= self.summary_limit:
+            return 'memory'
+        if idx.revision >= self.index_events and idx.execution not in self.event_overrides:
+            return 'events'
+        return None
+
+    def _stop_at_bound(self, idx):
+        bound = self._index_bound(idx)
+        if bound:
+            idx.status, idx.limit_reason = 'index-limit', bound
+        return bound
+
+    def _index_limit(self, idx):
+        """The envelope's visible account of a bound: why, the numbers, and the way through."""
+        if idx.status != 'index-limit':
+            return None
+        events = idx.limit_reason == 'events'
+        message = ('Later history not indexed: this conversation passed the pane’s '
+                   f'{self.index_events:,}-event index bound ({idx.revision:,} host events processed). '
+                   'Keep indexing lifts the bound for this session.' if events else
+                   'Later history not indexed: this conversation reached the pane’s index memory bound '
+                   f'({len(idx.rows):,} rows, {idx.summary_bytes / 2**20:.0f} MiB of index). Durable raw is '
+                   'retained; its native transcript row reads it separately.')
+        return {'status': 'index-limit', 'reason': idx.limit_reason, 'overridable': events, 'message': message,
+                'indexedRecords': len(idx.rows), 'indexedBytes': idx.indexed_bytes, 'sourceBytes': None,
+                'events': idx.revision, 'eventLimit': self.index_events,
+                'summaryBytes': idx.summary_bytes, 'summaryLimitBytes': self.summary_limit,
+                'recordLimit': self.index_records}
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.lift_event_limit,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Keep indexing: Dan lifts the 250,000-event index bound for one session (this pane-server process); the memory bounds stay, and the next read drains on.,
+    # ]
+    @reader_operation
+    def lift_event_limit(self, sessionRef):
+        with self.lock:
+            execution, _ = self._get_live(sessionRef, 'session')
+            self.event_overrides.add(execution)
+            idx = self.indexes.get(execution)
+            if idx is not None and idx.status == 'index-limit' and self._index_bound(idx) is None:
+                idx.status, idx.limit_reason = 'indexing', None
+            return envelope(executionId=execution, status='lifted', eventLimit=None,
+                            memoryBound=bool(idx and self._index_bound(idx) == 'memory'))
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade._refresh,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Bounded durable-replay drain: 500-event continuations until the indexed tail is scanned, the budget is spent or the retained index bounds stop it, keeping an honest partial index and cursor.,
+    #   comment=Bounded durable-replay drain: 500-event continuations until the indexed tail is scanned, the budget is spent or a bound stops it (memory, or the liftable 250,000-event bound), keeping an honest partial index and cursor.,
     # ]
     def _refresh(self, idx, until=None):
         """Bounded durable-replay drain: consume replay continuations (500-event pages)
         until the indexed tail is reached ('complete'), the time budget is spent
-        ('indexing', resumable from the retained cursor), or the retained index/summary
-        bounds stop it ('index-limit'). `until` is _settle's absolute observer deadline;
-        without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
-        if idx.status == 'index-limit':
+        ('indexing', resumable from the retained cursor), or a bound stops it
+        ('index-limit', with `limit_reason`). `until` is _settle's absolute observer
+        deadline; without one, a request drains for at most DRAIN_BUDGET_SECONDS."""
+        if idx.status == 'index-limit' and self._stop_at_bound(idx):
             return
         deadline = until if until is not None else time.monotonic() + DRAIN_BUDGET_SECONDS
         while True:
-            if (len(idx.rows) >= self.index_records or idx.revision >= self.index_records or idx.summary_bytes >= self.summary_limit):
-                idx.status = 'index-limit'
+            if self._stop_at_bound(idx):
                 return
             if time.monotonic() >= deadline:
                 idx.status = 'indexing'
@@ -1488,8 +1579,7 @@ class ClaudeFacade:
                 raise ReaderError(409, 'gap', 'durable replay gap; reselect')
             cache = {}
             for event in page['events']:
-                if (len(idx.rows) >= self.index_records or idx.revision >= self.index_records or idx.summary_bytes >= self.summary_limit):
-                    idx.status = 'index-limit'
+                if self._stop_at_bound(idx):
                     return
                 if time.monotonic() > deadline:
                     idx.status = 'indexing'
@@ -1529,10 +1619,22 @@ class ClaudeFacade:
             self.indexes.pop(old)
 
     @staticmethod
+    def _row_frames(row):
+        """Every durable frame cursor a row's content came from (its origin, finals, stream parts)."""
+        frames = {row['origin'], row.get('frame')}
+        frames.update(b.get('frame') for b in row['final_blocks'].values())
+        frames.update(part[0] for part in row['text_parts'])
+        frames.update(c.get('frame') for c in row['calls'])
+        frames.discard(None)
+        return frames
+
+    @staticmethod
     def _permitted(text, user=False):
+        # A message of Dan's that starts with a path (`/mnt/e/…`) or `!` is prose; only a
+        # slash-command-shaped first word (`/compact`) is a command, not conversation.
         value = text.lstrip()
         return not value.startswith(('<command-', '<local-command-', '<system-reminder>',
-                                     '<bash-input>', '<bash-stdout>')) and not (user and value.startswith(('/', '!')))
+                                     '<bash-input>', '<bash-stdout>')) and not (user and SLASH_COMMAND.match(value))
 
     def _frame_prose(self, fields, content, row):
         if scalar(fields, 'isMeta', default=False):
@@ -2010,11 +2112,7 @@ class ClaudeFacade:
                 incidents=idx.incidents[incident_start:incident_end], liveState=self._live_state(state),
                 source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
                 indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
-                indexLimit={'status': 'index-limit', 'message': 'Later history not indexed; durable raw is retained.',
-                    'indexedRecords': len(idx.rows), 'indexedBytes': idx.indexed_bytes, 'sourceBytes': None,
-                    'summaryBytes': idx.summary_bytes, 'summaryLimitBytes': self.summary_limit,
-                    'recordLimit': self.index_records} if idx.status == 'index-limit' else None,
-                hasMore=more,
+                indexLimit=self._index_limit(idx), hasMore=more,
                 nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
                 deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
                 change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries,
@@ -2441,15 +2539,24 @@ class ClaudeFacade:
             self._authority_state(execution, generation, archived)
             idx = self._index_live(execution)
             self._settle(idx)
-            if idx.status != 'complete' or any(d['status'] != 'result-receipt; task acceptance unjudged' for d in idx.diagnostics):
-                raise ReaderError(409, 'incomplete-context', 'host context requires a complete unambiguous replay')
+            if idx.status != 'complete':
+                raise ReaderError(409, 'incomplete-context', 'host context requires a complete replay')
             # Freeze this read's own main path. The provider must see exactly this
             # history: growth beyond it stays out, and content changing inside it while
             # reading refuses rather than publishing text no longer reproducible.
             rows = [r for r in idx.rows if r['scope'] == 'main']
             boundary, revision = len(rows), idx.revision
             blocks, users, exclusions, cache = [], 0, [], {}
+            # A replay diagnostic (an unknown block, an overlapping stream, a skipped event)
+            # excludes the rows its frame touched and is listed, never the whole conversation.
+            damaged = {d['cursor']: d['status'] for d in idx.diagnostics if d['status'] != RESULT_RECEIPT_DIAGNOSTIC}
+            touched = set()
             for row in reversed(rows):
+                hit = next((damaged[c] for c in self._row_frames(row) if c in damaged), None) if damaged else None
+                if hit is not None:
+                    touched.update(c for c in self._row_frames(row) if c in damaged)
+                    exclusions.append({'uuid': row['uuid'], 'reason': 'replay diagnostic: ' + str(hit)[:160]})
+                    continue
                 if not row['genuine'] or row['status'] != 'stored':
                     exclusions.append({'uuid': row['uuid'], 'reason': 'partial/internal/recovery/tool/unknown'})
                     continue
@@ -2470,6 +2577,9 @@ class ClaudeFacade:
                     break
                 blocks.append(block)
                 users += row['kind'] == 'user'
+            # Diagnostics no context row carries (an event skipped whole) are listed first.
+            exclusions[:0] = [{'uuid': None, 'reason': 'replay diagnostic, not in context: ' + str(status)[:160]}
+                              for cursor, status in damaged.items() if cursor not in touched][:20]
             self._authority_state(execution, generation, archived)
             if any(r['body_changed'] > revision for r in rows):
                 raise ReaderError(409, 'changed-context', 'frozen host prose changed; reselect')
@@ -2561,16 +2671,6 @@ class ClaudeFacade:
         if callRef in self.handles:
             raise ReaderError(404, 'missing', 'host offload stub is the recorded result; no verified artifact reference')
         return self.history.artifact(artifactRef, callRef, fileEpoch)
-
-
-def tuple_records(records):
-    """Bounded immutable inventory snapshot usable as an opaque-handle identity."""
-    return tuple(FrozenRecord(r) if not isinstance(r, FrozenRecord) else r for r in records)
-
-
-class FrozenRecord(dict):
-    def __hash__(self):
-        return hash(json.dumps(self, sort_keys=True, ensure_ascii=False))
 
 
 def canonical_leaf(rows):

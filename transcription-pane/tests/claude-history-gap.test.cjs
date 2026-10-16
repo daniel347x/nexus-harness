@@ -29,15 +29,17 @@ function server({drain=100000,positions=true}={}) {
     if(url.startsWith('/api/claude/sessions'))return env({sessions:[s.row()],status:'complete',hasMore:false});
     if(url.startsWith('/api/claude/subagents'))return q.get('sessionRef')===refs().sessionRef?env({sessions:[],hasMore:false,status:'complete'}):stale;
     if(url==='/api/tool-selection')return env({epoch:'mail',revision:1,selection:null});
+    if(url==='/api/claude/index-override'){s.overrides=(s.overrides||0)+1;s.limit=null;return env({status:'lifted',executionId:s.row().executionId,eventLimit:null,memoryBound:false});}
     if(!url.startsWith('/api/claude/events'))throw new Error('No live network: '+url);
     if(q.get('sessionRef')!==refs().sessionRef)return stale;
     s.indexed=Math.min(s.rows.length,s.indexed+(s.cold?s.drain:1e9));if(s.indexed===s.rows.length)s.cold=false;
-    const indexing=s.indexed<s.rows.length,cursor=q.get('cursor');let start=0;
+    if(s.limit)s.indexed=Math.min(s.indexed,s.limitAt);
+    const indexing=!s.limit && s.indexed<s.rows.length,cursor=q.get('cursor');let start=0;
     if(cursor){const [,g,at]=cursor.split('_');if(Number(g)!==s.gen)return stale;start=Number(at);}
     const end=Math.min(s.indexed,start+100),more=end<s.indexed || indexing,next=mode=>'c_'+s.gen+'_'+end+'_'+mode+'_'+s.indexed;
     return env({...refs(),fileEpoch:'epoch'+s.gen,leafRef:'leaf'+s.gen,targetRef:'target'+s.gen,events:s.rows.slice(start,end).map(ev),
       hasMore:more,nextCursor:more?next('forward'):null,deltaCursor:next('delta'),indexingContinuation:indexing && end===s.indexed?next('forward'):null,
-      status:indexing?'indexing':'complete',change:'snapshot',branches:[],source:'host',liveState:{state:'ready'}});
+      status:s.limit?'index-limit':indexing?'indexing':'complete',indexLimit:s.limit||null,change:'snapshot',branches:[],source:'host',liveState:{state:'ready'}});
   };
   return s;
 }
@@ -176,4 +178,27 @@ test('property: random reading against restarts, cold drains and growth never op
     }
     f.doc.hidden=false;await f.tick(60);check(true);
   }
+});
+
+test('audit #1: the event bound is a visible warning with Keep indexing, never a silent freeze',async()=>{
+  const srv=server();srv.add(120);srv.limitAt=60;
+  srv.limit={status:'index-limit',reason:'events',overridable:true,events:250000,eventLimit:250000,
+    message:'Later history not indexed: this conversation passed the pane’s 250,000-event index bound (250,000 host events processed). Keep indexing lifts the bound for this session.'};
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(4);
+  assert.equal(resident(f).at(-1),59);
+  const edge=f.el('history-edge');
+  assert.equal(edge.hidden,false);assert.equal(edge.dataset.kind,'limit');
+  assert.match(edge.textContent,/⚠ Later history not indexed: .*250,000-event index bound/);
+  const button=edge.children.find(c=>c.textContent==='Keep indexing');
+  assert.ok(button,'the warning offers its way through');
+  await button.onclick();await new Promise(r=>setImmediate(r));
+  assert.equal(srv.overrides,1);
+  assert.match(f.el('sessions-notice').textContent,/Keep indexing: the event bound is lifted for Manager-Session-184/);
+  await f.tick(6);
+  assert.equal(resident(f).at(-1),119);assert.equal(f.el('history-edge').hidden,true);
+  // A memory bound is shown with its reason but offers no override.
+  srv.limitAt=125;srv.add(10);srv.limit={status:'index-limit',reason:'memory',overridable:false,message:'Later history not indexed: this conversation reached the pane’s index memory bound (125 rows, 256 MiB of index).'};
+  await f.tick(4);
+  assert.match(f.el('history-edge').textContent,/memory bound/);
+  assert.equal(f.el('history-edge').children.some(c=>c.textContent==='Keep indexing'),false);
 });

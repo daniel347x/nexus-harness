@@ -196,11 +196,16 @@
     await ack({delivered:true,status:'delivered'});
     check('the steer\'s exact echo confirms delivery and never clears the newer draft',
       /queued yes · delivered yes/.test(el('claude-send-receipt').textContent)&&box.value==='second thought while queued'&&posts().length===steerPosts+1);
-    // What the host withholds every message for still refuses: a pending crash recovery.
-    draft('busy Manager keeps this draft');inert.pendingRecovery='rec-1';await api.pollClaudeManager();const busyPosts=posts().length;
+    // Audit #3: a scheduled recovery no longer refuses. Busy, the Send goes as one steer and the host decides
+    // (it supersedes the recovery, or says it is sending right now); nothing reads "crash recovery is pending".
+    draft('busy Manager gets this too');inert.pendingRecovery='rec-1';await api.pollClaudeManager();const recoveryPosts=posts().length;
     await api.sendClaude();
-    check('a pending recovery still refuses a busy Send: draft kept, nothing posted or queued',
-      posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&/Not sent — the Manager is busy/.test(el('status').textContent));
+    check('a scheduled recovery no longer refuses a busy Send: one steer posted, and the panel says Send replaces the recovery',
+      posts().length===recoveryPosts+1&&posts().at(-1).body.steer===true&&
+      !/crash recovery is pending/.test(el('status').textContent+el('claude-manager-observation').textContent)&&
+      /your Send replaces its “continue”/.test(el('claude-manager-observation').textContent));
+    await ack({delivered:true,status:'delivered'});
+    draft('busy Manager keeps this draft');const busyPosts=posts().length;
     el('claude-wait').click();await sleep(20);
     check('explicit Wait preserves the draft and sends nothing, no hidden queue',posts().length===busyPosts&&box.value==='busy Manager keeps this draft'&&!inert.requests.some(r=>r.body?.delivery==='queue'));
     const controlsBefore=controlPosts().length,providerBefore=JSON.stringify([...inert.store].filter(([k])=>k.startsWith('refine_')));box.focus();el('claude-interrupt-now').click();

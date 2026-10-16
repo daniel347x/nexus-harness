@@ -74,6 +74,7 @@ function setup({target=sleepingTarget(),manualTimers=true,readyFromStart=false,g
     if (url==='/api/claude/send') {
       server.sendPosts.push(body);
       if (generationFor(body.targetRef)!==body.generation) return response({error:'generation is not current'},409);
+      if (server.sendError) return response({error:server.sendError},409);   // the host's own refusal
       const r={execution_id:EX,generation:body.generation,message_uuid:body.messageUuid,original:body.original,
         submitted:body.submitted,durable:true,acknowledged:false,started:false,completed:false,status:'accepted'};
       server.receipt=r;
@@ -219,16 +220,29 @@ test('the Manager\'s own turn (native-origin, a permission, unknown state, a que
   }
 });
 
-test('a pending recovery still refuses Send with no queue',{timeout:20000},async()=>{
-  for(const [liveExtra,reason] of [[{pending_recovery:'rec-1'},'crash recovery is pending'],
-                                   [{native_session_state:'running',native_retry_active:true,pending_recovery:'rec-1'},'retrying a failed request']]){
+test('audit #3: a scheduled recovery never refuses Send; the host replaces it, or says it is sending right now',{timeout:20000},async()=>{
+  // Idle with a recovery scheduled (a capacity wait can be an hour): one ordinary Send goes; the host cancels the continue.
+  // Busy with one: the Send is a steer, as for any busy turn. Neither says "crash".
+  for(const [liveExtra,steer] of [[{pending_recovery:'rec-1'},undefined],
+                                  [{native_session_state:'running',native_retry_active:true,pending_recovery:'rec-1'},true]]){
     const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
-    f.server.liveExtra=liveExtra;f.box.value='held draft';
+    f.server.liveExtra=liveExtra;f.box.value='my message';
     await f.api.send();
-    assert.equal(sends(f).length,0,JSON.stringify(liveExtra));
-    assert.equal(f.box.value,'held draft');
-    assert.match(f.el('status').textContent,new RegExp('Not sent — the Manager is busy: .*'+reason+'.*nothing was queued.*■ Interrupt'));
+    assert.equal(sends(f).length,1,JSON.stringify(liveExtra));
+    assert.equal(sends(f)[0].steer,steer);
+    assert.doesNotMatch(f.el('status').textContent,/crash|Not sent/);
   }
+  // A recovery already sending its continue: the host's own refusal is shown, the draft kept, nothing queued.
+  const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
+  f.server.liveExtra={pending_recovery:'rec-1'};f.box.value='held draft';
+  f.server.sendError='busy: an automatic recovery is sending its continue right now; wait a moment';
+  await f.api.send();
+  assert.equal(sends(f).length,1);
+  assert.equal(f.box.value,'held draft');
+  assert.equal(f.api.state.claudeSend.refused,true);
+  assert.match(f.el('status').textContent,/not submitted: busy: an automatic recovery is sending its continue right now; wait a moment · draft retained/);
+  f.server.sendError=null;await f.api.send();                       // a refused Send never holds the next one
+  assert.equal(sends(f).length,2);
 });
 
 test('Dan: a background subagent or task never blocks Send once the Manager\'s own turn closed',{timeout:20000},async()=>{
@@ -302,7 +316,48 @@ test('a live target with an unresolved Send on the same conversation refuses and
   assert.equal(reconnects(f).length,0);                           // a live target needs no reconnect
   assert.ok(f.server.receiptQueries.includes(old.messageUuid));   // it queried the same receipt only
   assert.equal(f.box.value,'must not repeat blindly');
-  assert.match(f.el('status').textContent,/previous Send on this conversation pending\/uncertain/);
+  // It says why and names the way through (audit #6) instead of a silent no-op.
+  assert.match(f.el('status').textContent,/Not sent — your previous message 00000000 to this conversation has no confirmed delivery yet .*I checked — release it.*never resent/);
+  assert.equal(f.el('claude-send-release').hidden,false);
+  // Dan's deliberate disposition: recorded on the journal entry, never a resend; the next Send is a new message.
+  f.api.releaseClaudeSend();
+  const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+EX+'/1'));
+  assert.equal(saved.released.by,'operator');
+  assert.equal(saved.original,'unresolved live message');           // the original stays recoverable
+  assert.equal(f.el('claude-send-release').hidden,true);
+  await f.api.send();
+  assert.equal(sends(f).length,1);
+  assert.notEqual(sends(f)[0].messageUuid,old.messageUuid);
+  assert.equal(sends(f)[0].original,'must not repeat blindly');
+});
+
+test('audit #6: a fresh unconfirmed Send is not offered for release yet; an unreadable journal is exported, recorded and cleared',{timeout:20000},async()=>{
+  const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
+  const fresh={schemaVersion:1,target:liveSnapshot(),messageUuid:'00000000-0000-4000-8000-000000000003',at:Date.now(),
+    original:'just sent',submitted:'just sent',frozen:{},acknowledged:false,uncertain:false,receipt:{durable:true}};
+  f.storage.set(f.api.K.claudeSend,JSON.stringify(fresh));
+  f.api.initializeClaudeJournal();
+  assert.equal(f.api.stuckClaudeSend(),null);
+  f.box.value='second';await f.api.send();
+  assert.equal(sends(f).length,0);
+  assert.match(f.el('status').textContent,/still awaiting its delivery confirmation/);
+
+  const g=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
+  g.storage.set(g.api.K.claudeSend,'{"schemaVersion":2,"slots":["not a slot"]}');
+  g.api.initializeClaudeJournal();
+  assert.ok(g.api.state.claudeJournalError);
+  g.api.renderTarget();
+  assert.equal(g.el('claude-journal-export').hidden,false);
+  assert.equal(g.el('send-btn').disabled,true);
+  g.api.exportClearClaudeJournal();
+  assert.equal(g.api.state.claudeJournalError,null);
+  assert.equal(g.storage.get(g.api.K.claudeSend),undefined);
+  const disposition=JSON.parse(g.storage.get(g.api.K.claudeJournalDisposition));
+  assert.ok(disposition.reason && disposition.keys.includes(g.api.K.claudeSend));
+  const kept=JSON.parse(g.storage.get(disposition.quarantined));
+  assert.equal(kept.entries[g.api.K.claudeSend],'{"schemaVersion":2,"slots":["not a slot"]}');   // the original stays recoverable
+  g.box.value='now it goes';await g.api.send();
+  assert.equal(sends(g).length,1);
 });
 
 test('ownership-unknown, worker and unregistered history targets gain no reconnect Send',{timeout:20000},async()=>{

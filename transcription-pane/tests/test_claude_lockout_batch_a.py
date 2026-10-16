@@ -348,10 +348,11 @@ class LiveAuthorityTests(FacadeFixture):
         self.assertTrue(page['targetInfo']['capabilities']['nativeInput'])
         self.assertFalse(page['targetInfo']['archived'])
         self.assertEqual(self.facade.validate_target(target)['status'], 'valid')
-        # Refine context still requires a complete unambiguous replay; Send does not.
-        with self.assertRaises(ReaderError) as caught:
-            self.facade.context(target, 1)
-        self.assertEqual(caught.exception.status, 'incomplete-context')
+        # Refine context lists the diagnostic and keeps the conversation (audit finding #7); Send is untouched.
+        context = self.facade.context(target, 1)
+        self.assertIn('human turn', context['text'])
+        self.assertIn('reply', context['text'])
+        self.assertIn('replay diagnostic, not in context: unknown_frame', [e['reason'] for e in context['exclusions']])
         receipt = self.facade.manager_operation('send', target, execution(LIVE), 1,
                                                 messageUuid=str(uuidlib.uuid4()), original='mine', submitted='mine')
         self.assertEqual(receipt['status'], 'accepted')

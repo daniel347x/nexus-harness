@@ -30,6 +30,9 @@
   <section id="claude-manager-panel" class="small" aria-label="Native Manager controls" hidden>
     <div id="claude-effective" role="status">Model unknown · thinking unknown · pending</div>
     <div id="claude-manager-observation" class="fold" role="status"></div>
+    <div id="claude-way-out" class="row" role="status" hidden><span id="claude-way-out-text"></span>
+      <button id="claude-send-release" class="mini" title="After checking the conversation: release a Send whose delivery was never confirmed, so Send opens. It is never resent; its text stays in originals and in its receipt." hidden>I checked — release it</button>
+      <button id="claude-journal-export" class="mini" title="Download the unreadable Send/control journal (originals included), keep a copy here when there is room, record the disposition, then clear it so Send opens. Nothing is resent." hidden>Export &amp; clear journal</button></div>
     <div class="row claude-choices">
       <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option></select></label>
       <button id="claude-model-apply" class="mini">Apply model</button>

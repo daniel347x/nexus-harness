@@ -231,7 +231,10 @@ combination; unknown/mixed provenance and tool results are not user context. A p
 (`unwrap_paste`) when the prompt is exactly one wrapper; session bookkeeping
 records with no conversation identity (`agent-name`, `atis-latch`, `cost-state`)
 are ignored, while an unknown record carrying a uuid, parentUuid or message is
-still refused.
+still refused. Claude Code 2.1.300's `api-request-blob` records (hash-addressed copies of each API
+request, no uuid or parent) are counted in one diagnostics line per page, never listed one row each.
+A message of yours is left out of Refine context only when it is a slash command (`/compact`,
+`/model opus`); one that starts with a path (`/mnt/e/…`) or `!` is prose and stays.
 
 `CLAUDE_HISTORY_ROOT` defaults to `/home/daniel347x/.claude/projects`;
 `CLAUDE_WINDOWS_HISTORY_ROOT` is history-only. No browser request adds roots or
@@ -360,8 +363,10 @@ handling; no cross-origin OPTIONS grant; no-store):
   `modelsComplete`, `levelsComplete`; `firstAt`/`lastAt` epoch seconds of its own first and last turn
   record, `lastAt` only once read to its end; absent when unknown).
 - `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
-  (Basic auth stays in the server), 4 s bound, cached 8 s, returned as program-tree rows
-  (`opencode_programs.program_rows`); OpenCode down answers `status:"unavailable"` with the reason.
+  (Basic auth stays in the server), cached 8 s, returned as program-tree rows
+  (`opencode_programs.program_rows`). Past 8 s the last answer is served at once while one background
+  refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; only the very first read waits
+  (10 s). OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost
   and its last five text messages (text parts only, 1200 characters each); never a write. Rows and
   glances carry the session's `directory` (OpenCode's `location.directory`).
@@ -379,6 +384,9 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/rename` — exactly `schemaVersion` 1, `backend:"claude"`, canonical `uuid`,
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
+- `POST /api/claude/index-override` — exactly `schemaVersion` 1, `backend:"claude"`, `sessionRef`;
+  same-origin JSON. **Keep indexing**: lifts one host conversation's 250,000-event index bound in this
+  pane-server process (it never reaches the host or grants anything); the memory bounds stay.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
   `cursor`; parent-scoped discovery independent of the main inventory's cursors.
   Eight child summaries/index refreshes and 1000 directory entries per page, up to
@@ -441,10 +449,16 @@ Read record 16 MiB; combined selected input/output and prose/page bodies 8 MiB;
 pages ≤100 whole events; scan 1 MiB/1000 lines per refresh (one whole bounded
 record may cross scan bytes); per-file 100,000 records; aggregate 256 MiB
 summary-accounting units across ≤32 resident indexes; 50,000 opaque handles;
-inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
+native inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
-operations. Beyond the ceilings the indexed prefix reports **Later history not
-indexed**; complete target/context checks still refuse an incomplete index.
+operations. The host inventory has no record cap: it reads the host's summary `list` once per
+refresh and pages it 64 rows at a time. A host conversation's index stops at its memory bounds (the
+rows and summary bytes above; a two-day Manager uses about 0.3 KB per host event) or after **250,000
+host events**, a count of streamed deltas rather than memory (Dan's ruling). Beyond a ceiling the
+line under the newest message says which bound and why (**⚠ Later history not indexed: …**); the event
+bound carries **Keep indexing**, which lifts it for that session in this pane-server process. A Refine
+context read refuses an incomplete index with the way through (Keep indexing, or Refine without
+context), since its newest turns are the ones missing.
 Detected rewrite/append validates old-prefix witnesses (including same-length
 rewrites) and each referenced record hash at open; index eviction invalidates
 epoch refs; oversize lines drain to their newline in bounded continuations; an
@@ -461,9 +475,11 @@ over-bound descriptors are labeled unavailable, never arbitrary first-N
 substitutes.
 
 An ended host Manager has separate **archived Refine authority**, never Send/control authority.
-Its fully witnessed main prose can still be read and revalidated; incomplete/conflicting replay
-still refuses context. Replay diagnostics never remove an otherwise writable session's Send
-target. Inspector, subagent and context-readout notices are independent observations, not Send gates.
+Its fully witnessed main prose can still be read and revalidated; an incomplete index still refuses
+context. A replay diagnostic (an unknown block, an overlapping stream, a skipped or oversized frame)
+leaves out only the rows its frame touched, listed in the context's `exclusions` and counted on the
+context line ("N left out (replay diagnostic)"); it never refuses the conversation, and never
+removes an otherwise writable session's Send target. Inspector, subagent and context-readout notices are independent observations, not Send gates.
 A collected/ended registered Manager additionally carries **reconnect authority**: the row stays
 selectable as a Send target and Send reconnects the conversation (see below). Ownership-unknown
 records carry neither, and no reconnect is offered while the old owner is unproved.
@@ -501,8 +517,10 @@ next tool step; one long-running command delays it until that command ends. The 
 line say **queued** (Claude Code holds it; the unchanged draft clears then) and **delivered** (its
 replay echo: the Manager has it). One steer is in flight at a time: a second Send waits until the
 first is delivered, draft kept. A native retry inside the turn is no blocker (the steer is queued
-through it); a pending recovery still refuses, keeps the draft,
-says why in plain words and points to **■ Interrupt**, shown beside Send for a live Manager (lit while
+through it). Neither is a scheduled automatic recovery (after a capacity/quota error or a crash; a
+capacity wait can be an hour): the panel says so, and your Send replaces its `continue` (the host
+cancels it). Only while a recovery is sending its `continue` right now does the host refuse, in its
+own words, with the draft kept. **■ Interrupt** is shown beside Send for a live Manager (lit while
 its own turn runs; also under the Manager controls); interrupt never rolls back tool effects. A host
 started before the steer refuses it in plain words until its guarded restart. `priority: "now"`
 (which ends the turn and cancels a pending permission request) is not used.
@@ -545,6 +563,11 @@ Before one POST, the full untrimmed original is saved/read back in existing brow
 an exact operation journal (original, submitted boundary-trimmed text, caller UUID, frozen identity)
 is saved/read back. The host journals both strings/UUID durably before stdin. Browser quota,
 corrupt recovery or oversize storage can legitimately refuse; save externally, never accept a crop.
+A journal this browser cannot read holds Send and the controls and shows **Export & clear journal**:
+every journal key (originals included) is downloaded as a file and kept in this browser as
+`pane_claude_journal_quarantine_v1:‹time›` when there is room, the disposition is recorded in
+`pane_claude_journal_disposition_v1`, and only then is the journal cleared; with no copy possible it
+refuses. Nothing is resent.
 Each execution+generation has its own journal bounded to 4 MiB serialized UTF-16, with space
 reserved for compact receipt metadata; origin-wide keys are reference indexes. Receipt text is
 referenced, not duplicated. Legacy single-operation journals are preserved/migrated, not cleared.
@@ -560,7 +583,11 @@ receipt, not task acceptance or proof that background tools stopped.
 
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain for that execution+generation, not permission to resend it. Old-target receipts
+stays uncertain for that execution+generation, not permission to resend it. A Send still unconfirmed
+after 30 s holds the conversation's next Send with that reason in view and the way through,
+**I checked — release it**: your deliberate disposition after looking at the conversation, recorded on
+the journal entry (`released`); the original stays in ↩ originals and its receipt line, it is never
+resent, and the next Send is a new message. Old-target receipts
 remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
 Use the host receipt/incident/raw log review in
 `docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
@@ -594,7 +621,9 @@ current behavior only.
 * **＋ New Manager** (Claude mode, at the top of the conversation view's session list, always
   visible; the editor drives its form in the same-origin frame): name (default one above the highest
   `Manager-Session-NNN` the pane knows: `scripts/.oc_config.json`, earlier pane names, transcript
-  labels), model and thinking (default Opus 5.5 / high). **Launch & select** posts
+  labels), model (free entry with suggestions: any model the host's own launch rule accepts, so a new
+  release needs no pane change; paid-context/provider routes stay refused by the host) and thinking
+  (default Opus 5.5 / high). **Launch & select** posts
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
   the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
   one host `launch` with role Manager, nothing sent), starting a stopped host first with
@@ -900,7 +929,8 @@ never cropped to that budget: a selection is sent whole, or the entire box if no
 **↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
 request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. This
 also preserves unselected text when refining a selection. Clipboard before/after remains supplemental; denied
-clipboard access is shown, but does not jeopardize recovery. Restoring over a nonempty box first saves that box
+clipboard access is shown, but does not jeopardize recovery, and a clipboard write the browser never settles
+gives up after 2.5 s, so it can never hold Refine (or the read-only editor) open. Restoring over a nonempty box first saves that box
 too. Restore is disabled operationally while Send/Refine runs. Draft storage failures are visible.
 
 History retains **up to 10 distinct originals / 2 MiB of serialized UTF-16 data**, whichever is smaller, newest

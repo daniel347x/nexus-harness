@@ -35,6 +35,9 @@ const K = {
   claudeSend: 'pane_claude_send_v1',
   claudeControl: 'pane_claude_control_v1',
   claudeLaunch: 'pane_claude_launch_v1',
+  // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
+  claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
+  claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
   // display only: Claude-mode column widths (percent) and the details fold
   mainSplit: 'pane_main_split_v1',
   toolSplit: 'pane_tool_split_v1',
@@ -119,8 +122,15 @@ function readOriginals() {
   }
   return entries;
 }
+// The clipboard is supplemental: a write the browser never settles (no focus, a pending
+// permission prompt) gives up after 2.5 seconds instead of holding Refine or Send.
+const CLIPBOARD_MS = 2500;
 async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch (e) { return false; }
+  let timer;
+  try {
+    return await Promise.race([navigator.clipboard.writeText(text).then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), CLIPBOARD_MS); })]);
+  } catch (e) { return false; } finally { clearTimeout(timer); }
 }
 function showRecovery() {
   try {
@@ -797,6 +807,11 @@ function renderCache(msgs) {
     + ' · out ' + fmt(t0.output) + '   |   cached, newest first: ' + parts.join(' ');
 }
 
+// Rows a replay diagnostic kept out of the context: named on the context line, never silent.
+function replayExclusions(ctx) {
+  const n = Array.isArray(ctx?.exclusions) ? ctx.exclusions.filter(e => /^replay diagnostic/.test(String(e?.reason || ''))).length : 0;
+  return n ? ' · ' + n + ' left out (replay diagnostic)' : '';
+}
 async function refreshContext(announce = true) {
   if (state.backend === 'claude') {
     const frozen = freezeRefineTarget();
@@ -805,7 +820,7 @@ async function refreshContext(announce = true) {
       const ctx = await buildContext(frozen);
       if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed');
       state.ctx = ctx;
-      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · read ' + ctx.at.toLocaleTimeString();
+      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · read ' + ctx.at.toLocaleTimeString() + replayExclusions(ctx);
       $('cache-info').textContent = '— · native metric unavailable';
       if (announce) status('Claude main-path context refreshed', 'ok');
       return ctx;
@@ -1204,7 +1219,7 @@ async function refine() {
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     if (frozen.backend === 'claude' && ctx) {
       state.ctx = ctx;
-      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · submitted context';
+      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · submitted context' + replayExclusions(ctx);
     }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const context = ctx ? ctx.text : '';
@@ -1300,7 +1315,7 @@ function wireNewManager() {
   button.onclick = () => void openNewManager();
   if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
   if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => { nm('claude-new-manager-form').hidden = true; };
-  for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
+  for (const id of ['claude-new-model','claude-new-effort']) if (nm(id)) nm(id).onchange = nm(id).oninput = e => { if (e.target.dataset) e.target.dataset.chosen = '1'; };
   if (nm('claude-new-name')) nm('claude-new-name').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.ctrlKey) { e.preventDefault(); e.stopPropagation?.(); void launchNewManager(); } });
   renderNewManager();
 }
@@ -1354,7 +1369,8 @@ async function openNewManager() {
 // ]
 async function launchNewManager() {
   if (state.claudeLaunch?.phase === 'launching') return;
-  const name = String(nm('claude-new-name').value || '').trim(), model = nm('claude-new-model').value || 'claude-opus-5-5',
+  // Free entry: any model the host's own launch rule accepts (a new release needs no pane change).
+  const name = String(nm('claude-new-name').value || '').trim(), model = String(nm('claude-new-model').value || '').trim() || 'claude-opus-5-5',
     effort = nm('claude-new-effort').value || 'high';
   if (!name) return newManagerStatus('Type a name first, e.g. Manager-Session-183.', true);
   if (!globalThis.crypto?.randomUUID) return newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true);
@@ -1461,7 +1477,8 @@ function pendingConversationSend(t = state.claudeTarget) {
   if (!t?.executionId) return null;
   rememberClaudeJournals();
   for (const candidate of state.claudeSends.values()) {
-    if (!candidate || candidate.refused || candidate.target?.executionId !== t.executionId) continue;
+    // A Send Dan released after checking it ("I checked, release it") no longer holds the conversation.
+    if (!candidate || candidate.refused || candidate.released || candidate.target?.executionId !== t.executionId) continue;
     // A native result for that exact UUID settles it too: an echo that never matched byte for byte
     // (no replay ACK) must not hold every later Send forever once its turn has completed.
     // A steer an interrupt dropped from Claude's queue is settled too (never delivered, never resent).
@@ -1469,6 +1486,74 @@ function pendingConversationSend(t = state.claudeTarget) {
         candidate.receipt?.cancelled === true) : candidate.receipt?.durable !== true) return candidate;
   }
   return null;
+}
+// A Send unresolved this long is offered Dan's deliberate disposition (an entry from before
+// Sends were timed qualifies at once).
+const STUCK_SEND_MS = 30000;
+function stuckClaudeSend(t = state.claudeTarget) {
+  const op = pendingConversationSend(t);
+  if (!op || (op.steer && op.receipt?.queued && !op.uncertain && !op.receipt?.cancelled)) return null;  // a queued steer is on its way
+  return !Number.isFinite(op.at) || Date.now() - op.at >= STUCK_SEND_MS ? op : null;
+}
+// @beacon[
+//   id=opc-pane@releaseClaudeSend,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Way out of a Send whose receipt never resolves: Dan's deliberate "I checked, release it" disposition, recorded on the journal entry; the original stays in recovery and the receipt stays visible, and it is never resent.,
+// ]
+function releaseClaudeSend() {
+  const op = stuckClaudeSend();
+  if (!op) return status('No unresolved Send holds this conversation','info');
+  if (!confirm('Release message '+op.messageUuid.slice(0,8)+' ('+(op.note || 'receipt unresolved')+')?\n\n'+
+      'Only release it after checking the conversation: you can see whether the Manager got it. '+
+      'It is never resent; its text stays in ↩ originals and in its receipt line, marked released by you. Your next Send is a new message.')) return;
+  op.released = {at:new Date().toISOString(), by:'operator', note:op.note || null};
+  op.note = (op.note ? op.note+' · ' : '')+'released by Dan after checking (never resent)';
+  try { saveClaudeJournal(K.claudeSend, op); }
+  catch (e) { delete op.released; return status('Release not recorded: '+e.message+' · the Send still holds; save the original externally','err'); }
+  status('Released message '+op.messageUuid.slice(0,8)+' (your disposition is recorded; it is never resent) · Send is open','ok');
+  renderTarget();
+}
+function claudeJournalKeys() {
+  // Every stored journal key (index and per-generation slots), read straight from storage.
+  const keys = new Set([K.claudeSend, K.claudeControl]);
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i);
+    if (typeof k === 'string' && [K.claudeSend, K.claudeControl].some(p => k.startsWith(p+':'))) keys.add(k); } }
+  catch (_) { /* index keys only */ }
+  return [...keys].filter(k => ls.get(k) !== null);
+}
+// @beacon[
+//   id=opc-pane@exportClearClaudeJournal,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Way out of an unreadable Send/control journal: export every journal key (a downloaded file, plus a quarantined copy when storage allows), record the disposition, then clear it so Send and controls open; never clears without a recoverable copy.,
+// ]
+function exportClearClaudeJournal() {
+  if (!state.claudeJournalError) return;
+  const keys = claudeJournalKeys(), stamp = new Date().toISOString();
+  const text = JSON.stringify({schemaVersion:1, exportedAt:stamp, reason:state.claudeJournalError,
+    entries:Object.fromEntries(keys.map(k => [k, ls.get(k)]))}, null, 1);
+  if (!confirm('Export and clear the pane’s Send/control recovery journal?\n\n'+state.claudeJournalError+'\n\n'+
+      'Its '+keys.length+' stored entries (originals included) are downloaded as a file first, and kept in this browser too when there is room. '+
+      'Nothing is resent; Send and the controls open afterwards.')) return;
+  let downloaded = false, quarantined = null;
+  try {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], {type:'application/json'}));
+    a.download = 'pane-claude-journal-'+stamp.replace(/[:.]/g,'-')+'.json'; a.click(); downloaded = true;
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch (_) { /* the quarantined copy below must then hold it */ }
+  try { const key = K.claudeJournalQuarantine+':'+stamp; ls.set(key, text); if (ls.get(key) === text) quarantined = key; }
+  catch (_) { /* storage full: the downloaded file is the copy */ }
+  if (!downloaded && !quarantined) return status('Journal NOT cleared: neither a download nor a stored copy was possible · save the browser storage first','err');
+  const disposition = {at:stamp, reason:state.claudeJournalError, keys, downloaded, quarantined};
+  try { ls.set(K.claudeJournalDisposition, JSON.stringify(disposition)); } catch (_) { /* the export itself names the reason */ }
+  for (const k of keys) ls.del(k);
+  state.claudeJournalError = null; state.claudeSends.clear(); state.claudeControls.clear();
+  state.claudeSend = null; state.claudeControl = null;
+  initializeClaudeJournal();
+  if (!state.claudeJournalError) status('Recovery journal exported'+(downloaded ? ' (downloaded)' : '')+(quarantined ? ' and kept as '+quarantined : '')+
+    ' and cleared · Send and controls are open; nothing was resent','ok');
+  renderTarget();
 }
 function claudeIdentity(t) {
   return {schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation};
@@ -1564,9 +1649,10 @@ function claudeBusy(s) {
   const known = native === 'idle' || native === 'running' || native === 'requires_action';
   const ownPermission = s.pending_native_requests && typeof s.pending_native_requests === 'object' &&
     Object.values(s.pending_native_requests).some(r => !r || typeof r !== 'object' || typeof r.agent_id !== 'string');
+  // A scheduled automatic recovery is no turn: Dan's Send replaces its `continue` (the host
+  // cancels it), and only a recovery already sending is refused, by the host itself.
   return s.pending_message_uuids?.length ? 'the Manager is still answering your previous message' :
     s.native_retry_active ? 'Claude Code is retrying a failed request' :
-    s.pending_recovery ? 'a crash recovery is pending' :
     native === 'requires_action' && !closed ? 'the Manager is waiting for a permission answer' :
     native === 'running' && !closed ? 'the Manager is working on its own turn' :
     s.native_state_required === true && !known ? 'the Manager’s current state is not known yet' :
@@ -1577,12 +1663,18 @@ function claudeBusy(s) {
 //   id=opc-pane@claudeSteerBlock,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send while the Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step, a native retry in its turn included); only what the host withholds every message for still refuses: a pending recovery.,
+//   comment=Send while the Manager is busy is a host steer (Claude Code hands it to the Manager at its next tool step, a native retry in its turn included); a scheduled recovery never refuses it: the host supersedes the recovery or, while one is sending, refuses with its own reason.,
 // ]
 function claudeSteerBlock(s) {
   if (!s) return 'the Manager’s state is not known yet';
   // A native retry inside the Manager's turn is no blocker: Claude Code holds the steer through it.
-  return s.pending_recovery ? 'a crash recovery is pending' : '';
+  // Neither is a scheduled recovery: the host decides (supersede, or "sending right now").
+  return '';
+}
+// A pending automatic recovery in plain words: a wait after a capacity/quota error or a crash.
+function claudeRecoveryNote(s) {
+  return s?.pending_recovery ? 'An automatic recovery is scheduled (after a capacity/quota error or a crash): '+
+    'your Send replaces its “continue”; only while it is sending right now does the host ask you to wait a moment. ' : '';
 }
 // @beacon[
 //   id=opc-pane@renderClaudeManager,
@@ -1615,8 +1707,18 @@ function renderClaudeManager() {
     state.claudeJournalError ? 'Recovery blocked; preserve originals.' : !s ? 'Awaiting host observation.' :
     (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. '+(claudeSteerBlock(s) ? 'Send waits for it' :
       'Send reaches it at its next tool step (one long-running command delays it until that command ends)')+'; ■ Interrupt stops it. ' : '')+
+    claudeRecoveryNote(s)+
     (!verified ? 'Settings pending / unverified — press Re-check settings. ' : '')+
     (s.pending_escalations?.length ? s.pending_escalations.length+' open incident(s) for you (see the session details).' : '');
+  // The ways out, always in view while they apply: a Send whose receipt never resolved, a bad journal.
+  const stuck = state.backend === 'claude' && !state.claudeJournalError ? stuckClaudeSend() : null;
+  const release = $('claude-send-release'), exporter = $('claude-journal-export'), wayOut = $('claude-way-out');
+  if (release) { release.hidden = !stuck; release.disabled = !!state.sending; }
+  if (exporter) exporter.hidden = !state.claudeJournalError;
+  if (wayOut) wayOut.hidden = !stuck && !state.claudeJournalError;
+  if ($('claude-way-out-text')) $('claude-way-out-text').textContent = state.claudeJournalError ?
+    'This browser’s Send/control journal cannot be read, so Send and the controls wait: export it (originals included) and clear it.' :
+    stuck ? 'Send waits for message '+stuck.messageUuid.slice(0,8)+' ('+(stuck.note || 'receipt unresolved')+'). Check the conversation, then release it; it is never resent.' : '';
   const blocked = !manager || !!state.targetValidationAbort || !!state.claudePendingSelection || !!state.claudeTargetError || !!state.claudeJournalError || !!state.sending || !!state.claudeControlSending || !!state.refineAbort;
   const pendingControl = pendingClaudeControl();
   for (const id of ['claude-model-apply','claude-effort-apply']) $(id).disabled = blocked || !!pendingControl || claudeBusy(s);
@@ -1644,7 +1746,7 @@ function renderClaudeManager() {
     (c.operation === 'interrupt' ? ' · task settlement '+(cr?.settlement?.settled === true ? 'proved' : 'not proved')+'; interruption receipt alone is not settlement' : '');
   const historicalSends = [...state.claudeSends.values()].filter(o=>o !== op);
   const historicalControls = [...state.claudeControls.values()].filter(o=>o !== c);
-  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.acknowledged?'exact ACK':'pending/uncertain')+' · query only; never resend'+(old.note?' · '+old.note:'');
+  for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.acknowledged?'exact ACK':old.released?'released by Dan':'pending/uncertain')+' · query only; never resend'+(old.note?' · '+old.note:'');
   for (const old of historicalControls) $('claude-control-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · control '+old.requestId+' · '+(old.settled?'settled':'pending/uncertain')+' · query only; never repeat'+(old.error?' · '+old.error:'');
 }
 function applyClaudeSendReceipt(op, data) {
@@ -1724,7 +1826,7 @@ async function pollClaudeManager() {
     }
     rememberClaudeJournals();
     for (const op of state.claudeSends.values()) {
-    if (op && !op.refused && !op.receipt?.cancelled && (!op.receipt?.completed || !op.acknowledged)) {
+    if (op && !op.refused && !op.released && !op.receipt?.cancelled && (!op.receipt?.completed || !op.acknowledged)) {
       try { applyClaudeSendReceipt(op,await claudeRequest('/api/claude/receipt?'+claudeQuery(op.target,{messageUuid:op.messageUuid}))); }
       catch (e) { op.uncertain = true; op.note = 'receipt observation failed: '+e.message+'; query only, never resend'; }
     }
@@ -1804,7 +1906,13 @@ async function sendClaude() {
     prior = pendingConversationSend(selected);
     if (prior?.steer && prior.receipt?.queued && !prior.uncertain && !prior.receipt?.cancelled)
       return status('Your previous message is queued for the Manager, not delivered yet: it lands at its next tool step. Send this one once it is delivered · draft kept','info','send:'+prior.messageUuid);
-    if (prior) return;    // still unresolved: never a blind new UUID
+    if (prior) {    // still unresolved: never a blind new UUID, but always a way through
+      renderTarget();
+      if (!stuckClaudeSend(selected))
+        return status('Your previous message '+prior.messageUuid.slice(0,8)+' is still awaiting its delivery confirmation; Send this one once it is confirmed · draft kept','info','send:'+prior.messageUuid);
+      return status('Not sent — your previous message '+prior.messageUuid.slice(0,8)+' to this conversation has no confirmed delivery yet ('+
+        (prior.note || 'receipt unresolved')+'). Look at the conversation: if you know whether it arrived, press “I checked — release it” and Send again. It is never resent; your draft is kept.','err','send:'+prior.messageUuid);
+    }
   }
   const frozen = freezeRefineTarget(), full = $('transcript').value, text = full.trim();
   if (!text) return status('nothing to send','err');
@@ -1872,7 +1980,7 @@ async function sendClaude() {
     if (!globalThis.crypto?.randomUUID) throw new Error('secure message UUID unavailable');
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
     // the unchanged draft exactly as an ordinary live Send does.
-    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,
+    op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,at:Date.now(),
       frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true,...(steer ? {steer:true} : {})};
     saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
@@ -2159,6 +2267,8 @@ function wire() {
   $('claude-model-apply').onclick = () => controlClaude('set_model',$('claude-model').value);
   $('claude-effort-apply').onclick = () => controlClaude('apply_effort',$('claude-effort').value);
   if ($('claude-interrupt-now')) $('claude-interrupt-now').onclick = () => controlClaude('interrupt');
+  if ($('claude-send-release')) $('claude-send-release').onclick = () => releaseClaudeSend();
+  if ($('claude-journal-export')) $('claude-journal-export').onclick = () => exportClearClaudeJournal();
   $('claude-wait').onclick = () => { status('Waiting only — draft retained; nothing queued or sent','info'); pollClaudeManager(); };
   $('target-select').onchange = (e) => {
     if (state.backend === 'claude') return;

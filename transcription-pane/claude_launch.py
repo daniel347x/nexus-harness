@@ -37,6 +37,9 @@ NAME_LIMIT = 80
 NAMES_LIMIT = 4096
 SESSION_NUMBER = re.compile(r'Manager-Session-([0-9]{1,6})(?![0-9])')
 DEFAULT_MODEL, DEFAULT_EFFORT = 'claude-opus-5-5', 'high'
+# Suggestions for the New Manager form only, never a gate: the form takes any model and the
+# host's own launch rule (claude_headless.launch._validated_model) decides, so a new release
+# launches from the pane without a code change.
 MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5')
 # One launch runs the host's native auth/version preflight before it answers. This bounds only
 # this observer's wait; the host's launch is never cancelled by it.

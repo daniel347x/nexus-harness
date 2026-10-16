@@ -818,6 +818,21 @@ class Handler(BaseHTTPRequestHandler):
                 d = self._bounded_json(TOOL_SELECTION_LIMIT)
                 reader = getattr(self.server, "claude_reader", _claude_reader)
                 return self._json(200, {**envelope(), "ok": True, **_tools.accept_claude(d, reader)})
+            if path == "/api/claude/index-override":
+                # "Keep indexing": lifts one host conversation's event bound in this pane server;
+                # display only (no host call, no Send authority), memory bounds unchanged.
+                if self.command != "POST":
+                    raise ReaderError(405, "method", "Keep indexing requires POST")
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ReaderError(403, "origin", "pane same-origin JSON only")
+                d = self._bounded_json(8 * 1024)
+                if (not isinstance(d, dict) or set(d) != {"schemaVersion", "backend", "sessionRef"} or d["schemaVersion"] != 1
+                        or type(d["schemaVersion"]) is not int or d["backend"] != "claude" or not isinstance(d["sessionRef"], str)):
+                    raise ReaderError(400, "schema", "Keep indexing needs exactly schemaVersion, backend, sessionRef")
+                reader = getattr(self.server, "claude_reader", _claude_reader)
+                if not isinstance(reader, ClaudeFacade):
+                    raise ReaderError(409, "unavailable", "Keep indexing needs the host-backed Claude reader")
+                return self._json(200, reader.lift_event_limit(d["sessionRef"]))
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only Claude history route")
             schemas = {

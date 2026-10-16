@@ -173,3 +173,10 @@ test('validated Claude target refuses a nullable main leaf outside an empty nati
   const empty={...t,source:'native'};
   assert.equal(f.api.validatedClaudeTarget({...empty,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:empty},empty.targetRef).leafUuid,null);
 });
+
+test('a clipboard write that never settles gives up instead of holding Refine read-only (audit, smaller list)',async()=>{
+  const f=native();let fire=null;f.ctx.setTimeout=(fn,ms)=>{if(ms===2500)fire=fn;return 1;};
+  f.ctx.navigator.clipboard.writeText=()=>new Promise(()=>{});
+  const pending=f.api.copyText('x');assert.ok(fire,'a deadline is armed');fire();
+  assert.equal(await pending,false);
+});

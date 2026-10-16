@@ -20,7 +20,8 @@ import urllib.parse
 import urllib.request
 
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
-LIST_TIMEOUT = 4.0                   # seconds for the whole session list
+LIST_TIMEOUT = 10.0                  # seconds for the whole session list while nothing is cached yet
+REFRESH_TIMEOUT = 120.0              # a background refresh behind the served list may take this long
 GLANCE_TIMEOUT = 5.0
 CACHE_SECONDS = 8.0
 MAX_SESSIONS = 6000                  # read at most this many sessions from OpenCode
@@ -217,18 +218,22 @@ def _message_text(m: dict) -> str:
 class OpenCodePrograms:
     """The pane server's one OpenCode reader for the sidebar: a short-lived cached list and per-session glances."""
 
-    def __init__(self, request=default_request, clock=time.time):
+    def __init__(self, request=default_request, clock=time.time, spawn=None):
         self.request, self.clock = request, clock
+        # Runs one background refresh; tests pass a synchronous one.
+        self.spawn = spawn or (lambda work: threading.Thread(target=work, daemon=True,
+                                                             name="opencode-programs-refresh").start())
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
+        self.refreshing = False
         self.turn_cache: dict[str, tuple[float, dict]] = {}
 
-    def _list(self) -> list:
-        sessions, cursor, deadline = [], None, time.monotonic() + LIST_TIMEOUT
+    def _list(self, limit: float = LIST_TIMEOUT) -> list:
+        sessions, cursor, deadline = [], None, time.monotonic() + limit
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Unavailable("OpenCode session list took longer than 4 s")
+                raise Unavailable(f"OpenCode session list took longer than {limit:.0f} s")
             query = {"limit": 500, **({"cursor": cursor} if cursor else {})}
             parsed = self.request("/api/session?" + urllib.parse.urlencode(query), remaining)
             page = parsed.get("data") if isinstance(parsed, dict) else parsed
@@ -244,28 +249,50 @@ class OpenCodePrograms:
         data = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
         return {sid for sid in (data if isinstance(data, dict) else {}) if isinstance(sid, str)}
 
+    def _read(self, limit: float) -> dict:
+        try:
+            sessions = self._list(limit)
+            busy = self._busy(GLANCE_TIMEOUT)
+            return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
+                    "sessions": program_rows(sessions, busy, self.clock()), "read": len(sessions),
+                    "windowDays": WINDOW_DAYS}
+        except Unavailable as e:
+            return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e), "sessions": []}
+
+    def _refresh(self) -> None:
+        try:
+            result = self._read(REFRESH_TIMEOUT)
+            with self.lock:
+                self.cached = (self.clock(), result)
+        finally:
+            with self.lock:
+                self.refreshing = False
+
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: OpenCode's session list and busy map read server-side (Basic auth never leaves the server), 4 s bound, cached 8 s, turned into program-tree rows; a failure answers status unavailable with the reason, never an empty success.,
+    #   comment=GET /api/opencode/programs: OpenCode's session list and busy map read server-side (Basic auth never leaves the server), cached 8 s; past that the last answer is served at once while one background refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; a failure answers status unavailable with the reason, never an empty success.,
     # ]
     def programs(self) -> dict:
         now = self.clock()
         with self.lock:
             if self.cached and now - self.cached[0] < CACHE_SECONDS:
                 return self.cached[1]
-            try:
-                sessions = self._list()
-                busy = self._busy(GLANCE_TIMEOUT)
-                result = {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                          "sessions": program_rows(sessions, busy, now), "read": len(sessions),
-                          "windowDays": WINDOW_DAYS}
-            except Unavailable as e:
-                result = {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "error": str(e),
-                          "sessions": []}
-            self.cached = (now, result)
+            first = self.cached is None
+            start = not first and not self.refreshing
+            if start:
+                self.refreshing = True
+        if first:
+            # Nothing to serve yet: this one read waits (bounded below the browser's 12 s).
+            result = self._read(LIST_TIMEOUT)
+            with self.lock:
+                self.cached = (self.clock(), result)
             return result
+        if start:
+            self.spawn(self._refresh)
+        with self.lock:
+            return self.cached[1]
 
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.glance,

@@ -12,7 +12,7 @@
 <button id="claude-new-manager" title="Start a fresh, named Manager conversation and select it for Send. The current Manager keeps running untouched; nothing is sent.">＋ New Manager</button>
 <div id="claude-new-manager-form" hidden>
 <label>name <input id="claude-new-name" type="text" maxlength="80" spellcheck="false" placeholder="Manager-Session-NNN"></label>
-<label>model <select id="claude-new-model"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></select></label>
+<label>model <input id="claude-new-model" type="text" list="claude-new-models" value="claude-opus-5-5" maxlength="128" spellcheck="false" title="Any Claude model the host accepts: claude-‹family›-N (e.g. claude-opus-5-5, or a newer release) or a family alias (opus, fable). Paid-context/provider routes are refused by the host."><datalist id="claude-new-models"><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5</option></datalist></label>
 <label>thinking <select id="claude-new-effort"><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option><option value="medium">medium</option><option value="low">low</option></select></label>
 <div class="new-manager-actions"><button id="claude-new-launch">Launch &amp; select</button><button id="claude-new-cancel">Close</button></div>
 </div>

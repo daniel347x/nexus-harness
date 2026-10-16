@@ -386,9 +386,43 @@ class LiveTests(unittest.TestCase):
         self.host.add({'type':'assistant'}, raw=b'x'*(SOURCE_LIMIT+1))
         page = self.page(self.address())
         self.assertTrue(any(d['status']=='source-limit' for d in page['diagnostics']))
-        self.assertTrue(page['targetRef'])  # Diagnostic gates context, not session authority.
-        with self.assertRaises(ReaderError):
+        self.assertTrue(page['targetRef'])  # A diagnostic never touches session authority.
+        # The oversized frame is listed and left out of Refine context; the rest stays (audit #7).
+        context = self.reader.context(page['targetRef'], 1)
+        self.assertIn('replay diagnostic, not in context: source-limit', [e['reason'] for e in context['exclusions']])
+        self.assertIn('[ASSISTANT]\n3', context['text'])
+
+    def test_event_bound_is_a_visible_warning_and_keep_indexing_lifts_it_for_that_session(self):
+        # Dan's ruling on audit #1: a count of host events is not memory. Reaching it says why and
+        # offers Keep indexing; a refused Refine names the way through; the memory bounds stay.
+        self.assertEqual(claude_live.HOST_INDEX_EVENTS, 250_000)
+        self.reader.index_events = 3
+        for n in range(6):
+            self.host.frame('assistant', [{'type':'text','text':'answer '+str(n)}], 'a'+str(n))
+        address = self.address()
+        page = self.page(address)
+        self.assertEqual(page['status'], 'index-limit')
+        limit = page['indexLimit']
+        self.assertEqual((limit['reason'], limit['overridable'], limit['eventLimit'], limit['events']), ('events', True, 3, 3))
+        self.assertIn('Keep indexing', limit['message'])
+        with self.assertRaises(ReaderError) as caught:
             self.reader.context(page['targetRef'], 1)
+        self.assertIn('Keep indexing', str(caught.exception))
+        for bad in ({}, {'schemaVersion': 1, 'backend': 'claude'}, {'schemaVersion': 1, 'backend': 'claude', 'sessionRef': 'x', 'more': 1}):
+            self.assertEqual(self.request('/api/claude/index-override', 'POST', bad)[0], 400)
+        code, _, lifted = self.request('/api/claude/index-override', 'POST',
+                                       {'schemaVersion': 1, 'backend': 'claude', 'sessionRef': address['sessionRef']})
+        self.assertEqual((code, lifted['status'], lifted['memoryBound']), (200, 'lifted', False))
+        page = self.page(address)
+        self.assertEqual((page['status'], page['indexLimit']), ('complete', None))
+        self.assertEqual(len(page['events']), 6)
+        self.assertIn('answer 5', self.reader.context(page['targetRef'], 1)['text'])
+        # A memory bound is not liftable: it says so, and Keep indexing is not offered.
+        self.reader.index_records = 6
+        self.host.frame('assistant', [{'type':'text','text':'answer 6'}], 'a6')
+        page = self.page(address)
+        self.assertEqual((page['indexLimit']['reason'], page['indexLimit']['overridable']), ('memory', False))
+        self.assertIn('memory bound', page['indexLimit']['message'])
 
     def test_read_client_is_whitelisted_and_context_generation_race_refuses(self):
         for method in ('send','resume','launch','interrupt','set_model','close_input'):
@@ -529,14 +563,20 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(second['events'][0]['recordRef'], first['events'][0]['recordRef'])
         self.assertEqual(second['events'][1]['recordRef'], first['events'][1]['recordRef'])
 
-    def test_unknown_native_conversation_block_is_visible_but_not_usable_context(self):
-        self.host.frame('assistant', [{'type':'text','text':'not qualified'}, {'type':'future-prose','value':'unknown'}], 'a')
+    def test_unknown_native_conversation_block_is_listed_and_left_out_never_the_whole_context(self):
+        # Audit finding #7: a replay diagnostic excludes what it touched (listed), never the conversation.
+        self.host.user('the question', uuid='u1')
+        self.host.frame('assistant', [{'type':'text','text':'a good answer'}], 'a1')
+        self.host.frame('assistant', [{'type':'text','text':'not qualified'}, {'type':'future-prose','value':'unknown'}], 'a2')
         page = self.page(self.address())
         self.assertTrue(page['targetRef'])
         self.assertTrue(any('unsupported-native-block' in d['status'] for d in page['diagnostics']))
-        with self.assertRaises(ReaderError) as caught:
-            self.reader.context(page['targetRef'], 1)
-        self.assertEqual(caught.exception.status, 'incomplete-context')
+        context = self.reader.context(page['targetRef'], 1)
+        self.assertIn('the question', context['text'])
+        self.assertIn('a good answer', context['text'])
+        self.assertNotIn('not qualified', context['text'])
+        self.assertTrue(any(e['reason'].startswith('replay diagnostic') and 'unsupported-native-block' in e['reason']
+                            for e in context['exclusions']))
 
     def test_selected_final_and_model_result_raw_hashes_refuse_substituted_bodies(self):
         input_cursor = self.host.frame('assistant', [{'type':'tool_use','id':'c','name':'Read','input':{'x':1}}], 'a')

@@ -72,8 +72,9 @@
     check('New Manager is visible at the top of the session list in Claude mode, its form closed',!he('claude-new-manager-row').hidden&&he('claude-new-manager').getBoundingClientRect().width>0&&
       he('claude-new-manager').getBoundingClientRect().top<he('sessions-list').getBoundingClientRect().top&&he('claude-new-manager-form').hidden&&!el('claude-new-manager'));
     he('claude-new-manager').click();await sleep(60);
-    check('New Manager opens its inline form with the suggested name and the model list (Fable 5.1 included)',!he('claude-new-manager-form').hidden&&he('claude-new-name').value==='Manager-Session-185'&&
-      !!he('claude-new-model').querySelector('option[value="claude-fable-5-1"]')&&he('claude-new-effort').value==='high'&&he('claude-new-status').textContent.includes('nothing is sent'));
+    check('New Manager opens its inline form with the suggested name and free model entry, suggestions included (Fable 5.1 among them)',!he('claude-new-manager-form').hidden&&he('claude-new-name').value==='Manager-Session-185'&&
+      he('claude-new-model').tagName==='INPUT'&&he('claude-new-model').value==='claude-opus-5-5'&&
+      !!he('claude-new-models').querySelector('option[value="claude-fable-5-1"]')&&he('claude-new-effort').value==='high'&&he('claude-new-status').textContent.includes('nothing is sent'));
     he('claude-new-cancel').click();check('Close folds the form back to the button',he('claude-new-manager-form').hidden&&!he('claude-new-manager-row').hidden);
     he('history-target').click();await sleep(1700);check('direct parent relay validates exact host Refine target',w.fixture.api.state.claudeTarget?.executionId===t.executionId);
     const pill=el('target-pill'),backendBox=el('backend-select').getBoundingClientRect(),pillBox=pill.getBoundingClientRect();
