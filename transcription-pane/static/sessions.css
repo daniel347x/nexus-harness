@@ -34,6 +34,7 @@
   --final-accent:#ff6b61; --final-bg:rgba(255,107,97,.085); --final-border:rgba(255,107,97,.5); --final-label:#ff9a92;
   --mid-accent:rgba(230,150,90,.55); --mid-bg:#21181d; --mid-label:#d9a27c;
   --label-quiet:.62; /* always-on headers of tool/thinking turns, a little faded into the background */
+  --model-dim:.55; /* a Claude block's recorded model/level beside its role: the role's colour, dimmer */
   --block-hover-accent:#4ea4ff; /* a hovered block's left bar */
   --tool-accent:rgba(120,165,235,.4); --tool-bg:#1d2431; --tool-bg-hover:#232c3b; --tool-title:#a9c4ec; --tool-preview:#b9c1cd;
   --turn-bg:#1d222b; --turn-gap:6px;
@@ -283,6 +284,9 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .history-event pre { margin:6px 0; white-space:pre-wrap; tab-size:4; overflow-wrap:anywhere; font:inherit; }
 .event-label { display:flex; gap:8px; align-items:baseline; line-height:1.3; }
 .event-role { font-size:var(--fs-tiny); font-weight:650; letter-spacing:.03em; color:var(--text-dim); }
+/* the model and thinking level recorded on a Claude block: the role's own type and colour, faded toward the background */
+.event-model { font-size:var(--fs-tiny); font-weight:650; letter-spacing:.03em; color:var(--text-dim); opacity:var(--model-dim); white-space:nowrap; margin-left:-3px; }
+.event-model:empty { display:none; }
 .event-meta { font-size:var(--meta-fs); color:var(--meta-color); margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
 /* hover copy: the message's own Markdown (beside the date), and each rendered code block */
 .event-copy { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
@@ -317,10 +321,10 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .turn-user .event-role { color:var(--you-label); }
 /* 2 · final answers: red */
 .history-event.turn-final { background:var(--final-bg); border-left:4px solid var(--final-accent); box-shadow:inset 0 0 0 1px var(--final-border); border-radius:0 6px 6px 0; }
-.turn-final .event-role { color:var(--final-label); }
+.turn-final .event-role,.turn-final .event-model { color:var(--final-label); }
 /* 3 · prose inside a working round: orange bar on a dim red ground, findable while scrolling */
 .history-event.turn-mid { background:var(--mid-bg); border-left-color:var(--mid-accent); }
-.turn-mid .event-role,.turn-tools .event-role { color:var(--mid-label); }
+.turn-mid .event-role,.turn-tools .event-role,.turn-mid .event-model,.turn-tools .event-model { color:var(--mid-label); }
 .turn-tools .event-prose:not(:empty) { border-left:2px solid var(--mid-accent); padding:3px 8px; background:var(--mid-bg); border-radius:0 3px 3px 0; }
 /* 4 · tool calls: very gentle blue */
 .history-event.turn-tools { background:transparent; border-left-color:var(--tool-accent); padding-top:2px; padding-bottom:2px; }

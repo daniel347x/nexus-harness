@@ -257,6 +257,38 @@
       chip.title=backend==='opencode'?'An OpenCode session: click for a glance; read its transcript in CodeNomad':'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
+    // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-1 → Fable 5.1,
+    // claude-3-5-sonnet-20241022 → Sonnet 3.5. Any other id is shown exactly as recorded.
+    function modelName(id) {
+      if(typeof id!=='string' || !id)return null;
+      const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+      let m=/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
+      if(m)return cap(m[1])+' '+m[2]+(m[3]!==undefined?'.'+m[3]:'');
+      m=/^claude-(\d+)(?:-(\d{1,2}))?-([a-z]+)(?:-\d{8})?$/.exec(id);
+      return m?cap(m[3])+' '+m[1]+(m[2]!==undefined?'.'+m[2]:''):id;
+    }
+    const LEVEL_ORDER=['minimal','low','medium','high','xhigh','max'];
+    // @beacon[
+    //   id=opc-pane@turnFactsParts,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Sidebar model/thinking facts: the models (up to three, else "multiple models") and levels a session's own turns recorded, from the server's fully read transcript ledger only; levels only when every turn recorded one, nothing at all while unread.,
+    // ]
+    function factsParts(facts) {
+      if(!facts || facts.status!=='complete' || facts.modelsComplete!==true || !Array.isArray(facts.models) || !facts.models.length)return null;
+      const names=[...new Set(facts.models.map(modelName).filter(Boolean))];
+      const rank=level=>{const i=LEVEL_ORDER.indexOf(level);return i<0?LEVEL_ORDER.length:i;};
+      const levels=facts.levelsComplete===true && Array.isArray(facts.levels) ? [...new Set(facts.levels.filter(l=>typeof l==='string' && l))].sort((a,b)=>rank(a)-rank(b)) : [];
+      return {models:names.length>3?'multiple models':names.join(', '),levels:levels.length<=3?levels:[],
+        title:'Recorded by its own turns: '+facts.models.join(', ')+(levels.length?' · thinking '+levels.join(', '):' · thinking level not recorded for every turn')};
+    }
+    // A Claude block's own label: the model and thinking level recorded on that message, or nothing.
+    function turnModel(event) {
+      const name=event?.kind==='assistant'?modelName(event.model):null;if(!name)return null;
+      const level=typeof event.effort==='string' && event.effort?event.effort:null;
+      return {text:'('+name+(level?' · '+level:'')+')',
+        title:'Recorded on this message: '+event.model+(level?' · thinking '+level:' · no thinking level recorded for it')};
+    }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
     // Sidebar groups: every true Manager in one group; everything else by working folder.
     function groupOf(row) {
@@ -321,10 +353,15 @@
     function childButton(row) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
-      // What the subagent is doing leads (bright); its agent name, which carries the thinking level, sits dim below.
+      // What the subagent is doing leads (bright); dim below, its agent name and the model and thinking
+      // level its own turns recorded (manager-quick-high → "manager-quick · Opus 5.5 · high": the name's
+      // level suffix goes only when it is exactly the one level recorded). Nothing recorded: the name alone.
+      const facts=factsParts(row.turnFacts),levels=facts?.levels || [];
+      const base=levels.length===1 && type.endsWith('-'+levels[0])?type.slice(0,-(levels[0].length+1)):type;
+      const sub=facts?[desc?base:null,facts.models,levels.join(', ')].filter(Boolean).join(' · '):desc?type:'';
       const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
-      if(desc)button.append(element('span',type,'child-sub'));
-      button.title=(row.title || type)+' · native subagent · view-only; transcript growth is not task acceptance';
+      if(sub)button.append(element('span',sub,'child-sub'));
+      button.title=(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
@@ -641,7 +678,11 @@
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         if(node || crumb)meta.append(backendChip('claude'));
-        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb))));open.append(meta);
+        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb))));
+        // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)".
+        const facts=factsParts(row.turnFacts);
+        if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
+        open.append(meta);
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
@@ -1127,6 +1168,7 @@
       const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
       text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
       row.meta.title=(when?'Recorded '+new Date(event.time*1000).toLocaleString('en-US')+'\n':'')+'Record UUID '+(event.uuid || event.recordRef);
+      row.turnModel=turnModel(event);if(row.model)row.model.title=row.turnModel?.title || ''; // shown by classify on Claude blocks
       const result=event.kind==='result';node.classList.toggle('end-of-turn',result);
       if(result) {
         // Native result.result repeats the final answer. Keep its raw receipt in
@@ -1238,10 +1280,10 @@
     }
     function makeRow(event,epoch) {
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0};
-      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');
+      row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
-      row.label.append(row.role,row.copy,row.meta);
+      row.label.append(row.role,row.model,row.copy,row.meta);
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
@@ -1417,6 +1459,8 @@
         for(const name of TURNS)row.node.classList.toggle(name,name===turn);
         row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
         if(row.role)text(row.role,label);
+        // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
+        if(row.model)text(row.model,f.kind==='assistant' && label && row.turnModel?row.turnModel.text:'');
       }
       markRunning(child);
     }

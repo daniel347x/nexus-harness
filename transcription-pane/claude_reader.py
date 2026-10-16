@@ -55,6 +55,105 @@ LABEL_PROSE_MESSAGES = 3
 LABEL_CACHE_FILES = 4096
 LABEL_MISS_SECONDS = 60
 CREATED_SCAN_BYTES = 64 * 1024
+# Model/thinking labels (display only): one incremental ledger per transcript, bounded.
+TURN_FACT_FILES = 4096
+TURN_FACT_ENTRIES = 200_000
+TURN_FACT_BUDGET = 32 * 1024 * 1024
+TURN_FACT_WITNESS = 4096
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}\Z")
+EFFORT_LEVEL = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+_INVALID = object()
+
+
+def call_facts(model, effort, per_turn, api_error=False):
+    """(states a call, model, thinking level) as ONE assistant record records them; display only.
+
+    Claude Code (2.1.296+) writes on every assistant record the model that answered
+    (`message.model`), the request's `output_config.effort` (`effort`) and the per-turn
+    effort it sent (`perTurnEffort`); its own per-turn level reads `perTurnEffort ?? effort`.
+    A synthetic or API-error record states no call. Two different levels on one record are
+    no certain level, and a level never stands without its model: None, never a default.
+    """
+    if api_error or model == "<synthetic>":
+        return False, None, None
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+        return True, None, None
+    levels = {value for value in (effort, per_turn) if value is not None}
+    level = next(iter(levels)) if len(levels) == 1 else None
+    return True, model, level if isinstance(level, str) and EFFORT_LEVEL.fullmatch(level) else None
+
+
+def _json_fact(record, key):
+    value = record.get(key)
+    return value if value is None or isinstance(value, str) else _INVALID
+
+
+def _span_fact(fields, key):
+    node = fields.get(key)
+    return None if node is None or node.kind == "null" else node.scalar if node.kind == "string" else _INVALID
+
+
+class TurnLedger:
+    """One transcript's recorded per-call model/thinking facts, scanned incrementally (display only).
+
+    `entries` maps the transcript's own assistant records (main records of a primary
+    transcript, the agent's records of a subagent transcript) by UUID to (message id, model,
+    level); `models`/`levels` keep first-use order. The aggregate is complete only when the
+    whole file was read and every own record stated its model (and, for levels, its level).
+    """
+
+    def __init__(self):
+        self.signature = None
+        self.stat = None
+        self.offset = 0
+        self.witness = b""
+        self.skipping = False
+        self.entries = {}
+        self.models, self.levels = {}, {}
+        self.records = self.unknown_models = self.unknown_levels = self.unreadable = 0
+        self.status = "scanning"
+
+    def observe(self, line, agent):
+        if line.startswith(b'{"type":"api-request') or b'"assistant"' not in line:
+            return
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            if b'"type":"assistant"' in line:
+                self.unreadable += 1
+            return
+        if not isinstance(record, dict) or record.get("type") != "assistant":
+            return
+        side = record.get("agentId")
+        own = side in (None, agent) if agent else side is None and record.get("isSidechain") is not True
+        message = record.get("message") if isinstance(record.get("message"), dict) else {}
+        stated, model, level = call_facts(message.get("model"), _json_fact(record, "effort"),
+                                          _json_fact(record, "perTurnEffort"), record.get("isApiErrorMessage") is True)
+        if not own or not stated:
+            return
+        self.records += 1
+        if model is None:
+            self.unknown_models += 1
+        else:
+            self.models[model] = self.models.get(model, 0) + 1
+        if level is None:
+            self.unknown_levels += 1
+        else:
+            self.levels[level] = self.levels.get(level, 0) + 1
+        uuid = record.get("uuid")
+        if isinstance(uuid, str) and UUID.fullmatch(uuid):
+            message_id = message.get("id") if isinstance(message.get("id"), str) else None
+            entry = (message_id, model, level)
+            if uuid in self.entries and self.entries[uuid] != entry:
+                entry = (message_id, None, None)  # one UUID, two different records: no certain fact
+            self.entries[uuid] = entry
+
+    def summary(self):
+        complete = self.status == "complete" and not self.unreadable
+        return {"status": self.status, "records": self.records,
+                "models": list(self.models), "levels": list(self.levels),
+                "modelsComplete": complete and not self.unknown_models,
+                "levelsComplete": complete and not self.unknown_models and not self.unknown_levels}
 
 
 class ReaderError(Exception):
@@ -445,6 +544,7 @@ class ClaudeReader:
         self.label_cache = OrderedDict()
         self.label_paths = OrderedDict()
         self.created_cache = OrderedDict()
+        self.turn_ledgers = OrderedDict()
         # model -> context window the CLI itself reported (host records' context_windows);
         # display fallback for transcripts with no host record of their own (subagents, history).
         self.known_windows = {}
@@ -1109,6 +1209,95 @@ class ClaudeReader:
                     continue  # a name is cosmetic: never fail the inventory page for it
             return rows
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.turn_ledger,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Model/thinking labels: one transcript's recorded per-call facts (message.model, effort/perTurnEffort) read incrementally within a byte budget; a rewrite or replaced file starts over, an incomplete tail waits for its newline.,
+    # ]
+    def turn_ledger(self, sid, path, budget=TURN_FACT_BUDGET):
+        """Advance one transcript's TurnLedger by at most `budget` bytes; (ledger, bytes read)."""
+        with self.lock:
+            key = (sid, str(path))
+            ledger = self.turn_ledgers.get(key)
+            if ledger is None:
+                ledger = self.turn_ledgers[key] = TurnLedger()
+            self.turn_ledgers.move_to_end(key)
+            while len(self.turn_ledgers) > TURN_FACT_FILES:
+                self.turn_ledgers.popitem(last=False)
+            agent = self._agent(sid, path)
+            agent = agent[1] if agent else None
+            used = 0
+            with open_contained(self.stores[sid]["root"], path) as source:
+                st = os.fstat(source.fileno())
+                if ledger.status == "limit" or (ledger.stat == (st.st_size, st.st_mtime_ns) and
+                                                ledger.signature == (st.st_dev, st.st_ino)):
+                    return ledger, 0
+                if ledger.signature != (st.st_dev, st.st_ino) or st.st_size < ledger.offset:
+                    ledger.__init__()
+                elif ledger.offset:
+                    # Growth is trusted only while the bytes already read are unchanged.
+                    start = max(0, ledger.offset - TURN_FACT_WITNESS)
+                    source.seek(start)
+                    if hashlib.sha256(source.read(ledger.offset - start)).digest() != ledger.witness:
+                        ledger.__init__()
+                ledger.signature = (st.st_dev, st.st_ino)
+                source.seek(ledger.offset)
+                while used < budget:
+                    if len(ledger.entries) >= TURN_FACT_ENTRIES:
+                        ledger.status = "limit"
+                        break
+                    line = source.readline(SOURCE_LIMIT + 1)
+                    if not line:
+                        break
+                    if not line.endswith(b"\n") and len(line) <= SOURCE_LIMIT:
+                        break  # an incomplete final record waits for its newline
+                    used += len(line)
+                    ledger.offset += len(line)
+                    if ledger.skipping or len(line) > SOURCE_LIMIT:
+                        if not ledger.skipping:
+                            ledger.unreadable += 1  # an oversize record may hide a call: not complete
+                        ledger.skipping = not line.endswith(b"\n")
+                        continue
+                    ledger.observe(line, agent)
+                start = max(0, ledger.offset - TURN_FACT_WITNESS)
+                source.seek(start)
+                ledger.witness = hashlib.sha256(source.read(ledger.offset - start)).digest()
+                if ledger.status != "limit":
+                    ledger.status = "complete" if ledger.offset == st.st_size else "scanning"
+                    ledger.stat = (st.st_size, st.st_mtime_ns) if ledger.status == "complete" else None
+            return ledger, used
+
+    def host_turn_ledger(self, uuid, cwd=None, budget=TURN_FACT_BUDGET):
+        """A host session's ledger, from its own native transcript; None when there is none yet."""
+        with self.lock:
+            sid, path = self._host_transcript(uuid, cwd)
+            return self.turn_ledger(sid, path, budget)[0] if sid is not None else None
+
+    def attach_turn_facts(self, rows, budget=TURN_FACT_BUDGET):
+        """Attach `turnFacts` (the models and thinking levels a session's own turns recorded) in place.
+
+        Display only, within one shared byte budget per request: a row whose transcript is not
+        read to its end yet says so (`status: scanning`) and the sidebar shows nothing for it.
+        """
+        with self.lock:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    if row.get("source") == "host":
+                        sid, path = self._host_transcript(row.get("uuid"), row.get("cwd"))
+                        if sid is None:
+                            continue
+                    else:
+                        sid, path = self._get(row.get("sessionRef"), "session")
+                    ledger, used = self.turn_ledger(sid, path, budget)
+                    budget = max(0, budget - used)
+                    row["turnFacts"] = ledger.summary()
+                except (ReaderError, OSError, KeyError, TypeError):
+                    continue  # a label is cosmetic: never fail the inventory page for it
+            return rows
+
     def _compose_context(self, record, usage, measured_at, *, source, window=None, windows=None,
                          model=None, message_id=None, timestamp=None, now=None, witness=None):
         """One honest report from a completed model call's usage (shared function only).
@@ -1628,7 +1817,15 @@ class ClaudeReader:
             calls.append({**call, "callRef": cref, "status": status,
                           "outputBytes": result[1]["outputBytes"] if result else None})
         orphans = [b["id"] for b in record.results if not any(c["id"] == b["id"] for r in selected for c in r.calls)]
-        return {"recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
+        facts = {}
+        if record.kind == "assistant":
+            # The block's model and thinking level exactly as this record states them (display only).
+            message = fields["message"].members()
+            api_error = "isApiErrorMessage" in fields and fields["isApiErrorMessage"].kind == "true"
+            _, model, level = call_facts(_span_fact(message, "model"), _span_fact(fields, "effort"),
+                                         _span_fact(fields, "perTurnEffort"), api_error)
+            facts = {"model": model, "effort": level}
+        return {**facts, "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
                 "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,

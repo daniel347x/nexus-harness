@@ -719,3 +719,66 @@ test('Reconnect: with nothing selected it opens the newest live Manager; with a 
   assert.equal(f.el('history-follow').getAttribute('aria-pressed'),'true');assert.equal(reads.at(-1),'s4g2');
   assert.ok(sidebarItems(f).find(n=>/Manager-Session-184/.test(n.textContent)).classList.contains('selected'));
 });
+// ------------------------------------------------------------- model and thinking-level labels
+const said=(n,model,effort,extra={})=>({...event(n),model,effort,time:1792000000+n,...extra});
+const modelLabel=(f,n)=>f.api.state.rows.get('r'+n).model;
+test('Dan: each Claude block names the model and thinking level recorded on it, a mid-conversation switch included; You blocks and unrecorded facts show nothing',async()=>{
+  const you={recordRef:'r1',uuid:'uuid1',kind:'user',status:'stored',text:'hello',calls:[],time:1792000001};
+  const f=fixture(()=>page([you,{...tool(2,'stored'),model:'claude-opus-5-5',effort:'high'},said(3,'claude-opus-5-5','high'),
+    said(4,'claude-fable-5-1','medium'),said(5,'claude-opus-5-5',null),said(6,null,null),said(7,'claude-3-5-sonnet-20241022','low'),said(8,'limits-local-fixture','low')]));
+  await f.api.browse(host);
+  assert.equal(modelLabel(f,1).textContent,'');                                   // You: nothing
+  assert.equal(modelLabel(f,2).textContent,'(Opus 5.5 · high)');                   // Claude · tools
+  assert.equal(modelLabel(f,4).textContent,'(Fable 5.1 · medium)');                // after a mid-conversation switch: its own model
+  assert.equal(modelLabel(f,5).textContent,'(Opus 5.5)');                          // no level recorded on it: the model alone
+  assert.equal(modelLabel(f,6).textContent,'');                                    // no model recorded: nothing at all
+  assert.equal(modelLabel(f,7).textContent,'(Sonnet 3.5 · low)');
+  assert.equal(modelLabel(f,8).textContent,'(limits-local-fixture · low)');        // an unknown id is shown exactly as recorded
+  const row=f.api.state.rows.get('r3'),label=row.label.children;
+  assert.match(row.role.textContent,/^Claude/);assert.equal(label[0],row.role);assert.equal(label[1],row.model);assert.equal(row.model.className,'event-model'); // right after the role
+  assert.match(row.model.title,/Recorded on this message: claude-opus-5-5 · thinking high/);
+  assert.match(modelLabel(f,5).title,/no thinking level recorded for it/);
+  // A level that lands later (its transcript record trailed the stream) updates the same block in place.
+  f.api.reconcile([said(5,'claude-opus-5-5','xhigh')],'summary','epoch');assert.equal(modelLabel(f,5).textContent,'(Opus 5.5 · xhigh)');
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/\.event-model \{ font-size:var\(--fs-tiny\); font-weight:650;[^}]*opacity:var\(--model-dim\)/); // the role's own type, dimmer
+  assert.match(css,/\.turn-final \.event-role,\.turn-final \.event-model \{ color:var\(--final-label\)/);
+});
+test('Dan: the sidebar\'s second line ends with the models and thinking levels a session\'s own turns recorded, never a guess and never a third line',async()=>{
+  const facts=(models,levels,{complete=true,levelsComplete=true}={})=>({status:complete?'complete':'scanning',records:5,models,levels,modelsComplete:complete,levelsComplete:complete&&levelsComplete});
+  const rows=[{...host,sessionRef:'m1',uuid:'u1',executionId:'cc-u1',displayRole:'manager',sessionLabel:'Manager-Session-185',createdAt:9,turnFacts:facts(['claude-opus-5-5'],['high'])},
+    {...host,sessionRef:'m2',uuid:'u2',executionId:'cc-u2',displayRole:'manager',sessionLabel:'Manager-Session-184',createdAt:8,turnFacts:facts(['claude-opus-5-5','claude-fable-5-1'],['high','medium'])},
+    {...host,sessionRef:'m3',uuid:'u3',executionId:'cc-u3',displayRole:'manager',sessionLabel:'Manager-Session-183',createdAt:7,turnFacts:facts(['claude-opus-5-5'],['high'],{levelsComplete:false})},
+    {...host,sessionRef:'m4',uuid:'u4',executionId:'cc-u4',displayRole:'manager',sessionLabel:'Manager-Session-182',createdAt:6,turnFacts:facts(['claude-opus-5-5'],['high'],{complete:false})},
+    {...host,sessionRef:'m5',uuid:'u5',executionId:'cc-u5',displayRole:'manager',sessionLabel:'Manager-Session-181',createdAt:5,turnFacts:facts(['claude-opus-5-5','claude-fable-5-1','claude-sonnet-5-5','claude-haiku-5-5'],['low','high'])},
+    {...host,sessionRef:'m6',uuid:'u6',executionId:'cc-u6',displayRole:'manager',sessionLabel:'Manager-Session-180',createdAt:4}];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  await f.api.list();
+  const meta=label=>{const item=sidebarItems(f).find(n=>n.textContent.includes(label)),open=item.children[0];
+    return {lines:open.children.filter(c=>c.className==='session-meta'),text:open.children.filter(c=>c.className==='session-meta').at(-1).textContent};};
+  assert.match(meta('Manager-Session-185').text,/ \(Opus 5\.5 · high\)$/);
+  assert.equal(meta('Manager-Session-185').lines.length,meta('Manager-Session-180').lines.length); // the same status line, no new line
+  assert.match(meta('Manager-Session-184').text,/ \(Opus 5\.5, Fable 5\.1 · medium, high\)$/); // models in first-use order, levels low → high
+  assert.match(meta('Manager-Session-183').text,/ \(Opus 5\.5\)$/);                           // a turn without a recorded level: no level list
+  assert.doesNotMatch(meta('Manager-Session-182').text,/Opus|\(/);                             // not read to its end yet: nothing
+  assert.match(meta('Manager-Session-181').text,/ \(multiple models · low, high\)$/);
+  assert.doesNotMatch(meta('Manager-Session-180').text,/Opus|\(/);                             // no facts at all: nothing
+  const used=sidebarItems(f).find(n=>n.textContent.includes('Manager-Session-184')).children[0].children.filter(c=>c.className==='session-meta').at(-1).children.find(c=>c.className==='session-models');
+  assert.match(used.title,/Recorded by its own turns: claude-opus-5-5, claude-fable-5-1 · thinking medium, high/);
+});
+test('Dan: a native subagent\'s dim line names its agent type with the model and level its turns recorded (manager-quick · Opus 5.5 · high)',async()=>{
+  const parent={...host,capabilities:{nativeInput:true,subagents:true}};
+  const facts=(models,levels)=>({status:'complete',records:3,models,levels,modelsComplete:true,levelsComplete:true});
+  const child=(id,type,turnFacts)=>({...host,source:'native',role:'subagent',parentUuid:host.uuid,sessionRef:'child-'+id,agentId:id,agentType:type,description:'task '+id,
+    title:'Manager-Session-185 ▸ '+type+' · task '+id,capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:'+id,scopeRef:'scope-'+id}],...(turnFacts?{turnFacts}:{})});
+  const kids=[child('a','manager-quick-high',facts(['claude-opus-5-5'],['high'])),child('b','manager-quick-high',facts(['claude-fable-5-1'],['xhigh'])),
+    child('c','manager-quick-xhigh'),child('d','manager-quick',facts(['claude-opus-5-5'],['medium']))];
+  const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:kids,hasMore:false,status:'complete'}):undefined);
+  await f.api.browse(parent);f.api.state.childNextPoll=0;await f.api.poll();
+  const sub=i=>f.el('subagents-list').children[i].children[1].textContent;
+  assert.equal(sub(0),'manager-quick · Opus 5.5 · high');          // the name's level suffix is exactly the one level recorded
+  assert.equal(sub(1),'manager-quick-high · Fable 5.1 · xhigh');   // the recorded level differs from the name: both stay visible
+  assert.equal(sub(2),'manager-quick-xhigh');                      // nothing recorded yet: the agent type alone
+  assert.equal(sub(3),'manager-quick · Opus 5.5 · medium');
+  assert.match(f.el('subagents-list').children[0].title,/Recorded by its own turns: claude-opus-5-5 · thinking high/);
+});

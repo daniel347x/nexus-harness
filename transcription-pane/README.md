@@ -93,7 +93,13 @@ prose (meta messages, attachments, system records) collapse to a one-line flag w
 disclosure lists their metadata; native task observations (a background command finished) are such
 one-line flags too. Every turn's header is always shown (a little fainter on tool and thinking
 turns) with its full **date and time** (`Mon, Dec 4th, 2026 3:07 PM ET`, browser time zone)
-where its UUID used to be; the UUID stays on hover. **Next/previous** in You and Answers walk every
+where its UUID used to be; the UUID stays on hover. Every Claude block's header names, right after its role and
+dimmer, the **model and thinking level recorded on that message** — `Claude · answer (Opus 5.5 · high)`, or
+`(Opus 5.5)` when no level is recorded for it, nothing when no model is. The model is the message's own `message.model`
+(host stream or transcript); the level is its transcript record's `effort` / `perTurnEffort` (the request's
+`output_config.effort`; two different values mean none), joined to a host block by its exact record UUID and message
+id, and a level that lands after its stream frame follows as a display update. Never a session default, an agent
+name or a guess; the raw id and level are on hover. **Next/previous** in You and Answers walk every
 message (next used to stick on the first). **Subagent activity** in a host Manager's view: between two
 primary turns (your message, an assistant message or a Manager tool call) each subagent's work is one
 tiny group in that subagent's own color (index among the Manager's subagents, ten colors cycling):
@@ -172,7 +178,9 @@ Send/Refine/inspection behavior in this pane is unchanged.
 Native Claude subagents appear nested under their parent session in the same list,
 with a ▸/▾ toggle per session. The selected primary session expands and discovers new
 children every three seconds (paused while hidden), each shown as its description
-(bright) over its agent type, which carries the thinking level (dim; the full `Manager-Session-181 ▸ manager-quick · description` on hover);
+(bright) over its agent type (the `.meta.json` `agentType`, e.g. `manager-quick-high`) with the model and level its own
+turns recorded (dim: `manager-quick · Opus 5.5 · high`; the type's level suffix is dropped only when it is exactly the
+one level recorded; nothing recorded yet: the type alone; the full `Manager-Session-181 ▸ manager-quick · description` on hover);
 expanding another session reads its children once.
 Click one to follow its recorded messages, thinking summaries and tool calls at
 600ms cadence. This is the contained JSONL reader, not another process or viewer;
@@ -250,7 +258,11 @@ under that row; a transcript with no host record: quick-worker folder → quick 
 manager-sessions folder + a Manager-Session label → Manager, otherwise History). A name that
 mentions a Manager Session never makes a session a Manager; a worker or Conductor shows its seat
 title (without the scripts' `[ap:CORE]-001 ▸ ⚡ quick worker ·` prefix) and, outside a program,
-"for Manager-Session-NNN". The **Show** filter covers the whole list. `live`/`sleeping
+"for Manager-Session-NNN". A Claude row's status line ends with the models and thinking levels its own turns
+recorded, e.g. `(Opus 5.5 · high)` or `(Opus 5.5, Fable 5.1 · medium, high)` (up to three models, else
+`multiple models`; levels only when every turn recorded one), from `turnFacts`: the server's incremental read of that
+session's own native transcript (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
+The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
 (Managers and unknown-role history only; a display-only bounded head read of its transcript),
@@ -336,7 +348,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
-  `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title).
+  `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title). Rows here and from
+  `/api/claude/subagents` carry display-only `turnFacts` (`status`, `records`, first-use `models`/`levels`,
+  `modelsComplete`, `levelsComplete`).
 - `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), 4 s bound, cached 8 s, returned as program-tree rows
   (`opencode_programs.program_rows`); OpenCode down answers `status:"unavailable"` with the reason.
@@ -361,7 +375,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   Browser paths, roots, titles and process control are never accepted.
 - `GET /api/claude/events` — `sessionRef`+`scopeRef` plus optional `leafRef`,
   `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope); every event
-  carries `seq`, its position in the scope's rows (host) or on the selected path (native);
+  carries `seq`, its position in the scope's rows (host) or on the selected path (native), and every assistant
+  event the display-only `model` and `effort` recorded for that message (null when not recorded);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
   leaves, separate trace labels, chronological supported prose and bounded call
   summaries, with server/reader-owned `targetInfo`.

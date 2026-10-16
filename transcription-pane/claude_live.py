@@ -35,7 +35,7 @@ from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
                            parse_record, projection, result_projection,
                            preview_data, scalar, utf8_tail, unwrap_paste, open_contained,
-                           thinking_projection)
+                           thinking_projection, call_facts)
 
 # One viewer request drains durable replay continuations for at most this long before
 # handing the honest partial index back; _settle passes its own absolute observer
@@ -145,6 +145,8 @@ class LiveIndex:
     child_tasks: dict = field(default_factory=dict)
     # (generation, Agent call ID) -> display label/state of that subagent, in start order.
     agent_info: dict = field(default_factory=dict)
+    # Row origins sent before their transcript record (thinking level) had landed; bounded.
+    facts_pending: OrderedDict = field(default_factory=OrderedDict)
 
 
 def reader_operation(fn):
@@ -1046,6 +1048,37 @@ class ClaudeFacade:
         idx.dirty[row['origin']] = row
         return row
 
+    @staticmethod
+    def _note_model(row, message):
+        """The model a native frame says answered this message (display only; never a guess).
+
+        Every frame of one message must name the same model: two different names leave none."""
+        node = message.get('model')
+        stated, model, _ = call_facts(node.scalar if node is not None and node.kind == 'string' else None, None, None)
+        if not stated:
+            return
+        if row.get('model', model) != model:
+            row['model_conflict'] = True
+        row['model'] = model
+
+    def _turn_facts(self, idx, row, turns):
+        """A Claude block's label facts: the model its own frames name and, from the session's
+        native transcript record with the same UUID (and message id), the thinking level that
+        call was sent with. Each is None unless recorded for exactly this message."""
+        model = None if row.get('model_conflict') else row.get('model')
+        level = None
+        entry = turns.entries.get(row['uuid']) if turns is not None and row['uuid'] and row['scope'] == 'main' else None
+        if model and entry is not None:
+            message_id, recorded, effort = entry
+            if recorded == model and (message_id is None or row.get('message_id') in (None, message_id)):
+                level = effort
+        elif model and turns is not None and row['uuid'] and row['scope'] == 'main' and row['status'] != 'partial':
+            # The transcript line can trail the host frame: re-send this row once its record lands.
+            idx.facts_pending[row['origin']] = None
+            while len(idx.facts_pending) > 256:
+                idx.facts_pending.popitem(last=False)
+        return {'model': model, 'effort': level}
+
     def _touch(self, idx, row, body=True):
         row['changed'] = idx.revision
         idx.dirty[row['origin']] = row
@@ -1150,6 +1183,7 @@ class ClaudeFacade:
                     self._diagnostic(idx, event, 'overlapping-message-stream')
                 row = self._new_row(idx, event, 'assistant', scope)
                 row['message_id'] = scalar(message, 'id', 'string')
+                self._note_model(row, message)
                 row['start_hash'] = digest(text.encode())
                 row['origin_hash'] = row['start_hash']
                 idx.active[stream_key] = row
@@ -1396,6 +1430,8 @@ class ClaudeFacade:
                    frame_hash=digest(text.encode()), status='stored',
                    calls=[c for c in row['calls'] if c['block'] not in finals] + final_calls,
                    text_parts=[p for p in row['text_parts'] if p[3] not in finals], content_hash=fingerprint)
+        if typ == 'assistant':
+            self._note_model(row, message)
         row['final_blocks'].update(finals)
         row['thinking'].update(final_thinking)
         if row['stream_types'] and any(n not in row['final_blocks'] for n in row['stream_types']):
@@ -1601,7 +1637,7 @@ class ClaudeFacade:
                              status=status_call)
         return calls
 
-    def _event(self, idx, row, cache):
+    def _event(self, idx, row, cache, turns=None):
         receipt = None
         if row['kind'] == 'task':
             text, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
@@ -1650,7 +1686,8 @@ class ClaudeFacade:
                 raise
             prose, size, status = None, None, error.status
         thinking = self._thinking(row, cache, max(0, BODY_LIMIT - (size or 0)))
-        return {'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
+        facts = self._turn_facts(idx, row, turns) if row['kind'] == 'assistant' else {}
+        return {**facts, 'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
                 'kind': row['kind'], 'scope': row['scope'], 'status': status,
                 'text': prose if size is None or size <= BODY_LIMIT else None,
                 'textBytes': size, 'calls': self._calls(idx, row), 'orphanResults': [],
@@ -1900,8 +1937,14 @@ class ClaudeFacade:
                 if any(r['body_changed'] > revision for r in rows):
                     raise ReaderError(409, 'changed-context', 'frozen host path changed; reselect')
             cache, events, used, end = {}, [], 0, start
+            # Thinking levels come from the session's own native transcript records; an
+            # unreadable or missing transcript only leaves the levels out (display only).
+            try:
+                turns = self.history.host_turn_ledger(state.get('native_uuid'), state.get('cwd')) if scope == 'main' else None
+            except (ReaderError, OSError):
+                turns = None
             for number in range(start, len(rows)):
-                row = self._event(idx, rows[number], cache)
+                row = self._event(idx, rows[number], cache, turns)
                 size = len(json.dumps(row, ensure_ascii=False).encode())
                 if size > PAGE_LIMIT - 64 * 1024:
                     row = self._limit_event(row, size)
@@ -1923,7 +1966,7 @@ class ClaudeFacade:
                 for number, row in enumerate(rows[:start]):
                     if row['changed'] <= old_revision:
                         continue
-                    value = self._event(idx, row, cache) if row['body_changed'] > old_revision else None
+                    value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
                     if value is not None:
                         body_size = len(json.dumps(value, ensure_ascii=False).encode())
                         if body_size > PAGE_LIMIT - 64 * 1024:
@@ -1938,7 +1981,8 @@ class ClaudeFacade:
                         updates.append(value)
                     used += size
                     summaries.extend(summary)
-            activity, agents = self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
+                used = self._late_facts(idx, rows, start, scope, turns, cache, updates, used)
+            activity, agents =self._subagent_activity(idx, rows, start, end, mode, old_revision, bool(cursor), cache,
                 max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
             pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
             identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
@@ -1987,6 +2031,41 @@ class ClaudeFacade:
             if target:
                 result['targetInfo'] = self.target_info(result, state)
             return result
+
+    def _late_facts(self, idx, rows, start, scope, turns, cache, updates, used):
+        """Re-send earlier rows whose transcript record (their thinking level) landed after they were sent.
+
+        A display-only replacement: no row revision moves, so frozen Refine paths are untouched."""
+        if turns is None or not idx.facts_pending:
+            return used
+        sent, positions = {u['recordRef'] for u in updates}, None
+        for origin in list(idx.facts_pending):
+            row = idx.by_origin.get(origin)
+            if row is None or row['scope'] != scope or row['uuid'] not in turns.entries:
+                if row is None or row['scope'] != scope:
+                    idx.facts_pending.pop(origin, None)
+                continue
+            if positions is None:
+                positions = {id(r): n for n, r in enumerate(rows)}
+            number = positions.get(id(row))
+            if number is None or number >= start or self._record_ref(idx, row) in sent:
+                idx.facts_pending.pop(origin, None)
+                continue
+            try:
+                value = self._event(idx, row, cache, turns)
+            except ReaderError:
+                idx.facts_pending.pop(origin, None)  # its body is not readable now: the label waits for a reload
+                continue
+            value['seq'] = number
+            size = len(json.dumps(value, ensure_ascii=False).encode())
+            if len(updates) >= PAGE_EVENTS:
+                break  # still pending: the next poll carries it
+            if used + size > PAGE_LIMIT - 64 * 1024:
+                continue
+            idx.facts_pending.pop(origin, None)
+            updates.append(value)
+            used += size
+        return used
 
     ACTIVITY_LIMIT = 400
 

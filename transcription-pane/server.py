@@ -847,14 +847,20 @@ class Handler(BaseHTTPRequestHandler):
                       "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
             try:
                 result = method(**args)
-                if path == "/api/claude/sessions" and isinstance(result.get("sessions"), list):
-                    # Display-only sidebar names (Manager-Session-NNN); never fails the page.
+                if path in ("/api/claude/sessions", "/api/claude/subagents") and isinstance(result.get("sessions"), list):
+                    # Display-only sidebar names (Manager-Session-NNN) and the models/thinking
+                    # levels each session's turns recorded; never fails the page.
                     native_reader = reader.history if isinstance(reader, ClaudeFacade) else reader
                     try:
-                        if hasattr(native_reader, "label_sessions"):
+                        if path == "/api/claude/sessions" and hasattr(native_reader, "label_sessions"):
                             native_reader.label_sessions(result["sessions"])
-                        if getattr(reader, "names", None) is not None:
+                        if path == "/api/claude/sessions" and getattr(reader, "names", None) is not None:
                             claude_launch.apply_names(result["sessions"], reader.names.all())
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        if hasattr(native_reader, "attach_turn_facts"):
+                            native_reader.attach_turn_facts(result["sessions"])
                     except Exception:  # noqa: BLE001
                         pass
                 if path == "/api/claude/events":
