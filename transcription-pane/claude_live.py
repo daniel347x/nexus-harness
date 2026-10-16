@@ -618,11 +618,9 @@ class ClaudeFacade:
                 stage, native_cursor, position, records = 'host', cursor, 0, []
                 snapshot = secrets.token_urlsafe(12)
                 if not cursor:
-                    # As with native discovery, a fresh inventory invalidates old
-                    # scan cursors. Do not retain full host state across many scans.
-                    for old in [h for h, value in self.handles.items() if value[0] == 'inventory']:
-                        self.reverse.pop(self.handles.pop(old), None)
-                    self.inventories.clear()
+                    # A fresh inventory is its own snapshot: another reader's scan (a second tab,
+                    # the 10-second sidebar refresh) keeps paging its own. The snapshot LRU in
+                    # _inventory_cursor bounds the retained host state.
                     try:
                         records = self._host_list()
                         # Live ready writable Managers lead the inventory (newest first), and an
