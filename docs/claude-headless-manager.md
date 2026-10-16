@@ -106,6 +106,11 @@ bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
 # bash "$C/scripts/claude_restart.sh" --close-idle --resume EXACT-STOPPED-UUID
 ```
 
+**From inside a Manager's own turn** (the guarded restart refuses while that turn runs): queue it as the turn's
+last action with `bash "$C/scripts/oc.sh" claude_restart --close-idle [--resume UUID | --launch-manager …]`.
+A detached job retries every 15 s until nothing holds the restart, then shows a topmost Windows pop-up with the
+outcome (done · failed · still refused at the timeout). Log: `/tmp/opencode/oc_claude_restart.log`.
+
 Choose the returned fresh live Manager row (it targets Send/Refine automatically), verify ready/applied model+effort,
 then send the normal Session181 ignition. The Manager scripts' `.oc_config.json` stamp is an
 OpenCode job-label setting, not a native session identity: explicitly set it to181 through the
