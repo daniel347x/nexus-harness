@@ -381,7 +381,7 @@ test('native task observations are one-line flags, never full conversation rows'
 const longSession=()=>fixture(url=>{
   if(!url.startsWith('/api/claude/events'))return undefined;
   const q=new URLSearchParams(url.split('?')[1]),k=q.get('cursor')?Number(q.get('cursor').slice(1)):0;
-  const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return i===0?{...event(n,'you '+n),kind:'user'}:event(n);});
+  const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return {...(i===0?{...event(n,'you '+n),kind:'user'}:event(n)),seq:n};});
   return page(events,{hasMore:k<4,nextCursor:k<4?'c'+(k+1):null});
 });
 const firstUser=f=>f.api.state.order.find(key=>f.api.state.rows.get(key).node.classList.contains('turn-user'));

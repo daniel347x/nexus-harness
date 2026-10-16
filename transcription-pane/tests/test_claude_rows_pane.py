@@ -221,6 +221,23 @@ class RowsPaneTests(unittest.TestCase):
                 self.assertEqual(page['rowSource'],'fallback')
                 self.assertEqual([e['seq'] for e in page['events']],[0,1,2])
 
+    def test_health_missing_error_or_timeout_falls_back_without_fixture_politeness(self):
+        self.seed(3)
+        for error in (ValueError('unknown method'), ReaderError(502,'read-failure','health refused'),
+                      TimeoutError('health observer timeout')):
+            with self.subTest(error=type(error).__name__):
+                self.reader=self.facade(); self.httpd.claude_reader=self.reader
+                address=self.address()
+                original=self.reader.client.call
+                def call(method, **params):
+                    if method=='health':
+                        raise error
+                    return original(method, **params)
+                with patch.object(self.reader.client,'call',side_effect=call):
+                    page=self.page(address)
+                self.assertEqual(page['rowSource'],'fallback')
+                self.assertEqual([e['seq'] for e in page['events']],[0,1,2])
+
     def test_restart_reads_by_position_with_durable_epoch_without_history_drain(self):
         self.seed(530)
         address = self.address(); first = self.page(address)

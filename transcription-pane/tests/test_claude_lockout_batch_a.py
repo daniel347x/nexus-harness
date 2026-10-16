@@ -107,6 +107,8 @@ class FleetHost:
 
     def call(self, method, **params):
         self.calls.append((method, params))
+        if method == 'health':
+            return {'implemented': ['list', 'state', 'replay', 'raw', 'receipt', 'control_receipt']}
         if method == 'list':
             return copy.deepcopy(list(self.records.values()))
         if method == 'state':
