@@ -305,6 +305,25 @@ class LiveTests(unittest.TestCase):
         again = self.page({**address, 'cursor':first['nextCursor']})  # a page read again keeps its positions
         self.assertEqual([e['seq'] for e in again['events']][:3], [100, 101, 102])
 
+    def test_from_seq_reads_the_rows_on_screen_again_by_position_after_a_restart(self):
+        # FMPZO7: a restart voids every handle; the viewer asks the fresh server for its window by
+        # position (fromSeq) and checks each row there by UUID. The row list itself is unchanged.
+        for n in range(150):
+            self.host.frame('assistant', [{'type':'text','text':str(n)}], 'a'+str(n), message_id='p')
+        address = self.address()
+        page = self.page({**address, 'fromSeq': 120})
+        self.assertEqual([(e['seq'], e['text']) for e in page['events']], [(n, str(n)) for n in range(120, 150)])
+        self.assertFalse(page['hasMore'])
+        self.host.frame('assistant', [{'type':'text','text':'later'}], 'later', message_id='q')
+        delta = self.page({**address, 'cursor':page['deltaCursor']})
+        self.assertEqual([(e['seq'], e['text']) for e in delta['events']], [(150, 'later')])
+        self.assertEqual(self.page({**address, 'fromSeq': 9999})['events'], [])  # past the end: an empty page
+        for bad in ('-1', 'x', '1.5'):
+            code, _, body = self.request('/api/claude/events?' + urlencode({**address, 'fromSeq': bad}))
+            self.assertEqual((code, body['status']), (400, 'schema'), bad)
+        code, _, body = self.request('/api/claude/events?' + urlencode({**address, 'fromSeq': 3, 'cursor': page['deltaCursor']}))
+        self.assertEqual((code, body['status']), (400, 'schema'))
+
     def test_context_budget_unicode_and_prose_exclusions(self):
         self.host.user('🌈' * 4000)
         self.host.user('continue RECOVERY SECRET', 'recovery', recovery=True)

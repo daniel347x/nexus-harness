@@ -175,5 +175,9 @@ body.claude-mode .claude-choices button.mini, body.claude-mode #ctx-row button.m
 }
 #claude-effective { display:inline-block; margin:4px 0 8px; padding:6px 10px; border:1px solid #8392aa; border-radius:6px; background:#252d3b; color:#e1e5eb; font-size:15px; font-weight:650; overflow-wrap:anywhere; }
 #claude-effective[data-state="pending"] { border-color:#d7b77a; }
+#claude-effective[data-state="unverified"] { border-color:#e6a23c; color:#f3c27a; }
+#claude-incidents { margin:2px 0 6px; font-size:13px; }
+#claude-incidents .incident { display:flex; gap:6px; align-items:baseline; padding:2px 0; overflow-wrap:anywhere; }
+#claude-incidents .incident-text { flex:1; color:#f3c27a; }
 body.claude-mode #claude-effective { margin:1px 0 3px; padding:2px 8px; font-size:12.5px; }
 #claude-manager-observation { margin-bottom:6px; font-size:14px; overflow-wrap:anywhere; }

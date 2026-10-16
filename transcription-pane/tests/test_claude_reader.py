@@ -533,12 +533,35 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(len(seen), 29)
         self.assertEqual(len(set(seen)), 29)
 
-    def test_inventory_cursor_restarted_scan_is_stale(self):
+    def test_two_inventory_readers_never_reset_each_others_cursor(self):
+        # WPWZ14 (history-reader cursor collision): a fresh read by another reader (a second tab, the
+        # sidebar's 10-second refresh beside a Reconnect) used to restart the one shared walk, so the
+        # first reader's next page answered 409 "inventory scan restarted".
+        for n in range(12):
+            session = uid(5000 + n)
+            (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        def drain(page, seen):
+            seen.extend(row["uuid"] for row in page["sessions"])
+            return page["nextCursor"]
+        first, second = [], []
+        a = drain(self.reader.sessions(), first)
+        b = drain(self.reader.sessions(), second)          # the second reader starts while the first pages
+        while a or b:
+            if a:
+                a = drain(self.reader.sessions(cursor=a), first)
+            if b:
+                b = drain(self.reader.sessions(cursor=b), second)
+        self.assertEqual(sorted(first), sorted(set(first)))
+        self.assertEqual(sorted(first), sorted(second))
+        self.assertEqual(len(first), 12)
+
+    def test_inventory_cursor_of_an_evicted_scan_is_stale(self):
         for n in range(12):
             session = uid(5000 + n)
             (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
         cursor = self.reader.sessions()["nextCursor"]
-        self.reader.sessions()
+        for _ in range(cr.INVENTORY_SCANS):
+            self.reader.sessions()
         with self.assertRaises(cr.ReaderError) as error:
             self.reader.sessions(cursor=cursor)
         self.assertEqual(error.exception.status, "stale")
@@ -547,10 +570,11 @@ class ReaderTests(unittest.TestCase):
         for n in range(20):
             session = uid(9000 + n)
             (self.path.parent / (session + ".jsonl")).write_text(json.dumps(record(1, sessionId=session)) + "\n")
+        scan = cr.InventoryScan()
         with patch.object(cr, "SUMMARY_FILES_PER_PAGE", 3):
-            _, complete = self.reader._discover()
+            _, complete = self.reader._discover(scan)
         self.assertFalse(complete)
-        self.assertLessEqual(len(self.reader.inventory), 3)
+        self.assertLessEqual(len(scan.found), 3)
 
     def test_aggregate_summary_memory_and_cwd_bounded(self):
         self.reader = cr.ClaudeReader([{"id": "test", "root": str(self.root)}], summary_limit=8000)
@@ -626,6 +650,24 @@ class ReaderTests(unittest.TestCase):
             f.write(json.dumps(record(103, 102)) + "\n")
         delta = self.reader.events(**address, cursor=second["deltaCursor"])
         self.assertEqual([(r["seq"], r["uuid"]) for r in delta["events"]], [(102, uid(103))])
+
+    def test_from_seq_starts_a_first_page_at_a_path_position(self):
+        # FMPZO7: after a pane-server restart the viewer re-reads the rows on screen by position.
+        self.write([record(n, n - 1 if n > 1 else None) for n in range(1, 103)])
+        address = self.address()
+        page = self.reader.events(**address, fromSeq=90)
+        self.assertEqual([(r["seq"], r["uuid"]) for r in page["events"]], [(n, uid(n + 1)) for n in range(90, 102)])
+        self.assertFalse(page["hasMore"])
+        with self.path.open("a") as f:
+            f.write(json.dumps(record(103, 102)) + "\n")
+        delta = self.reader.events(**address, cursor=page["deltaCursor"])  # its cursors continue as usual
+        self.assertEqual([(r["seq"], r["uuid"]) for r in delta["events"]], [(102, uid(103))])
+        self.assertEqual(self.reader.events(**address, fromSeq=500)["events"], [])  # past the end: empty
+        for bad in ({"fromSeq": -1}, {"fromSeq": True}, {"fromSeq": 3, "cursor": page["nextCursor"] or page["deltaCursor"]},
+                    {"fromSeq": 3, "leafRef": page["leafRef"]}):
+            with self.assertRaises(cr.ReaderError) as error:
+                self.reader.events(**address, **bad)
+            self.assertEqual((error.exception.code, error.exception.status), (400, "schema"), bad)
 
     def test_held_call_refresh_follows_only_unique_descendants(self):
         self.write(self.pair()[:1])

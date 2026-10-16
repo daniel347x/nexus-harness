@@ -15,18 +15,25 @@ const env=x=>({schemaVersion:1,backend:'claude',...x});
 // The facade's paging contract: positions in one growing row list; a cold index drains `drain` rows per
 // request (status indexing, continuation at the indexed end); a pane-server restart re-issues every handle.
 function server({drain=100000,positions=true}={}) {
-  const s={rows:[],gen:1,indexed:0,cold:false,drain};
+  const s={rows:[],gen:1,indexed:0,cold:false,drain,listed:true,shift:0};
   s.add=n=>{for(let i=0;i<n;i++)s.rows.push({n:s.rows.length,time:1792090000+60*s.rows.length});};
   s.restart=()=>{s.gen++;s.indexed=0;s.cold=true;};
+  // A reply streaming into the newest row: no UUID until it is final (like a host partial row).
+  s.stream=text=>{const r=s.rows.at(-1);r.partial=true;r.text=text;};
+  s.finish=text=>{const r=s.rows.at(-1);r.partial=false;r.text=text;};
   const refs=()=>({sessionRef:'sess'+s.gen,scopeRef:'scope'+s.gen});
   s.row=()=>({...refs(),uuid:'e524faa7-d4db-4719-b7de-133d7481daf9',executionId:'cc-e524faa7-d4db-4719-b7de-133d7481daf9',generation:1,role:'Manager',displayRole:'manager',
     source:'host',title:'Manager-Session-184',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',state:'ready',lifecycle:'live',createdAt:1792086607,
     capabilities:{nativeInput:true,controls:true,subagents:true},scopes:[{scopeRef:refs().scopeRef,label:'main'}]});
   const stale={__status:409,body:env({status:'stale',error:'host handle expired; reselect'})};
-  const ev=r=>({recordRef:'g'+s.gen+'r'+r.n,uuid:'u'+r.n,scope:'main',kind:r.n%7===0?'user':'assistant',status:'stored',text:'row '+r.n,calls:[],time:r.time,...(positions?{seq:r.n}:{})});
+  // s.shift > 0 renumbers every row after a restart (new code building rows differently): the
+  // positions on screen then name different messages.
+  const ev=(r,i)=>({recordRef:'g'+s.gen+'r'+(i+s.shift),uuid:r.partial?null:'u'+r.n,scope:'main',kind:r.n%7===0?'user':'assistant',status:r.partial?'partial':'stored',
+    partial:!!r.partial,text:r.text ?? 'row '+r.n,calls:[],time:r.time,...(positions?{seq:i+s.shift}:{})});
+  s.reads=[];
   s.handle=url=>{
     const q=new URLSearchParams(url.split('?')[1] || '');
-    if(url.startsWith('/api/claude/sessions'))return env({sessions:[s.row()],status:'complete',hasMore:false});
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:s.listed?[s.row()]:[],status:'complete',hasMore:false});
     if(url.startsWith('/api/claude/subagents'))return q.get('sessionRef')===refs().sessionRef?env({sessions:[],hasMore:false,status:'complete'}):stale;
     if(url==='/api/tool-selection')return env({epoch:'mail',revision:1,selection:null});
     if(url==='/api/claude/index-override'){s.overrides=(s.overrides||0)+1;s.limit=null;return env({status:'lifted',executionId:s.row().executionId,eventLimit:null,memoryBound:false});}
@@ -34,10 +41,12 @@ function server({drain=100000,positions=true}={}) {
     if(q.get('sessionRef')!==refs().sessionRef)return stale;
     s.indexed=Math.min(s.rows.length,s.indexed+(s.cold?s.drain:1e9));if(s.indexed===s.rows.length)s.cold=false;
     if(s.limit)s.indexed=Math.min(s.indexed,s.limitAt);
-    const indexing=!s.limit && s.indexed<s.rows.length,cursor=q.get('cursor');let start=0;
+    const indexing=!s.limit && s.indexed<s.rows.length,cursor=q.get('cursor'),from=q.get('fromSeq');let start=0;
     if(cursor){const [,g,at]=cursor.split('_');if(Number(g)!==s.gen)return stale;start=Number(at);}
+    if(from!==null){if(cursor || q.get('leafRef'))throw new Error('fromSeq mixed with a cursor/leaf');start=Math.min(Math.max(0,Number(from)-s.shift),s.indexed);}
+    s.reads.push(from!==null?'from:'+from:cursor?'cursor':'first');
     const end=Math.min(s.indexed,start+100),more=end<s.indexed || indexing,next=mode=>'c_'+s.gen+'_'+end+'_'+mode+'_'+s.indexed;
-    return env({...refs(),fileEpoch:'epoch'+s.gen,leafRef:'leaf'+s.gen,targetRef:'target'+s.gen,events:s.rows.slice(start,end).map(ev),
+    return env({...refs(),fileEpoch:'epoch'+s.gen,leafRef:'leaf'+s.gen,targetRef:'target'+s.gen,events:s.rows.slice(start,end).map((r,i)=>ev(r,start+i)),
       hasMore:more,nextCursor:more?next('forward'):null,deltaCursor:next('delta'),indexingContinuation:indexing && end===s.indexed?next('forward'):null,
       status:s.limit?'index-limit':indexing?'indexing':'complete',indexLimit:s.limit||null,change:'snapshot',branches:[],source:'host',liveState:{state:'ready'}});
   };
@@ -79,33 +88,88 @@ function assertContiguous(f,label) {
 }
 const pressed=f=>f.el('history-follow').getAttribute('aria-pressed')==='true';
 
-test('184 · an expired handle never leaves a stale view looking current, and one Reconnect reloads it contiguous to the head',async()=>{
-  const srv=server({drain:40});srv.add(250);
+test('FMPZO7 (a) · a pane-server restart mid-reply while Following: the cut-off reply completes in place, nothing lost, doubled or marked stale',async()=>{
+  const srv=server({drain:40});srv.add(250);srv.stream('The Manager is writing a long reply and has got as far as');
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(20);
   assert.equal(resident(f).at(-1),249);assert.ok(pressed(f));
-  // The pane server restarts (every handle re-issued) while the conversation goes on for 300 more turns.
-  srv.restart();srv.add(300);await f.tick(3);
-  assert.equal(f.api.state.blocked,true);
-  assert.equal(pressed(f),false,'Following must not stay lit on a view that stopped updating');
-  assert.equal(f.el('history-follow-label').textContent,'Not updating');assert.equal(f.el('history-follow').dataset.state,'stale');
-  assert.equal(f.el('history-edge').hidden,false);assert.equal(f.el('history-edge').dataset.kind,'stale');
-  assert.match(f.el('history-edge').textContent,/Not updating since .*host handle expired.*Newer messages may exist.*Reconnect/s);
-  assert.equal(f.el('ribbon-reconnect').dataset.attention,'true');
-  // The next list read carries the re-issued handles: the row stays selected (by identity), not lost.
-  await f.api.list();assert.equal(f.api.state.inventory[0].sessionRef,'sess2');
-  assert.ok(f.api.isSelected(f.api.state.inventory[0]),'the sidebar keeps the selection by identity across the restart');
+  const streaming=f.api.state.rows.get(f.api.state.order.at(-1));
+  assert.match(streaming.node.textContent,/has got as far as$/);
+  // The pane server restarts (every handle re-issued) while the reply finishes and 30 more turns arrive.
+  srv.restart();srv.finish('The Manager is writing a long reply and has got as far as the end of it.');srv.add(30);
+  for(let i=0;i<30 && f.api.state.order.length && resident(f).at(-1)<279;i++){await f.tick();
+    assert.equal(f.api.state.blocked,false,'void handles never stop the view');assert.equal(f.api.state.resyncWarn,null,'no orange line while the resync works');
+    assert.notEqual(f.el('history-edge').dataset.kind,'stale');assert.notEqual(f.el('history-follow-label').textContent,'Not updating');}
+  assert.equal(f.api.state.session.sessionRef,'sess2','fresh handles, acquired by the page itself');
+  assert.ok(srv.reads.some(r=>r.startsWith('from:')),'the window was read again by position');
+  const rows=assertContiguous(f,'after the resync');assert.equal(rows.at(-1),279);
+  assert.equal(new Set(rows).size,rows.length,'no row doubled');
+  // The very node that was cut off mid-sentence now carries the whole reply, under its fresh handle.
+  assert.equal(f.api.state.rows.get(f.api.state.order[rows.indexOf(249)]),streaming,'the same row continues in place');
+  assert.match(streaming.node.textContent,/the end of it\.$/);
+  assert.ok(pressed(f),'Following stays lit');assert.equal(f.el('history-edge').hidden,true);
+  srv.add(3);await f.tick(2);assert.equal(assertContiguous(f,'live tail').at(-1),282);
+});
+
+test('FMPZO7 · Reconnect stays a deliberate full reload with fresh handles, landing at the newest turn',async()=>{
+  const srv=server();srv.add(150);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  srv.restart();srv.add(10);
   f.el('inspect-status').textContent='Inspect not accepted: host handle expired; reselect · Click deliberately to retry.';
-  // One click: fresh handles, the same conversation, its newest turn. Dan pauses while the cold index drains.
   await f.api.reconnect();assert.equal(f.api.state.session.sessionRef,'sess2');assert.equal(f.api.state.blocked,false);
   assert.match(f.el('inspect-status').textContent,/^Inspect selects one held call/);assert.match(f.el('sessions-notice').textContent,/Reconnected: Manager-Session-184/);
-  f.api.setFollow(false,{byScroll:true});f.el('history-viewport').scrollTop=0;
-  await f.tick(30);
-  const paused=assertContiguous(f,'paused during the drain');
-  assert.ok(paused.at(-1)===549 || f.el('history-edge').dataset.kind==='behind','a window short of the head says so');
-  // Back to the newest turn: contiguous all the way, Following lit only there.
-  f.api.setFollow(true);await f.tick(30);
-  const rows=assertContiguous(f,'after catching up');assert.equal(rows.at(-1),549);assert.ok(pressed(f));assert.equal(f.el('history-edge').hidden,true);
-  srv.add(3);await f.tick(2);assert.equal(assertContiguous(f,'live tail').at(-1),552);
+  await f.tick(10);assert.equal(assertContiguous(f,'after Reconnect').at(-1),159);assert.ok(pressed(f));
+});
+
+test('FMPZO7 (b) · a restart while Dan reads row 20: the reading position and the rows on screen stay exactly as they were',async()=>{
+  const srv=server();srv.add(200);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  f.api.setFollow(false,{byScroll:true});const viewport=f.el('history-viewport');viewport.scrollTop=2000;
+  const before=resident(f),nodes=f.api.state.order.map(k=>f.api.state.rows.get(k).node);
+  srv.restart();await f.tick(6);
+  assert.equal(f.api.state.resync,null,'resynced');assert.equal(f.api.state.session.sessionRef,'sess2');
+  assert.deepEqual(resident(f),before);assert.equal(viewport.scrollTop,2000,'the reading position never moved');
+  assert.deepEqual(f.api.state.order.map(k=>f.api.state.rows.get(k).node),nodes,'the same nodes, re-keyed in place');
+  assert.equal(f.api.state.follow,false);assert.equal(f.el('history-edge').hidden,true);
+  // Earlier pages still load after the resync (by position: the old checkpoints are gone).
+  srv.add(0);await f.api.loadOlder();assert.equal(resident(f)[0],0);
+});
+
+test('FMPZO7 (c) · rows renumbered by new code after the restart: the check fails and the full reload runs with a neutral notice, never a gap',async()=>{
+  const srv=server();srv.add(150);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  srv.restart();srv.shift=1;await f.tick(6);
+  assert.match(f.el('sessions-notice').textContent,/Reloaded Manager-Session-184 after the pane server restarted \(row \d+ is a different message now\)/);
+  assert.equal(f.el('sessions-notice').dataset.error,'false','a neutral notice, not a warning');
+  assert.equal(f.api.state.blocked,false);assert.equal(f.api.state.resyncWarn,null);
+  await f.tick(5);const rows=assertContiguous(f,'after the fallback reload');assert.equal(rows.at(-1),150);assert.ok(pressed(f));
+});
+
+test('FMPZO7 (d) · the conversation is gone after the restart: the orange line is the only warning, it keeps retrying and clears by itself',async()=>{
+  const srv=server();srv.add(120);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
+  srv.restart();srv.listed=false;
+  for(let i=0;i<20 && !f.api.state.resyncWarn;i++)await f.tick();
+  assert.match(f.api.state.resyncWarn,/Manager-Session-184 is no longer listed/);
+  assert.equal(f.el('history-edge').dataset.kind,'stale');assert.match(f.el('history-edge').textContent,/Not updating since .*no longer listed · still retrying by itself/);
+  assert.equal(pressed(f),false);assert.equal(f.el('history-follow-label').textContent,'Not updating');
+  assert.equal(f.el('history-edge').children.some(c=>c.textContent==='⟳ Reconnect'),true);
+  srv.listed=true;srv.add(5);
+  for(let i=0;i<40 && f.api.state.resync;i++)await f.tick();
+  assert.equal(f.api.state.resync,null);assert.equal(f.api.state.resyncWarn,null);assert.equal(f.el('history-edge').dataset.kind==='stale',false);
+  await f.tick(5);assert.equal(assertContiguous(f,'after the conversation came back').at(-1),124);assert.ok(pressed(f));
+});
+
+test('FMPZO7 (e) · a cold index after the restart: a quiet wait under "Loading newer messages", then the view continues',async()=>{
+  const srv=server({drain:25});srv.add(300);
+  const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(40);
+  assert.equal(resident(f).at(-1),299);
+  // What the line under the newest message says while each read of the cold index is in flight.
+  const shown=[],handle=srv.handle;srv.handle=url=>{if(url.includes('fromSeq='))shown.push([f.el('history-edge').dataset.kind,f.el('history-follow-label').textContent]);return handle(url);};
+  srv.restart();await f.tick(1);
+  for(let i=0;i<60 && f.api.state.resync;i++){await f.tick();assert.equal(f.api.state.resyncWarn,null);assert.equal(f.api.state.blocked,false);}
+  assert.ok(shown.length>1 && shown.every(([kind,label])=>kind==='loading' && label==='Following · loading newer'),'the wait reads as loading, never as a failure: '+JSON.stringify(shown));
+  assert.equal(f.api.state.resync,null);assert.equal(assertContiguous(f,'after the cold index').at(-1),299);
+  assert.ok(srv.reads.filter(r=>r.startsWith('from:')).length>1,'it read again while the index was still cold');
 });
 
 test('the island: paused while more than a window of new turns arrives, the reading position stays and newer turns wait below a visible line',async()=>{
@@ -140,11 +204,12 @@ test('earlier pages read while the window holds the head stay contiguous and kee
   f.api.setFollow(true);await f.tick(10);assert.equal(assertContiguous(f,'back to the head').at(-1),329);
 });
 
-test('an older server without positions keeps working (plain append), and the stale view is still visible',async()=>{
+test('an older server without positions keeps working (plain append); after a restart it falls back to the full reload',async()=>{
   const srv=server({positions:false});srv.add(150);
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(5);
-  assert.equal(f.api.state.rows.size,150);srv.restart();await f.tick(2);
-  assert.equal(pressed(f),false);assert.equal(f.el('history-edge').dataset.kind,'stale');
+  assert.equal(f.api.state.rows.size,150);srv.restart();await f.tick(4);
+  assert.match(f.el('sessions-notice').textContent,/Reloaded Manager-Session-184 after the pane server restarted \(the rows on screen carry no positions\)/);
+  assert.equal(f.api.state.session.sessionRef,'sess2');assert.equal(f.api.state.blocked,false);
 });
 
 // Random sequences of what Dan does (scroll, pause, follow, ↑, reload, row click, Reconnect, tab hidden)
@@ -159,6 +224,8 @@ test('property: random reading against restarts, cold drains and growth never op
     const check=final=>{
       const r=assertContiguous(f,'seed '+seed+' after '+trace.join(','));
       assert.ok(!(pressed(f) && f.api.state.blocked),'seed '+seed+': Following lit on a stopped view');
+      assert.equal(f.api.state.blocked,false,'seed '+seed+': a listed conversation never stops after a restart');
+      assert.equal(f.api.state.resyncWarn,null,'seed '+seed+': no orange line while the conversation is listed');
       if(final && !f.api.state.blocked && f.el('history-edge').hidden!==false && r.length)assert.equal(r.at(-1),srv.rows.length-1,'seed '+seed+': a silent end short of the head');
     };
     for(let step=0;step<30;step++) {

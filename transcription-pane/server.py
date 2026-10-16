@@ -63,6 +63,65 @@ _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode prog
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
+# Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
+MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/claude/reconnect",
+                  "/api/claude/launch-manager", "/api/claude/resolve-incident")
+
+
+# @beacon[
+#   id=opc-pane@PaneActivity,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=What a pane-server restart would cut off right now, memory only: mutation requests in flight here plus the page's own leases for work the server cannot see (a Refine's provider call, a whole Send or control from journal to receipt); leases expire, so a closed tab never holds a restart. Read by start.sh restart through GET /api/pane-quiet.,
+# ]
+class PaneActivity:
+    LEASE_SECONDS = 180  # a Refine's two-minute deadline plus its +30 s; the page renews while it runs
+    KINDS = ("send", "refine", "control", "launch", "resolve")
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.lock = clock, threading.Lock()
+        self.requests, self.leases = {}, {}
+
+    def begin(self, path):
+        with self.lock:
+            self.requests[path] = self.requests.get(path, 0) + 1
+
+    def end(self, path):
+        with self.lock:
+            left = self.requests.get(path, 0) - 1
+            if left > 0:
+                self.requests[path] = left
+            else:
+                self.requests.pop(path, None)
+
+    def lease(self, body):
+        if (not isinstance(body, dict) or set(body) != {"schemaVersion", "id", "kind", "active"} or body["schemaVersion"] != 1
+                or type(body["schemaVersion"]) is not int or not isinstance(body["id"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", body["id"]) or body["kind"] not in self.KINDS
+                or type(body["active"]) is not bool):
+            raise ToolError(400, "pane activity needs exactly schemaVersion 1, id, kind, active")
+        with self.lock:
+            if body["active"]:
+                self.leases[body["id"]] = (body["kind"], self.clock() + self.LEASE_SECONDS)
+                while len(self.leases) > 64:
+                    self.leases.pop(next(iter(self.leases)))
+            else:
+                self.leases.pop(body["id"], None)
+        return self.snapshot()
+
+    def snapshot(self):
+        now = self.clock()
+        with self.lock:
+            for key in [k for k, (_, until) in self.leases.items() if until <= now]:
+                del self.leases[key]
+            requests = sorted(self.requests.items())
+            leases = sorted(kind for kind, _ in self.leases.values())
+        busy = [f"{path} request in flight" + (f" ×{n}" if n > 1 else "") for path, n in requests]
+        busy += [f"{kind} in progress in the pane" for kind in leases]
+        return {"quiet": not busy, "busy": busy}
+
+
+_activity = PaneActivity()
 
 
 def configured_claude_reader():
@@ -805,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
     def _claude_route(self, path, query):
         try:
             self._claude_origin()
-            if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect',
+            if path in ('/api/claude/send', '/api/claude/control', '/api/claude/reconnect', '/api/claude/resolve-incident',
                         '/api/claude/state', '/api/claude/receipt', '/api/claude/control-receipt'):
                 return self._claude_manager_route(path, query)
             if path in ('/api/claude/launch-manager', '/api/claude/launch-defaults', '/api/claude/rename'):
@@ -838,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
-                "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor"},
+                "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
             }
@@ -849,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                 if set(q) - schemas[path] or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                     raise ValueError("unknown/duplicate/empty field")
                 args = {k: v[0] for k, v in q.items()}
-                for key in ("targetRevision", "budgetBytes"):
+                for key in ("targetRevision", "budgetBytes", "fromSeq"):
                     if key in args:
                         if not re.fullmatch(r"[0-9]{1,16}", args[key]):
                             raise ValueError("invalid integer")
@@ -922,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _claude_manager_route(self, path, query):
         action = path.rsplit('/', 1)[1]
-        mutation = action in ('send', 'control', 'reconnect')
+        mutation = action in ('send', 'control', 'reconnect', 'resolve-incident')
         if self.command != ('POST' if mutation else 'GET'):
             raise ReaderError(405, 'method', 'wrong Manager route method')
         common = {'targetRef', 'executionId', 'generation'}
@@ -944,6 +1003,11 @@ class Handler(BaseHTTPRequestHandler):
                 # A reconnect is identity only: no text, no message UUID and no launch
                 # arguments (cwd/model/effort/UUID) ever come from the browser.
                 pass
+            elif action == 'resolve-incident':
+                # Dan's disposition of one open incident, through the host's own resolve verb.
+                allowed |= {'incidentId', 'disposition'}
+                if any(not isinstance(args.get(k), str) or not args[k] or len(args[k]) > 4096 for k in ('incidentId', 'disposition')):
+                    raise ReaderError(400, 'schema', 'incidentId and disposition must be bounded nonempty strings')
             else:
                 operation = args.get('operation')
                 additions = {'set_model': {'model'}, 'apply_effort': {'effort'}, 'interrupt': set(), 'get_settings': set()}
@@ -1132,7 +1196,39 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routes
     def _route(self):
+        path = urlsplit(self.path).path
+        counted = self.command == "POST" and (path in MUTATION_PATHS or path.startswith("/oc/"))
+        if counted:
+            _activity.begin(path)
+        try:
+            return self._dispatch()
+        finally:
+            if counted:
+                _activity.end(path)
+
+    def _activity_route(self, path, query):
+        """GET /api/pane-quiet (loopback; start.sh restart) and POST /api/pane-activity (the page's leases)."""
+        try:
+            self._claude_origin()
+            if query:
+                raise ToolError(400, "no query")
+            if path == "/api/pane-quiet" and self.command == "GET":
+                return self._json(200, _activity.snapshot())
+            if path == "/api/pane-activity" and self.command == "POST":
+                # The page's sendBeacon posts text/plain (a simple request); _claude_origin keeps it same-origin.
+                if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() not in ("application/json", "text/plain"):
+                    raise ToolError(403, "pane same-origin JSON only")
+                return self._json(200, _activity.lease(self._bounded_json(1024)))
+            raise ToolError(405, "method not allowed")
+        except ToolError as e:
+            return self._json(e.code, {"error": str(e)})
+        except ReaderError as e:
+            return self._json(e.code, {"error": str(e)})
+
+    def _dispatch(self):
         parsed = urlsplit(self.path)
+        if parsed.path in ("/api/pane-quiet", "/api/pane-activity"):
+            return self._activity_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/claude/"):
             return self._claude_route(parsed.path, parsed.query)
         if parsed.path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
@@ -1214,6 +1310,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "Open in CodeNomad grants no cross-origin preflight"})
         if self.path == "/api/send":
             return self._json(403, {"error": "pane same-origin Send only"})
+        if urlsplit(self.path).path in ("/api/pane-quiet", "/api/pane-activity"):
+            return self._json(403, {"error": "pane activity grants no cross-origin preflight"})
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")

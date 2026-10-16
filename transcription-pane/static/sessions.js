@@ -17,6 +17,11 @@
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
   const GROUPS_CLOSED = 'pane_subagent_groups_closed', GROUPS_CLOSED_MAX = 300;
+  // Refusals that mean "these handles no longer name anything" (a pane-server restart, an evicted or
+  // rebuilt index, a newer generation): the view resyncs in place by position instead of stopping.
+  const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index']);
+  // A resync warns only after this long of real failures (or when the conversation is not listed).
+  const RESYNC_WARN_MS = 30000;
   const ref = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(value);
   const bytes = value => new TextEncoder().encode(value).length;
   const id = () => globalThis.crypto?.randomUUID?.() || ('history-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -42,6 +47,7 @@
       pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
+      resync:null, resyncBusy:false, resyncWarn:null, readError:null,
       inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -210,6 +216,8 @@
         // Secondary: native background tasks/subagents still pending (never the Manager's own turn).
         const background=ended(row)?0:backgroundCount(row);
         if(background)label+=' · ◌ '+background+' in background';
+        // The host could not confirm this session's model and thinking level; its Sends still go through.
+        if(live?.settings_unverified===true && !live.settings_mismatch)label+=' · ⚠ settings unverified';
       }
       text(banner,label+contextText());banner.dataset.state=state.observationError?'unknown':observed?.state || 'unknown';
       contextGauge();
@@ -922,9 +930,9 @@
     function controls() {
       $('history-target').disabled=!state.target || state.blocked;
       $('history-reload').disabled=!state.session;
-      $('history-more').disabled=!state.next || state.loading || state.blocked;
-      $('history-older').disabled=!state.session || atStart() || state.blocked;
-      $('history-latest').disabled=!state.session || state.loading || state.blocked;
+      $('history-more').disabled=!state.next || state.loading || state.blocked || !!state.resync;
+      $('history-older').disabled=!state.session || atStart() || state.blocked || !!state.resync;
+      $('history-latest').disabled=!state.session || state.loading || state.blocked || !!state.resync;
       ribbon();edge();
       // `state.used` is the viewer's resident-row memory (twice the UTF-8 bytes of each
       // mounted row's signature, bounded at 16 MiB) — not the session's context.
@@ -975,6 +983,7 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
+      state.resync=null;state.resyncWarn=null;
       state.activity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
@@ -1016,8 +1025,11 @@
       const last=state.rows.get(state.order.at(-1)),since=last?.time?fullTime(last.time):'';
       let kind='',line='',actions=[];
       if(!state.session){/* nothing on screen */}
-      else if(state.blocked){kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.blockedReason || 'the server refused the next read')+'. Newer messages may exist below this point.';
+      else if(state.blocked || state.resyncWarn){kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+
+        (state.resyncWarn?' · still retrying by itself':'')+'. Newer messages may exist below this point.';
         actions=[['⟳ Reconnect',()=>void reconnect()]];}
+      // A resync in progress (void handles re-acquired, the window re-read in place) looks like any wait.
+      else if(state.resync){kind='loading';line='Loading newer messages …';}
       else if(state.next || state.indexingContinuation) {
         if(state.follow || state.indexingContinuation){kind='loading';line='Loading newer messages …';}
         else {kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];}
@@ -1057,13 +1069,21 @@
     //   kind=ast,
     //   comment=The ribbon's one-click Reconnect: reads the whole list again (fresh server handles), finds the same conversation by its stable identity (host execution, else source + UUID; a subagent through its parent) or, with nothing selected, the newest Manager, clears the fold's stale lines and reloads it at its newest turn, Following.,
     // ]
-    async function reconnect() {
+    async function reconnect({afterRestart=null}={}) {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
       try {
         const before=state.inventoryAt;await list();if(state.inventoryAt===before)await list(); // one retry: another tab may hold the scan
         const row=was?await sameSession(was):newestManager();
         if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
+        if(afterRestart){
+          // A resync whose rows could not be matched (new code changed how rows are built): the full
+          // reload is the honest fallback, said neutrally; nothing was lost.
+          state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+          await browse(row,row.scopes?.find(s=>s.label===scopeLabel) || null);
+          notice('Reloaded '+sessionName(row)+' after the pane server restarted ('+afterRestart+') · its newest turn');
+          return;
+        }
         // The fold's lines from the old handles start again from neutral; the orange subagent line
         // refreshes by itself once its discovery succeeds.
         state.failed=null;state.pending=null;mark();
@@ -1096,6 +1116,109 @@
       return state.inventory.filter(r=>role(r)!=='subagent' && realRole(r)==='manager' && !r.hostTwin && Array.isArray(r.scopes))
         .sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a))[0] || null;
     }
+    // ------------------------------------------------------------- resync in place
+    // Every row on screen carries its position (seq); a resync can only check positions.
+    function resyncable() { return state.order.length>0 && state.order.every(k=>Number.isSafeInteger(state.rows.get(k)?.seq)); }
+    function startResync(reason) {
+      if(state.resync || !state.session)return;
+      state.resync={since:Date.now(),reason,attempts:0,failures:0,nextAt:0,lo:null,hi:null,covered:-1};
+      edge();ribbon();controls();
+    }
+    // A resident row takes a fresh record handle (its key), keeping its node, place and identity.
+    function rekey(row,key) {
+      const old=row.key;if(old===key)return;
+      state.rows.delete(old);state.rows.set(key,row);row.key=key;
+      const at=state.order.indexOf(old);if(at>=0)state.order[at]=key;
+      if(row.identity && state.identities.get(row.identity)===old)state.identities.set(row.identity,key);
+      if(state.startKey===old)state.startKey=key;
+      if(state.lastJump?.key===old)state.lastJump.key=key;
+    }
+    // The resync's check: each fresh row at a position already on screen must be the same record
+    // there (its kind, and its UUID wherever both have one), and no fresh row elsewhere may carry
+    // the identity of a row on screen. A match takes the fresh handle in place, so a reply cut off
+    // mid-stream (no UUID yet) completes instead of freezing; anything else is a mismatch.
+    function adopt(events,cursor) {
+      const mismatch=why=>Object.assign(new Error(why),{resyncMismatch:true});
+      const bySeq=new Map(),identities=new Set();
+      for(const key of state.order){const row=state.rows.get(key);if(row){bySeq.set(row.seq,row);if(row.identity)identities.add(row.identity);}}
+      for(const event of events) {
+        if(!event || !ref(event.recordRef) || !Number.isSafeInteger(event.seq))throw mismatch('a row came back without its position');
+        const row=bySeq.get(event.seq),identity=eventIdentity(event);
+        if(!row){if(identity && identities.has(identity))throw mismatch('a message on screen moved to row '+event.seq);continue;}
+        const was=JSON.parse(row.signature),old=typeof was.uuid==='string'&&was.uuid?was.uuid:null,now=typeof event.uuid==='string'&&event.uuid?event.uuid:null;
+        if(was.kind!==event.kind || (old && now && old!==now))throw mismatch('row '+event.seq+' is a different message now');
+        rekey(row,event.recordRef);row.from=cursor;row.page=null; // reconcile tags it with this read's checkpoint
+        state.resync.covered=Math.max(state.resync.covered,event.seq);
+      }
+      if(events.length)state.resync.covered=Math.max(state.resync.covered,events.at(-1).seq);
+    }
+    function retryResync(job,reason,unlisted=false) {
+      job.failures++;job.reason=reason;
+      // Warn only when re-acquiring really fails: the conversation is gone, or reads keep failing.
+      if(unlisted?job.failures>=2:Date.now()-job.since>=RESYNC_WARN_MS)state.resyncWarn=reason;
+      job.nextAt=Date.now()+Math.min(15000,1000*2**Math.min(4,job.failures-1));
+      edge();ribbon();controls();
+    }
+    function finishResync(job) {
+      if(state.resync!==job)return;
+      state.resync=null;state.resyncWarn=null;state.blocked=false;state.blockedReason=null;state.observationError=null;state.nextPoll=0;
+      message('history-status','Resynced after a pane-server restart: the '+state.order.length+' rows on screen were checked against the server and continue in place (nothing lost or doubled).');
+      edge();ribbon();controls();activity();
+    }
+    // @beacon[
+    //   id=opc-pane@resyncHistory,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Resync in place after void handles (pane-server restart, evicted index, newer generation): fresh list, the same conversation by identity, then the window is read again from its oldest row by position (fromSeq), each row checked against the one on screen; a cut-off reply completes, nothing is lost or doubled, a mismatch falls back to the full reload and only real failure shows the orange line.,
+    // ]
+    async function resync() {
+      const job=state.resync;
+      if(!job || state.resyncBusy || state.reconnecting || Date.now()<job.nextAt)return;
+      state.resyncBusy=true;job.attempts++;
+      const fallback=async why=>{state.resync=null;state.resyncWarn=null;await reconnect({afterRestart:why});};
+      try {
+        if(!(job.swapped && state.session===job.row)) {
+          const was=state.session,scopeLabel=state.scope?.label;
+          const before=state.inventoryAt;await list();
+          if(state.resync!==job)return;
+          if(state.inventoryAt===before)return retryResync(job,'the session list could not be read');
+          const row=await sameSession(was);
+          if(state.resync!==job)return;
+          if(!row)return retryResync(job,sessionName(was)+' is no longer listed',true);
+          const scope=row.scopes?.find(s=>s.label===scopeLabel) || row.scopes?.find(s=>s.label==='main') || row.scopes?.[0];
+          if(!scope)return retryResync(job,'no supported scope',true);
+          if(!resyncable())return void await fallback('the rows on screen carry no positions');
+          // Fresh handles for the same conversation; reads in flight on the old ones are dropped.
+          state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;state.blockedReason=null;
+          state.session=row;state.scope=scope;
+          state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
+          state.activity.clear(); // re-delivered under the fresh handles with the rows they follow
+          if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?row:
+            state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));
+            if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
+          reveal(row);inventory();
+          const seqs=state.order.map(k=>state.rows.get(k).seq);
+          Object.assign(job,{swapped:true,row,lo:seqs[0],hi:seqs.at(-1),covered:seqs[0]-1,cursor:{fromSeq:seqs[0]}});
+        }
+        for(let i=0,waits=0;i<400 && state.resync===job;i++) {
+          const added=await page(job.cursor,'resync');
+          if(state.resync!==job)return;
+          if(added===null){await new Promise(resolve=>setTimeout(resolve,0));continue;}
+          const error=state.readError;
+          if(error?.resyncWait) {
+            // A cold index: read again at once (each read drains more of it), a bounded number per step.
+            if(++waits>=60 || doc.hidden){job.nextAt=Date.now();return;}
+            await new Promise(resolve=>setTimeout(resolve,0));continue;
+          }
+          if(error?.resyncMismatch)return void await fallback(error.message);
+          if(error){job.swapped=false;return retryResync(job,error.message);}
+          if(job.covered>=job.hi)return finishResync(job);
+          if(!state.next)return void await fallback('the server has fewer rows than were on screen');
+          job.cursor=state.next;
+        }
+      } catch(e) {if(state.resync===job){job.swapped=false;retryResync(job,e.message);}}
+      finally {state.resyncBusy=false;}
+    }
     async function browseUuid(uuid) {
       const find=()=>state.inventory.find(r=>r.source==='host' && r.uuid===uuid && role(r)!=='subagent');
       let row=find();
@@ -1105,7 +1228,9 @@
     function address(cursor) {
       const q=new URLSearchParams({sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef});
       if(state.epoch)q.set('fileEpoch',state.epoch);
-      if(cursor)q.set('cursor',cursor);else if(state.leaf)q.set('leafRef',state.leaf);
+      // A position read ({fromSeq}) is a first page starting at that row, with fresh cursors.
+      if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));
+      else if(cursor)q.set('cursor',cursor);else if(state.leaf)q.set('leafRef',state.leaf);
       return '/api/claude/events?'+q;
     }
     function anchor() {
@@ -1156,16 +1281,16 @@
       ribbon();
     }
     function ribbon() {
-      const again=$('ribbon-reconnect'),stale=!!state.session && state.blocked,behind=!!state.session && !stale && !!state.next;
+      const again=$('ribbon-reconnect'),stale=!!state.session && (state.blocked || !!state.resyncWarn),behind=!!state.session && !stale && !!state.next;
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));
       if(stale)button.dataset.state='stale';else delete button.dataset.state;
-      text($('history-follow-label'),stale?'Not updating':state.follow?(behind || state.indexingContinuation?'Following · loading newer':'Following'):
+      text($('history-follow-label'),stale?'Not updating':state.follow?(behind || state.indexingContinuation || state.resync?'Following · loading newer':'Following'):
         (state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:'')+(behind?' · newer below':''));
-      button.title=stale?'This conversation stopped updating: '+(state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
+      button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
         'Paused: new turns are added below without moving your view. Click to jump to the newest turn and follow it'+(state.followPaused?'; scrolling to the bottom also resumes.':'.');
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
@@ -1703,12 +1828,18 @@
     async function page(cursor=null,mode='forward',bookmark=null) {
       if(!state.session || !state.scope || state.blocked)return 0;
       if(state.loading)return null;
-      const generation=state.generation,readStartedAt=Date.now();state.loading=true;state.abort=new AbortController();controls();
-      let added=0;
+      const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.abort=new AbortController();controls();
+      let added=0;state.readError=null;
       try {
         const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data);
         if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) ||
-          (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409});
+          (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409,status:'stale-epoch'});
+        if(resyncing) {
+          // The restarted server rebuilds its index from the start: wait (each read drains more of
+          // it) until it stands, so no row on screen is compared with a half-built copy.
+          if(['indexing','validating'].includes(data.status))throw Object.assign(new Error('the pane server is still loading this conversation'),{resyncWait:true});
+          adopt(data.events,cursor);mode='forward';
+        }
         state.epoch=data.fileEpoch;state.leaf=data.leafRef;state.target=state.scope.label==='main'?data.targetRef:null;
         state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
@@ -1761,6 +1892,15 @@
           `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
           (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
       } catch(e) {if(generation===state.generation){
+        state.readError=e;
+        // Void handles (a pane-server restart, an evicted index, a newer generation) start a resync
+        // in place; the rows on screen stay and nothing is marked stale unless that really fails.
+        const restart=!resyncing && e.code===409 && RESYNC.has(e.status);
+        if(resyncing || restart) {
+          if(restart)startResync(e.message);
+          if(!e.resyncWait)message('history-status','Reconnecting: the server no longer knows this view’s handles ('+e.message+'; a pane-server restart, or its index was rebuilt) · the rows on screen stay and are checked again; nothing is lost',false);
+          return 0;
+        }
         state.observationError=e.message;activity();
         if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message)){state.blocked=true;state.blockedReason=e.message;}
         const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
@@ -1770,6 +1910,7 @@
       return added;
     }
     async function latest() {
+      if(state.resync)return; // the resync brings the window back first; Following then pages on
       // A protected range can force newer views off the window. A deliberate jump
       // reloads their durable pages instead of pretending the older held window is latest.
       if(state.tailEvicted && !state.next && !state.loading && !state.blocked) {
@@ -1784,7 +1925,9 @@
     // ---------------------------------------------------------- earlier / later history
     // The session's very first record is on screen (or the session has none yet).
     function atStart() {
-      if(!state.session || state.startKey===undefined)return false;
+      if(!state.session)return false;
+      if(state.rows.get(state.order[0])?.seq===0)return true; // position 0 is the start, whatever the handles
+      if(state.startKey===undefined)return false;
       return state.startKey==='' || state.order[0]===state.startKey;
     }
     // The checkpoint index of the page holding the oldest resident row.
@@ -1806,7 +1949,7 @@
     //   id=opc-pane@loadOlderHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ONE "earlier messages" mechanism shared by scrolling to the top, ↑ past the oldest message on screen and Load earlier: rereads the page holding the oldest resident row, else the one before it, from the reader's checkpoints, above a stable reading position; when the start's checkpoint was evicted it reopens the conversation at its first page.,
+    //   comment=The ONE "earlier messages" mechanism shared by scrolling to the top, ↑ past the oldest message on screen and Load earlier: rereads the page holding the oldest resident row, else the one before it, from the reader's checkpoints, else by position (fromSeq, after a resync), above a stable reading position; only with neither does it reopen the conversation at its first page.,
     // ]
     async function loadOlder() {
       if(!state.session || state.blocked || atStart() || !state.pages.length)return 0;
@@ -1816,8 +1959,24 @@
         if(state.session!==session || state.blocked)return 0;
         if(added || atStart())return added;
       }
+      // Positions reach where checkpoints do not (a resync replaced them, or the eviction of old
+      // checkpoints): read the rows just above the oldest one on screen.
+      const above=await olderBySeq(session);
+      if(above || atStart() || state.session!==session || state.blocked)return above;
       // Checkpoints only reach back BOOKMARKS pages: the start itself is always page one.
       return state.pages[0]?.cursor!==null ? fromStart() : 0;
+    }
+    async function olderBySeq(session) {
+      const lo=state.rows.get(state.order[0])?.seq;
+      if(!Number.isSafeInteger(lo) || lo<=0)return 0;
+      // A smaller step when a byte-bounded page stops short of the rows just above.
+      for(const step of [100,25,1]) {
+        const checkpoint={cursor:{fromSeq:Math.max(0,lo-step)},next:null,epoch:state.epoch};
+        state.pages.unshift(checkpoint);state.pageAt++;
+        const added=await pageWhenIdle(checkpoint.cursor,'older',0);
+        if(state.session!==session || state.blocked || added)return added;
+      }
+      return 0;
     }
     // The same mechanism forward: Load later, scrolling to the bottom and ↓ past the newest row.
     async function loadNewer() {
@@ -1990,7 +2149,9 @@
         if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
         if(state.accepted)try{await mailbox();}catch(e){state.accepted=null;mark();message('inspect-status','Mailbox unavailable; accepted highlight withheld: '+e.message,true);}
-        if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
+        // Void handles: the resync re-acquires them and re-reads the window in place, on its own cadence.
+        if(state.resync)await resync();
+        else if(!state.loading && !state.blocked && Date.now()>=state.nextPoll) {
           // Only the server's tail-only scan witness may auto-continue. Ordinary
           // unloaded conversation pages remain an explicit More/Jump action.
           const generation=state.generation;
@@ -2062,7 +2223,7 @@
       $('history-latest').onclick=()=>void latest();
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
-      if($('history-follow'))$('history-follow').onclick=()=>state.session && state.blocked?void reconnect():setFollow(!state.follow);
+      if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
       if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
@@ -2120,7 +2281,7 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,edge,identityOf,isSelected,sessionActive,waitingNow,setAllPrograms};
+      reconnect,resync,edge,identityOf,isSelected,sessionActive,waitingNow,setAllPrograms};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

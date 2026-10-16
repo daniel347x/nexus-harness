@@ -157,9 +157,10 @@ test('empty delta pages retain bounded incident evidence; repeats deduplicate an
   assert.equal(f.api.state.incidents.length,100);assert.equal(f.api.state.incidentOverflow,true);assert.match(f.el('history-live').textContent,/older observed entries evicted/);
   incidents=[];await f.api.browse({...host,sessionRef:'other'});assert.equal(f.api.state.incidents.length,0);
 });
-test('replayed records are deduplicated, identity gaps remain visible and require reselect instead of splicing',async()=>{
+test('replayed records are deduplicated; an identity gap keeps the view and resyncs it by position instead of splicing',async()=>{
   let changed=false;const f=fixture(()=>page([tool(1)],changed?{fileEpoch:'replacement',change:'gap',diagnostics:[{status:'gap'}]}:{}));await f.api.browse(host);const row=f.api.state.rows.get('r1');await f.api.page('delta','delta');assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,1);
-  changed=true;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.equal(f.api.state.rows.get('r1'),row);assert.match(f.el('history-status').textContent,/reload\/reselect/);
+  changed=true;await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync,'an identity gap starts a checked resync, never a splice');
+  assert.equal(f.api.state.rows.get('r1'),row);assert.equal(f.api.state.rows.size,1);assert.match(f.el('history-status').textContent,/Reconnecting: the server no longer knows this view’s handles/);
 });
 test('backend eventUpdates completes a mounted partial event without duplicate rows or off-viewport replacements',async()=>{
   let delta=false;const f=fixture(()=>delta?page([],{eventUpdates:[{...tool(1,'stored','complete input'),text:'complete text'},tool(99)]}):page([tool(1)]));await f.api.browse(host);const row=f.api.state.rows.get('r1');delta=true;await f.api.page('delta','delta');

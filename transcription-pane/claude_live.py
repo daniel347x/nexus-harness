@@ -32,7 +32,7 @@ from claude_headless.settlement import reconnect_blockers as host_reconnect_bloc
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT, SLASH_COMMAND,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
-                           INDEX_SUMMARY_BYTES, ReaderError, envelope, digest,
+                           INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
                            parse_record, projection, result_projection,
                            preview_data, scalar, utf8_tail, unwrap_paste, open_contained,
                            thinking_projection, call_facts)
@@ -80,7 +80,7 @@ def canonical_uuid(value):
 # ]
 class PaneHostClient:
     """Bounded *reader* IPC; deadlines disconnect only this reader, never the CLI."""
-    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt'))
+    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt', 'incident'))
 
     def call(self, method, **params):
         if method not in self.METHODS:
@@ -127,7 +127,7 @@ class PaneHostClient:
 #   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings'))
+    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings', 'resolve_incident'))
 
 
 @dataclass
@@ -203,6 +203,8 @@ class ClaudeFacade:
         self.event_overrides = set()
         # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
         self.inventories = OrderedDict()
+        # Open incident bodies by (execution, incident id) for the Manager panel; bounded.
+        self.incident_cache = OrderedDict()
 
     def __getattr__(self, name):
         # Compatibility for callers/tests using the original history inspection seams.
@@ -278,6 +280,7 @@ class ClaudeFacade:
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
                 'protocol_attention', 'infrastructure_error', 'incident_unpersisted',
                 'setting_control_pending', 'settings_mismatch', 'controls_effective',
+                'settings_unverified', 'settings_unverified_disclosure',
                 'actual_model', 'actual_effort', 'model', 'effort', 'exit_code', 'stdout_eof',
                 'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
@@ -1968,11 +1971,12 @@ class ClaudeFacade:
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
-               targetRef=None, cursor=None):
+               targetRef=None, cursor=None, fromSeq=None):
         ref = targetRef or sessionRef
         if ref not in self.handles:
             return self.history.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
-                                       fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor)
+                                       fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
+        check_from_seq(fromSeq, targetRef, leafRef, cursor)
         with self.lock:
             if targetRef:
                 # A host targetRef is the session's authority — exact execution, generation
@@ -2018,7 +2022,9 @@ class ClaudeFacade:
                 idx = self._index_live(execution, epoch)
                 self._refresh(idx)
             rows = [r for r in idx.rows if r['scope'] == scope]
-            start, mode, old_revision = 0, 'forward', idx.revision
+            # fromSeq: a first page that starts at that row position (seq) with fresh cursors; the
+            # viewer resyncs the rows already on screen after a pane-server restart voided its handles.
+            start, mode, old_revision = min(fromSeq or 0, len(rows)), 'forward', idx.revision
             diagnostic_start, incident_start = 0, 0
             if cursor:
                 value = self._get_live(cursor, 'events')
@@ -2357,13 +2363,56 @@ class ClaudeFacade:
     #   kind=ast,
     #   comment=Opaque target authority checks Manager role/exact identity/generation, refuses Send/control from an archived ended authority, preserves old scoped receipts and delegates one idempotent native intent (a Send with steer:true is the host steer, accepted while the Manager's turn runs).,
     # ]
+    INCIDENTS_SHOWN = 20
+
+    def _open_incidents(self, state):
+        """The open escalations of this Manager, summarized for the panel (category, time, what happened)."""
+        shown = []
+        for incident in (state.get('pending_escalations') or [])[-self.INCIDENTS_SHOWN:]:
+            if not isinstance(incident, str):
+                continue
+            key = (state.get('execution_id'), incident)
+            body = self.incident_cache.get(key)
+            if body is None:
+                try:
+                    body = self._call('incident', execution_id=state.get('execution_id'), incident_id=incident)
+                except ReaderError:
+                    body = None  # a host that cannot answer still lists the id
+                if isinstance(body, dict):
+                    self.incident_cache[key] = body
+                    while len(self.incident_cache) > 256:
+                        self.incident_cache.popitem(last=False)
+            body = body if isinstance(body, dict) else {}
+            detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
+            what = next((detail[k] for k in ('disclosure', 'terminal_error', 'message', 'reason', 'error')
+                         if isinstance(detail.get(k), str) and detail[k].strip()), None)
+            if what is None and detail:
+                what = json.dumps(detail, ensure_ascii=False)
+            shown.append({'incidentId': incident, 'category': body.get('category') or 'unknown',
+                          'time': body.get('time') if type(body.get('time')) in (int, float) else None,
+                          'summary': what[:300] if isinstance(what, str) else None})
+        return shown
+
     @reader_operation
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
         recovery = action in ('receipt', 'control-receipt')
         state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
                                                mutation=action in ('send', 'control'))
         if action == 'state':
-            return {**result, 'liveState': self._live_state(state)}
+            return {**result, 'liveState': self._live_state(state), 'openIncidents': self._open_incidents(state)}
+        if action == 'resolve-incident':
+            # Dan's disposition of one open incident (an escalation addressed to him) through the
+            # host's own resolve verb: recorded on the incident, never a Send or a native control.
+            incident, disposition = fields['incidentId'], fields['disposition']
+            if incident not in (state.get('pending_escalations') or []):
+                raise ReaderError(409, 'refused', 'that incident is no longer open for this Manager')
+            if not disposition.strip() or len(disposition) > 2000:
+                raise ReaderError(400, 'schema', 'a nonempty disposition of at most 2000 characters is required')
+            body = self._command('resolve_incident', execution_id=executionId, incident_id=incident,
+                                 disposition=disposition.strip())
+            self.incident_cache.pop((executionId, incident), None)
+            return {**result, 'status': 'resolved', 'incidentId': incident,
+                    'disposition': body.get('disposition') if isinstance(body, dict) else None}
         if action == 'send':
             mid = fields['messageUuid']
             if not canonical_uuid(mid) or not isinstance(fields['original'], str) or not isinstance(fields['submitted'], str) or not fields['submitted']:

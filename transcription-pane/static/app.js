@@ -1680,7 +1680,7 @@ function claudeRecoveryNote(s) {
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager model/thinking badge claims applied only from verified effective readback and applied control state; pending/requested choices never masquerade as native settings.,
+//   comment=Manager model/thinking badge claims applied only from verified effective readback and applied control state; pending/requested choices never masquerade as native settings; settings the host cannot verify read ⚠ settings unverified (Send goes through) and open incidents list with Resolve.,
 // ]
 function renderClaudeManager() {
   const panel = $('claude-manager-panel'); if (!panel) return;
@@ -1690,6 +1690,9 @@ function renderClaudeManager() {
   const s = observed?.liveState, applied = s?.controls_effective;
   const verified = !!applied && typeof applied.model === 'string' && !!applied.model && typeof applied.effort === 'string' && !!applied.effort &&
     s.setting_control_state === 'applied' && !s.setting_control_pending && !s.settings_mismatch && !observed?.error;
+  // The host could not confirm the model/thinking level, but nothing names a different one: Send
+  // goes through, and the pane says so plainly (a positive mismatch still blocks, host-side).
+  const unverified = !verified && s?.settings_unverified === true && !s.settings_mismatch && !observed?.error;
   const choicesFor = manager ? state.claudeTarget.executionId+'/'+state.claudeTarget.generation : null;
   if (verified && state.claudeChoicesFor !== choicesFor) {
     const model = $('claude-model');
@@ -1698,9 +1701,11 @@ function renderClaudeManager() {
     state.claudeChoicesFor = choicesFor;
   }
   $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target; any receipt below belongs to its labeled original Manager' :
-    (applied?.model || 'Model unknown')+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? 'applied' : 'pending');
-  if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : 'pending';
+    (applied?.model || 'Model unknown')+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? 'applied' : unverified ? '⚠ settings unverified' : 'pending');
+  if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : unverified ? 'unverified' : 'pending';
   $('claude-effective').title = verified ? 'Native effective model and thinking level verified by applied settings readback.' :
+    unverified ? 'Settings unverified: the host could not confirm this Manager’s model and thinking level ('+
+      (typeof s.settings_unverified_disclosure === 'string' ? s.settings_unverified_disclosure : 'no usable readback')+'). Send still goes through; press Re-check settings to verify.' :
     'Pending / unverified. Values, if present, are the last effective readback, not the requested selection; Send authority remains host-checked.';
   const observation = $('claude-manager-observation');
   if (observation) observation.textContent = !manager ? '' : observed?.error ? 'Observation unavailable: '+observed.error :
@@ -1708,8 +1713,10 @@ function renderClaudeManager() {
     (claudeBusy(s) ? 'Busy: '+claudeBusy(s)+'. '+(claudeSteerBlock(s) ? 'Send waits for it' :
       'Send reaches it at its next tool step (one long-running command delays it until that command ends)')+'; ■ Interrupt stops it. ' : '')+
     claudeRecoveryNote(s)+
-    (!verified ? 'Settings pending / unverified — press Re-check settings. ' : '')+
-    (s.pending_escalations?.length ? s.pending_escalations.length+' open incident(s) for you (see the session details).' : '');
+    (unverified ? '⚠ Settings unverified: the host could not confirm the model and thinking level; Send goes through, warned. Press Re-check settings to verify. ' :
+      !verified ? 'Settings pending — press Re-check settings. ' : '')+
+    (s.pending_escalations?.length ? s.pending_escalations.length+' open incident(s) for you (listed below, each with Resolve).' : '');
+  renderClaudeIncidents(manager && !observed?.error ? observed?.openIncidents : null);
   // The ways out, always in view while they apply: a Send whose receipt never resolved, a bad journal.
   const stuck = state.backend === 'claude' && !state.claudeJournalError ? stuckClaudeSend() : null;
   const release = $('claude-send-release'), exporter = $('claude-journal-export'), wayOut = $('claude-way-out');
@@ -1748,6 +1755,47 @@ function renderClaudeManager() {
   const historicalControls = [...state.claudeControls.values()].filter(o=>o !== c);
   for (const old of historicalSends) $('claude-send-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · Send '+old.messageUuid+' · '+(old.acknowledged?'exact ACK':old.released?'released by Dan':'pending/uncertain')+' · query only; never resend'+(old.note?' · '+old.note:'');
   for (const old of historicalControls) $('claude-control-receipt').textContent += '\nOld Manager '+old.target.title+' · '+old.target.executionId+' / g'+old.target.generation+' · control '+old.requestId+' · '+(old.settled?'settled':'pending/uncertain')+' · query only; never repeat'+(old.error?' · '+old.error:'');
+}
+// The Manager's open incidents (escalations addressed to Dan), each with its way out: Resolve.
+function renderClaudeIncidents(items) {
+  const box = $('claude-incidents'); if (!box) return;
+  const list = Array.isArray(items) ? items.filter(i => i && typeof i.incidentId === 'string') : [];
+  const signature = JSON.stringify(list.map(i => [i.incidentId, i.category, i.summary]));
+  box.hidden = !list.length;
+  if (state.claudeIncidentsSignature === signature) return;
+  state.claudeIncidentsSignature = signature;
+  if (typeof box.replaceChildren !== 'function') { box.textContent = list.map(i => '⚠ '+i.category+(i.summary ? ' · '+i.summary : '')).join('\n'); return; }
+  box.replaceChildren();
+  for (const item of list) {
+    const row = document.createElement('div'); row.className = 'incident';
+    const when = typeof item.time === 'number' ? new Date(item.time*1000).toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : 'time unknown';
+    const text = document.createElement('span'); text.className = 'incident-text';
+    text.textContent = '⚠ '+String(item.category || 'incident').replace(/_/g,' ')+' · '+when+(item.summary ? ' · '+item.summary : '');
+    const button = document.createElement('button'); button.className = 'mini'; button.type = 'button'; button.textContent = 'Resolve…';
+    button.title = 'Record your disposition on this incident (the host keeps it) and close it. Nothing is sent to the Manager.';
+    button.onclick = () => void resolveClaudeIncident(item.incidentId);
+    row.append(text, button); box.append(row);
+  }
+}
+// @beacon[
+//   id=opc-pane@resolveClaudeIncident,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The incidents panel's Resolve: Dan's typed disposition goes to the host's own resolve_incident verb (POST /api/claude/resolve-incident) for one open incident of the targeted Manager; recorded on the incident, never a Send or a native control.,
+// ]
+async function resolveClaudeIncident(incidentId) {
+  const t = state.claudeTarget && {...state.claudeTarget};
+  if (!t?.executionId || typeof incidentId !== 'string') return;
+  const item = (state.claudeManager?.openIncidents || []).find(i => i.incidentId === incidentId);
+  const disposition = prompt('Resolve this incident ('+String(item?.category || 'incident').replace(/_/g,' ')+')?\n\n'+(item?.summary || '')+
+    '\n\nYour disposition is recorded on it by the Claude host; nothing is sent to the Manager.', 'Checked by Dan in the pane');
+  if (disposition === null) return;
+  if (!disposition.trim()) return status('Incident not resolved: a disposition is required','err');
+  try {
+    claudeEnvelope(await claudeRequest('/api/claude/resolve-incident',{...claudeIdentity(t),incidentId,disposition:disposition.trim()}),t);
+    status('Incident resolved ('+String(item?.category || incidentId.slice(0,8)).replace(/_/g,' ')+'): your disposition is recorded; nothing was sent','ok');
+  } catch (e) { status('Incident not resolved: '+e.message,'err'); }
+  finally { await pollClaudeManager(); }
 }
 function applyClaudeSendReceipt(op, data) {
   claudeEnvelope(data, op.target);
@@ -1987,11 +2035,14 @@ async function sendClaude() {
     (rebound ? reboundExact : original)();
     const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text,...(steer ? {steer:true} : {})});
     applyClaudeSendReceipt(op,result);
-    status(steer ? (op.acknowledged ? 'Delivered to the busy Manager at its next tool step' : op.receipt?.durable ?
+    // Settings the host could not confirm never stop a Send; the receipt line says so.
+    const warned = data.liveState?.settings_unverified === true && !data.liveState?.settings_mismatch ?
+      ' · ⚠ settings unverified: the host could not confirm the model/thinking level (Send went through)' : '';
+    status((steer ? (op.acknowledged ? 'Delivered to the busy Manager at its next tool step' : op.receipt?.durable ?
       'Queued for the busy Manager: it lands at its next tool step (one long-running command delays it until that command ends); draft kept until it is queued' :
       'acceptance uncertain; querying same UUID only') :
       'Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
-      'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'),op.receipt?.durable ? 'ok' : 'err',
+      'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'))+warned,op.receipt?.durable ? 'ok' : 'err',
       op.acknowledged ? null : 'send:'+op.messageUuid);
   } catch (e) {
     if (op) {
@@ -2305,6 +2356,32 @@ function wire() {
   });
   wireSettings();
 }
+
+// @beacon[
+//   id=opc-pane@paneActivityLease,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Holds a lease on the pane server while Send, Refine, a Manager control, a launch or an incident resolve runs (the server cannot see a Refine's provider call or a Send from journal to receipt), so start.sh restart waits for a quiet moment; leases expire if the tab closes.,
+// ]
+function paneActivity(kind, work) {
+  return async function (...args) {
+    // Fire-and-forget beacons: never a delay before the work, never a failure of it.
+    const beacon = globalThis.navigator?.sendBeacon?.bind(globalThis.navigator);
+    if (typeof beacon !== 'function' || typeof Blob !== 'function') return work.apply(this, args);
+    const id = globalThis.crypto?.randomUUID?.() || 'activity-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+    const post = active => { try { beacon('/api/pane-activity', new Blob([JSON.stringify({schemaVersion:1, id, kind, active})], {type:'text/plain'})); }
+      catch (_) { /* best effort: the restart gate also sees the server's own requests */ } };
+    post(true);
+    const renew = setInterval(() => post(true), 60000);
+    try { return await work.apply(this, args); } finally { clearInterval(renew); post(false); }
+  };
+}
+send = paneActivity('send', send);
+refine = paneActivity('refine', refine);
+controlClaude = paneActivity('control', controlClaude);
+recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
+launchNewManager = paneActivity('launch', launchNewManager);
+resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
 async function main() {
   wire();

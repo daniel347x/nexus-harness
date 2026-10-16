@@ -33,6 +33,7 @@ HANDLE_LIMIT = 50_000
 DISCOVERY_STEPS = 1000
 INVENTORY_FILES = 4096
 SUMMARY_FILES_PER_PAGE = 8
+INVENTORY_SCANS = 8  # concurrent native inventory reads, each paging its own walk
 PREVIEW_DATA_LIMIT = 64 * 1024
 PREVIEW_DATA_NODES = 2048
 PREVIEW_DATA_DEPTH = 32
@@ -227,6 +228,16 @@ class ReaderError(Exception):
 
 def envelope(**values):
     return {"schemaVersion": 1, "backend": "claude", **values}
+
+
+def check_from_seq(from_seq, target_ref, leaf_ref, cursor):
+    """fromSeq starts a first page at a row position (seq); it never mixes with a cursor, a leaf or a target."""
+    if from_seq is None:
+        return
+    if type(from_seq) is not int or not 0 <= from_seq <= 2**53 - 1:
+        raise ReaderError(400, "schema", "fromSeq must be a non-negative integer")
+    if target_ref or leaf_ref or cursor:
+        raise ReaderError(400, "schema", "fromSeq starts a first page; it cannot be combined with cursor, leafRef or targetRef")
 
 
 def folder_role(cwd, manager_label=False):
@@ -516,6 +527,20 @@ def _shared_context():
     return shared
 
 
+class InventoryScan:
+    """One native inventory read: its own directory walk, the files it found but has not returned
+    yet ((store, path) -> (sequence, session UUID)) and every file it has seen."""
+
+    def __init__(self):
+        self.walk, self.done, self.revision = None, False, 0
+        self.found, self.seen = {}, set()
+
+    def close(self):
+        if self.walk is not None:
+            self.walk.close()
+            self.walk = None
+
+
 class LeafPath(list):
     """A selected main/agent path; ``leaf`` is the walked leaf UUID (its identity), which
     is not always the last element once parallel-call result side records are absorbed."""
@@ -600,10 +625,9 @@ class ClaudeReader:
         self.summary_limit = summary_limit
         self.files, self.handles, self.reverse = OrderedDict(), OrderedDict(), {}
         self.inventory = OrderedDict()
-        self.discovery = None
-        self.discovery_done = False
-        self.inventory_generation = secrets.token_urlsafe(24)
-        self.inventory_revision = 0
+        # One directory walk per inventory read (token -> InventoryScan, LRU): a fresh read by one
+        # reader (a second tab, the sidebar's 10-second refresh) never resets another's position.
+        self.scans = OrderedDict()
         self.context_cache = OrderedDict()
         self.subagent_scans = OrderedDict()
         self.label_cache = OrderedDict()
@@ -698,27 +722,28 @@ class ClaudeReader:
                 for iterator in stack:
                     iterator.close()
 
-    def _discover(self):
-        if self.discovery_done:
+    def _discover(self, scan):
+        if scan.done:
             return [], True
-        if self.discovery is None:
-            self.discovery = self._walk()
+        if scan.walk is None:
+            scan.walk = self._walk()
         diagnostics, complete = [], False
         for _ in range(DISCOVERY_STEPS):
             try:
-                kind, value = next(self.discovery)
+                kind, value = next(scan.walk)
             except StopIteration:
-                self.discovery = None
-                self.discovery_done = True
+                scan.walk = None
+                scan.done = True
                 complete = True
                 break
             except OSError:
-                self.discovery = None
+                scan.walk = None  # the next page walks again; files already seen are not listed twice
                 diagnostics.append({"status": "read-failure"})
                 break
             if kind == "diagnostic":
                 diagnostics.append(value)
-            if kind == "file" and value not in self.inventory:
+            if kind == "file" and value not in scan.seen:
+                scan.seen.add(value)
                 sid, path = value
                 session = path.stem
                 if "subagents" in path.relative_to(self.stores[sid]["root"]).parts:
@@ -728,12 +753,11 @@ class ClaudeReader:
                         diagnostics.append({"status": "unsupported-trace", "label": path.name})
                         continue
                     session = agent[0]
-                self.inventory[value] = {"session": session, "status": "indexing", "cwd": "unknown", "title": session}
-                self.inventory_revision += 1
-                self.inventory[value]["sequence"] = self.inventory_revision
+                scan.revision += 1
+                scan.found[value] = (scan.revision, session)
                 # Never discover more unreturned summaries than one page can consume.
                 # The directory iterator is the continuation, not an all-store database.
-                if len(self.inventory) >= SUMMARY_FILES_PER_PAGE:
+                if len(scan.found) >= SUMMARY_FILES_PER_PAGE:
                     break
         return diagnostics, complete
 
@@ -1481,28 +1505,31 @@ class ClaudeReader:
     def _scope_ref(self, index, scope):
         return self._ref("scope", (index.store, index.path, scope))
 
+    # @beacon[
+    #   id=opc-pane@ClaudeReader.sessions,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Native inventory paging: every fresh read walks the history folders as its own scan (LRU of INVENTORY_SCANS), so two readers (a second tab, the sidebar's refresh beside a Reconnect) never reset each other's cursor.,
+    # ]
     def sessions(self, cursor=None, storeRef=None, workspace=None):
         with self.lock:
-            if not cursor:
-                if self.discovery is not None:
-                    self.discovery.close()
-                self.discovery = None
-                self.inventory_generation = secrets.token_urlsafe(24)
-                self.inventory.clear()
-                self.inventory_revision = 0
-                self.discovery_done = False
-            start = 0
             if cursor:
-                generation, start, old_filter, old_workspace = self._get(cursor, "inventory-cursor")
-                if generation != self.inventory_generation:
-                    raise ReaderError(409, "stale", "inventory scan restarted; reselect")
+                token, start, old_filter, old_workspace = self._get(cursor, "inventory-cursor")
+                scan = self.scans.get(token)
+                if scan is None:
+                    raise ReaderError(409, "stale", "inventory scan expired; reselect")
                 if (old_filter, old_workspace) != (storeRef, workspace):
                     raise ReaderError(400, "schema", "cursor filter mismatch")
-                # Returned summaries are safely evicted; index bodies were never cached.
-                for key in list(self.inventory):
-                    if self.inventory[key].get("sequence", 0) <= start:
-                        del self.inventory[key]
-            diagnostics, discovery_done = self._discover()
+                self.scans.move_to_end(token)
+                # Returned summaries leave the scan; index bodies were never cached.
+                for key in [k for k, (sequence, _) in scan.found.items() if sequence <= start]:
+                    del scan.found[key]
+            else:
+                token, start, scan = secrets.token_urlsafe(24), 0, InventoryScan()
+                self.scans[token] = scan
+                while len(self.scans) > INVENTORY_SCANS:
+                    self.scans.popitem(last=False)[1].close()
+            diagnostics, discovery_done = self._discover(scan)
             sid_filter = None
             if storeRef:
                 matches = [sid for sid, config in self.stores.items() if config["ref"] == storeRef]
@@ -1510,18 +1537,19 @@ class ClaudeReader:
                     raise ReaderError(409, "stale", "unknown store; reselect")
                 sid_filter = matches[0]
             rows, work = [], 0
-            items = list(self.inventory.items())
             end = start
-            for position in range(len(items)):
-                (sid, path), summary = items[position]
-                if summary.get("sequence", 0) <= start:
+            for (sid, path), (sequence, session) in sorted(scan.found.items(), key=lambda item: item[1][0]):
+                if sequence <= start:
                     continue
                 if work >= SUMMARY_FILES_PER_PAGE:
                     break
-                end = max(end, summary.get("sequence", 0))
+                end = max(end, sequence)
                 if sid_filter and sid != sid_filter:
                     continue
                 work += 1
+                # The shared summary cache may have dropped this file since the walk found it.
+                summary = self.inventory.setdefault((sid, path), {"session": session, "sequence": 0, "status": "indexing",
+                                                                  "cwd": "unknown", "title": session})
                 try:
                     index = self._index(sid, path)
                     summary = self.inventory[(sid, path)]
@@ -1540,10 +1568,12 @@ class ClaudeReader:
                               "capabilities": {"history": True, "nativeInput": False, "subagents": True},
                              "source": "native" if config.get("native") else "windows-history",
                              **self._agent_labels(sid, path)})
-            more = any(s.get("sequence", 0) > end for s in self.inventory.values()) or not discovery_done
+            more = any(sequence > end for sequence, _ in scan.found.values()) or not discovery_done
+            if not more:
+                self.scans.pop(token, None)
             return envelope(sessions=rows, diagnostics=diagnostics, hasMore=more,
-                            nextCursor=self._ref("inventory-cursor", (self.inventory_generation, end, storeRef, workspace)) if more else None,
-                             inventoryRevision=self.inventory_revision, status="complete" if discovery_done else "discovering")
+                            nextCursor=self._ref("inventory-cursor", (token, end, storeRef, workspace)) if more else None,
+                             inventoryRevision=scan.revision, status="complete" if discovery_done else "discovering")
 
     # @beacon[
     #   id=opc-pane@ClaudeReader.subagents,
@@ -1727,7 +1757,9 @@ class ClaudeReader:
     #   kind=ast,
     #   comment=Whole-event chronological snapshot/delta paging; saturated indexes retain the indexed prefix and truthful later-history limit metadata without enabling incomplete targets.,
     # ]
-    def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None, targetRef=None, cursor=None):
+    def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None, targetRef=None, cursor=None,
+               fromSeq=None):
+        check_from_seq(fromSeq, targetRef, leafRef, cursor)
         with self.lock:
             if targetRef:
                 if any((sessionRef, scopeRef, leafRef, fileEpoch)):
@@ -1769,7 +1801,8 @@ class ClaudeReader:
             selected = selected or []
             uid = leaf_uuid(selected)
             identity = (index.store, index.path, scope, uid, index.epoch)
-            start = 0
+            # fromSeq: this first page starts at that position on the path (seq), with fresh cursors.
+            start = min(fromSeq or 0, len(selected))
             diagnostic_start = 0
             snapshot_revision = index.revision
             if cursor:

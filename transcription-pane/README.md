@@ -69,8 +69,20 @@ finds the same conversation by its stable identity (host execution, a newer gene
 transcript; a subagent through its parent) or, with nothing selected, the newest Manager (a live one first),
 clears the fold's stale Inspect/history lines and reloads it at its newest turn, Following. The orange
 "Subagent discovery unavailable …" line stays until its discovery succeeds again. Handles are tokens in the
-pane server's memory: every pane-server restart (each build round ends with one) re-issues them all, which
-is what "handle expired; reselect" means; the sidebar keeps the selected row highlighted by identity.
+pane server's memory: every pane-server restart re-issues them all; the sidebar keeps the selected row
+highlighted by identity.
+**Resync in place (FMPZO7).** When a read is refused because its handles no longer name anything (a
+pane-server restart, an evicted or rebuilt index, a newer generation: statuses `stale`, `stale-epoch`,
+`stale-generation`, `gap`, `reload-required`, `changed-index`), the view does not stop: it reads the list
+again, finds the same conversation by identity, and reads its window again from the oldest row on screen by
+position (`fromSeq`), checking each returned row against the row at that position (its kind, and its UUID
+wherever both have one). A match takes the fresh handle in place, so a reply cut off mid-stream completes;
+nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
+*Loading newer messages …* (also while the restarted server rebuilds its index). Rows that do not match
+(new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
+**⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
+or about 30 s of failures); it keeps retrying by itself and clears on success. "Load earlier" reaches back by
+position once the old checkpoints are gone.
 Selecting text in the conversation pauses it visibly (**Paused · text selected**); clearing the
 selection or leaving the conversation frame resumes it (a selection used to hold the view
 silently behind a lit Following). Opening a different conversation lands Following. Hovering
@@ -387,13 +399,18 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `POST /api/claude/index-override` — exactly `schemaVersion` 1, `backend:"claude"`, `sessionRef`;
   same-origin JSON. **Keep indexing**: lifts one host conversation's 250,000-event index bound in this
   pane-server process (it never reaches the host or grants anything); the memory bounds stay.
+- `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
+  control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
+  same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
+  Send, Refine, control, launch or incident resolve runs, so `start.sh restart` waits for it. Memory only.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
   `cursor`; parent-scoped discovery independent of the main inventory's cursors.
   Eight child summaries/index refreshes and 1000 directory entries per page, up to
   eight resident directory continuations; stale/replayed cursors require Refresh.
   Browser paths, roots, titles and process control are never accepted.
 - `GET /api/claude/events` — `sessionRef`+`scopeRef` plus optional `leafRef`,
-  `fileEpoch`, `cursor`, or `targetRef`+optional cursor (never mixed with session/scope); every event
+  `fileEpoch`, `cursor` or `fromSeq` (a first page starting at that row position with fresh cursors; never
+  with `cursor`, `leafRef` or `targetRef`; past the end an empty page), or `targetRef`+optional cursor (never mixed with session/scope); every event
   carries `seq`, its position in the scope's rows (host) or on the selected path (native), and every assistant
   event the display-only `model` and `effort` recorded for that message (null when not recorded);
   host target reads may additionally pin `leafRef`+`fileEpoch` for frozen Refine context; explicit
@@ -451,7 +468,8 @@ record may cross scan bytes); per-file 100,000 records; aggregate 256 MiB
 summary-accounting units across ≤32 resident indexes; 50,000 opaque handles;
 native inventory 4096 summaries with ≤8 newly discovered files/index refreshes per page;
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
-operations. The host inventory has no record cap: it reads the host's summary `list` once per
+operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
+readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor. The host inventory has no record cap: it reads the host's summary `list` once per
 refresh and pages it 64 rows at a time. A host conversation's index stops at its memory bounds (the
 rows and summary bytes above; a two-day Manager uses about 0.3 KB per host event) or after **250,000
 host events**, a count of streamed deltas rather than memory (Dan's ruling). Beyond a ceiling the
@@ -594,8 +612,12 @@ Use the host receipt/incident/raw log review in
 
 Native model/thinking controls are separate from Refine provider/model/settings. They affect
 subsequent turns of this Manager only, with caller-allocated durable control IDs and native
-`get_settings.applied` readback. Requested/replied is not applied. Pending/unverified/mismatched
-settings block host Send; effective values and the correlated control receipt are shown.
+`get_settings.applied` readback. Requested/replied is not applied. Pending or positively mismatched
+settings block host Send. **Settings the host cannot verify** (`settings_unverified`: a readback that names
+no usable model/effort, nothing naming a different one) leave Send open: the badge reads **⚠ settings
+unverified** (orange, the host's disclosure on hover), the observation line and the conversation banner say
+so, and a Send's status line adds the warning; Re-check settings verifies. Effective values and the
+correlated control receipt are shown.
 The model/thinking badge says **applied** only when `controls_effective` and
 `setting_control_state: applied` agree with a verified observation; otherwise it
 says **pending**, never treating the dropdown's requested selection as applied.
@@ -648,6 +670,12 @@ current behavior only.
   returns the activity line to Idle.
 * A completed native result for an earlier Send settles it for the next Send even when its echo
   never matched byte for byte (it is still never resent).
+* **Open incidents, each with Resolve.** The Manager panel lists the targeted Manager's open incidents
+  (escalations addressed to Dan: category, time, what happened, from `GET /api/claude/state`'s
+  `openIncidents`) always in view, each with **Resolve…**: Dan's typed disposition goes through
+  `POST /api/claude/resolve-incident` (`targetRef`, `executionId`, `generation`, `incidentId`, `disposition`)
+  to the host's own `resolve_incident` verb, which records it on the incident and closes it. Never a Send or
+  a native control.
 
 ### Removed transport and old private receipts
 
@@ -977,6 +1005,16 @@ changed; no pane/OpenCode/proxy server restart or extension reload is required f
 
     bash transcription-pane/start.sh            # start (WSL, 127.0.0.1:9911)
     bash transcription-pane/start.sh stop|status
+    bash transcription-pane/start.sh restart [--max SECONDS]
+
+**`start.sh restart` is how the pane server is restarted.** It waits for a quiet moment
+(`tools/pane_quiet.py`): no Send, Refine, control, reconnect or launch in flight in the pane
+(`/api/pane-quiet`), and every live Manager's reply finished (host records: turn closed, no Send
+unanswered; a Manager only waiting on a background task is quiet), two checks a second apart. Then it stops,
+starts and checks that the page answers. Open pane tabs resync by themselves; reload the page only for
+browser-side changes. From a Manager's own turn, run it in the background: it restarts once that turn ends.
+`--max` gives up (exit 3, nothing restarted). A pane server older than the quiet check is waited on only
+for the Managers' replies, once.
 
 `server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
 reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports
@@ -986,8 +1024,8 @@ OpenCode's text prompt. The watcher origin is restricted to the two loopback Cod
 accepts same-origin pane JSON only and does not expose a general browser-control interface or credentials.
 
 **Activate this bridge after an update:** reload the unpacked extension in `chrome://extensions`, reload
-CodeNomad, stop/start the pane server using the commands above, and reload the pane. No OpenCode/proxy restart
-is needed. Do not restart the pane server while a Send/Refine request is in flight.
+CodeNomad, restart the pane server with `start.sh restart` (it waits until no Send/Refine is in flight), and
+reload the pane. No OpenCode/proxy restart is needed.
 
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 

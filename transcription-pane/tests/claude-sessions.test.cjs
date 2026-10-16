@@ -149,8 +149,11 @@ test('close or another backend after POST commit but before delayed ACK cannot c
 });
 test('wrong FileEpoch/permanent response retains old view, blocks polls and requires deliberate reselect',async()=>{
   let wrong=false;const f=fixture(()=>page([event(wrong?2:1)],{fileEpoch:wrong?'replacement':'epoch'}));await f.api.browse(session);wrong=true;
-  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,true);assert.ok(f.api.state.rows.has('r1'));assert.equal(f.api.state.rows.has('r2'),false);
-  f.advance();const count=f.requests.length;await f.api.poll();assert.equal(f.requests.length,count);assert.match(f.el('history-status').textContent,/reload\/reselect/);
+  // FMPZO7: a changed FileEpoch means the server rebuilt its index (a restart, an eviction): the old view
+  // stays, nothing is spliced, and a resync re-reads it by position instead of stopping for a reselect.
+  await f.api.page('delta','delta');assert.equal(f.api.state.blocked,false);assert.ok(f.api.state.resync,'a resync starts');
+  assert.ok(f.api.state.rows.has('r1'));assert.equal(f.api.state.rows.has('r2'),false);
+  assert.match(f.el('history-status').textContent,/Reconnecting: the server no longer knows this view’s handles \(history identity\/FileEpoch changed/);
 });
 test('exact accepted call rehydrates remount and scope reset does not clear server held call',async()=>{
   const f=fixture((url,opts)=>{if(url.startsWith('/api/claude/events'))return page([callEvent(1)]);if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);const m={epoch:'mail',revision:2,selection:{...c}};f.box(m);return m;}});
