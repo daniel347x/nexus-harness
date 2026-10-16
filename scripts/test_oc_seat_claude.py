@@ -215,6 +215,7 @@ def test_a_silent_claude_host_is_said_loudly_but_never_blocks_opencode(monkeypat
 
 
 def test_quota_and_cap_refuse_with_their_exit_codes_before_any_launch(host, monkeypatch):
+    monkeypatch.setenv("OC_CLAUDE_MAX_SEATS", "5")  # the cap under test, never the live .oc_config.json
     for i in range(1, 6):
         host.records[eid_of(i)] = live(i, socket=f"[ap:S{i}]", pending_message_uuids=["m"])
     with pytest.raises(SeatError) as e:

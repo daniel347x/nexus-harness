@@ -225,6 +225,7 @@ def test_quota_cap_and_drift_refuse_before_any_launch(host, monkeypatch):
     with pytest.raises(SeatError, match="doctrine drift"):
         oc_seat.start_dispatch(agent="opus55", socket="[ap:S]", program="[ap:P]")
     monkeypatch.undo()
+    monkeypatch.setenv("OC_CLAUDE_MAX_SEATS", "5")  # the cap under test, never the live .oc_config.json
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     for name, value in (("oc_status", lambda: (True, {})), ("oc_sessions", lambda: []),
                         ("manager_session", lambda: "183"), ("conductor_of", lambda p: None)):

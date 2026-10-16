@@ -1764,7 +1764,7 @@ def main() -> int:
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
                        "worker (a quick program's fork route [ap:XUWU84], or the Manager forking itself)")
-    q.add_argument("--agent", help="a quick-* agent (quick-sol61-medium|high|xhigh · quick-ds41-flash on OpenCode; "
+    q.add_argument("--agent", help="a quick-* agent (quick-sol61[-fast]-‹level› · quick-astra-‹level› (low|medium|high|xhigh|max) · quick-ds41-flash on OpenCode; "
                    "quick-opus55-‹level› · quick-fable51-‹level› (medium|high|xhigh|max) on Claude Code, Dan's Max subscription); "
                    "required unless "
                    "--fork-from")
