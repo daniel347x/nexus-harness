@@ -61,7 +61,7 @@ def queue(store, sid, *, empty=False):
 def view(store, sid):
     backend = SqliteRows(store, sid)
     return {
-        'rows': [SqliteRows.decode(r[0]) for r in store.db.execute('SELECT body FROM rows WHERE sid=? ORDER BY ordinal', (sid,))],
+        'rows': [SqliteRows.decode(r[0], store, sid) for r in store.db.execute('SELECT body FROM rows WHERE sid=? ORDER BY ordinal', (sid,))],
         'parts': [tuple(r) for r in store.db.execute('SELECT origin,part,body FROM row_parts WHERE sid=? ORDER BY origin,part', (sid,))],
         'keys': [tuple(r) for r in store.db.execute('SELECT kind,k,body FROM row_keys WHERE sid=? ORDER BY kind,k', (sid,))],
         'diagnostics': [json.loads(r[0]) for r in store.db.execute("SELECT body FROM row_diagnostics WHERE sid=? ORDER BY json_extract(body,'$.revision')", (sid,))],
@@ -96,6 +96,66 @@ def test_backfill_rederives_writer_sessions_and_interruption_resumes_exactly(tmp
             before = view(host.store, sid)
             backfill_rows_page(host.store, sid)  # a complete set is never projected
             assert view(host.store, sid) == before
+    finally:
+        close(host)
+
+
+def test_stream_parts_append_once_without_growing_row_body_and_survive_reload(tmp_path):
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    def stream(value):
+        return {'type': 'stream_event', 'event': value}
+    try:
+        append(host, sid, stream({'type': 'message_start', 'message': {'id': 'long'}}))
+        append(host, sid, stream({'type': 'content_block_start', 'index': 0,
+                                 'content_block': {'type': 'text', 'text': ''}}))
+        for n in range(120):
+            append(host, sid, stream({'type': 'content_block_delta', 'index': 0,
+                                     'delta': {'type': 'text_delta', 'text': 'word '}}))
+            if n == 0:
+                size = host.store.db.execute('SELECT length(body) FROM rows').fetchone()[0]
+        body = host.store.db.execute('SELECT body FROM rows').fetchone()[0]
+        assert 'text_parts' not in json.loads(body)
+        assert len(body) < size + 100  # counts grow, witness lists do not get rewritten
+        assert host.store.db.execute('SELECT COUNT(*) FROM row_parts').fetchone()[0] == 120
+        row = host.rows('cc-' + sid)['rows'][0]
+        assert len(row['text_parts']) == 120 and row['prose_bytes'] == 600
+        part_rows = [tuple(r) for r in host.store.db.execute('SELECT * FROM row_parts ORDER BY part')]
+        append(host, sid, {'type': 'assistant', 'uuid': 'final',
+            'message': {'id': 'long', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'word ' * 120}]}})
+        assert host.rows('cc-' + sid)['rows'][0]['text_parts'] == []
+        assert [tuple(r) for r in host.store.db.execute('SELECT * FROM row_parts ORDER BY part')] == part_rows
+    finally:
+        close(host)
+
+
+def test_rows_comparison_renders_stored_structure_without_replaying_projector(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'transcription-pane'))
+    import claude_live as live
+    import claude_reader as reader
+    from claude_rows_compare import stored_facade, session_dump, StoreClient
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    eid = 'cc-' + sid
+    try:
+        host.store.put('sessions', sid, {'native_uuid': sid, 'execution_id': eid, 'generation': 1,
+                                       'owner': 'gone', 'state': 'exited', 'role': 'worker', 'cwd': str(tmp_path)})
+        append(host, sid, assistant('main'))
+        append(host, sid, assistant('child', scope='child'))
+        history = reader.ClaudeReader([])
+        history.host_turn_ledger = lambda *a, **k: None
+        expected = session_dump(live.ClaudeFacade(history, StoreClient(host.store)), eid, 1)
+        def forbidden(*args, **kwargs):
+            raise AssertionError('stored source must not call replay/projector')
+        monkeypatch.setattr(RowProjector, 'project', forbidden)
+        monkeypatch.setattr(host.store, 'replay', forbidden)
+        actual = session_dump(stored_facade(live, history, host.store), eid, 1)
+        assert actual == expected
+        queue(host.store, sid)
+        with pytest.raises(ValueError, match='building'):
+            session_dump(stored_facade(live, history, host.store), eid, 1)
     finally:
         close(host)
 
@@ -436,9 +496,11 @@ def test_every_append_path_advances_to_newest_for_all_residencies(tmp_path, resi
             process.stderr.feed_eof()
             await asyncio.gather(stdout, stderr)
             current()
+            live_rows = host.rows('cc-' + sid)['rows']
             process.returncode = 0
             await session.exited()  # actual process_exit + process_drains_settled journaling
             current()
+            assert host.rows('cc-' + sid)['rows'] == live_rows
             before = host.rows('cc-' + sid)
             host.sessions.pop(sid, None)
             assert host.rows('cc-' + sid) == before

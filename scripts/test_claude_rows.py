@@ -138,7 +138,7 @@ def test_sqlite_projector_reproduces_the_same_goldens_and_reloads_every_event(tm
                 backend = SqliteRows(store, SID)  # a restart/eviction seam at every event, not just at the end
                 assert project_through(RowsSource(store), SID, RowProjector(backend))
                 assert backend.built_through == cursor
-        rows = [SqliteRows.decode(r[0]) for r in store.db.execute('SELECT body FROM rows ORDER BY ordinal')]
+        rows = [SqliteRows.decode(r[0], store, SID) for r in store.db.execute('SELECT body FROM rows ORDER BY ordinal')]
         for row in rows:
             row.pop('seq')
         assert projection_rows(rows) == json.loads(GOLDEN.read_text())[case]['projection']

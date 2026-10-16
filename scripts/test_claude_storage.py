@@ -378,7 +378,7 @@ def test_rows_and_events_share_the_one_read_commit_after_fsync(tmp_path, monkeyp
             writes = [n for n, sql in enumerate(trace) if sql.startswith(('INSERT INTO events',
                 'INSERT OR REPLACE INTO rows ', 'INSERT OR IGNORE INTO row_parts', 'INSERT OR REPLACE INTO row_sets'))]
             assert len(writes) >= 7 and min(writes) >= order[0] and max(writes) < trace.index('COMMIT')
-            row = json.loads(host.store.db.execute('SELECT body FROM rows').fetchone()[0])
+            row = SqliteRows.decode(host.store.db.execute('SELECT body FROM rows').fetchone()[0], host.store, session.sid)
             assert row['seq'] == 0 and row['prose_bytes'] == 5 and len(row['text_parts']) == 1
             assert session.rows.built_through == session.record['last_native_cursor']
             assert not session.infrastructure_error

@@ -410,6 +410,8 @@ copies into rows (about 0.5 s on a copy of the live store), journaled in `meta` 
 
 The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose
 bodies: `rows`, append-only `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`.
+Streamed text/thinking/tool-input witness lists live in row_parts, not growing copies in rows.body;
+row reads hydrate only that row's still-active lists. Superseded parts remain append-only witnesses.
 One shared `RowProjector`/`project_through` interprets the log for both the live writer and backfill.
 Every host append passes the synchronous rows hook, inside the existing native-read batch (or one
 append batch outside reads); rows never commit independently. A rollback erases that read's rows too.
@@ -457,6 +459,12 @@ not that unreadable sessions were silently accepted. remaining_sessions includes
 built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane still
 uses its existing replay until its separate rows-first change. Operator activation/restarts remain gated;
 never start a Host on a copy containing real records (reconstruction can schedule real recoveries).
+The offline proof tool reads an already-backfilled backup copy and raw files read-only:
+`python3 scripts/claude_rows_compare.py dump --store COPY --raw-root RAW --source replay --out REPLAY`
+and the same command with `--source rows --out ROWS`, then `compare REPLAY ROWS`.
+Both dumps must use the same copy; they contain private previews and belong under `/tmp/opencode/`.
+The rows source loads stored structure, parts, diagnostics and agent attribution through the same pane
+wire/body renderers, without replaying the projector. It refuses absent/building/behind row sets.
 
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.

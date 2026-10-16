@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Private, offline row proofs. Inputs are read-only; dumps contain private previews.
 
-U1 supports replay only. Keep dumps and backup-API copies under /tmp/opencode/.
+Replay and stored-rows sources share the pane's wire renderers, not a second projector.
+Keep dumps and backup-API copies under /tmp/opencode/.
 Each JSONL record is one (sid, scope): rows, main-only context, diagnostics,
 witnesses, and the main scope's per-page subagent activity/registry.
 """
@@ -164,6 +165,44 @@ def session_dump(facade, execution, generation):
     return result
 
 
+def stored_facade(live, history, store, **kwargs):
+    """Offline-only view of stored structure through the unchanged pane wire/body code.
+
+    No replay, RowProjector or projection driver is invoked. Activity groups are
+    rendered by the same _subagent_activity from persisted rows and agent_info.
+    This is a proof adapter, not the pane's rows-first implementation (U3).
+    """
+    from claude_headless.rows import SqliteRows
+
+    class StoredFacade(live.ClaudeFacade):
+        def _refresh(self, idx, until=None):
+            if getattr(idx, '_stored_loaded', False):
+                return
+            sid = idx.execution.removeprefix('cc-')
+            backend = SqliteRows(store, sid)
+            state = backend.state()
+            newest = store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+            if state is None or state['status'] != 'complete' or state['built_through'] != newest:
+                raise ValueError('stored row set is absent, building or behind its log')
+            idx.epoch = state['epoch']
+            idx.cursor = backend.built_through
+            idx.revision = newest
+            idx.rows = [SqliteRows.decode(r[0], store, sid) for r in store.db.execute(
+                'SELECT body FROM rows WHERE sid=? ORDER BY ordinal', (sid,))]
+            idx.by_origin = {row['origin']: row for row in idx.rows}
+            idx.diagnostics = [json.loads(r[0]) for r in store.db.execute(
+                "SELECT body FROM row_diagnostics WHERE sid=? ORDER BY json_extract(body,'$.revision'),scope,n", (sid,))]
+            idx.incidents = [json.loads(r[0]) for r in store.db.execute(
+                'SELECT body FROM row_incidents WHERE sid=? ORDER BY n', (sid,))]
+            idx.content_witnesses = {tuple(json.loads(r[0])) for r in store.db.execute(
+                "SELECT k FROM row_keys WHERE sid=? AND kind='witness'", (sid,))}
+            idx.agent_tasks, idx.child_tasks, idx.agent_info = backend.agent_tasks, backend.child_tasks, backend.agent_info
+            idx.status = 'complete'
+            idx._stored_loaded = True
+
+    return StoredFacade(history, StoreClient(store), **kwargs)
+
+
 def dump(args):
     directory = checked_store_dir(args.store)  # before importing or opening any Store
     tree = args.reference_tree or Path(__file__).resolve().parents[1]
@@ -188,8 +227,9 @@ def dump(args):
                         raise ValueError('events have no session record')
                     history = reader.ClaudeReader([])
                     history.host_turn_ledger = lambda *a, **kw: None
-                    facade = live.ClaudeFacade(history, StoreClient(store), index_records=10**9,
-                                               summary_limit=2**60, index_events=10**9)
+                    options = {'index_records': 10**9, 'summary_limit': 2**60, 'index_events': 10**9}
+                    facade = (stored_facade(live, history, store, **options) if args.source == 'rows' else
+                              live.ClaudeFacade(history, StoreClient(store), **options))
                     facade._deadline = float('inf')  # offline, not a live observer request
                     records = session_dump(facade, 'cc-' + sid, state['generation'])
                     count = sum(len(record['rows']) for record in records)
@@ -268,7 +308,7 @@ def main(argv=None):
     proof = commands.add_parser('dump')
     proof.add_argument('--store', required=True)
     proof.add_argument('--raw-root', required=True)
-    proof.add_argument('--source', choices=['replay'], required=True)
+    proof.add_argument('--source', choices=['replay', 'rows'], required=True)
     proof.add_argument('--out', required=True)
     proof.add_argument('--sessions', default='all')
     proof.add_argument('--reference-tree', type=Path)

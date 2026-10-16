@@ -1391,7 +1391,7 @@ class Host:
             sql += ' AND scope=? AND seq>=?'
             args.extend((scope, from_seq))
         found = self.store.db.execute(sql + f' ORDER BY {order} LIMIT ?', (*args, limit + 1)).fetchall()
-        values = [SqliteRows.decode(row[0]) for row in found[:limit]]
+        values = [SqliteRows.decode(row[0], self.store, sid) for row in found[:limit]]
         offset = max(0, int(incident_offset))
         incidents = [json.loads(r[0]) for r in self.store.db.execute(
             'SELECT body FROM row_incidents WHERE sid=? AND n>=? ORDER BY n LIMIT 100', (sid, offset))]
@@ -1414,7 +1414,7 @@ class Host:
         found = self.store.db.execute('SELECT body FROM rows WHERE sid=? AND scope=? AND '
             '(changed,seq)>(?,?) ORDER BY changed,seq LIMIT ?',
             (sid, scope, int(since_changed), int(after_seq), limit + 1)).fetchall()
-        values = [SqliteRows.decode(r[0]) for r in found[:limit]]
+        values = [SqliteRows.decode(r[0], self.store, sid) for r in found[:limit]]
         result.update(rows=values, has_more=len(found) > limit)
         if result['has_more']:
             result['next'] = [values[-1]['changed'], values[-1]['seq']]

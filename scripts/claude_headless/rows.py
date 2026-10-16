@@ -97,12 +97,61 @@ class SqliteRows:
         return self.store.cursor(seq) if seq else None
 
     @staticmethod
-    def decode(body):
+    def decode(body, store=None, sid=None):
         row = json.loads(body)
         # JSON object keys are strings; the projector's block maps have integer keys.
         for key in ('stream_types', 'final_blocks', 'thinking', 'text_bytes'):
             row[key] = {int(k): v for k, v in row[key].items()}
+        if row.pop('_parts_external', False):
+            if store is None or sid is None:
+                raise ValueError('external row parts require the owning store and session')
+            text_count = row.pop('_text_part_count')
+            thinking_counts = {n: t.pop('_part_count') for n, t in row['thinking'].items() if '_part_count' in t}
+            input_counts = {n: c.pop('_part_count') for n, c in enumerate(row['calls']) if '_part_count' in c}
+            row['text_parts'] = []
+            for n in thinking_counts:
+                row['thinking'][n]['parts'] = []
+            for n in input_counts:
+                row['calls'][n].update(partial=[], partial_hashes={})
+            if text_count or any(thinking_counts.values()) or any(input_counts.values()):
+                for record in store.db.execute('SELECT body FROM row_parts WHERE sid=? AND origin=? ORDER BY part',
+                                               (sid, row['origin'])):
+                    for part in json.loads(record[0]):
+                        if part[0] == 'text' and part[1][3] not in row['final_blocks']:
+                            row['text_parts'].append(part[1])
+                        elif part[0] == 'thinking' and part[1] in thinking_counts:
+                            row['thinking'][part[1]]['parts'].append(part[2])
+                        elif part[0] == 'input':
+                            for n in input_counts:
+                                call = row['calls'][n]
+                                if call['block'] == part[1]:
+                                    call['partial'].append(part[2])
+                                    call['partial_hashes'][part[2]] = part[3]
+            if (len(row['text_parts']) != text_count or
+                    any(len(row['thinking'][n]['parts']) != count for n, count in thinking_counts.items()) or
+                    any(len(row['calls'][n]['partial']) != count for n, count in input_counts.items())):
+                raise ValueError('row part witnesses incomplete')
         return row
+
+    @staticmethod
+    def encode(row):
+        # CF-03: metadata is small; streamed witness lists are append-only row_parts, not rewritten bodies.
+        body = {**row, '_parts_external': True, '_text_part_count': len(row['text_parts'])}
+        body.pop('text_parts')
+        body['thinking'] = {}
+        for n, summary in row['thinking'].items():
+            body['thinking'][n] = {k: v for k, v in summary.items() if k != 'parts'}
+            if 'parts' in summary:
+                body['thinking'][n]['_part_count'] = len(summary['parts'])
+        body['calls'] = []
+        for call in row['calls']:
+            item = dict(call)
+            if call['input_path'] == 'stream':
+                item.pop('partial', None)
+                item.pop('partial_hashes', None)
+                item['_part_count'] = len(call.get('partial', []))
+            body['calls'].append(item)
+        return _row_json(body)
 
     def row(self, origin):
         if origin not in self._rows:
@@ -110,7 +159,7 @@ class SqliteRows:
                                           (self.sid, origin)).fetchone()
             if found is None:
                 raise ValueError('row key names no row')
-            self._rows[origin] = self.decode(found[0])
+            self._rows[origin] = self.decode(found[0], self.store, self.sid)
         self._accessed[origin] = self._rows[origin]
         return self._rows[origin]
 
@@ -242,8 +291,8 @@ class SqliteRows:
         for row in self._accessed.values():
             # Keep each stream part's original witness, including parts superseded by a final.
             cursor = event['cursor']
-            parts = [('text', p) for p in row['text_parts'] if p[0] == cursor]
-            parts += [('thinking', n, p) for n, t in row['thinking'].items() for p in t.get('parts', []) if p[0] == cursor]
+            parts = [('text', p) for p in row['text_parts'][-1:] if p[0] == cursor]
+            parts += [('thinking', n, p) for n, t in row['thinking'].items() for p in t.get('parts', [])[-1:] if p[0] == cursor]
             parts += [('input', c['block'], cursor, c.get('partial_hashes', {}).get(cursor))
                       for c in row['calls'] if cursor in c.get('partial_hashes', {})]
             if parts:
@@ -251,7 +300,7 @@ class SqliteRows:
                                       (self.sid, row['origin'], self.stamp, _row_json(parts)))
             self.store.db.execute('INSERT OR REPLACE INTO rows VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                 (self.sid, row['scope'], row['seq'], row['ordinal'], row['origin'], row['generation'], row['kind'],
-                 row['uuid'], row['changed'], row['body_changed'], _row_json(row)))
+                 row['uuid'], row['changed'], row['body_changed'], self.encode(row)))
         self.data.update(built_through=self.stamp, as_of=self.stamp)
         self.save()
 
