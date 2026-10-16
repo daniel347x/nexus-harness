@@ -1955,7 +1955,7 @@ class ClaudeFacade:
                 return rows[number]
             page = self._row_reply(idx, 'rows', scope=rows.scope, from_seq=number, limit=1)
             if not page['rows']:
-                raise RowsUnavailable('stored activity boundary unavailable')
+                raise RowsUnavailable(idx.execution, 'stored activity boundary unavailable')
             return page['rows'][0]
         low = boundary(start - 1)['ordinal'] if has_agents and 0 < start <= len(rows) else -1
         high = boundary(end)['ordinal'] if has_agents and end < len(rows) else None
@@ -2022,7 +2022,7 @@ class ClaudeFacade:
                     break
                 next_after = page['next_after_ordinal']
                 if next_after <= after:
-                    raise RowsUnavailable('stored agent window made no progress')
+                    raise RowsUnavailable(idx.execution, 'stored agent window made no progress')
                 after = next_after
         if mode == 'delta' or continued:
             for scope in idx.counts:
