@@ -608,6 +608,149 @@
           {
             "model": null,
             "recordRef": 6,
+            "uuid": "join-cases",
+            "kind": "assistant",
+            "scope": "main",
+            "status": "stored",
+            "text": "",
+            "textBytes": 0,
+            "calls": [
+              {
+                "block": 0,
+                "id": "stored-call",
+                "name": "Read",
+                "inputBytes": 2,
+                "previewData": {
+                  "schemaVersion": 1,
+                  "status": "available",
+                  "value": {
+                    "kind": "object",
+                    "entries": []
+                  }
+                },
+                "callRef": 7,
+                "outputBytes": 6,
+                "status": "stored"
+              },
+              {
+                "block": 1,
+                "id": "error-call",
+                "name": "Bash",
+                "inputBytes": 2,
+                "previewData": {
+                  "schemaVersion": 1,
+                  "status": "available",
+                  "value": {
+                    "kind": "object",
+                    "entries": []
+                  }
+                },
+                "callRef": 8,
+                "outputBytes": 5,
+                "status": "error"
+              },
+              {
+                "block": 2,
+                "id": "pending-call",
+                "name": "Read",
+                "inputBytes": 2,
+                "previewData": {
+                  "schemaVersion": 1,
+                  "status": "available",
+                  "value": {
+                    "kind": "object",
+                    "entries": []
+                  }
+                },
+                "callRef": 9,
+                "outputBytes": null,
+                "status": "pending-or-missing"
+              }
+            ],
+            "orphanResults": [],
+            "thinking": [],
+            "partial": false,
+            "replays": 0,
+            "source": "host",
+            "time": 1800000005,
+            "generation": 1,
+            "provenance": "host-durable-feed",
+            "replayGenerations": [],
+            "seq": 5
+          },
+          {
+            "recordRef": 10,
+            "uuid": "join-results",
+            "kind": "user",
+            "scope": "main",
+            "status": "stored",
+            "text": "",
+            "textBytes": 0,
+            "calls": [],
+            "orphanResults": [],
+            "thinking": [],
+            "partial": false,
+            "replays": 0,
+            "source": "host",
+            "time": 1800000006,
+            "generation": 1,
+            "provenance": "host-durable-feed",
+            "replayGenerations": [],
+            "seq": 6
+          },
+          {
+            "model": null,
+            "recordRef": 11,
+            "uuid": null,
+            "kind": "assistant",
+            "scope": "main",
+            "status": "partial",
+            "text": "",
+            "textBytes": 0,
+            "calls": [
+              {
+                "block": 0,
+                "id": "stream-call",
+                "name": "Read",
+                "inputBytes": 24,
+                "previewData": {
+                  "schemaVersion": 1,
+                  "status": "available",
+                  "value": {
+                    "kind": "object",
+                    "entries": [
+                      [
+                        "file_path",
+                        {
+                          "kind": "string",
+                          "characters": 8,
+                          "jsonCharacters": 10,
+                          "head": "/fixture",
+                          "tail": "/fixture"
+                        }
+                      ]
+                    ]
+                  }
+                },
+                "callRef": 12,
+                "outputBytes": null,
+                "status": "not-final-fragment"
+              }
+            ],
+            "orphanResults": [],
+            "thinking": [],
+            "partial": true,
+            "replays": 0,
+            "source": "host",
+            "time": 1800000007,
+            "generation": 1,
+            "provenance": "host-durable-feed",
+            "replayGenerations": [],
+            "seq": 7
+          },
+          {
+            "model": null,
+            "recordRef": 13,
             "uuid": null,
             "kind": "assistant",
             "scope": "main",
@@ -620,15 +763,15 @@
             "partial": true,
             "replays": 0,
             "source": "host",
-            "time": 1800000005,
+            "time": 1800000010,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 5
+            "seq": 8
           },
           {
             "model": null,
-            "recordRef": 7,
+            "recordRef": 14,
             "uuid": "conflict",
             "kind": "assistant",
             "scope": "main",
@@ -641,15 +784,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000007,
+            "time": 1800000012,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 6
+            "seq": 9
           },
           {
             "model": null,
-            "recordRef": 8,
+            "recordRef": 15,
             "uuid": "anchor",
             "kind": "assistant",
             "scope": "main",
@@ -662,14 +805,14 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000012,
+            "time": 1800000017,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 7
+            "seq": 10
           },
           {
-            "recordRef": 9,
+            "recordRef": 16,
             "uuid": "task:foreground-tool",
             "kind": "task",
             "scope": "main",
@@ -682,15 +825,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000014,
+            "time": 1800000019,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 8
+            "seq": 11
           },
           {
             "model": null,
-            "recordRef": 10,
+            "recordRef": 17,
             "uuid": null,
             "kind": "assistant",
             "scope": "main",
@@ -703,14 +846,14 @@
             "partial": true,
             "replays": 0,
             "source": "host",
-            "time": 1800000016,
+            "time": 1800000021,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 9
+            "seq": 12
           },
           {
-            "recordRef": 11,
+            "recordRef": 18,
             "uuid": "result",
             "kind": "result",
             "scope": "main",
@@ -723,7 +866,7 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000020,
+            "time": 1800000025,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
@@ -737,11 +880,11 @@
                 "output_tokens": 3
               }
             },
-            "seq": 10
+            "seq": 13
           },
           {
             "model": null,
-            "recordRef": 12,
+            "recordRef": 19,
             "uuid": "page-0",
             "kind": "assistant",
             "scope": "main",
@@ -754,15 +897,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000024,
+            "time": 1800000029,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 11
+            "seq": 14
           },
           {
             "model": null,
-            "recordRef": 13,
+            "recordRef": 20,
             "uuid": "page-1",
             "kind": "assistant",
             "scope": "main",
@@ -775,15 +918,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000025,
+            "time": 1800000030,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 12
+            "seq": 15
           },
           {
             "model": null,
-            "recordRef": 14,
+            "recordRef": 21,
             "uuid": "page-2",
             "kind": "assistant",
             "scope": "main",
@@ -796,15 +939,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000026,
+            "time": 1800000031,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 13
+            "seq": 16
           },
           {
             "model": null,
-            "recordRef": 15,
+            "recordRef": 22,
             "uuid": "page-3",
             "kind": "assistant",
             "scope": "main",
@@ -817,15 +960,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000027,
+            "time": 1800000032,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 14
+            "seq": 17
           },
           {
             "model": null,
-            "recordRef": 16,
+            "recordRef": 23,
             "uuid": "page-4",
             "kind": "assistant",
             "scope": "main",
@@ -838,15 +981,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000028,
+            "time": 1800000033,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 15
+            "seq": 18
           },
           {
             "model": null,
-            "recordRef": 17,
+            "recordRef": 24,
             "uuid": "page-5",
             "kind": "assistant",
             "scope": "main",
@@ -859,15 +1002,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000029,
+            "time": 1800000034,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 16
+            "seq": 19
           },
           {
             "model": null,
-            "recordRef": 18,
+            "recordRef": 25,
             "uuid": "page-6",
             "kind": "assistant",
             "scope": "main",
@@ -880,15 +1023,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000030,
+            "time": 1800000035,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 17
+            "seq": 20
           },
           {
             "model": null,
-            "recordRef": 19,
+            "recordRef": 26,
             "uuid": "page-7",
             "kind": "assistant",
             "scope": "main",
@@ -901,15 +1044,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000031,
+            "time": 1800000036,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 18
+            "seq": 21
           },
           {
             "model": null,
-            "recordRef": 20,
+            "recordRef": 27,
             "uuid": "page-8",
             "kind": "assistant",
             "scope": "main",
@@ -922,15 +1065,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000032,
+            "time": 1800000037,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 19
+            "seq": 22
           },
           {
             "model": null,
-            "recordRef": 21,
+            "recordRef": 28,
             "uuid": "page-9",
             "kind": "assistant",
             "scope": "main",
@@ -943,15 +1086,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000033,
+            "time": 1800000038,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 20
+            "seq": 23
           },
           {
             "model": null,
-            "recordRef": 22,
+            "recordRef": 29,
             "uuid": "page-10",
             "kind": "assistant",
             "scope": "main",
@@ -964,15 +1107,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000034,
+            "time": 1800000039,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 21
+            "seq": 24
           },
           {
             "model": null,
-            "recordRef": 23,
+            "recordRef": 30,
             "uuid": "page-11",
             "kind": "assistant",
             "scope": "main",
@@ -985,15 +1128,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000035,
+            "time": 1800000040,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 22
+            "seq": 25
           },
           {
             "model": null,
-            "recordRef": 24,
+            "recordRef": 31,
             "uuid": "page-12",
             "kind": "assistant",
             "scope": "main",
@@ -1006,15 +1149,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000036,
+            "time": 1800000041,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 23
+            "seq": 26
           },
           {
             "model": null,
-            "recordRef": 25,
+            "recordRef": 32,
             "uuid": "page-13",
             "kind": "assistant",
             "scope": "main",
@@ -1027,15 +1170,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000037,
+            "time": 1800000042,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 24
+            "seq": 27
           },
           {
             "model": null,
-            "recordRef": 26,
+            "recordRef": 33,
             "uuid": "page-14",
             "kind": "assistant",
             "scope": "main",
@@ -1048,15 +1191,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000038,
+            "time": 1800000043,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 25
+            "seq": 28
           },
           {
             "model": null,
-            "recordRef": 27,
+            "recordRef": 34,
             "uuid": "page-15",
             "kind": "assistant",
             "scope": "main",
@@ -1069,15 +1212,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000039,
+            "time": 1800000044,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 26
+            "seq": 29
           },
           {
             "model": null,
-            "recordRef": 28,
+            "recordRef": 35,
             "uuid": "page-16",
             "kind": "assistant",
             "scope": "main",
@@ -1090,15 +1233,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000040,
+            "time": 1800000045,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 27
+            "seq": 30
           },
           {
             "model": null,
-            "recordRef": 29,
+            "recordRef": 36,
             "uuid": "page-17",
             "kind": "assistant",
             "scope": "main",
@@ -1111,15 +1254,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000041,
+            "time": 1800000046,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 28
+            "seq": 31
           },
           {
             "model": null,
-            "recordRef": 30,
+            "recordRef": 37,
             "uuid": "page-18",
             "kind": "assistant",
             "scope": "main",
@@ -1132,15 +1275,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000042,
+            "time": 1800000047,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 29
+            "seq": 32
           },
           {
             "model": null,
-            "recordRef": 31,
+            "recordRef": 38,
             "uuid": "page-19",
             "kind": "assistant",
             "scope": "main",
@@ -1153,15 +1296,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000043,
+            "time": 1800000048,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 30
+            "seq": 33
           },
           {
             "model": null,
-            "recordRef": 32,
+            "recordRef": 39,
             "uuid": "page-20",
             "kind": "assistant",
             "scope": "main",
@@ -1174,15 +1317,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000044,
+            "time": 1800000049,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 31
+            "seq": 34
           },
           {
             "model": null,
-            "recordRef": 33,
+            "recordRef": 40,
             "uuid": "page-21",
             "kind": "assistant",
             "scope": "main",
@@ -1195,15 +1338,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000045,
+            "time": 1800000050,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 32
+            "seq": 35
           },
           {
             "model": null,
-            "recordRef": 34,
+            "recordRef": 41,
             "uuid": "page-22",
             "kind": "assistant",
             "scope": "main",
@@ -1216,15 +1359,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000046,
+            "time": 1800000051,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 33
+            "seq": 36
           },
           {
             "model": null,
-            "recordRef": 35,
+            "recordRef": 42,
             "uuid": "page-23",
             "kind": "assistant",
             "scope": "main",
@@ -1237,15 +1380,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000047,
+            "time": 1800000052,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 34
+            "seq": 37
           },
           {
             "model": null,
-            "recordRef": 36,
+            "recordRef": 43,
             "uuid": "page-24",
             "kind": "assistant",
             "scope": "main",
@@ -1258,15 +1401,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000048,
+            "time": 1800000053,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 35
+            "seq": 38
           },
           {
             "model": null,
-            "recordRef": 37,
+            "recordRef": 44,
             "uuid": "page-25",
             "kind": "assistant",
             "scope": "main",
@@ -1279,15 +1422,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000049,
+            "time": 1800000054,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 36
+            "seq": 39
           },
           {
             "model": null,
-            "recordRef": 38,
+            "recordRef": 45,
             "uuid": "page-26",
             "kind": "assistant",
             "scope": "main",
@@ -1300,15 +1443,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000050,
+            "time": 1800000055,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 37
+            "seq": 40
           },
           {
             "model": null,
-            "recordRef": 39,
+            "recordRef": 46,
             "uuid": "page-27",
             "kind": "assistant",
             "scope": "main",
@@ -1321,15 +1464,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000051,
+            "time": 1800000056,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 38
+            "seq": 41
           },
           {
             "model": null,
-            "recordRef": 40,
+            "recordRef": 47,
             "uuid": "page-28",
             "kind": "assistant",
             "scope": "main",
@@ -1342,15 +1485,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000052,
+            "time": 1800000057,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 39
+            "seq": 42
           },
           {
             "model": null,
-            "recordRef": 41,
+            "recordRef": 48,
             "uuid": "page-29",
             "kind": "assistant",
             "scope": "main",
@@ -1363,15 +1506,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000053,
+            "time": 1800000058,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 40
+            "seq": 43
           },
           {
             "model": null,
-            "recordRef": 42,
+            "recordRef": 49,
             "uuid": "page-30",
             "kind": "assistant",
             "scope": "main",
@@ -1384,15 +1527,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000054,
+            "time": 1800000059,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 41
+            "seq": 44
           },
           {
             "model": null,
-            "recordRef": 43,
+            "recordRef": 50,
             "uuid": "page-31",
             "kind": "assistant",
             "scope": "main",
@@ -1405,15 +1548,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000055,
+            "time": 1800000060,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 42
+            "seq": 45
           },
           {
             "model": null,
-            "recordRef": 44,
+            "recordRef": 51,
             "uuid": "page-32",
             "kind": "assistant",
             "scope": "main",
@@ -1426,15 +1569,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000056,
+            "time": 1800000061,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 43
+            "seq": 46
           },
           {
             "model": null,
-            "recordRef": 45,
+            "recordRef": 52,
             "uuid": "page-33",
             "kind": "assistant",
             "scope": "main",
@@ -1447,15 +1590,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000057,
+            "time": 1800000062,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 44
+            "seq": 47
           },
           {
             "model": null,
-            "recordRef": 46,
+            "recordRef": 53,
             "uuid": "page-34",
             "kind": "assistant",
             "scope": "main",
@@ -1468,15 +1611,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000058,
+            "time": 1800000063,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 45
+            "seq": 48
           },
           {
             "model": null,
-            "recordRef": 47,
+            "recordRef": 54,
             "uuid": "page-35",
             "kind": "assistant",
             "scope": "main",
@@ -1489,15 +1632,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000059,
+            "time": 1800000064,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 46
+            "seq": 49
           },
           {
             "model": null,
-            "recordRef": 48,
+            "recordRef": 55,
             "uuid": "page-36",
             "kind": "assistant",
             "scope": "main",
@@ -1510,15 +1653,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000060,
+            "time": 1800000065,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 47
+            "seq": 50
           },
           {
             "model": null,
-            "recordRef": 49,
+            "recordRef": 56,
             "uuid": "page-37",
             "kind": "assistant",
             "scope": "main",
@@ -1531,15 +1674,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000061,
+            "time": 1800000066,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 48
+            "seq": 51
           },
           {
             "model": null,
-            "recordRef": 50,
+            "recordRef": 57,
             "uuid": "page-38",
             "kind": "assistant",
             "scope": "main",
@@ -1552,15 +1695,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000062,
+            "time": 1800000067,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 49
+            "seq": 52
           },
           {
             "model": null,
-            "recordRef": 51,
+            "recordRef": 58,
             "uuid": "page-39",
             "kind": "assistant",
             "scope": "main",
@@ -1573,15 +1716,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000063,
+            "time": 1800000068,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 50
+            "seq": 53
           },
           {
             "model": null,
-            "recordRef": 52,
+            "recordRef": 59,
             "uuid": "page-40",
             "kind": "assistant",
             "scope": "main",
@@ -1594,15 +1737,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000064,
+            "time": 1800000069,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 51
+            "seq": 54
           },
           {
             "model": null,
-            "recordRef": 53,
+            "recordRef": 60,
             "uuid": "page-41",
             "kind": "assistant",
             "scope": "main",
@@ -1615,15 +1758,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000065,
+            "time": 1800000070,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 52
+            "seq": 55
           },
           {
             "model": null,
-            "recordRef": 54,
+            "recordRef": 61,
             "uuid": "page-42",
             "kind": "assistant",
             "scope": "main",
@@ -1636,15 +1779,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000066,
+            "time": 1800000071,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 53
+            "seq": 56
           },
           {
             "model": null,
-            "recordRef": 55,
+            "recordRef": 62,
             "uuid": "page-43",
             "kind": "assistant",
             "scope": "main",
@@ -1657,15 +1800,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000067,
+            "time": 1800000072,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 54
+            "seq": 57
           },
           {
             "model": null,
-            "recordRef": 56,
+            "recordRef": 63,
             "uuid": "page-44",
             "kind": "assistant",
             "scope": "main",
@@ -1678,15 +1821,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000068,
+            "time": 1800000073,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 55
+            "seq": 58
           },
           {
             "model": null,
-            "recordRef": 57,
+            "recordRef": 64,
             "uuid": "page-45",
             "kind": "assistant",
             "scope": "main",
@@ -1699,15 +1842,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000069,
+            "time": 1800000074,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 56
+            "seq": 59
           },
           {
             "model": null,
-            "recordRef": 58,
+            "recordRef": 65,
             "uuid": "page-46",
             "kind": "assistant",
             "scope": "main",
@@ -1720,15 +1863,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000070,
+            "time": 1800000075,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 57
+            "seq": 60
           },
           {
             "model": null,
-            "recordRef": 59,
+            "recordRef": 66,
             "uuid": "page-47",
             "kind": "assistant",
             "scope": "main",
@@ -1741,15 +1884,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000071,
+            "time": 1800000076,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 58
+            "seq": 61
           },
           {
             "model": null,
-            "recordRef": 60,
+            "recordRef": 67,
             "uuid": "page-48",
             "kind": "assistant",
             "scope": "main",
@@ -1762,15 +1905,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000072,
+            "time": 1800000077,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 59
+            "seq": 62
           },
           {
             "model": null,
-            "recordRef": 61,
+            "recordRef": 68,
             "uuid": "page-49",
             "kind": "assistant",
             "scope": "main",
@@ -1783,15 +1926,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000073,
+            "time": 1800000078,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 60
+            "seq": 63
           },
           {
             "model": null,
-            "recordRef": 62,
+            "recordRef": 69,
             "uuid": "page-50",
             "kind": "assistant",
             "scope": "main",
@@ -1804,15 +1947,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000074,
+            "time": 1800000079,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 61
+            "seq": 64
           },
           {
             "model": null,
-            "recordRef": 63,
+            "recordRef": 70,
             "uuid": "page-51",
             "kind": "assistant",
             "scope": "main",
@@ -1825,15 +1968,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000075,
+            "time": 1800000080,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 62
+            "seq": 65
           },
           {
             "model": null,
-            "recordRef": 64,
+            "recordRef": 71,
             "uuid": "page-52",
             "kind": "assistant",
             "scope": "main",
@@ -1846,15 +1989,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000076,
+            "time": 1800000081,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 63
+            "seq": 66
           },
           {
             "model": null,
-            "recordRef": 65,
+            "recordRef": 72,
             "uuid": "page-53",
             "kind": "assistant",
             "scope": "main",
@@ -1867,15 +2010,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000077,
+            "time": 1800000082,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 64
+            "seq": 67
           },
           {
             "model": null,
-            "recordRef": 66,
+            "recordRef": 73,
             "uuid": "page-54",
             "kind": "assistant",
             "scope": "main",
@@ -1888,15 +2031,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000078,
+            "time": 1800000083,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 65
+            "seq": 68
           },
           {
             "model": null,
-            "recordRef": 67,
+            "recordRef": 74,
             "uuid": "page-55",
             "kind": "assistant",
             "scope": "main",
@@ -1909,15 +2052,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000079,
+            "time": 1800000084,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 66
+            "seq": 69
           },
           {
             "model": null,
-            "recordRef": 68,
+            "recordRef": 75,
             "uuid": "page-56",
             "kind": "assistant",
             "scope": "main",
@@ -1930,15 +2073,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000080,
+            "time": 1800000085,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 67
+            "seq": 70
           },
           {
             "model": null,
-            "recordRef": 69,
+            "recordRef": 76,
             "uuid": "page-57",
             "kind": "assistant",
             "scope": "main",
@@ -1951,15 +2094,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000081,
+            "time": 1800000086,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 68
+            "seq": 71
           },
           {
             "model": null,
-            "recordRef": 70,
+            "recordRef": 77,
             "uuid": "page-58",
             "kind": "assistant",
             "scope": "main",
@@ -1972,15 +2115,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000082,
+            "time": 1800000087,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 69
+            "seq": 72
           },
           {
             "model": null,
-            "recordRef": 71,
+            "recordRef": 78,
             "uuid": "page-59",
             "kind": "assistant",
             "scope": "main",
@@ -1993,15 +2136,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000083,
+            "time": 1800000088,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 70
+            "seq": 73
           },
           {
             "model": null,
-            "recordRef": 72,
+            "recordRef": 79,
             "uuid": "page-60",
             "kind": "assistant",
             "scope": "main",
@@ -2014,15 +2157,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000084,
+            "time": 1800000089,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 71
+            "seq": 74
           },
           {
             "model": null,
-            "recordRef": 73,
+            "recordRef": 80,
             "uuid": "page-61",
             "kind": "assistant",
             "scope": "main",
@@ -2035,15 +2178,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000085,
+            "time": 1800000090,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 72
+            "seq": 75
           },
           {
             "model": null,
-            "recordRef": 74,
+            "recordRef": 81,
             "uuid": "page-62",
             "kind": "assistant",
             "scope": "main",
@@ -2056,15 +2199,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000086,
+            "time": 1800000091,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 73
+            "seq": 76
           },
           {
             "model": null,
-            "recordRef": 75,
+            "recordRef": 82,
             "uuid": "page-63",
             "kind": "assistant",
             "scope": "main",
@@ -2077,15 +2220,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000087,
+            "time": 1800000092,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 74
+            "seq": 77
           },
           {
             "model": null,
-            "recordRef": 76,
+            "recordRef": 83,
             "uuid": "page-64",
             "kind": "assistant",
             "scope": "main",
@@ -2098,15 +2241,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000088,
+            "time": 1800000093,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 75
+            "seq": 78
           },
           {
             "model": null,
-            "recordRef": 77,
+            "recordRef": 84,
             "uuid": "page-65",
             "kind": "assistant",
             "scope": "main",
@@ -2119,15 +2262,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000089,
+            "time": 1800000094,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 76
+            "seq": 79
           },
           {
             "model": null,
-            "recordRef": 78,
+            "recordRef": 85,
             "uuid": "page-66",
             "kind": "assistant",
             "scope": "main",
@@ -2140,15 +2283,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000090,
+            "time": 1800000095,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 77
+            "seq": 80
           },
           {
             "model": null,
-            "recordRef": 79,
+            "recordRef": 86,
             "uuid": "page-67",
             "kind": "assistant",
             "scope": "main",
@@ -2161,15 +2304,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000091,
+            "time": 1800000096,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 78
+            "seq": 81
           },
           {
             "model": null,
-            "recordRef": 80,
+            "recordRef": 87,
             "uuid": "page-68",
             "kind": "assistant",
             "scope": "main",
@@ -2182,15 +2325,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000092,
+            "time": 1800000097,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 79
+            "seq": 82
           },
           {
             "model": null,
-            "recordRef": 81,
+            "recordRef": 88,
             "uuid": "page-69",
             "kind": "assistant",
             "scope": "main",
@@ -2203,15 +2346,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000093,
+            "time": 1800000098,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 80
+            "seq": 83
           },
           {
             "model": null,
-            "recordRef": 82,
+            "recordRef": 89,
             "uuid": "page-70",
             "kind": "assistant",
             "scope": "main",
@@ -2224,15 +2367,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000094,
+            "time": 1800000099,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 81
+            "seq": 84
           },
           {
             "model": null,
-            "recordRef": 83,
+            "recordRef": 90,
             "uuid": "page-71",
             "kind": "assistant",
             "scope": "main",
@@ -2245,15 +2388,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000095,
+            "time": 1800000100,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 82
+            "seq": 85
           },
           {
             "model": null,
-            "recordRef": 84,
+            "recordRef": 91,
             "uuid": "page-72",
             "kind": "assistant",
             "scope": "main",
@@ -2266,15 +2409,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000096,
+            "time": 1800000101,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 83
+            "seq": 86
           },
           {
             "model": null,
-            "recordRef": 85,
+            "recordRef": 92,
             "uuid": "page-73",
             "kind": "assistant",
             "scope": "main",
@@ -2287,15 +2430,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000097,
+            "time": 1800000102,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 84
+            "seq": 87
           },
           {
             "model": null,
-            "recordRef": 86,
+            "recordRef": 93,
             "uuid": "page-74",
             "kind": "assistant",
             "scope": "main",
@@ -2308,15 +2451,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000098,
+            "time": 1800000103,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 85
+            "seq": 88
           },
           {
             "model": null,
-            "recordRef": 87,
+            "recordRef": 94,
             "uuid": "page-75",
             "kind": "assistant",
             "scope": "main",
@@ -2329,15 +2472,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000099,
+            "time": 1800000104,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 86
+            "seq": 89
           },
           {
             "model": null,
-            "recordRef": 88,
+            "recordRef": 95,
             "uuid": "page-76",
             "kind": "assistant",
             "scope": "main",
@@ -2350,15 +2493,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000100,
+            "time": 1800000105,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 87
+            "seq": 90
           },
           {
             "model": null,
-            "recordRef": 89,
+            "recordRef": 96,
             "uuid": "page-77",
             "kind": "assistant",
             "scope": "main",
@@ -2371,15 +2514,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000101,
+            "time": 1800000106,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 88
+            "seq": 91
           },
           {
             "model": null,
-            "recordRef": 90,
+            "recordRef": 97,
             "uuid": "page-78",
             "kind": "assistant",
             "scope": "main",
@@ -2392,15 +2535,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000102,
+            "time": 1800000107,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 89
+            "seq": 92
           },
           {
             "model": null,
-            "recordRef": 91,
+            "recordRef": 98,
             "uuid": "page-79",
             "kind": "assistant",
             "scope": "main",
@@ -2413,15 +2556,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000103,
+            "time": 1800000108,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 90
+            "seq": 93
           },
           {
             "model": null,
-            "recordRef": 92,
+            "recordRef": 99,
             "uuid": "page-80",
             "kind": "assistant",
             "scope": "main",
@@ -2434,15 +2577,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000104,
+            "time": 1800000109,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 91
+            "seq": 94
           },
           {
             "model": null,
-            "recordRef": 93,
+            "recordRef": 100,
             "uuid": "page-81",
             "kind": "assistant",
             "scope": "main",
@@ -2455,15 +2598,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000105,
+            "time": 1800000110,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 92
+            "seq": 95
           },
           {
             "model": null,
-            "recordRef": 94,
+            "recordRef": 101,
             "uuid": "page-82",
             "kind": "assistant",
             "scope": "main",
@@ -2476,15 +2619,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000106,
+            "time": 1800000111,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 93
+            "seq": 96
           },
           {
             "model": null,
-            "recordRef": 95,
+            "recordRef": 102,
             "uuid": "page-83",
             "kind": "assistant",
             "scope": "main",
@@ -2497,15 +2640,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000107,
+            "time": 1800000112,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 94
+            "seq": 97
           },
           {
             "model": null,
-            "recordRef": 96,
+            "recordRef": 103,
             "uuid": "page-84",
             "kind": "assistant",
             "scope": "main",
@@ -2518,15 +2661,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000108,
+            "time": 1800000113,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 95
+            "seq": 98
           },
           {
             "model": null,
-            "recordRef": 97,
+            "recordRef": 104,
             "uuid": "page-85",
             "kind": "assistant",
             "scope": "main",
@@ -2539,15 +2682,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000109,
+            "time": 1800000114,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 96
+            "seq": 99
           },
           {
             "model": null,
-            "recordRef": 98,
+            "recordRef": 105,
             "uuid": "page-86",
             "kind": "assistant",
             "scope": "main",
@@ -2560,15 +2703,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000110,
+            "time": 1800000115,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 97
+            "seq": 100
           },
           {
             "model": null,
-            "recordRef": 99,
+            "recordRef": 106,
             "uuid": "page-87",
             "kind": "assistant",
             "scope": "main",
@@ -2581,15 +2724,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000111,
+            "time": 1800000116,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 98
+            "seq": 101
           },
           {
             "model": null,
-            "recordRef": 100,
+            "recordRef": 107,
             "uuid": "page-88",
             "kind": "assistant",
             "scope": "main",
@@ -2602,15 +2745,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000112,
+            "time": 1800000117,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 99
+            "seq": 102
           },
           {
             "model": null,
-            "recordRef": 101,
+            "recordRef": 108,
             "uuid": "page-89",
             "kind": "assistant",
             "scope": "main",
@@ -2623,15 +2766,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000113,
+            "time": 1800000118,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 100
+            "seq": 103
           },
           {
             "model": null,
-            "recordRef": 102,
+            "recordRef": 109,
             "uuid": "page-90",
             "kind": "assistant",
             "scope": "main",
@@ -2644,15 +2787,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000114,
+            "time": 1800000119,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 101
+            "seq": 104
           },
           {
             "model": null,
-            "recordRef": 103,
+            "recordRef": 110,
             "uuid": "page-91",
             "kind": "assistant",
             "scope": "main",
@@ -2665,15 +2808,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000115,
+            "time": 1800000120,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 102
+            "seq": 105
           },
           {
             "model": null,
-            "recordRef": 104,
+            "recordRef": 111,
             "uuid": "page-92",
             "kind": "assistant",
             "scope": "main",
@@ -2686,15 +2829,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000116,
+            "time": 1800000121,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 103
+            "seq": 106
           },
           {
             "model": null,
-            "recordRef": 105,
+            "recordRef": 112,
             "uuid": "page-93",
             "kind": "assistant",
             "scope": "main",
@@ -2707,15 +2850,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000117,
+            "time": 1800000122,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 104
+            "seq": 107
           },
           {
             "model": null,
-            "recordRef": 106,
+            "recordRef": 113,
             "uuid": "page-94",
             "kind": "assistant",
             "scope": "main",
@@ -2728,15 +2871,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000118,
+            "time": 1800000123,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 105
+            "seq": 108
           },
           {
             "model": null,
-            "recordRef": 107,
+            "recordRef": 114,
             "uuid": "page-95",
             "kind": "assistant",
             "scope": "main",
@@ -2749,15 +2892,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000119,
+            "time": 1800000124,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 106
+            "seq": 109
           },
           {
             "model": null,
-            "recordRef": 108,
+            "recordRef": 115,
             "uuid": "page-96",
             "kind": "assistant",
             "scope": "main",
@@ -2770,15 +2913,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000120,
+            "time": 1800000125,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 107
+            "seq": 110
           },
           {
             "model": null,
-            "recordRef": 109,
+            "recordRef": 116,
             "uuid": "page-97",
             "kind": "assistant",
             "scope": "main",
@@ -2791,15 +2934,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000121,
+            "time": 1800000126,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 108
+            "seq": 111
           },
           {
             "model": null,
-            "recordRef": 110,
+            "recordRef": 117,
             "uuid": "page-98",
             "kind": "assistant",
             "scope": "main",
@@ -2812,15 +2955,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000122,
+            "time": 1800000127,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 109
+            "seq": 112
           },
           {
             "model": null,
-            "recordRef": 111,
+            "recordRef": 118,
             "uuid": "page-99",
             "kind": "assistant",
             "scope": "main",
@@ -2833,15 +2976,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000123,
+            "time": 1800000128,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 110
+            "seq": 113
           },
           {
             "model": null,
-            "recordRef": 112,
+            "recordRef": 119,
             "uuid": "page-100",
             "kind": "assistant",
             "scope": "main",
@@ -2854,15 +2997,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000124,
+            "time": 1800000129,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 111
+            "seq": 114
           },
           {
             "model": null,
-            "recordRef": 113,
+            "recordRef": 120,
             "uuid": "page-101",
             "kind": "assistant",
             "scope": "main",
@@ -2875,15 +3018,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000125,
+            "time": 1800000130,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 112
+            "seq": 115
           },
           {
             "model": null,
-            "recordRef": 114,
+            "recordRef": 121,
             "uuid": "page-102",
             "kind": "assistant",
             "scope": "main",
@@ -2896,15 +3039,15 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000126,
+            "time": 1800000131,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 113
+            "seq": 116
           },
           {
             "model": null,
-            "recordRef": 115,
+            "recordRef": 122,
             "uuid": "page-103",
             "kind": "assistant",
             "scope": "main",
@@ -2917,18 +3060,18 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000127,
+            "time": 1800000132,
             "generation": 2,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
-            "seq": 114
+            "seq": 117
           }
         ],
         "context": "[USER]\nreceipt-proved human\n\n---\n\n[ASSISTANT]\nbefore tool\n\n---\n\n[ASSISTANT]\npage row 0\n\n---\n\n[ASSISTANT]\npage row 1\n\n---\n\n[ASSISTANT]\npage row 2\n\n---\n\n[ASSISTANT]\npage row 3\n\n---\n\n[ASSISTANT]\npage row 4\n\n---\n\n[ASSISTANT]\npage row 5\n\n---\n\n[ASSISTANT]\npage row 6\n\n---\n\n[ASSISTANT]\npage row 7\n\n---\n\n[ASSISTANT]\npage row 8\n\n---\n\n[ASSISTANT]\npage row 9\n\n---\n\n[ASSISTANT]\npage row 10\n\n---\n\n[ASSISTANT]\npage row 11\n\n---\n\n[ASSISTANT]\npage row 12\n\n---\n\n[ASSISTANT]\npage row 13\n\n---\n\n[ASSISTANT]\npage row 14\n\n---\n\n[ASSISTANT]\npage row 15\n\n---\n\n[ASSISTANT]\npage row 16\n\n---\n\n[ASSISTANT]\npage row 17\n\n---\n\n[ASSISTANT]\npage row 18\n\n---\n\n[ASSISTANT]\npage row 19\n\n---\n\n[ASSISTANT]\npage row 20\n\n---\n\n[ASSISTANT]\npage row 21\n\n---\n\n[ASSISTANT]\npage row 22\n\n---\n\n[ASSISTANT]\npage row 23\n\n---\n\n[ASSISTANT]\npage row 24\n\n---\n\n[ASSISTANT]\npage row 25\n\n---\n\n[ASSISTANT]\npage row 26\n\n---\n\n[ASSISTANT]\npage row 27\n\n---\n\n[ASSISTANT]\npage row 28\n\n---\n\n[ASSISTANT]\npage row 29\n\n---\n\n[ASSISTANT]\npage row 30\n\n---\n\n[ASSISTANT]\npage row 31\n\n---\n\n[ASSISTANT]\npage row 32\n\n---\n\n[ASSISTANT]\npage row 33\n\n---\n\n[ASSISTANT]\npage row 34\n\n---\n\n[ASSISTANT]\npage row 35\n\n---\n\n[ASSISTANT]\npage row 36\n\n---\n\n[ASSISTANT]\npage row 37\n\n---\n\n[ASSISTANT]\npage row 38\n\n---\n\n[ASSISTANT]\npage row 39\n\n---\n\n[ASSISTANT]\npage row 40\n\n---\n\n[ASSISTANT]\npage row 41\n\n---\n\n[ASSISTANT]\npage row 42\n\n---\n\n[ASSISTANT]\npage row 43\n\n---\n\n[ASSISTANT]\npage row 44\n\n---\n\n[ASSISTANT]\npage row 45\n\n---\n\n[ASSISTANT]\npage row 46\n\n---\n\n[ASSISTANT]\npage row 47\n\n---\n\n[ASSISTANT]\npage row 48\n\n---\n\n[ASSISTANT]\npage row 49\n\n---\n\n[ASSISTANT]\npage row 50\n\n---\n\n[ASSISTANT]\npage row 51\n\n---\n\n[ASSISTANT]\npage row 52\n\n---\n\n[ASSISTANT]\npage row 53\n\n---\n\n[ASSISTANT]\npage row 54\n\n---\n\n[ASSISTANT]\npage row 55\n\n---\n\n[ASSISTANT]\npage row 56\n\n---\n\n[ASSISTANT]\npage row 57\n\n---\n\n[ASSISTANT]\npage row 58\n\n---\n\n[ASSISTANT]\npage row 59\n\n---\n\n[ASSISTANT]\npage row 60\n\n---\n\n[ASSISTANT]\npage row 61\n\n---\n\n[ASSISTANT]\npage row 62\n\n---\n\n[ASSISTANT]\npage row 63\n\n---\n\n[ASSISTANT]\npage row 64\n\n---\n\n[ASSISTANT]\npage row 65\n\n---\n\n[ASSISTANT]\npage row 66\n\n---\n\n[ASSISTANT]\npage row 67\n\n---\n\n[ASSISTANT]\npage row 68\n\n---\n\n[ASSISTANT]\npage row 69\n\n---\n\n[ASSISTANT]\npage row 70\n\n---\n\n[ASSISTANT]\npage row 71\n\n---\n\n[ASSISTANT]\npage row 72\n\n---\n\n[ASSISTANT]\npage row 73\n\n---\n\n[ASSISTANT]\npage row 74\n\n---\n\n[ASSISTANT]\npage row 75\n\n---\n\n[ASSISTANT]\npage row 76\n\n---\n\n[ASSISTANT]\npage row 77\n\n---\n\n[ASSISTANT]\npage row 78\n\n---\n\n[ASSISTANT]\npage row 79\n\n---\n\n[ASSISTANT]\npage row 80\n\n---\n\n[ASSISTANT]\npage row 81\n\n---\n\n[ASSISTANT]\npage row 82\n\n---\n\n[ASSISTANT]\npage row 83\n\n---\n\n[ASSISTANT]\npage row 84\n\n---\n\n[ASSISTANT]\npage row 85\n\n---\n\n[ASSISTANT]\npage row 86\n\n---\n\n[ASSISTANT]\npage row 87\n\n---\n\n[ASSISTANT]\npage row 88\n\n---\n\n[ASSISTANT]\npage row 89\n\n---\n\n[ASSISTANT]\npage row 90\n\n---\n\n[ASSISTANT]\npage row 91\n\n---\n\n[ASSISTANT]\npage row 92\n\n---\n\n[ASSISTANT]\npage row 93\n\n---\n\n[ASSISTANT]\npage row 94\n\n---\n\n[ASSISTANT]\npage row 95\n\n---\n\n[ASSISTANT]\npage row 96\n\n---\n\n[ASSISTANT]\npage row 97\n\n---\n\n[ASSISTANT]\npage row 98\n\n---\n\n[ASSISTANT]\npage row 99\n\n---\n\n[ASSISTANT]\npage row 100\n\n---\n\n[ASSISTANT]\npage row 101\n\n---\n\n[ASSISTANT]\npage row 102\n\n---\n\n[ASSISTANT]\npage row 103",
         "diagnostics": [
           {
-            "cursor": "store:8",
-            "status": "partial-final-identity-conflict",
+            "cursor": "store:11",
+            "status": "overlapping-message-stream",
             "generation": 1
           },
           {
@@ -2937,17 +3080,22 @@
             "generation": 1
           },
           {
-            "cursor": "store:17",
+            "cursor": "store:18",
+            "status": "partial-final-identity-conflict",
+            "generation": 1
+          },
+          {
+            "cursor": "store:22",
             "status": "overlapping-message-stream",
             "generation": 1
           },
           {
-            "cursor": "store:18",
+            "cursor": "store:23",
             "status": "unsupported:unsupported partial content block",
             "generation": 1
           },
           {
-            "cursor": "store:23",
+            "cursor": "store:28",
             "status": "unknown_frame",
             "generation": 1
           }
@@ -2964,6 +3112,12 @@
             "main",
             "conflict",
             "204197445d5e31ba4260b08dc37b5097a74487d0edd4f5047c8b07497eb986bf"
+          ],
+          [
+            "assistant",
+            "main",
+            "join-cases",
+            "0465b8d50b91b344f6dee2e257d3624a23e931b7024a854c23f01d9e77155166"
           ],
           [
             "assistant",
@@ -3598,6 +3752,12 @@
           [
             "user",
             "main",
+            "join-results",
+            "0ef379490f0d3885f21c234f14fdf4d9b78147eec25174fd83ae87f92f593b84"
+          ],
+          [
+            "user",
+            "main",
             "output-1",
             "f794b6e3fa04cb83dbdcd64975630b80ef5ac5ad815d9c7b23195c1e59ad510a"
           ],
@@ -3625,40 +3785,40 @@
             "subagentActivity": [
               {
                 "agent": "agent-call",
-                "time": 1800000008,
-                "ordinal": 7,
+                "time": 1800000013,
+                "ordinal": 10,
                 "generation": 1,
-                "key": "116",
+                "key": "123",
                 "type": "task",
                 "status": "task_started",
                 "taskType": "local_agent",
                 "taskStatus": null,
                 "description": "Fixture agent",
                 "summary": null,
-                "after": 6
+                "after": 9
               },
               {
                 "agent": "agent-call",
-                "time": 1800000009,
-                "ordinal": 8,
+                "time": 1800000014,
+                "ordinal": 11,
                 "generation": 1,
-                "key": "117:text",
+                "key": "124:text",
                 "type": "text",
                 "text": "child prose",
                 "textBytes": 11,
-                "after": 6
+                "after": 9
               },
               {
                 "agent": "agent-call",
-                "time": 1800000009,
-                "ordinal": 8,
+                "time": 1800000014,
+                "ordinal": 11,
                 "generation": 1,
-                "key": "117:1:child-call",
+                "key": "124:1:child-call",
                 "type": "call",
                 "name": "Bash",
                 "id": "child-call",
                 "block": 1,
-                "callRef": 118,
+                "callRef": 125,
                 "status": "pending-or-missing",
                 "previewData": {
                   "schemaVersion": 1,
@@ -3681,35 +3841,35 @@
                 },
                 "inputBytes": 19,
                 "outputBytes": null,
-                "after": 6
+                "after": 9
               },
               {
                 "agent": "agent-call",
-                "time": 1800000010,
-                "ordinal": 9,
+                "time": 1800000015,
+                "ordinal": 12,
                 "generation": 1,
-                "key": "119",
+                "key": "126",
                 "type": "task",
                 "status": "task_notification",
                 "taskType": null,
                 "taskStatus": "completed",
                 "description": null,
                 "summary": "Nested done",
-                "after": 6
+                "after": 9
               },
               {
                 "agent": "agent-call",
-                "time": 1800000013,
-                "ordinal": 11,
+                "time": 1800000018,
+                "ordinal": 14,
                 "generation": 1,
-                "key": "120",
+                "key": "127",
                 "type": "task",
                 "status": "task_notification",
                 "taskType": null,
                 "taskStatus": "completed",
                 "description": null,
                 "summary": "Agent done",
-                "after": 7
+                "after": 10
               }
             ],
             "subagents": [
@@ -3721,8 +3881,8 @@
                 "description": "Fixture agent",
                 "subagentType": "Explore",
                 "state": "completed",
-                "started": 1800000008,
-                "finished": 1800000013
+                "started": 1800000013,
+                "finished": 1800000018
               }
             ]
           },
@@ -3737,8 +3897,8 @@
                 "description": "Fixture agent",
                 "subagentType": "Explore",
                 "state": "completed",
-                "started": 1800000008,
-                "finished": 1800000013
+                "started": 1800000013,
+                "finished": 1800000018
               }
             ]
           }
@@ -3749,7 +3909,7 @@
         "scope": "agent:agent-call",
         "rows": [
           {
-            "recordRef": 116,
+            "recordRef": 123,
             "uuid": "task:agent-task:task_started",
             "kind": "task",
             "scope": "agent:agent-call",
@@ -3762,7 +3922,7 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000008,
+            "time": 1800000013,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
@@ -3770,7 +3930,7 @@
           },
           {
             "model": null,
-            "recordRef": 117,
+            "recordRef": 124,
             "uuid": "child",
             "kind": "assistant",
             "scope": "agent:agent-call",
@@ -3802,7 +3962,7 @@
                     ]
                   }
                 },
-                "callRef": 118,
+                "callRef": 125,
                 "outputBytes": null,
                 "status": "pending-or-missing"
               }
@@ -3812,14 +3972,14 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000009,
+            "time": 1800000014,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
             "seq": 1
           },
           {
-            "recordRef": 119,
+            "recordRef": 126,
             "uuid": "task:child-task",
             "kind": "task",
             "scope": "agent:agent-call",
@@ -3832,14 +3992,14 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000010,
+            "time": 1800000015,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
             "seq": 2
           },
           {
-            "recordRef": 120,
+            "recordRef": 127,
             "uuid": "task:agent-task:task_notification",
             "kind": "task",
             "scope": "agent:agent-call",
@@ -3852,7 +4012,7 @@
             "partial": false,
             "replays": 0,
             "source": "host",
-            "time": 1800000013,
+            "time": 1800000018,
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
@@ -3862,8 +4022,8 @@
         "context": "",
         "diagnostics": [
           {
-            "cursor": "store:8",
-            "status": "partial-final-identity-conflict",
+            "cursor": "store:11",
+            "status": "overlapping-message-stream",
             "generation": 1
           },
           {
@@ -3872,17 +4032,22 @@
             "generation": 1
           },
           {
-            "cursor": "store:17",
+            "cursor": "store:18",
+            "status": "partial-final-identity-conflict",
+            "generation": 1
+          },
+          {
+            "cursor": "store:22",
             "status": "overlapping-message-stream",
             "generation": 1
           },
           {
-            "cursor": "store:18",
+            "cursor": "store:23",
             "status": "unsupported:unsupported partial content block",
             "generation": 1
           },
           {
-            "cursor": "store:23",
+            "cursor": "store:28",
             "status": "unknown_frame",
             "generation": 1
           }
@@ -4100,18 +4265,231 @@
         "time": 1800000005,
         "ordinal": 5,
         "kind": "assistant",
+        "uuid": "join-cases",
+        "frame": "store:6",
+        "calls": [
+          {
+            "block": 0,
+            "id": "stored-call",
+            "name": "Read",
+            "frame": "store:6",
+            "partial": [],
+            "input_path": "final",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 0,
+            "inputBytes": 2,
+            "previewData": {
+              "schemaVersion": 1,
+              "status": "available",
+              "value": {
+                "kind": "object",
+                "entries": []
+              }
+            },
+            "status": "pending-or-missing"
+          },
+          {
+            "block": 1,
+            "id": "error-call",
+            "name": "Bash",
+            "frame": "store:6",
+            "partial": [],
+            "input_path": "final",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 1,
+            "inputBytes": 2,
+            "previewData": {
+              "schemaVersion": 1,
+              "status": "available",
+              "value": {
+                "kind": "object",
+                "entries": []
+              }
+            },
+            "status": "pending-or-missing"
+          },
+          {
+            "block": 2,
+            "id": "pending-call",
+            "name": "Read",
+            "frame": "store:6",
+            "partial": [],
+            "input_path": "final",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 2,
+            "inputBytes": 2,
+            "previewData": {
+              "schemaVersion": 1,
+              "status": "available",
+              "value": {
+                "kind": "object",
+                "entries": []
+              }
+            },
+            "status": "pending-or-missing"
+          }
+        ],
+        "text_parts": [],
+        "body_changed": 6,
+        "prose_bytes": 0,
+        "origin_uuid": "join-cases",
+        "status": "stored",
+        "genuine": true,
+        "stream_types": {},
+        "final_blocks": {
+          "0": {
+            "type": "tool_use",
+            "frame": "store:6",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 0,
+            "genuine": true
+          },
+          "1": {
+            "type": "tool_use",
+            "frame": "store:6",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 1,
+            "genuine": true
+          },
+          "2": {
+            "type": "tool_use",
+            "frame": "store:6",
+            "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+            "source_block": 2,
+            "genuine": true
+          }
+        },
+        "thinking": {},
+        "text_bytes": {},
+        "message_id": null,
+        "frame_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3",
+        "content_hash": "0465b8d50b91b344f6dee2e257d3624a23e931b7024a854c23f01d9e77155166",
+        "model": null,
+        "origin_hash": "eb6732e714ef991cdbadc06960a9483af6fdbe5d8a51e3b208c4d6f66ac66ac3"
+      },
+      {
+        "origin": "store:7",
+        "generation": 1,
+        "scope": "main",
+        "time": 1800000006,
+        "ordinal": 6,
+        "kind": "user",
+        "uuid": "join-results",
+        "frame": "store:7",
+        "calls": [],
+        "text_parts": [],
+        "body_changed": 7,
+        "prose_bytes": 0,
+        "origin_uuid": "join-results",
+        "status": "stored",
+        "genuine": false,
+        "stream_types": {},
+        "final_blocks": {
+          "0": {
+            "type": "tool_result",
+            "frame": "store:7",
+            "frame_hash": "b1877d5fef23ea39361ea3a3b734ac74ad2a7fb938c19f0a6067e3edac6aa9b9",
+            "source_block": 0,
+            "genuine": false
+          },
+          "1": {
+            "type": "tool_result",
+            "frame": "store:7",
+            "frame_hash": "b1877d5fef23ea39361ea3a3b734ac74ad2a7fb938c19f0a6067e3edac6aa9b9",
+            "source_block": 1,
+            "genuine": false
+          }
+        },
+        "thinking": {},
+        "text_bytes": {},
+        "message_id": null,
+        "frame_hash": "b1877d5fef23ea39361ea3a3b734ac74ad2a7fb938c19f0a6067e3edac6aa9b9",
+        "content_hash": "0ef379490f0d3885f21c234f14fdf4d9b78147eec25174fd83ae87f92f593b84",
+        "origin_hash": "b1877d5fef23ea39361ea3a3b734ac74ad2a7fb938c19f0a6067e3edac6aa9b9"
+      },
+      {
+        "origin": "store:8",
+        "generation": 1,
+        "scope": "main",
+        "time": 1800000007,
+        "ordinal": 7,
+        "kind": "assistant",
+        "uuid": null,
+        "frame": null,
+        "calls": [
+          {
+            "block": 0,
+            "id": "stream-call",
+            "name": "Read",
+            "frame": "store:9",
+            "partial": [
+              "store:10"
+            ],
+            "partial_hashes": {
+              "store:10": "22cd05ff2bf161e9ba13d130b813bcf841619356fa299509128843afd79e7f11"
+            },
+            "inputBytes": 24,
+            "previewData": {
+              "schemaVersion": 1,
+              "status": "available",
+              "value": {
+                "kind": "object",
+                "entries": [
+                  [
+                    "file_path",
+                    {
+                      "kind": "string",
+                      "characters": 8,
+                      "jsonCharacters": 10,
+                      "head": "/fixture",
+                      "tail": "/fixture"
+                    }
+                  ]
+                ]
+              }
+            },
+            "status": "not-final-fragment",
+            "input_path": "stream",
+            "preview_fragment": "{\"file_path\":\"/fixture\"}"
+          }
+        ],
+        "text_parts": [],
+        "body_changed": 10,
+        "prose_bytes": 0,
+        "origin_uuid": null,
+        "status": "partial",
+        "genuine": false,
+        "stream_types": {
+          "0": "tool_use"
+        },
+        "final_blocks": {},
+        "thinking": {},
+        "text_bytes": {},
+        "message_id": "stream-tool",
+        "model": null,
+        "start_hash": "bea6e1bf3b9b8afc88921c1c4adf187a5f30fe03971624d77ca69b3053f3056b",
+        "origin_hash": "bea6e1bf3b9b8afc88921c1c4adf187a5f30fe03971624d77ca69b3053f3056b",
+        "current_block": 0
+      },
+      {
+        "origin": "store:11",
+        "generation": 1,
+        "scope": "main",
+        "time": 1800000010,
+        "ordinal": 8,
+        "kind": "assistant",
         "uuid": null,
         "frame": null,
         "calls": [],
         "text_parts": [
           [
-            "store:7",
+            "store:12",
             "start",
             "1c8f50c03ee631bdb8ebf58a25b245ddbf01cc68adc391eda1ce6c562e8bb2d8",
             0
           ]
         ],
-        "body_changed": 7,
+        "body_changed": 12,
         "prose_bytes": 7,
         "origin_uuid": null,
         "status": "partial",
@@ -4131,17 +4509,17 @@
         "current_block": 0
       },
       {
-        "origin": "store:8",
+        "origin": "store:13",
         "generation": 1,
         "scope": "main",
-        "time": 1800000007,
-        "ordinal": 6,
+        "time": 1800000012,
+        "ordinal": 9,
         "kind": "assistant",
         "uuid": "conflict",
-        "frame": "store:8",
+        "frame": "store:13",
         "calls": [],
         "text_parts": [],
-        "body_changed": 8,
+        "body_changed": 13,
         "prose_bytes": 17,
         "origin_uuid": "conflict",
         "status": "stored",
@@ -4150,7 +4528,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:8",
+            "frame": "store:13",
             "frame_hash": "254a9d95f408101c52db0d21865adcac3d02b2b1885170d104bdc02ba644bd61",
             "source_block": 0,
             "genuine": true,
@@ -4166,17 +4544,17 @@
         "origin_hash": "254a9d95f408101c52db0d21865adcac3d02b2b1885170d104bdc02ba644bd61"
       },
       {
-        "origin": "store:9",
+        "origin": "store:14",
         "generation": 1,
         "scope": "agent:agent-call",
-        "time": 1800000008,
-        "ordinal": 7,
+        "time": 1800000013,
+        "ordinal": 10,
         "kind": "task",
         "uuid": "task:agent-task:task_started",
-        "frame": "store:9",
+        "frame": "store:14",
         "calls": [],
         "text_parts": [],
-        "body_changed": 9,
+        "body_changed": 14,
         "prose_bytes": 0,
         "origin_uuid": "task:agent-task:task_started",
         "status": "task_started",
@@ -4189,20 +4567,20 @@
         "origin_hash": "00ec7aeaa2fee1b7c58247d4cb53fb54f4aceb2330575568ceff1fcc19d46c92"
       },
       {
-        "origin": "store:10",
+        "origin": "store:15",
         "generation": 1,
         "scope": "agent:agent-call",
-        "time": 1800000009,
-        "ordinal": 8,
+        "time": 1800000014,
+        "ordinal": 11,
         "kind": "assistant",
         "uuid": "child",
-        "frame": "store:10",
+        "frame": "store:15",
         "calls": [
           {
             "block": 1,
             "id": "child-call",
             "name": "Bash",
-            "frame": "store:10",
+            "frame": "store:15",
             "partial": [],
             "input_path": "final",
             "frame_hash": "c91355197b336cf40ddccc8559e0700c6720779ef37cb989aaaa77dd17dcb284",
@@ -4231,7 +4609,7 @@
           }
         ],
         "text_parts": [],
-        "body_changed": 10,
+        "body_changed": 15,
         "prose_bytes": 11,
         "origin_uuid": "child",
         "status": "stored",
@@ -4240,7 +4618,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:10",
+            "frame": "store:15",
             "frame_hash": "c91355197b336cf40ddccc8559e0700c6720779ef37cb989aaaa77dd17dcb284",
             "source_block": 0,
             "genuine": false,
@@ -4248,7 +4626,7 @@
           },
           "1": {
             "type": "tool_use",
-            "frame": "store:10",
+            "frame": "store:15",
             "frame_hash": "c91355197b336cf40ddccc8559e0700c6720779ef37cb989aaaa77dd17dcb284",
             "source_block": 1,
             "genuine": false
@@ -4263,17 +4641,17 @@
         "origin_hash": "c91355197b336cf40ddccc8559e0700c6720779ef37cb989aaaa77dd17dcb284"
       },
       {
-        "origin": "store:11",
+        "origin": "store:16",
         "generation": 1,
         "scope": "agent:agent-call",
-        "time": 1800000010,
-        "ordinal": 9,
+        "time": 1800000015,
+        "ordinal": 12,
         "kind": "task",
         "uuid": "task:child-task",
-        "frame": "store:12",
+        "frame": "store:17",
         "calls": [],
         "text_parts": [],
-        "body_changed": 12,
+        "body_changed": 17,
         "prose_bytes": 0,
         "origin_uuid": "task:child-task",
         "status": "task_notification",
@@ -4286,17 +4664,17 @@
         "origin_hash": "1a0d60b7363421370961e981b536c633744d7f6e662214d299cee04a673a4948"
       },
       {
-        "origin": "store:13",
+        "origin": "store:18",
         "generation": 1,
         "scope": "main",
-        "time": 1800000012,
-        "ordinal": 10,
+        "time": 1800000017,
+        "ordinal": 13,
         "kind": "assistant",
         "uuid": "anchor",
-        "frame": "store:13",
+        "frame": "store:18",
         "calls": [],
         "text_parts": [],
-        "body_changed": 13,
+        "body_changed": 18,
         "prose_bytes": 23,
         "origin_uuid": "anchor",
         "status": "stored",
@@ -4305,7 +4683,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:13",
+            "frame": "store:18",
             "frame_hash": "f5e41cd0a64351ae61410689b81790a36f583008f5fe17a5bde3962095b44234",
             "source_block": 0,
             "genuine": true,
@@ -4321,17 +4699,17 @@
         "origin_hash": "f5e41cd0a64351ae61410689b81790a36f583008f5fe17a5bde3962095b44234"
       },
       {
-        "origin": "store:14",
+        "origin": "store:19",
         "generation": 1,
         "scope": "agent:agent-call",
-        "time": 1800000013,
-        "ordinal": 11,
+        "time": 1800000018,
+        "ordinal": 14,
         "kind": "task",
         "uuid": "task:agent-task:task_notification",
-        "frame": "store:14",
+        "frame": "store:19",
         "calls": [],
         "text_parts": [],
-        "body_changed": 14,
+        "body_changed": 19,
         "prose_bytes": 0,
         "origin_uuid": "task:agent-task:task_notification",
         "status": "task_notification",
@@ -4344,17 +4722,17 @@
         "origin_hash": "fcfd465482fc766e9b2549026af6b77eabecd1754764a19d1bdde6c3954fbf4f"
       },
       {
-        "origin": "store:15",
+        "origin": "store:20",
         "generation": 1,
         "scope": "main",
-        "time": 1800000014,
-        "ordinal": 12,
+        "time": 1800000019,
+        "ordinal": 15,
         "kind": "task",
         "uuid": "task:foreground-tool",
-        "frame": "store:15",
+        "frame": "store:20",
         "calls": [],
         "text_parts": [],
-        "body_changed": 15,
+        "body_changed": 20,
         "prose_bytes": 0,
         "origin_uuid": "task:foreground-tool",
         "status": "tool_progress",
@@ -4367,24 +4745,24 @@
         "origin_hash": "dafc38ea9b24ad87629d9da2ed9e4c6230ed278a91d839ee8b769c7cec3112ef"
       },
       {
-        "origin": "store:17",
+        "origin": "store:22",
         "generation": 1,
         "scope": "main",
-        "time": 1800000016,
-        "ordinal": 13,
+        "time": 1800000021,
+        "ordinal": 16,
         "kind": "assistant",
         "uuid": null,
         "frame": null,
         "calls": [],
         "text_parts": [
           [
-            "store:20",
+            "store:25",
             "delta",
             "37239b9378ac579850130a8c76f939173014537e81244698b6cfd04d4257645c",
             1
           ]
         ],
-        "body_changed": 20,
+        "body_changed": 25,
         "prose_bytes": 11,
         "origin_uuid": null,
         "status": "partial",
@@ -4404,17 +4782,17 @@
         "current_block": 1
       },
       {
-        "origin": "store:21",
+        "origin": "store:26",
         "generation": 1,
         "scope": "main",
-        "time": 1800000020,
-        "ordinal": 14,
+        "time": 1800000025,
+        "ordinal": 17,
         "kind": "result",
         "uuid": "result",
-        "frame": "store:21",
+        "frame": "store:26",
         "calls": [],
         "text_parts": [],
-        "body_changed": 21,
+        "body_changed": 26,
         "prose_bytes": 0,
         "origin_uuid": "result",
         "status": "result-receipt; task acceptance unjudged",
@@ -4427,17 +4805,17 @@
         "origin_hash": "735c517f7fe4e143d1e31f293cd95d1da2150698fd52c5fb2507b4e09eb63fae"
       },
       {
-        "origin": "store:25",
+        "origin": "store:30",
         "generation": 2,
         "scope": "main",
-        "time": 1800000024,
-        "ordinal": 15,
+        "time": 1800000029,
+        "ordinal": 18,
         "kind": "assistant",
         "uuid": "page-0",
-        "frame": "store:25",
+        "frame": "store:30",
         "calls": [],
         "text_parts": [],
-        "body_changed": 25,
+        "body_changed": 30,
         "prose_bytes": 10,
         "origin_uuid": "page-0",
         "status": "stored",
@@ -4446,7 +4824,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:25",
+            "frame": "store:30",
             "frame_hash": "5528cd381256f6437aa7c7a3c1eef0824fddafe1d496a03df1b5bacb5313daff",
             "source_block": 0,
             "genuine": true,
@@ -4462,17 +4840,17 @@
         "origin_hash": "5528cd381256f6437aa7c7a3c1eef0824fddafe1d496a03df1b5bacb5313daff"
       },
       {
-        "origin": "store:26",
+        "origin": "store:31",
         "generation": 2,
         "scope": "main",
-        "time": 1800000025,
-        "ordinal": 16,
+        "time": 1800000030,
+        "ordinal": 19,
         "kind": "assistant",
         "uuid": "page-1",
-        "frame": "store:26",
+        "frame": "store:31",
         "calls": [],
         "text_parts": [],
-        "body_changed": 26,
+        "body_changed": 31,
         "prose_bytes": 10,
         "origin_uuid": "page-1",
         "status": "stored",
@@ -4481,7 +4859,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:26",
+            "frame": "store:31",
             "frame_hash": "656211ff4c6eb203e21b3b9dee6ccb976c43081bf6e48604b92c5a3c9a9278de",
             "source_block": 0,
             "genuine": true,
@@ -4497,17 +4875,17 @@
         "origin_hash": "656211ff4c6eb203e21b3b9dee6ccb976c43081bf6e48604b92c5a3c9a9278de"
       },
       {
-        "origin": "store:27",
+        "origin": "store:32",
         "generation": 2,
         "scope": "main",
-        "time": 1800000026,
-        "ordinal": 17,
+        "time": 1800000031,
+        "ordinal": 20,
         "kind": "assistant",
         "uuid": "page-2",
-        "frame": "store:27",
+        "frame": "store:32",
         "calls": [],
         "text_parts": [],
-        "body_changed": 27,
+        "body_changed": 32,
         "prose_bytes": 10,
         "origin_uuid": "page-2",
         "status": "stored",
@@ -4516,7 +4894,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:27",
+            "frame": "store:32",
             "frame_hash": "7b5187d3397e51b280aac70108a55be6a80fa67d0ae8876b4fec62a5f88c2bd8",
             "source_block": 0,
             "genuine": true,
@@ -4532,17 +4910,17 @@
         "origin_hash": "7b5187d3397e51b280aac70108a55be6a80fa67d0ae8876b4fec62a5f88c2bd8"
       },
       {
-        "origin": "store:28",
+        "origin": "store:33",
         "generation": 2,
         "scope": "main",
-        "time": 1800000027,
-        "ordinal": 18,
+        "time": 1800000032,
+        "ordinal": 21,
         "kind": "assistant",
         "uuid": "page-3",
-        "frame": "store:28",
+        "frame": "store:33",
         "calls": [],
         "text_parts": [],
-        "body_changed": 28,
+        "body_changed": 33,
         "prose_bytes": 10,
         "origin_uuid": "page-3",
         "status": "stored",
@@ -4551,7 +4929,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:28",
+            "frame": "store:33",
             "frame_hash": "be60b83b683a254b1af78d3bc7542764bf8e8af357f99fba8d03e650537f1607",
             "source_block": 0,
             "genuine": true,
@@ -4567,17 +4945,17 @@
         "origin_hash": "be60b83b683a254b1af78d3bc7542764bf8e8af357f99fba8d03e650537f1607"
       },
       {
-        "origin": "store:29",
+        "origin": "store:34",
         "generation": 2,
         "scope": "main",
-        "time": 1800000028,
-        "ordinal": 19,
+        "time": 1800000033,
+        "ordinal": 22,
         "kind": "assistant",
         "uuid": "page-4",
-        "frame": "store:29",
+        "frame": "store:34",
         "calls": [],
         "text_parts": [],
-        "body_changed": 29,
+        "body_changed": 34,
         "prose_bytes": 10,
         "origin_uuid": "page-4",
         "status": "stored",
@@ -4586,7 +4964,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:29",
+            "frame": "store:34",
             "frame_hash": "55d238b8eaee0867027c2c32c05899fdcf055bb81e7017e55f69f1c2f22973fa",
             "source_block": 0,
             "genuine": true,
@@ -4602,17 +4980,17 @@
         "origin_hash": "55d238b8eaee0867027c2c32c05899fdcf055bb81e7017e55f69f1c2f22973fa"
       },
       {
-        "origin": "store:30",
+        "origin": "store:35",
         "generation": 2,
         "scope": "main",
-        "time": 1800000029,
-        "ordinal": 20,
+        "time": 1800000034,
+        "ordinal": 23,
         "kind": "assistant",
         "uuid": "page-5",
-        "frame": "store:30",
+        "frame": "store:35",
         "calls": [],
         "text_parts": [],
-        "body_changed": 30,
+        "body_changed": 35,
         "prose_bytes": 10,
         "origin_uuid": "page-5",
         "status": "stored",
@@ -4621,7 +4999,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:30",
+            "frame": "store:35",
             "frame_hash": "b7251629830c407a58d996d6c58f4e58c87ec55d49c07aacf00554ddd403ae85",
             "source_block": 0,
             "genuine": true,
@@ -4637,17 +5015,17 @@
         "origin_hash": "b7251629830c407a58d996d6c58f4e58c87ec55d49c07aacf00554ddd403ae85"
       },
       {
-        "origin": "store:31",
+        "origin": "store:36",
         "generation": 2,
         "scope": "main",
-        "time": 1800000030,
-        "ordinal": 21,
+        "time": 1800000035,
+        "ordinal": 24,
         "kind": "assistant",
         "uuid": "page-6",
-        "frame": "store:31",
+        "frame": "store:36",
         "calls": [],
         "text_parts": [],
-        "body_changed": 31,
+        "body_changed": 36,
         "prose_bytes": 10,
         "origin_uuid": "page-6",
         "status": "stored",
@@ -4656,7 +5034,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:31",
+            "frame": "store:36",
             "frame_hash": "791e30cd76fed8f8270cbdfaabd99b38c73d1ff8e09de1c1f6935b8614842955",
             "source_block": 0,
             "genuine": true,
@@ -4672,17 +5050,17 @@
         "origin_hash": "791e30cd76fed8f8270cbdfaabd99b38c73d1ff8e09de1c1f6935b8614842955"
       },
       {
-        "origin": "store:32",
+        "origin": "store:37",
         "generation": 2,
         "scope": "main",
-        "time": 1800000031,
-        "ordinal": 22,
+        "time": 1800000036,
+        "ordinal": 25,
         "kind": "assistant",
         "uuid": "page-7",
-        "frame": "store:32",
+        "frame": "store:37",
         "calls": [],
         "text_parts": [],
-        "body_changed": 32,
+        "body_changed": 37,
         "prose_bytes": 10,
         "origin_uuid": "page-7",
         "status": "stored",
@@ -4691,7 +5069,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:32",
+            "frame": "store:37",
             "frame_hash": "7bd358b9196a0f64663862cd5f71813f5772a8292abded2d941f5af4ea3c64b0",
             "source_block": 0,
             "genuine": true,
@@ -4707,17 +5085,17 @@
         "origin_hash": "7bd358b9196a0f64663862cd5f71813f5772a8292abded2d941f5af4ea3c64b0"
       },
       {
-        "origin": "store:33",
+        "origin": "store:38",
         "generation": 2,
         "scope": "main",
-        "time": 1800000032,
-        "ordinal": 23,
+        "time": 1800000037,
+        "ordinal": 26,
         "kind": "assistant",
         "uuid": "page-8",
-        "frame": "store:33",
+        "frame": "store:38",
         "calls": [],
         "text_parts": [],
-        "body_changed": 33,
+        "body_changed": 38,
         "prose_bytes": 10,
         "origin_uuid": "page-8",
         "status": "stored",
@@ -4726,7 +5104,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:33",
+            "frame": "store:38",
             "frame_hash": "60d187504ebfea93c20d443b38362dbb009fc67122de92d8060ad1db7086b24b",
             "source_block": 0,
             "genuine": true,
@@ -4742,17 +5120,17 @@
         "origin_hash": "60d187504ebfea93c20d443b38362dbb009fc67122de92d8060ad1db7086b24b"
       },
       {
-        "origin": "store:34",
+        "origin": "store:39",
         "generation": 2,
         "scope": "main",
-        "time": 1800000033,
-        "ordinal": 24,
+        "time": 1800000038,
+        "ordinal": 27,
         "kind": "assistant",
         "uuid": "page-9",
-        "frame": "store:34",
+        "frame": "store:39",
         "calls": [],
         "text_parts": [],
-        "body_changed": 34,
+        "body_changed": 39,
         "prose_bytes": 10,
         "origin_uuid": "page-9",
         "status": "stored",
@@ -4761,7 +5139,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:34",
+            "frame": "store:39",
             "frame_hash": "189c1fbf536f2b03a6aba5aa91cbbfd099b45ca6056f309c992d89a9e53d6c72",
             "source_block": 0,
             "genuine": true,
@@ -4777,17 +5155,17 @@
         "origin_hash": "189c1fbf536f2b03a6aba5aa91cbbfd099b45ca6056f309c992d89a9e53d6c72"
       },
       {
-        "origin": "store:35",
+        "origin": "store:40",
         "generation": 2,
         "scope": "main",
-        "time": 1800000034,
-        "ordinal": 25,
+        "time": 1800000039,
+        "ordinal": 28,
         "kind": "assistant",
         "uuid": "page-10",
-        "frame": "store:35",
+        "frame": "store:40",
         "calls": [],
         "text_parts": [],
-        "body_changed": 35,
+        "body_changed": 40,
         "prose_bytes": 11,
         "origin_uuid": "page-10",
         "status": "stored",
@@ -4796,7 +5174,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:35",
+            "frame": "store:40",
             "frame_hash": "b33f3f9c63334593ecd632d641364a874dee05d0983ae2e562ddc5438e714137",
             "source_block": 0,
             "genuine": true,
@@ -4812,17 +5190,17 @@
         "origin_hash": "b33f3f9c63334593ecd632d641364a874dee05d0983ae2e562ddc5438e714137"
       },
       {
-        "origin": "store:36",
+        "origin": "store:41",
         "generation": 2,
         "scope": "main",
-        "time": 1800000035,
-        "ordinal": 26,
+        "time": 1800000040,
+        "ordinal": 29,
         "kind": "assistant",
         "uuid": "page-11",
-        "frame": "store:36",
+        "frame": "store:41",
         "calls": [],
         "text_parts": [],
-        "body_changed": 36,
+        "body_changed": 41,
         "prose_bytes": 11,
         "origin_uuid": "page-11",
         "status": "stored",
@@ -4831,7 +5209,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:36",
+            "frame": "store:41",
             "frame_hash": "e672f6aa0276a7c2260f6fe00f72369a6b122df4cccb1c29257a90826deb172a",
             "source_block": 0,
             "genuine": true,
@@ -4847,17 +5225,17 @@
         "origin_hash": "e672f6aa0276a7c2260f6fe00f72369a6b122df4cccb1c29257a90826deb172a"
       },
       {
-        "origin": "store:37",
+        "origin": "store:42",
         "generation": 2,
         "scope": "main",
-        "time": 1800000036,
-        "ordinal": 27,
+        "time": 1800000041,
+        "ordinal": 30,
         "kind": "assistant",
         "uuid": "page-12",
-        "frame": "store:37",
+        "frame": "store:42",
         "calls": [],
         "text_parts": [],
-        "body_changed": 37,
+        "body_changed": 42,
         "prose_bytes": 11,
         "origin_uuid": "page-12",
         "status": "stored",
@@ -4866,7 +5244,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:37",
+            "frame": "store:42",
             "frame_hash": "715667af88ab65712f328cad83489d334ba9e6b71672c691ae0ae42b8137984c",
             "source_block": 0,
             "genuine": true,
@@ -4882,17 +5260,17 @@
         "origin_hash": "715667af88ab65712f328cad83489d334ba9e6b71672c691ae0ae42b8137984c"
       },
       {
-        "origin": "store:38",
+        "origin": "store:43",
         "generation": 2,
         "scope": "main",
-        "time": 1800000037,
-        "ordinal": 28,
+        "time": 1800000042,
+        "ordinal": 31,
         "kind": "assistant",
         "uuid": "page-13",
-        "frame": "store:38",
+        "frame": "store:43",
         "calls": [],
         "text_parts": [],
-        "body_changed": 38,
+        "body_changed": 43,
         "prose_bytes": 11,
         "origin_uuid": "page-13",
         "status": "stored",
@@ -4901,7 +5279,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:38",
+            "frame": "store:43",
             "frame_hash": "005069bb992f3612a01b5ab8bbad4cb16ec30c15875a5a3239d5e8fdae347816",
             "source_block": 0,
             "genuine": true,
@@ -4917,17 +5295,17 @@
         "origin_hash": "005069bb992f3612a01b5ab8bbad4cb16ec30c15875a5a3239d5e8fdae347816"
       },
       {
-        "origin": "store:39",
+        "origin": "store:44",
         "generation": 2,
         "scope": "main",
-        "time": 1800000038,
-        "ordinal": 29,
+        "time": 1800000043,
+        "ordinal": 32,
         "kind": "assistant",
         "uuid": "page-14",
-        "frame": "store:39",
+        "frame": "store:44",
         "calls": [],
         "text_parts": [],
-        "body_changed": 39,
+        "body_changed": 44,
         "prose_bytes": 11,
         "origin_uuid": "page-14",
         "status": "stored",
@@ -4936,7 +5314,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:39",
+            "frame": "store:44",
             "frame_hash": "432560f8df85564ca66abf6089f5ccbf34ef6b88c7a021beeaa5eeba175015f7",
             "source_block": 0,
             "genuine": true,
@@ -4952,17 +5330,17 @@
         "origin_hash": "432560f8df85564ca66abf6089f5ccbf34ef6b88c7a021beeaa5eeba175015f7"
       },
       {
-        "origin": "store:40",
+        "origin": "store:45",
         "generation": 2,
         "scope": "main",
-        "time": 1800000039,
-        "ordinal": 30,
+        "time": 1800000044,
+        "ordinal": 33,
         "kind": "assistant",
         "uuid": "page-15",
-        "frame": "store:40",
+        "frame": "store:45",
         "calls": [],
         "text_parts": [],
-        "body_changed": 40,
+        "body_changed": 45,
         "prose_bytes": 11,
         "origin_uuid": "page-15",
         "status": "stored",
@@ -4971,7 +5349,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:40",
+            "frame": "store:45",
             "frame_hash": "ce67494e873fddc5014b16df5636ba6396256ea5c034d4cf4cb42b009e6a515e",
             "source_block": 0,
             "genuine": true,
@@ -4987,17 +5365,17 @@
         "origin_hash": "ce67494e873fddc5014b16df5636ba6396256ea5c034d4cf4cb42b009e6a515e"
       },
       {
-        "origin": "store:41",
+        "origin": "store:46",
         "generation": 2,
         "scope": "main",
-        "time": 1800000040,
-        "ordinal": 31,
+        "time": 1800000045,
+        "ordinal": 34,
         "kind": "assistant",
         "uuid": "page-16",
-        "frame": "store:41",
+        "frame": "store:46",
         "calls": [],
         "text_parts": [],
-        "body_changed": 41,
+        "body_changed": 46,
         "prose_bytes": 11,
         "origin_uuid": "page-16",
         "status": "stored",
@@ -5006,7 +5384,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:41",
+            "frame": "store:46",
             "frame_hash": "6ec6024c3c24f22194e828ec0d2be647e45cc001dc0396c9e6b3f03912cd4146",
             "source_block": 0,
             "genuine": true,
@@ -5022,17 +5400,17 @@
         "origin_hash": "6ec6024c3c24f22194e828ec0d2be647e45cc001dc0396c9e6b3f03912cd4146"
       },
       {
-        "origin": "store:42",
+        "origin": "store:47",
         "generation": 2,
         "scope": "main",
-        "time": 1800000041,
-        "ordinal": 32,
+        "time": 1800000046,
+        "ordinal": 35,
         "kind": "assistant",
         "uuid": "page-17",
-        "frame": "store:42",
+        "frame": "store:47",
         "calls": [],
         "text_parts": [],
-        "body_changed": 42,
+        "body_changed": 47,
         "prose_bytes": 11,
         "origin_uuid": "page-17",
         "status": "stored",
@@ -5041,7 +5419,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:42",
+            "frame": "store:47",
             "frame_hash": "42c0a292e36554bffbb6480f878f3611b68c382f3a1f56bc43bdbf9c20125e88",
             "source_block": 0,
             "genuine": true,
@@ -5057,17 +5435,17 @@
         "origin_hash": "42c0a292e36554bffbb6480f878f3611b68c382f3a1f56bc43bdbf9c20125e88"
       },
       {
-        "origin": "store:43",
+        "origin": "store:48",
         "generation": 2,
         "scope": "main",
-        "time": 1800000042,
-        "ordinal": 33,
+        "time": 1800000047,
+        "ordinal": 36,
         "kind": "assistant",
         "uuid": "page-18",
-        "frame": "store:43",
+        "frame": "store:48",
         "calls": [],
         "text_parts": [],
-        "body_changed": 43,
+        "body_changed": 48,
         "prose_bytes": 11,
         "origin_uuid": "page-18",
         "status": "stored",
@@ -5076,7 +5454,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:43",
+            "frame": "store:48",
             "frame_hash": "c827f7c917c52715f1673ebc564a31ff40714ecd55d4c5344a860570d06263de",
             "source_block": 0,
             "genuine": true,
@@ -5092,17 +5470,17 @@
         "origin_hash": "c827f7c917c52715f1673ebc564a31ff40714ecd55d4c5344a860570d06263de"
       },
       {
-        "origin": "store:44",
+        "origin": "store:49",
         "generation": 2,
         "scope": "main",
-        "time": 1800000043,
-        "ordinal": 34,
+        "time": 1800000048,
+        "ordinal": 37,
         "kind": "assistant",
         "uuid": "page-19",
-        "frame": "store:44",
+        "frame": "store:49",
         "calls": [],
         "text_parts": [],
-        "body_changed": 44,
+        "body_changed": 49,
         "prose_bytes": 11,
         "origin_uuid": "page-19",
         "status": "stored",
@@ -5111,7 +5489,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:44",
+            "frame": "store:49",
             "frame_hash": "c1241e0a1e6c16f153218e9cb93c02534020ab8337e42b7441b4d0d87ad9eb4e",
             "source_block": 0,
             "genuine": true,
@@ -5127,17 +5505,17 @@
         "origin_hash": "c1241e0a1e6c16f153218e9cb93c02534020ab8337e42b7441b4d0d87ad9eb4e"
       },
       {
-        "origin": "store:45",
+        "origin": "store:50",
         "generation": 2,
         "scope": "main",
-        "time": 1800000044,
-        "ordinal": 35,
+        "time": 1800000049,
+        "ordinal": 38,
         "kind": "assistant",
         "uuid": "page-20",
-        "frame": "store:45",
+        "frame": "store:50",
         "calls": [],
         "text_parts": [],
-        "body_changed": 45,
+        "body_changed": 50,
         "prose_bytes": 11,
         "origin_uuid": "page-20",
         "status": "stored",
@@ -5146,7 +5524,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:45",
+            "frame": "store:50",
             "frame_hash": "0d8f54eddc3a6c2d81dbf39d329334ec0a6e99f94cc6445c367dc7121bdb0db2",
             "source_block": 0,
             "genuine": true,
@@ -5162,17 +5540,17 @@
         "origin_hash": "0d8f54eddc3a6c2d81dbf39d329334ec0a6e99f94cc6445c367dc7121bdb0db2"
       },
       {
-        "origin": "store:46",
+        "origin": "store:51",
         "generation": 2,
         "scope": "main",
-        "time": 1800000045,
-        "ordinal": 36,
+        "time": 1800000050,
+        "ordinal": 39,
         "kind": "assistant",
         "uuid": "page-21",
-        "frame": "store:46",
+        "frame": "store:51",
         "calls": [],
         "text_parts": [],
-        "body_changed": 46,
+        "body_changed": 51,
         "prose_bytes": 11,
         "origin_uuid": "page-21",
         "status": "stored",
@@ -5181,7 +5559,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:46",
+            "frame": "store:51",
             "frame_hash": "b69d00fbb5807f1a18744c10ab0933a37052807c1c59527e60478f803a8c4a93",
             "source_block": 0,
             "genuine": true,
@@ -5197,17 +5575,17 @@
         "origin_hash": "b69d00fbb5807f1a18744c10ab0933a37052807c1c59527e60478f803a8c4a93"
       },
       {
-        "origin": "store:47",
+        "origin": "store:52",
         "generation": 2,
         "scope": "main",
-        "time": 1800000046,
-        "ordinal": 37,
+        "time": 1800000051,
+        "ordinal": 40,
         "kind": "assistant",
         "uuid": "page-22",
-        "frame": "store:47",
+        "frame": "store:52",
         "calls": [],
         "text_parts": [],
-        "body_changed": 47,
+        "body_changed": 52,
         "prose_bytes": 11,
         "origin_uuid": "page-22",
         "status": "stored",
@@ -5216,7 +5594,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:47",
+            "frame": "store:52",
             "frame_hash": "120afbe5ebb4fc47f3322718662a2dee3ab8b70af40bf7aa0e6be94c1d9945de",
             "source_block": 0,
             "genuine": true,
@@ -5232,17 +5610,17 @@
         "origin_hash": "120afbe5ebb4fc47f3322718662a2dee3ab8b70af40bf7aa0e6be94c1d9945de"
       },
       {
-        "origin": "store:48",
+        "origin": "store:53",
         "generation": 2,
         "scope": "main",
-        "time": 1800000047,
-        "ordinal": 38,
+        "time": 1800000052,
+        "ordinal": 41,
         "kind": "assistant",
         "uuid": "page-23",
-        "frame": "store:48",
+        "frame": "store:53",
         "calls": [],
         "text_parts": [],
-        "body_changed": 48,
+        "body_changed": 53,
         "prose_bytes": 11,
         "origin_uuid": "page-23",
         "status": "stored",
@@ -5251,7 +5629,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:48",
+            "frame": "store:53",
             "frame_hash": "970ec88160aed00b33fe02226a2a86ebe5bb7d2d070e5b2d518ad1276a042049",
             "source_block": 0,
             "genuine": true,
@@ -5267,17 +5645,17 @@
         "origin_hash": "970ec88160aed00b33fe02226a2a86ebe5bb7d2d070e5b2d518ad1276a042049"
       },
       {
-        "origin": "store:49",
+        "origin": "store:54",
         "generation": 2,
         "scope": "main",
-        "time": 1800000048,
-        "ordinal": 39,
+        "time": 1800000053,
+        "ordinal": 42,
         "kind": "assistant",
         "uuid": "page-24",
-        "frame": "store:49",
+        "frame": "store:54",
         "calls": [],
         "text_parts": [],
-        "body_changed": 49,
+        "body_changed": 54,
         "prose_bytes": 11,
         "origin_uuid": "page-24",
         "status": "stored",
@@ -5286,7 +5664,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:49",
+            "frame": "store:54",
             "frame_hash": "bbcf5eeb8514741c64ea764ff6f8697d27df44bf94b0871461a6e64a99c51ca2",
             "source_block": 0,
             "genuine": true,
@@ -5302,17 +5680,17 @@
         "origin_hash": "bbcf5eeb8514741c64ea764ff6f8697d27df44bf94b0871461a6e64a99c51ca2"
       },
       {
-        "origin": "store:50",
+        "origin": "store:55",
         "generation": 2,
         "scope": "main",
-        "time": 1800000049,
-        "ordinal": 40,
+        "time": 1800000054,
+        "ordinal": 43,
         "kind": "assistant",
         "uuid": "page-25",
-        "frame": "store:50",
+        "frame": "store:55",
         "calls": [],
         "text_parts": [],
-        "body_changed": 50,
+        "body_changed": 55,
         "prose_bytes": 11,
         "origin_uuid": "page-25",
         "status": "stored",
@@ -5321,7 +5699,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:50",
+            "frame": "store:55",
             "frame_hash": "3830cb018cc61cc90455597d4cba693007973366e1061cd451b0749619f32eed",
             "source_block": 0,
             "genuine": true,
@@ -5337,17 +5715,17 @@
         "origin_hash": "3830cb018cc61cc90455597d4cba693007973366e1061cd451b0749619f32eed"
       },
       {
-        "origin": "store:51",
+        "origin": "store:56",
         "generation": 2,
         "scope": "main",
-        "time": 1800000050,
-        "ordinal": 41,
+        "time": 1800000055,
+        "ordinal": 44,
         "kind": "assistant",
         "uuid": "page-26",
-        "frame": "store:51",
+        "frame": "store:56",
         "calls": [],
         "text_parts": [],
-        "body_changed": 51,
+        "body_changed": 56,
         "prose_bytes": 11,
         "origin_uuid": "page-26",
         "status": "stored",
@@ -5356,7 +5734,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:51",
+            "frame": "store:56",
             "frame_hash": "8db8aa951bd0560cf3f63c91163e45711a3c8ded96467797e952a421663b340b",
             "source_block": 0,
             "genuine": true,
@@ -5372,17 +5750,17 @@
         "origin_hash": "8db8aa951bd0560cf3f63c91163e45711a3c8ded96467797e952a421663b340b"
       },
       {
-        "origin": "store:52",
+        "origin": "store:57",
         "generation": 2,
         "scope": "main",
-        "time": 1800000051,
-        "ordinal": 42,
+        "time": 1800000056,
+        "ordinal": 45,
         "kind": "assistant",
         "uuid": "page-27",
-        "frame": "store:52",
+        "frame": "store:57",
         "calls": [],
         "text_parts": [],
-        "body_changed": 52,
+        "body_changed": 57,
         "prose_bytes": 11,
         "origin_uuid": "page-27",
         "status": "stored",
@@ -5391,7 +5769,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:52",
+            "frame": "store:57",
             "frame_hash": "02f844f6a7fb5ff1754d3f08f0b344e017279643c98d956e15a06c8e6562ad9a",
             "source_block": 0,
             "genuine": true,
@@ -5407,17 +5785,17 @@
         "origin_hash": "02f844f6a7fb5ff1754d3f08f0b344e017279643c98d956e15a06c8e6562ad9a"
       },
       {
-        "origin": "store:53",
+        "origin": "store:58",
         "generation": 2,
         "scope": "main",
-        "time": 1800000052,
-        "ordinal": 43,
+        "time": 1800000057,
+        "ordinal": 46,
         "kind": "assistant",
         "uuid": "page-28",
-        "frame": "store:53",
+        "frame": "store:58",
         "calls": [],
         "text_parts": [],
-        "body_changed": 53,
+        "body_changed": 58,
         "prose_bytes": 11,
         "origin_uuid": "page-28",
         "status": "stored",
@@ -5426,7 +5804,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:53",
+            "frame": "store:58",
             "frame_hash": "258f2f8c8caa6d744eb9e5c9066e6726f0df448889adb4426db826cae49ed0e5",
             "source_block": 0,
             "genuine": true,
@@ -5442,17 +5820,17 @@
         "origin_hash": "258f2f8c8caa6d744eb9e5c9066e6726f0df448889adb4426db826cae49ed0e5"
       },
       {
-        "origin": "store:54",
+        "origin": "store:59",
         "generation": 2,
         "scope": "main",
-        "time": 1800000053,
-        "ordinal": 44,
+        "time": 1800000058,
+        "ordinal": 47,
         "kind": "assistant",
         "uuid": "page-29",
-        "frame": "store:54",
+        "frame": "store:59",
         "calls": [],
         "text_parts": [],
-        "body_changed": 54,
+        "body_changed": 59,
         "prose_bytes": 11,
         "origin_uuid": "page-29",
         "status": "stored",
@@ -5461,7 +5839,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:54",
+            "frame": "store:59",
             "frame_hash": "a2dfaf533ee37f17fbea2295aceef1cc5df897b2969fee5375207baf30a869a8",
             "source_block": 0,
             "genuine": true,
@@ -5477,17 +5855,17 @@
         "origin_hash": "a2dfaf533ee37f17fbea2295aceef1cc5df897b2969fee5375207baf30a869a8"
       },
       {
-        "origin": "store:55",
+        "origin": "store:60",
         "generation": 2,
         "scope": "main",
-        "time": 1800000054,
-        "ordinal": 45,
+        "time": 1800000059,
+        "ordinal": 48,
         "kind": "assistant",
         "uuid": "page-30",
-        "frame": "store:55",
+        "frame": "store:60",
         "calls": [],
         "text_parts": [],
-        "body_changed": 55,
+        "body_changed": 60,
         "prose_bytes": 11,
         "origin_uuid": "page-30",
         "status": "stored",
@@ -5496,7 +5874,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:55",
+            "frame": "store:60",
             "frame_hash": "a68c146743576543c108a2edebb139b4cad3d2ef1152d99d081d9a3dc65ab418",
             "source_block": 0,
             "genuine": true,
@@ -5512,17 +5890,17 @@
         "origin_hash": "a68c146743576543c108a2edebb139b4cad3d2ef1152d99d081d9a3dc65ab418"
       },
       {
-        "origin": "store:56",
+        "origin": "store:61",
         "generation": 2,
         "scope": "main",
-        "time": 1800000055,
-        "ordinal": 46,
+        "time": 1800000060,
+        "ordinal": 49,
         "kind": "assistant",
         "uuid": "page-31",
-        "frame": "store:56",
+        "frame": "store:61",
         "calls": [],
         "text_parts": [],
-        "body_changed": 56,
+        "body_changed": 61,
         "prose_bytes": 11,
         "origin_uuid": "page-31",
         "status": "stored",
@@ -5531,7 +5909,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:56",
+            "frame": "store:61",
             "frame_hash": "becb241cbe83648a29870c048860755a0bdc0112786fb60c038503d2e3141c8a",
             "source_block": 0,
             "genuine": true,
@@ -5547,17 +5925,17 @@
         "origin_hash": "becb241cbe83648a29870c048860755a0bdc0112786fb60c038503d2e3141c8a"
       },
       {
-        "origin": "store:57",
+        "origin": "store:62",
         "generation": 2,
         "scope": "main",
-        "time": 1800000056,
-        "ordinal": 47,
+        "time": 1800000061,
+        "ordinal": 50,
         "kind": "assistant",
         "uuid": "page-32",
-        "frame": "store:57",
+        "frame": "store:62",
         "calls": [],
         "text_parts": [],
-        "body_changed": 57,
+        "body_changed": 62,
         "prose_bytes": 11,
         "origin_uuid": "page-32",
         "status": "stored",
@@ -5566,7 +5944,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:57",
+            "frame": "store:62",
             "frame_hash": "ac0de4228a9e84d2a7325945d0537235cbf31ccc24d24ee8b05c8805f3302941",
             "source_block": 0,
             "genuine": true,
@@ -5582,17 +5960,17 @@
         "origin_hash": "ac0de4228a9e84d2a7325945d0537235cbf31ccc24d24ee8b05c8805f3302941"
       },
       {
-        "origin": "store:58",
+        "origin": "store:63",
         "generation": 2,
         "scope": "main",
-        "time": 1800000057,
-        "ordinal": 48,
+        "time": 1800000062,
+        "ordinal": 51,
         "kind": "assistant",
         "uuid": "page-33",
-        "frame": "store:58",
+        "frame": "store:63",
         "calls": [],
         "text_parts": [],
-        "body_changed": 58,
+        "body_changed": 63,
         "prose_bytes": 11,
         "origin_uuid": "page-33",
         "status": "stored",
@@ -5601,7 +5979,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:58",
+            "frame": "store:63",
             "frame_hash": "2e052f044fa1bf6764507fec5e6174866ec1027574eb92c1add120dea80453c3",
             "source_block": 0,
             "genuine": true,
@@ -5617,17 +5995,17 @@
         "origin_hash": "2e052f044fa1bf6764507fec5e6174866ec1027574eb92c1add120dea80453c3"
       },
       {
-        "origin": "store:59",
+        "origin": "store:64",
         "generation": 2,
         "scope": "main",
-        "time": 1800000058,
-        "ordinal": 49,
+        "time": 1800000063,
+        "ordinal": 52,
         "kind": "assistant",
         "uuid": "page-34",
-        "frame": "store:59",
+        "frame": "store:64",
         "calls": [],
         "text_parts": [],
-        "body_changed": 59,
+        "body_changed": 64,
         "prose_bytes": 11,
         "origin_uuid": "page-34",
         "status": "stored",
@@ -5636,7 +6014,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:59",
+            "frame": "store:64",
             "frame_hash": "cba0341619d7e4f500979cac5c8260dbdb68f0dd0c741579c283ee42101d9a7b",
             "source_block": 0,
             "genuine": true,
@@ -5652,17 +6030,17 @@
         "origin_hash": "cba0341619d7e4f500979cac5c8260dbdb68f0dd0c741579c283ee42101d9a7b"
       },
       {
-        "origin": "store:60",
+        "origin": "store:65",
         "generation": 2,
         "scope": "main",
-        "time": 1800000059,
-        "ordinal": 50,
+        "time": 1800000064,
+        "ordinal": 53,
         "kind": "assistant",
         "uuid": "page-35",
-        "frame": "store:60",
+        "frame": "store:65",
         "calls": [],
         "text_parts": [],
-        "body_changed": 60,
+        "body_changed": 65,
         "prose_bytes": 11,
         "origin_uuid": "page-35",
         "status": "stored",
@@ -5671,7 +6049,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:60",
+            "frame": "store:65",
             "frame_hash": "3876f421b424a664c72d327efcfecd2bbdbcb6e1f7a1d4a5e32fa3bc4fd29b96",
             "source_block": 0,
             "genuine": true,
@@ -5687,17 +6065,17 @@
         "origin_hash": "3876f421b424a664c72d327efcfecd2bbdbcb6e1f7a1d4a5e32fa3bc4fd29b96"
       },
       {
-        "origin": "store:61",
+        "origin": "store:66",
         "generation": 2,
         "scope": "main",
-        "time": 1800000060,
-        "ordinal": 51,
+        "time": 1800000065,
+        "ordinal": 54,
         "kind": "assistant",
         "uuid": "page-36",
-        "frame": "store:61",
+        "frame": "store:66",
         "calls": [],
         "text_parts": [],
-        "body_changed": 61,
+        "body_changed": 66,
         "prose_bytes": 11,
         "origin_uuid": "page-36",
         "status": "stored",
@@ -5706,7 +6084,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:61",
+            "frame": "store:66",
             "frame_hash": "512f7eb9c1c6ad4093195bfd6ec5e6ea49ffb6cb4bb9033a7d79a9f88a5b722f",
             "source_block": 0,
             "genuine": true,
@@ -5722,17 +6100,17 @@
         "origin_hash": "512f7eb9c1c6ad4093195bfd6ec5e6ea49ffb6cb4bb9033a7d79a9f88a5b722f"
       },
       {
-        "origin": "store:62",
+        "origin": "store:67",
         "generation": 2,
         "scope": "main",
-        "time": 1800000061,
-        "ordinal": 52,
+        "time": 1800000066,
+        "ordinal": 55,
         "kind": "assistant",
         "uuid": "page-37",
-        "frame": "store:62",
+        "frame": "store:67",
         "calls": [],
         "text_parts": [],
-        "body_changed": 62,
+        "body_changed": 67,
         "prose_bytes": 11,
         "origin_uuid": "page-37",
         "status": "stored",
@@ -5741,7 +6119,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:62",
+            "frame": "store:67",
             "frame_hash": "d956a14162791e9280a7ee229cbc754f11082e8f52e0a7b3e01fc22b8bd01134",
             "source_block": 0,
             "genuine": true,
@@ -5757,17 +6135,17 @@
         "origin_hash": "d956a14162791e9280a7ee229cbc754f11082e8f52e0a7b3e01fc22b8bd01134"
       },
       {
-        "origin": "store:63",
+        "origin": "store:68",
         "generation": 2,
         "scope": "main",
-        "time": 1800000062,
-        "ordinal": 53,
+        "time": 1800000067,
+        "ordinal": 56,
         "kind": "assistant",
         "uuid": "page-38",
-        "frame": "store:63",
+        "frame": "store:68",
         "calls": [],
         "text_parts": [],
-        "body_changed": 63,
+        "body_changed": 68,
         "prose_bytes": 11,
         "origin_uuid": "page-38",
         "status": "stored",
@@ -5776,7 +6154,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:63",
+            "frame": "store:68",
             "frame_hash": "1ef680f437bd7819ff87727066c4167676a5737b86a6edeecd6e0e969fe763cc",
             "source_block": 0,
             "genuine": true,
@@ -5792,17 +6170,17 @@
         "origin_hash": "1ef680f437bd7819ff87727066c4167676a5737b86a6edeecd6e0e969fe763cc"
       },
       {
-        "origin": "store:64",
+        "origin": "store:69",
         "generation": 2,
         "scope": "main",
-        "time": 1800000063,
-        "ordinal": 54,
+        "time": 1800000068,
+        "ordinal": 57,
         "kind": "assistant",
         "uuid": "page-39",
-        "frame": "store:64",
+        "frame": "store:69",
         "calls": [],
         "text_parts": [],
-        "body_changed": 64,
+        "body_changed": 69,
         "prose_bytes": 11,
         "origin_uuid": "page-39",
         "status": "stored",
@@ -5811,7 +6189,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:64",
+            "frame": "store:69",
             "frame_hash": "811d21488a058723c9064a56ac26bea01ef91cd0ffc463934e958aee5e35a681",
             "source_block": 0,
             "genuine": true,
@@ -5827,17 +6205,17 @@
         "origin_hash": "811d21488a058723c9064a56ac26bea01ef91cd0ffc463934e958aee5e35a681"
       },
       {
-        "origin": "store:65",
+        "origin": "store:70",
         "generation": 2,
         "scope": "main",
-        "time": 1800000064,
-        "ordinal": 55,
+        "time": 1800000069,
+        "ordinal": 58,
         "kind": "assistant",
         "uuid": "page-40",
-        "frame": "store:65",
+        "frame": "store:70",
         "calls": [],
         "text_parts": [],
-        "body_changed": 65,
+        "body_changed": 70,
         "prose_bytes": 11,
         "origin_uuid": "page-40",
         "status": "stored",
@@ -5846,7 +6224,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:65",
+            "frame": "store:70",
             "frame_hash": "14f486de9a16953360730d6833566fdd03210c69c993f7fc3306e3d5c97c0044",
             "source_block": 0,
             "genuine": true,
@@ -5862,17 +6240,17 @@
         "origin_hash": "14f486de9a16953360730d6833566fdd03210c69c993f7fc3306e3d5c97c0044"
       },
       {
-        "origin": "store:66",
+        "origin": "store:71",
         "generation": 2,
         "scope": "main",
-        "time": 1800000065,
-        "ordinal": 56,
+        "time": 1800000070,
+        "ordinal": 59,
         "kind": "assistant",
         "uuid": "page-41",
-        "frame": "store:66",
+        "frame": "store:71",
         "calls": [],
         "text_parts": [],
-        "body_changed": 66,
+        "body_changed": 71,
         "prose_bytes": 11,
         "origin_uuid": "page-41",
         "status": "stored",
@@ -5881,7 +6259,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:66",
+            "frame": "store:71",
             "frame_hash": "b1d73f6a676a6474bb665652ef25efdeca0ba4876791ce0e87e458efab8fadb1",
             "source_block": 0,
             "genuine": true,
@@ -5897,17 +6275,17 @@
         "origin_hash": "b1d73f6a676a6474bb665652ef25efdeca0ba4876791ce0e87e458efab8fadb1"
       },
       {
-        "origin": "store:67",
+        "origin": "store:72",
         "generation": 2,
         "scope": "main",
-        "time": 1800000066,
-        "ordinal": 57,
+        "time": 1800000071,
+        "ordinal": 60,
         "kind": "assistant",
         "uuid": "page-42",
-        "frame": "store:67",
+        "frame": "store:72",
         "calls": [],
         "text_parts": [],
-        "body_changed": 67,
+        "body_changed": 72,
         "prose_bytes": 11,
         "origin_uuid": "page-42",
         "status": "stored",
@@ -5916,7 +6294,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:67",
+            "frame": "store:72",
             "frame_hash": "d0407baca1859075b33c50d12098bef8d11dd62cf76ded983cbb5c1d677e87d2",
             "source_block": 0,
             "genuine": true,
@@ -5932,17 +6310,17 @@
         "origin_hash": "d0407baca1859075b33c50d12098bef8d11dd62cf76ded983cbb5c1d677e87d2"
       },
       {
-        "origin": "store:68",
+        "origin": "store:73",
         "generation": 2,
         "scope": "main",
-        "time": 1800000067,
-        "ordinal": 58,
+        "time": 1800000072,
+        "ordinal": 61,
         "kind": "assistant",
         "uuid": "page-43",
-        "frame": "store:68",
+        "frame": "store:73",
         "calls": [],
         "text_parts": [],
-        "body_changed": 68,
+        "body_changed": 73,
         "prose_bytes": 11,
         "origin_uuid": "page-43",
         "status": "stored",
@@ -5951,7 +6329,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:68",
+            "frame": "store:73",
             "frame_hash": "94fd4cb5352b701d5be35c9e2ebaaf0a76f654cbbdac3de04be39669c5966780",
             "source_block": 0,
             "genuine": true,
@@ -5967,17 +6345,17 @@
         "origin_hash": "94fd4cb5352b701d5be35c9e2ebaaf0a76f654cbbdac3de04be39669c5966780"
       },
       {
-        "origin": "store:69",
+        "origin": "store:74",
         "generation": 2,
         "scope": "main",
-        "time": 1800000068,
-        "ordinal": 59,
+        "time": 1800000073,
+        "ordinal": 62,
         "kind": "assistant",
         "uuid": "page-44",
-        "frame": "store:69",
+        "frame": "store:74",
         "calls": [],
         "text_parts": [],
-        "body_changed": 69,
+        "body_changed": 74,
         "prose_bytes": 11,
         "origin_uuid": "page-44",
         "status": "stored",
@@ -5986,7 +6364,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:69",
+            "frame": "store:74",
             "frame_hash": "ff3a54992945c30a50252ef26d8b7434cdaf92d980d9cee673b19b788de209a5",
             "source_block": 0,
             "genuine": true,
@@ -6002,17 +6380,17 @@
         "origin_hash": "ff3a54992945c30a50252ef26d8b7434cdaf92d980d9cee673b19b788de209a5"
       },
       {
-        "origin": "store:70",
+        "origin": "store:75",
         "generation": 2,
         "scope": "main",
-        "time": 1800000069,
-        "ordinal": 60,
+        "time": 1800000074,
+        "ordinal": 63,
         "kind": "assistant",
         "uuid": "page-45",
-        "frame": "store:70",
+        "frame": "store:75",
         "calls": [],
         "text_parts": [],
-        "body_changed": 70,
+        "body_changed": 75,
         "prose_bytes": 11,
         "origin_uuid": "page-45",
         "status": "stored",
@@ -6021,7 +6399,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:70",
+            "frame": "store:75",
             "frame_hash": "be138029564876ded0e679c12646fe82d2d2b064211c6a8e61334910b6ccd788",
             "source_block": 0,
             "genuine": true,
@@ -6037,17 +6415,17 @@
         "origin_hash": "be138029564876ded0e679c12646fe82d2d2b064211c6a8e61334910b6ccd788"
       },
       {
-        "origin": "store:71",
+        "origin": "store:76",
         "generation": 2,
         "scope": "main",
-        "time": 1800000070,
-        "ordinal": 61,
+        "time": 1800000075,
+        "ordinal": 64,
         "kind": "assistant",
         "uuid": "page-46",
-        "frame": "store:71",
+        "frame": "store:76",
         "calls": [],
         "text_parts": [],
-        "body_changed": 71,
+        "body_changed": 76,
         "prose_bytes": 11,
         "origin_uuid": "page-46",
         "status": "stored",
@@ -6056,7 +6434,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:71",
+            "frame": "store:76",
             "frame_hash": "7d1005ce68a8437dc0cb07533b6dc7cc9250929b565cf5f8eba1cfd18feda80b",
             "source_block": 0,
             "genuine": true,
@@ -6072,17 +6450,17 @@
         "origin_hash": "7d1005ce68a8437dc0cb07533b6dc7cc9250929b565cf5f8eba1cfd18feda80b"
       },
       {
-        "origin": "store:72",
+        "origin": "store:77",
         "generation": 2,
         "scope": "main",
-        "time": 1800000071,
-        "ordinal": 62,
+        "time": 1800000076,
+        "ordinal": 65,
         "kind": "assistant",
         "uuid": "page-47",
-        "frame": "store:72",
+        "frame": "store:77",
         "calls": [],
         "text_parts": [],
-        "body_changed": 72,
+        "body_changed": 77,
         "prose_bytes": 11,
         "origin_uuid": "page-47",
         "status": "stored",
@@ -6091,7 +6469,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:72",
+            "frame": "store:77",
             "frame_hash": "977cf0b82bbfa88d917c1c8a6379723e3c8217eb9b4c675dd54a6ce388833376",
             "source_block": 0,
             "genuine": true,
@@ -6107,17 +6485,17 @@
         "origin_hash": "977cf0b82bbfa88d917c1c8a6379723e3c8217eb9b4c675dd54a6ce388833376"
       },
       {
-        "origin": "store:73",
+        "origin": "store:78",
         "generation": 2,
         "scope": "main",
-        "time": 1800000072,
-        "ordinal": 63,
+        "time": 1800000077,
+        "ordinal": 66,
         "kind": "assistant",
         "uuid": "page-48",
-        "frame": "store:73",
+        "frame": "store:78",
         "calls": [],
         "text_parts": [],
-        "body_changed": 73,
+        "body_changed": 78,
         "prose_bytes": 11,
         "origin_uuid": "page-48",
         "status": "stored",
@@ -6126,7 +6504,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:73",
+            "frame": "store:78",
             "frame_hash": "d68b415d9910da883f631a513ac107a2a0fec6f49cf3b5adbfbc90e7567e76c9",
             "source_block": 0,
             "genuine": true,
@@ -6142,17 +6520,17 @@
         "origin_hash": "d68b415d9910da883f631a513ac107a2a0fec6f49cf3b5adbfbc90e7567e76c9"
       },
       {
-        "origin": "store:74",
+        "origin": "store:79",
         "generation": 2,
         "scope": "main",
-        "time": 1800000073,
-        "ordinal": 64,
+        "time": 1800000078,
+        "ordinal": 67,
         "kind": "assistant",
         "uuid": "page-49",
-        "frame": "store:74",
+        "frame": "store:79",
         "calls": [],
         "text_parts": [],
-        "body_changed": 74,
+        "body_changed": 79,
         "prose_bytes": 11,
         "origin_uuid": "page-49",
         "status": "stored",
@@ -6161,7 +6539,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:74",
+            "frame": "store:79",
             "frame_hash": "eba024027ac0a1e42da2e6e2eb5d13a71634c0f31d6422b0900baa06f33798fa",
             "source_block": 0,
             "genuine": true,
@@ -6177,17 +6555,17 @@
         "origin_hash": "eba024027ac0a1e42da2e6e2eb5d13a71634c0f31d6422b0900baa06f33798fa"
       },
       {
-        "origin": "store:75",
+        "origin": "store:80",
         "generation": 2,
         "scope": "main",
-        "time": 1800000074,
-        "ordinal": 65,
+        "time": 1800000079,
+        "ordinal": 68,
         "kind": "assistant",
         "uuid": "page-50",
-        "frame": "store:75",
+        "frame": "store:80",
         "calls": [],
         "text_parts": [],
-        "body_changed": 75,
+        "body_changed": 80,
         "prose_bytes": 11,
         "origin_uuid": "page-50",
         "status": "stored",
@@ -6196,7 +6574,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:75",
+            "frame": "store:80",
             "frame_hash": "b14c16b603f169bc8ce00a0ff38d922a24332f34f919ae056b465fd0200a6331",
             "source_block": 0,
             "genuine": true,
@@ -6212,17 +6590,17 @@
         "origin_hash": "b14c16b603f169bc8ce00a0ff38d922a24332f34f919ae056b465fd0200a6331"
       },
       {
-        "origin": "store:76",
+        "origin": "store:81",
         "generation": 2,
         "scope": "main",
-        "time": 1800000075,
-        "ordinal": 66,
+        "time": 1800000080,
+        "ordinal": 69,
         "kind": "assistant",
         "uuid": "page-51",
-        "frame": "store:76",
+        "frame": "store:81",
         "calls": [],
         "text_parts": [],
-        "body_changed": 76,
+        "body_changed": 81,
         "prose_bytes": 11,
         "origin_uuid": "page-51",
         "status": "stored",
@@ -6231,7 +6609,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:76",
+            "frame": "store:81",
             "frame_hash": "60708934da042ebc5fe29ab4ef5418daa562166fd759cb7d536f21bcc4979772",
             "source_block": 0,
             "genuine": true,
@@ -6247,17 +6625,17 @@
         "origin_hash": "60708934da042ebc5fe29ab4ef5418daa562166fd759cb7d536f21bcc4979772"
       },
       {
-        "origin": "store:77",
+        "origin": "store:82",
         "generation": 2,
         "scope": "main",
-        "time": 1800000076,
-        "ordinal": 67,
+        "time": 1800000081,
+        "ordinal": 70,
         "kind": "assistant",
         "uuid": "page-52",
-        "frame": "store:77",
+        "frame": "store:82",
         "calls": [],
         "text_parts": [],
-        "body_changed": 77,
+        "body_changed": 82,
         "prose_bytes": 11,
         "origin_uuid": "page-52",
         "status": "stored",
@@ -6266,7 +6644,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:77",
+            "frame": "store:82",
             "frame_hash": "5ce495cae029cefd1d5bac9d731b6ebe836e76a524f18466cab2dace6f2bc00f",
             "source_block": 0,
             "genuine": true,
@@ -6282,17 +6660,17 @@
         "origin_hash": "5ce495cae029cefd1d5bac9d731b6ebe836e76a524f18466cab2dace6f2bc00f"
       },
       {
-        "origin": "store:78",
+        "origin": "store:83",
         "generation": 2,
         "scope": "main",
-        "time": 1800000077,
-        "ordinal": 68,
+        "time": 1800000082,
+        "ordinal": 71,
         "kind": "assistant",
         "uuid": "page-53",
-        "frame": "store:78",
+        "frame": "store:83",
         "calls": [],
         "text_parts": [],
-        "body_changed": 78,
+        "body_changed": 83,
         "prose_bytes": 11,
         "origin_uuid": "page-53",
         "status": "stored",
@@ -6301,7 +6679,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:78",
+            "frame": "store:83",
             "frame_hash": "d4bf250c3df5db568cd2bb03eb1f0a09cbc5f3515cf999fa36f54d2e9ee35a3d",
             "source_block": 0,
             "genuine": true,
@@ -6317,17 +6695,17 @@
         "origin_hash": "d4bf250c3df5db568cd2bb03eb1f0a09cbc5f3515cf999fa36f54d2e9ee35a3d"
       },
       {
-        "origin": "store:79",
+        "origin": "store:84",
         "generation": 2,
         "scope": "main",
-        "time": 1800000078,
-        "ordinal": 69,
+        "time": 1800000083,
+        "ordinal": 72,
         "kind": "assistant",
         "uuid": "page-54",
-        "frame": "store:79",
+        "frame": "store:84",
         "calls": [],
         "text_parts": [],
-        "body_changed": 79,
+        "body_changed": 84,
         "prose_bytes": 11,
         "origin_uuid": "page-54",
         "status": "stored",
@@ -6336,7 +6714,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:79",
+            "frame": "store:84",
             "frame_hash": "03a432ae44588ae3af3f2b55e58cf0488bde5e94fceba2f1d30751ab06507724",
             "source_block": 0,
             "genuine": true,
@@ -6352,17 +6730,17 @@
         "origin_hash": "03a432ae44588ae3af3f2b55e58cf0488bde5e94fceba2f1d30751ab06507724"
       },
       {
-        "origin": "store:80",
+        "origin": "store:85",
         "generation": 2,
         "scope": "main",
-        "time": 1800000079,
-        "ordinal": 70,
+        "time": 1800000084,
+        "ordinal": 73,
         "kind": "assistant",
         "uuid": "page-55",
-        "frame": "store:80",
+        "frame": "store:85",
         "calls": [],
         "text_parts": [],
-        "body_changed": 80,
+        "body_changed": 85,
         "prose_bytes": 11,
         "origin_uuid": "page-55",
         "status": "stored",
@@ -6371,7 +6749,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:80",
+            "frame": "store:85",
             "frame_hash": "51d04f19b7bf9ee6aebb7833a1aa1bf5c5ae5ec3012e7b8bf2892bfb3b64d1cf",
             "source_block": 0,
             "genuine": true,
@@ -6387,17 +6765,17 @@
         "origin_hash": "51d04f19b7bf9ee6aebb7833a1aa1bf5c5ae5ec3012e7b8bf2892bfb3b64d1cf"
       },
       {
-        "origin": "store:81",
+        "origin": "store:86",
         "generation": 2,
         "scope": "main",
-        "time": 1800000080,
-        "ordinal": 71,
+        "time": 1800000085,
+        "ordinal": 74,
         "kind": "assistant",
         "uuid": "page-56",
-        "frame": "store:81",
+        "frame": "store:86",
         "calls": [],
         "text_parts": [],
-        "body_changed": 81,
+        "body_changed": 86,
         "prose_bytes": 11,
         "origin_uuid": "page-56",
         "status": "stored",
@@ -6406,7 +6784,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:81",
+            "frame": "store:86",
             "frame_hash": "9144156b00c8aa097c8a41a777be830f44a7020c769726a6deba28abd0ccdc8f",
             "source_block": 0,
             "genuine": true,
@@ -6422,17 +6800,17 @@
         "origin_hash": "9144156b00c8aa097c8a41a777be830f44a7020c769726a6deba28abd0ccdc8f"
       },
       {
-        "origin": "store:82",
+        "origin": "store:87",
         "generation": 2,
         "scope": "main",
-        "time": 1800000081,
-        "ordinal": 72,
+        "time": 1800000086,
+        "ordinal": 75,
         "kind": "assistant",
         "uuid": "page-57",
-        "frame": "store:82",
+        "frame": "store:87",
         "calls": [],
         "text_parts": [],
-        "body_changed": 82,
+        "body_changed": 87,
         "prose_bytes": 11,
         "origin_uuid": "page-57",
         "status": "stored",
@@ -6441,7 +6819,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:82",
+            "frame": "store:87",
             "frame_hash": "a54f87d28b0fd8af8f57875d90aa0304f4be5940a1be7688ab6261cddc0f2ed0",
             "source_block": 0,
             "genuine": true,
@@ -6457,17 +6835,17 @@
         "origin_hash": "a54f87d28b0fd8af8f57875d90aa0304f4be5940a1be7688ab6261cddc0f2ed0"
       },
       {
-        "origin": "store:83",
+        "origin": "store:88",
         "generation": 2,
         "scope": "main",
-        "time": 1800000082,
-        "ordinal": 73,
+        "time": 1800000087,
+        "ordinal": 76,
         "kind": "assistant",
         "uuid": "page-58",
-        "frame": "store:83",
+        "frame": "store:88",
         "calls": [],
         "text_parts": [],
-        "body_changed": 83,
+        "body_changed": 88,
         "prose_bytes": 11,
         "origin_uuid": "page-58",
         "status": "stored",
@@ -6476,7 +6854,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:83",
+            "frame": "store:88",
             "frame_hash": "dfd4baecfea75831dd5e59ed0cb2260303d6a115f2991092d86e9ec2dc92b044",
             "source_block": 0,
             "genuine": true,
@@ -6492,17 +6870,17 @@
         "origin_hash": "dfd4baecfea75831dd5e59ed0cb2260303d6a115f2991092d86e9ec2dc92b044"
       },
       {
-        "origin": "store:84",
+        "origin": "store:89",
         "generation": 2,
         "scope": "main",
-        "time": 1800000083,
-        "ordinal": 74,
+        "time": 1800000088,
+        "ordinal": 77,
         "kind": "assistant",
         "uuid": "page-59",
-        "frame": "store:84",
+        "frame": "store:89",
         "calls": [],
         "text_parts": [],
-        "body_changed": 84,
+        "body_changed": 89,
         "prose_bytes": 11,
         "origin_uuid": "page-59",
         "status": "stored",
@@ -6511,7 +6889,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:84",
+            "frame": "store:89",
             "frame_hash": "2e1eb327447f369f07663d7e4fae3eab93df086196bdbb637a54579cc5403205",
             "source_block": 0,
             "genuine": true,
@@ -6527,17 +6905,17 @@
         "origin_hash": "2e1eb327447f369f07663d7e4fae3eab93df086196bdbb637a54579cc5403205"
       },
       {
-        "origin": "store:85",
+        "origin": "store:90",
         "generation": 2,
         "scope": "main",
-        "time": 1800000084,
-        "ordinal": 75,
+        "time": 1800000089,
+        "ordinal": 78,
         "kind": "assistant",
         "uuid": "page-60",
-        "frame": "store:85",
+        "frame": "store:90",
         "calls": [],
         "text_parts": [],
-        "body_changed": 85,
+        "body_changed": 90,
         "prose_bytes": 11,
         "origin_uuid": "page-60",
         "status": "stored",
@@ -6546,7 +6924,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:85",
+            "frame": "store:90",
             "frame_hash": "d06905077f7e9ece859f0477e4c0ed37ef97261688bdab719ff9f64f14090def",
             "source_block": 0,
             "genuine": true,
@@ -6562,17 +6940,17 @@
         "origin_hash": "d06905077f7e9ece859f0477e4c0ed37ef97261688bdab719ff9f64f14090def"
       },
       {
-        "origin": "store:86",
+        "origin": "store:91",
         "generation": 2,
         "scope": "main",
-        "time": 1800000085,
-        "ordinal": 76,
+        "time": 1800000090,
+        "ordinal": 79,
         "kind": "assistant",
         "uuid": "page-61",
-        "frame": "store:86",
+        "frame": "store:91",
         "calls": [],
         "text_parts": [],
-        "body_changed": 86,
+        "body_changed": 91,
         "prose_bytes": 11,
         "origin_uuid": "page-61",
         "status": "stored",
@@ -6581,7 +6959,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:86",
+            "frame": "store:91",
             "frame_hash": "783816f2e1ff49cac03b2755d659e50f205143a41c6415647a41e0966ce41c91",
             "source_block": 0,
             "genuine": true,
@@ -6597,17 +6975,17 @@
         "origin_hash": "783816f2e1ff49cac03b2755d659e50f205143a41c6415647a41e0966ce41c91"
       },
       {
-        "origin": "store:87",
+        "origin": "store:92",
         "generation": 2,
         "scope": "main",
-        "time": 1800000086,
-        "ordinal": 77,
+        "time": 1800000091,
+        "ordinal": 80,
         "kind": "assistant",
         "uuid": "page-62",
-        "frame": "store:87",
+        "frame": "store:92",
         "calls": [],
         "text_parts": [],
-        "body_changed": 87,
+        "body_changed": 92,
         "prose_bytes": 11,
         "origin_uuid": "page-62",
         "status": "stored",
@@ -6616,7 +6994,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:87",
+            "frame": "store:92",
             "frame_hash": "56079f6a9c5f6b04ac9bb4311cb95e4105c884bca6496f564528c07448ff700f",
             "source_block": 0,
             "genuine": true,
@@ -6632,17 +7010,17 @@
         "origin_hash": "56079f6a9c5f6b04ac9bb4311cb95e4105c884bca6496f564528c07448ff700f"
       },
       {
-        "origin": "store:88",
+        "origin": "store:93",
         "generation": 2,
         "scope": "main",
-        "time": 1800000087,
-        "ordinal": 78,
+        "time": 1800000092,
+        "ordinal": 81,
         "kind": "assistant",
         "uuid": "page-63",
-        "frame": "store:88",
+        "frame": "store:93",
         "calls": [],
         "text_parts": [],
-        "body_changed": 88,
+        "body_changed": 93,
         "prose_bytes": 11,
         "origin_uuid": "page-63",
         "status": "stored",
@@ -6651,7 +7029,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:88",
+            "frame": "store:93",
             "frame_hash": "58276c7a5d573f37281f7881e4f01681e11520d802cf39ff4fa8f3319702007e",
             "source_block": 0,
             "genuine": true,
@@ -6667,17 +7045,17 @@
         "origin_hash": "58276c7a5d573f37281f7881e4f01681e11520d802cf39ff4fa8f3319702007e"
       },
       {
-        "origin": "store:89",
+        "origin": "store:94",
         "generation": 2,
         "scope": "main",
-        "time": 1800000088,
-        "ordinal": 79,
+        "time": 1800000093,
+        "ordinal": 82,
         "kind": "assistant",
         "uuid": "page-64",
-        "frame": "store:89",
+        "frame": "store:94",
         "calls": [],
         "text_parts": [],
-        "body_changed": 89,
+        "body_changed": 94,
         "prose_bytes": 11,
         "origin_uuid": "page-64",
         "status": "stored",
@@ -6686,7 +7064,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:89",
+            "frame": "store:94",
             "frame_hash": "12f860b717739921d315e1d9ad47732f439b0da6acc61e06cc1922f3266433e9",
             "source_block": 0,
             "genuine": true,
@@ -6702,17 +7080,17 @@
         "origin_hash": "12f860b717739921d315e1d9ad47732f439b0da6acc61e06cc1922f3266433e9"
       },
       {
-        "origin": "store:90",
+        "origin": "store:95",
         "generation": 2,
         "scope": "main",
-        "time": 1800000089,
-        "ordinal": 80,
+        "time": 1800000094,
+        "ordinal": 83,
         "kind": "assistant",
         "uuid": "page-65",
-        "frame": "store:90",
+        "frame": "store:95",
         "calls": [],
         "text_parts": [],
-        "body_changed": 90,
+        "body_changed": 95,
         "prose_bytes": 11,
         "origin_uuid": "page-65",
         "status": "stored",
@@ -6721,7 +7099,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:90",
+            "frame": "store:95",
             "frame_hash": "772a3594e1fa109e563e4225fa6b7671a3398dd068228e1b9aa6dff4094147fd",
             "source_block": 0,
             "genuine": true,
@@ -6737,17 +7115,17 @@
         "origin_hash": "772a3594e1fa109e563e4225fa6b7671a3398dd068228e1b9aa6dff4094147fd"
       },
       {
-        "origin": "store:91",
+        "origin": "store:96",
         "generation": 2,
         "scope": "main",
-        "time": 1800000090,
-        "ordinal": 81,
+        "time": 1800000095,
+        "ordinal": 84,
         "kind": "assistant",
         "uuid": "page-66",
-        "frame": "store:91",
+        "frame": "store:96",
         "calls": [],
         "text_parts": [],
-        "body_changed": 91,
+        "body_changed": 96,
         "prose_bytes": 11,
         "origin_uuid": "page-66",
         "status": "stored",
@@ -6756,7 +7134,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:91",
+            "frame": "store:96",
             "frame_hash": "267904801a19969ecff41d091a29a0bfd376568c77d9eb0475ef97bbb5f32986",
             "source_block": 0,
             "genuine": true,
@@ -6772,17 +7150,17 @@
         "origin_hash": "267904801a19969ecff41d091a29a0bfd376568c77d9eb0475ef97bbb5f32986"
       },
       {
-        "origin": "store:92",
+        "origin": "store:97",
         "generation": 2,
         "scope": "main",
-        "time": 1800000091,
-        "ordinal": 82,
+        "time": 1800000096,
+        "ordinal": 85,
         "kind": "assistant",
         "uuid": "page-67",
-        "frame": "store:92",
+        "frame": "store:97",
         "calls": [],
         "text_parts": [],
-        "body_changed": 92,
+        "body_changed": 97,
         "prose_bytes": 11,
         "origin_uuid": "page-67",
         "status": "stored",
@@ -6791,7 +7169,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:92",
+            "frame": "store:97",
             "frame_hash": "74c21ef91d65013bc6b6317144bdba19392a38aa9d39e6f8b2ef6068d76d4e02",
             "source_block": 0,
             "genuine": true,
@@ -6807,17 +7185,17 @@
         "origin_hash": "74c21ef91d65013bc6b6317144bdba19392a38aa9d39e6f8b2ef6068d76d4e02"
       },
       {
-        "origin": "store:93",
+        "origin": "store:98",
         "generation": 2,
         "scope": "main",
-        "time": 1800000092,
-        "ordinal": 83,
+        "time": 1800000097,
+        "ordinal": 86,
         "kind": "assistant",
         "uuid": "page-68",
-        "frame": "store:93",
+        "frame": "store:98",
         "calls": [],
         "text_parts": [],
-        "body_changed": 93,
+        "body_changed": 98,
         "prose_bytes": 11,
         "origin_uuid": "page-68",
         "status": "stored",
@@ -6826,7 +7204,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:93",
+            "frame": "store:98",
             "frame_hash": "0bb16b97a49968d6d01d11f1f1902295c126afd72a65bd56503a785fdfa20bd5",
             "source_block": 0,
             "genuine": true,
@@ -6842,17 +7220,17 @@
         "origin_hash": "0bb16b97a49968d6d01d11f1f1902295c126afd72a65bd56503a785fdfa20bd5"
       },
       {
-        "origin": "store:94",
+        "origin": "store:99",
         "generation": 2,
         "scope": "main",
-        "time": 1800000093,
-        "ordinal": 84,
+        "time": 1800000098,
+        "ordinal": 87,
         "kind": "assistant",
         "uuid": "page-69",
-        "frame": "store:94",
+        "frame": "store:99",
         "calls": [],
         "text_parts": [],
-        "body_changed": 94,
+        "body_changed": 99,
         "prose_bytes": 11,
         "origin_uuid": "page-69",
         "status": "stored",
@@ -6861,7 +7239,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:94",
+            "frame": "store:99",
             "frame_hash": "3dcda69f403aab331211c3b6f33cc6a7180005b13e3f2cd76b754ae9e8a130fb",
             "source_block": 0,
             "genuine": true,
@@ -6877,17 +7255,17 @@
         "origin_hash": "3dcda69f403aab331211c3b6f33cc6a7180005b13e3f2cd76b754ae9e8a130fb"
       },
       {
-        "origin": "store:95",
+        "origin": "store:100",
         "generation": 2,
         "scope": "main",
-        "time": 1800000094,
-        "ordinal": 85,
+        "time": 1800000099,
+        "ordinal": 88,
         "kind": "assistant",
         "uuid": "page-70",
-        "frame": "store:95",
+        "frame": "store:100",
         "calls": [],
         "text_parts": [],
-        "body_changed": 95,
+        "body_changed": 100,
         "prose_bytes": 11,
         "origin_uuid": "page-70",
         "status": "stored",
@@ -6896,7 +7274,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:95",
+            "frame": "store:100",
             "frame_hash": "8d8fb332377c13b4eda38da52bcbe3a78a0a8488e2592ab6e981dbce8cd7bf90",
             "source_block": 0,
             "genuine": true,
@@ -6912,17 +7290,17 @@
         "origin_hash": "8d8fb332377c13b4eda38da52bcbe3a78a0a8488e2592ab6e981dbce8cd7bf90"
       },
       {
-        "origin": "store:96",
+        "origin": "store:101",
         "generation": 2,
         "scope": "main",
-        "time": 1800000095,
-        "ordinal": 86,
+        "time": 1800000100,
+        "ordinal": 89,
         "kind": "assistant",
         "uuid": "page-71",
-        "frame": "store:96",
+        "frame": "store:101",
         "calls": [],
         "text_parts": [],
-        "body_changed": 96,
+        "body_changed": 101,
         "prose_bytes": 11,
         "origin_uuid": "page-71",
         "status": "stored",
@@ -6931,7 +7309,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:96",
+            "frame": "store:101",
             "frame_hash": "747279fcaef079791860d67ce07284834f811f4fc037dbbe2c2303a001a8c519",
             "source_block": 0,
             "genuine": true,
@@ -6947,17 +7325,17 @@
         "origin_hash": "747279fcaef079791860d67ce07284834f811f4fc037dbbe2c2303a001a8c519"
       },
       {
-        "origin": "store:97",
+        "origin": "store:102",
         "generation": 2,
         "scope": "main",
-        "time": 1800000096,
-        "ordinal": 87,
+        "time": 1800000101,
+        "ordinal": 90,
         "kind": "assistant",
         "uuid": "page-72",
-        "frame": "store:97",
+        "frame": "store:102",
         "calls": [],
         "text_parts": [],
-        "body_changed": 97,
+        "body_changed": 102,
         "prose_bytes": 11,
         "origin_uuid": "page-72",
         "status": "stored",
@@ -6966,7 +7344,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:97",
+            "frame": "store:102",
             "frame_hash": "8d4020d41f956b3fd5dba77d3fd89dc4b85622548cfb694647059eeaefe8df2d",
             "source_block": 0,
             "genuine": true,
@@ -6982,17 +7360,17 @@
         "origin_hash": "8d4020d41f956b3fd5dba77d3fd89dc4b85622548cfb694647059eeaefe8df2d"
       },
       {
-        "origin": "store:98",
+        "origin": "store:103",
         "generation": 2,
         "scope": "main",
-        "time": 1800000097,
-        "ordinal": 88,
+        "time": 1800000102,
+        "ordinal": 91,
         "kind": "assistant",
         "uuid": "page-73",
-        "frame": "store:98",
+        "frame": "store:103",
         "calls": [],
         "text_parts": [],
-        "body_changed": 98,
+        "body_changed": 103,
         "prose_bytes": 11,
         "origin_uuid": "page-73",
         "status": "stored",
@@ -7001,7 +7379,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:98",
+            "frame": "store:103",
             "frame_hash": "4319f2d09d8eb4f2f383b4b24c9a468fcf20b2fe877c9f35641de5dc85fb58de",
             "source_block": 0,
             "genuine": true,
@@ -7017,17 +7395,17 @@
         "origin_hash": "4319f2d09d8eb4f2f383b4b24c9a468fcf20b2fe877c9f35641de5dc85fb58de"
       },
       {
-        "origin": "store:99",
+        "origin": "store:104",
         "generation": 2,
         "scope": "main",
-        "time": 1800000098,
-        "ordinal": 89,
+        "time": 1800000103,
+        "ordinal": 92,
         "kind": "assistant",
         "uuid": "page-74",
-        "frame": "store:99",
+        "frame": "store:104",
         "calls": [],
         "text_parts": [],
-        "body_changed": 99,
+        "body_changed": 104,
         "prose_bytes": 11,
         "origin_uuid": "page-74",
         "status": "stored",
@@ -7036,7 +7414,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:99",
+            "frame": "store:104",
             "frame_hash": "3e5cf416e1bd6f5a31a7441661676d0855d561d0194ff731e06ae0abafb56e44",
             "source_block": 0,
             "genuine": true,
@@ -7052,17 +7430,17 @@
         "origin_hash": "3e5cf416e1bd6f5a31a7441661676d0855d561d0194ff731e06ae0abafb56e44"
       },
       {
-        "origin": "store:100",
+        "origin": "store:105",
         "generation": 2,
         "scope": "main",
-        "time": 1800000099,
-        "ordinal": 90,
+        "time": 1800000104,
+        "ordinal": 93,
         "kind": "assistant",
         "uuid": "page-75",
-        "frame": "store:100",
+        "frame": "store:105",
         "calls": [],
         "text_parts": [],
-        "body_changed": 100,
+        "body_changed": 105,
         "prose_bytes": 11,
         "origin_uuid": "page-75",
         "status": "stored",
@@ -7071,7 +7449,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:100",
+            "frame": "store:105",
             "frame_hash": "f9015a8b1a976ce372bc3cedbd15e66adc669b07eb3c4874d7ccff568dbe3766",
             "source_block": 0,
             "genuine": true,
@@ -7087,17 +7465,17 @@
         "origin_hash": "f9015a8b1a976ce372bc3cedbd15e66adc669b07eb3c4874d7ccff568dbe3766"
       },
       {
-        "origin": "store:101",
+        "origin": "store:106",
         "generation": 2,
         "scope": "main",
-        "time": 1800000100,
-        "ordinal": 91,
+        "time": 1800000105,
+        "ordinal": 94,
         "kind": "assistant",
         "uuid": "page-76",
-        "frame": "store:101",
+        "frame": "store:106",
         "calls": [],
         "text_parts": [],
-        "body_changed": 101,
+        "body_changed": 106,
         "prose_bytes": 11,
         "origin_uuid": "page-76",
         "status": "stored",
@@ -7106,7 +7484,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:101",
+            "frame": "store:106",
             "frame_hash": "ee7d77651ee7f30d5e90cbac0377a3b6c86c95447b30d0ec934ea2ec631da2f8",
             "source_block": 0,
             "genuine": true,
@@ -7122,17 +7500,17 @@
         "origin_hash": "ee7d77651ee7f30d5e90cbac0377a3b6c86c95447b30d0ec934ea2ec631da2f8"
       },
       {
-        "origin": "store:102",
+        "origin": "store:107",
         "generation": 2,
         "scope": "main",
-        "time": 1800000101,
-        "ordinal": 92,
+        "time": 1800000106,
+        "ordinal": 95,
         "kind": "assistant",
         "uuid": "page-77",
-        "frame": "store:102",
+        "frame": "store:107",
         "calls": [],
         "text_parts": [],
-        "body_changed": 102,
+        "body_changed": 107,
         "prose_bytes": 11,
         "origin_uuid": "page-77",
         "status": "stored",
@@ -7141,7 +7519,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:102",
+            "frame": "store:107",
             "frame_hash": "bcdcbf2b3757f203cbad214a154d3856cd280919a5b7cb40dcdc01bd7fd097ec",
             "source_block": 0,
             "genuine": true,
@@ -7157,17 +7535,17 @@
         "origin_hash": "bcdcbf2b3757f203cbad214a154d3856cd280919a5b7cb40dcdc01bd7fd097ec"
       },
       {
-        "origin": "store:103",
+        "origin": "store:108",
         "generation": 2,
         "scope": "main",
-        "time": 1800000102,
-        "ordinal": 93,
+        "time": 1800000107,
+        "ordinal": 96,
         "kind": "assistant",
         "uuid": "page-78",
-        "frame": "store:103",
+        "frame": "store:108",
         "calls": [],
         "text_parts": [],
-        "body_changed": 103,
+        "body_changed": 108,
         "prose_bytes": 11,
         "origin_uuid": "page-78",
         "status": "stored",
@@ -7176,7 +7554,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:103",
+            "frame": "store:108",
             "frame_hash": "1c6cc914798001c4845c05cf60efa1ce8cdec333953d1cc0fd110f63521ba262",
             "source_block": 0,
             "genuine": true,
@@ -7192,17 +7570,17 @@
         "origin_hash": "1c6cc914798001c4845c05cf60efa1ce8cdec333953d1cc0fd110f63521ba262"
       },
       {
-        "origin": "store:104",
+        "origin": "store:109",
         "generation": 2,
         "scope": "main",
-        "time": 1800000103,
-        "ordinal": 94,
+        "time": 1800000108,
+        "ordinal": 97,
         "kind": "assistant",
         "uuid": "page-79",
-        "frame": "store:104",
+        "frame": "store:109",
         "calls": [],
         "text_parts": [],
-        "body_changed": 104,
+        "body_changed": 109,
         "prose_bytes": 11,
         "origin_uuid": "page-79",
         "status": "stored",
@@ -7211,7 +7589,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:104",
+            "frame": "store:109",
             "frame_hash": "f2b0f57ca1237d502f11e78f4bed81b6ee39bfdfaafab212fe9e7d852b7e3f2f",
             "source_block": 0,
             "genuine": true,
@@ -7227,17 +7605,17 @@
         "origin_hash": "f2b0f57ca1237d502f11e78f4bed81b6ee39bfdfaafab212fe9e7d852b7e3f2f"
       },
       {
-        "origin": "store:105",
+        "origin": "store:110",
         "generation": 2,
         "scope": "main",
-        "time": 1800000104,
-        "ordinal": 95,
+        "time": 1800000109,
+        "ordinal": 98,
         "kind": "assistant",
         "uuid": "page-80",
-        "frame": "store:105",
+        "frame": "store:110",
         "calls": [],
         "text_parts": [],
-        "body_changed": 105,
+        "body_changed": 110,
         "prose_bytes": 11,
         "origin_uuid": "page-80",
         "status": "stored",
@@ -7246,7 +7624,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:105",
+            "frame": "store:110",
             "frame_hash": "b079170d9a5a3d491185b859ed0e484856750531c70844dfd7979cd3801401b1",
             "source_block": 0,
             "genuine": true,
@@ -7262,17 +7640,17 @@
         "origin_hash": "b079170d9a5a3d491185b859ed0e484856750531c70844dfd7979cd3801401b1"
       },
       {
-        "origin": "store:106",
+        "origin": "store:111",
         "generation": 2,
         "scope": "main",
-        "time": 1800000105,
-        "ordinal": 96,
+        "time": 1800000110,
+        "ordinal": 99,
         "kind": "assistant",
         "uuid": "page-81",
-        "frame": "store:106",
+        "frame": "store:111",
         "calls": [],
         "text_parts": [],
-        "body_changed": 106,
+        "body_changed": 111,
         "prose_bytes": 11,
         "origin_uuid": "page-81",
         "status": "stored",
@@ -7281,7 +7659,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:106",
+            "frame": "store:111",
             "frame_hash": "6958805d1ea3632a91c9a228e0231f2fa6c3c60f63df79dcd02b1b3850612253",
             "source_block": 0,
             "genuine": true,
@@ -7297,17 +7675,17 @@
         "origin_hash": "6958805d1ea3632a91c9a228e0231f2fa6c3c60f63df79dcd02b1b3850612253"
       },
       {
-        "origin": "store:107",
+        "origin": "store:112",
         "generation": 2,
         "scope": "main",
-        "time": 1800000106,
-        "ordinal": 97,
+        "time": 1800000111,
+        "ordinal": 100,
         "kind": "assistant",
         "uuid": "page-82",
-        "frame": "store:107",
+        "frame": "store:112",
         "calls": [],
         "text_parts": [],
-        "body_changed": 107,
+        "body_changed": 112,
         "prose_bytes": 11,
         "origin_uuid": "page-82",
         "status": "stored",
@@ -7316,7 +7694,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:107",
+            "frame": "store:112",
             "frame_hash": "9d7f081827fa3c4a1f3335657d63221c672e14308529446c2542c37f944240e0",
             "source_block": 0,
             "genuine": true,
@@ -7332,17 +7710,17 @@
         "origin_hash": "9d7f081827fa3c4a1f3335657d63221c672e14308529446c2542c37f944240e0"
       },
       {
-        "origin": "store:108",
+        "origin": "store:113",
         "generation": 2,
         "scope": "main",
-        "time": 1800000107,
-        "ordinal": 98,
+        "time": 1800000112,
+        "ordinal": 101,
         "kind": "assistant",
         "uuid": "page-83",
-        "frame": "store:108",
+        "frame": "store:113",
         "calls": [],
         "text_parts": [],
-        "body_changed": 108,
+        "body_changed": 113,
         "prose_bytes": 11,
         "origin_uuid": "page-83",
         "status": "stored",
@@ -7351,7 +7729,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:108",
+            "frame": "store:113",
             "frame_hash": "0d9df11d2f5692859b14afe929546a07415ff73a6067c3f0a4458c7f47b595a8",
             "source_block": 0,
             "genuine": true,
@@ -7367,17 +7745,17 @@
         "origin_hash": "0d9df11d2f5692859b14afe929546a07415ff73a6067c3f0a4458c7f47b595a8"
       },
       {
-        "origin": "store:109",
+        "origin": "store:114",
         "generation": 2,
         "scope": "main",
-        "time": 1800000108,
-        "ordinal": 99,
+        "time": 1800000113,
+        "ordinal": 102,
         "kind": "assistant",
         "uuid": "page-84",
-        "frame": "store:109",
+        "frame": "store:114",
         "calls": [],
         "text_parts": [],
-        "body_changed": 109,
+        "body_changed": 114,
         "prose_bytes": 11,
         "origin_uuid": "page-84",
         "status": "stored",
@@ -7386,7 +7764,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:109",
+            "frame": "store:114",
             "frame_hash": "dab4cb46ea4618f3e74dd04148e1839877af742db69b12c4251362ab45f50f96",
             "source_block": 0,
             "genuine": true,
@@ -7402,17 +7780,17 @@
         "origin_hash": "dab4cb46ea4618f3e74dd04148e1839877af742db69b12c4251362ab45f50f96"
       },
       {
-        "origin": "store:110",
+        "origin": "store:115",
         "generation": 2,
         "scope": "main",
-        "time": 1800000109,
-        "ordinal": 100,
+        "time": 1800000114,
+        "ordinal": 103,
         "kind": "assistant",
         "uuid": "page-85",
-        "frame": "store:110",
+        "frame": "store:115",
         "calls": [],
         "text_parts": [],
-        "body_changed": 110,
+        "body_changed": 115,
         "prose_bytes": 11,
         "origin_uuid": "page-85",
         "status": "stored",
@@ -7421,7 +7799,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:110",
+            "frame": "store:115",
             "frame_hash": "a386717a98f05accb5a548fd9abf274d51cc54cd102d5aa1a0d26ac8db7bef4a",
             "source_block": 0,
             "genuine": true,
@@ -7437,17 +7815,17 @@
         "origin_hash": "a386717a98f05accb5a548fd9abf274d51cc54cd102d5aa1a0d26ac8db7bef4a"
       },
       {
-        "origin": "store:111",
+        "origin": "store:116",
         "generation": 2,
         "scope": "main",
-        "time": 1800000110,
-        "ordinal": 101,
+        "time": 1800000115,
+        "ordinal": 104,
         "kind": "assistant",
         "uuid": "page-86",
-        "frame": "store:111",
+        "frame": "store:116",
         "calls": [],
         "text_parts": [],
-        "body_changed": 111,
+        "body_changed": 116,
         "prose_bytes": 11,
         "origin_uuid": "page-86",
         "status": "stored",
@@ -7456,7 +7834,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:111",
+            "frame": "store:116",
             "frame_hash": "355f34bb46e5fd855c44a27f17380d456a6080a4528f16010102a3c62ae79ae8",
             "source_block": 0,
             "genuine": true,
@@ -7472,17 +7850,17 @@
         "origin_hash": "355f34bb46e5fd855c44a27f17380d456a6080a4528f16010102a3c62ae79ae8"
       },
       {
-        "origin": "store:112",
+        "origin": "store:117",
         "generation": 2,
         "scope": "main",
-        "time": 1800000111,
-        "ordinal": 102,
+        "time": 1800000116,
+        "ordinal": 105,
         "kind": "assistant",
         "uuid": "page-87",
-        "frame": "store:112",
+        "frame": "store:117",
         "calls": [],
         "text_parts": [],
-        "body_changed": 112,
+        "body_changed": 117,
         "prose_bytes": 11,
         "origin_uuid": "page-87",
         "status": "stored",
@@ -7491,7 +7869,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:112",
+            "frame": "store:117",
             "frame_hash": "d84428cde3e9189a2332ef0a7a1e51a7a25d325065fbab55aae9e00a05a74949",
             "source_block": 0,
             "genuine": true,
@@ -7507,17 +7885,17 @@
         "origin_hash": "d84428cde3e9189a2332ef0a7a1e51a7a25d325065fbab55aae9e00a05a74949"
       },
       {
-        "origin": "store:113",
+        "origin": "store:118",
         "generation": 2,
         "scope": "main",
-        "time": 1800000112,
-        "ordinal": 103,
+        "time": 1800000117,
+        "ordinal": 106,
         "kind": "assistant",
         "uuid": "page-88",
-        "frame": "store:113",
+        "frame": "store:118",
         "calls": [],
         "text_parts": [],
-        "body_changed": 113,
+        "body_changed": 118,
         "prose_bytes": 11,
         "origin_uuid": "page-88",
         "status": "stored",
@@ -7526,7 +7904,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:113",
+            "frame": "store:118",
             "frame_hash": "364a4e86c0bd72cb83386686ac2251cc92c6c48a10299fddcfa38cd8ec3d598a",
             "source_block": 0,
             "genuine": true,
@@ -7542,17 +7920,17 @@
         "origin_hash": "364a4e86c0bd72cb83386686ac2251cc92c6c48a10299fddcfa38cd8ec3d598a"
       },
       {
-        "origin": "store:114",
+        "origin": "store:119",
         "generation": 2,
         "scope": "main",
-        "time": 1800000113,
-        "ordinal": 104,
+        "time": 1800000118,
+        "ordinal": 107,
         "kind": "assistant",
         "uuid": "page-89",
-        "frame": "store:114",
+        "frame": "store:119",
         "calls": [],
         "text_parts": [],
-        "body_changed": 114,
+        "body_changed": 119,
         "prose_bytes": 11,
         "origin_uuid": "page-89",
         "status": "stored",
@@ -7561,7 +7939,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:114",
+            "frame": "store:119",
             "frame_hash": "56770eaa8c49d8c7ec2d44df1fbbcc1c2cc7ebf523f274171af57ccc418d4466",
             "source_block": 0,
             "genuine": true,
@@ -7577,17 +7955,17 @@
         "origin_hash": "56770eaa8c49d8c7ec2d44df1fbbcc1c2cc7ebf523f274171af57ccc418d4466"
       },
       {
-        "origin": "store:115",
+        "origin": "store:120",
         "generation": 2,
         "scope": "main",
-        "time": 1800000114,
-        "ordinal": 105,
+        "time": 1800000119,
+        "ordinal": 108,
         "kind": "assistant",
         "uuid": "page-90",
-        "frame": "store:115",
+        "frame": "store:120",
         "calls": [],
         "text_parts": [],
-        "body_changed": 115,
+        "body_changed": 120,
         "prose_bytes": 11,
         "origin_uuid": "page-90",
         "status": "stored",
@@ -7596,7 +7974,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:115",
+            "frame": "store:120",
             "frame_hash": "e947a9fbd713c653f5da8bd81ed2a7038531c924b271b2b7a8d8a4cb5f98e32a",
             "source_block": 0,
             "genuine": true,
@@ -7612,17 +7990,17 @@
         "origin_hash": "e947a9fbd713c653f5da8bd81ed2a7038531c924b271b2b7a8d8a4cb5f98e32a"
       },
       {
-        "origin": "store:116",
+        "origin": "store:121",
         "generation": 2,
         "scope": "main",
-        "time": 1800000115,
-        "ordinal": 106,
+        "time": 1800000120,
+        "ordinal": 109,
         "kind": "assistant",
         "uuid": "page-91",
-        "frame": "store:116",
+        "frame": "store:121",
         "calls": [],
         "text_parts": [],
-        "body_changed": 116,
+        "body_changed": 121,
         "prose_bytes": 11,
         "origin_uuid": "page-91",
         "status": "stored",
@@ -7631,7 +8009,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:116",
+            "frame": "store:121",
             "frame_hash": "1d12f1aeb3d1f4236595bfa52fcee3db55f5003530124a0ef5aacf3b90f24106",
             "source_block": 0,
             "genuine": true,
@@ -7647,17 +8025,17 @@
         "origin_hash": "1d12f1aeb3d1f4236595bfa52fcee3db55f5003530124a0ef5aacf3b90f24106"
       },
       {
-        "origin": "store:117",
+        "origin": "store:122",
         "generation": 2,
         "scope": "main",
-        "time": 1800000116,
-        "ordinal": 107,
+        "time": 1800000121,
+        "ordinal": 110,
         "kind": "assistant",
         "uuid": "page-92",
-        "frame": "store:117",
+        "frame": "store:122",
         "calls": [],
         "text_parts": [],
-        "body_changed": 117,
+        "body_changed": 122,
         "prose_bytes": 11,
         "origin_uuid": "page-92",
         "status": "stored",
@@ -7666,7 +8044,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:117",
+            "frame": "store:122",
             "frame_hash": "c36d43efd3f1dd22e75f97343e6afceba68ea1871988b175b29e1767719b79d4",
             "source_block": 0,
             "genuine": true,
@@ -7682,17 +8060,17 @@
         "origin_hash": "c36d43efd3f1dd22e75f97343e6afceba68ea1871988b175b29e1767719b79d4"
       },
       {
-        "origin": "store:118",
+        "origin": "store:123",
         "generation": 2,
         "scope": "main",
-        "time": 1800000117,
-        "ordinal": 108,
+        "time": 1800000122,
+        "ordinal": 111,
         "kind": "assistant",
         "uuid": "page-93",
-        "frame": "store:118",
+        "frame": "store:123",
         "calls": [],
         "text_parts": [],
-        "body_changed": 118,
+        "body_changed": 123,
         "prose_bytes": 11,
         "origin_uuid": "page-93",
         "status": "stored",
@@ -7701,7 +8079,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:118",
+            "frame": "store:123",
             "frame_hash": "e135ce66e2b6e225005ba40a750a1f5c3b666f70dc555616e5eb6d7e65aac3c5",
             "source_block": 0,
             "genuine": true,
@@ -7717,17 +8095,17 @@
         "origin_hash": "e135ce66e2b6e225005ba40a750a1f5c3b666f70dc555616e5eb6d7e65aac3c5"
       },
       {
-        "origin": "store:119",
+        "origin": "store:124",
         "generation": 2,
         "scope": "main",
-        "time": 1800000118,
-        "ordinal": 109,
+        "time": 1800000123,
+        "ordinal": 112,
         "kind": "assistant",
         "uuid": "page-94",
-        "frame": "store:119",
+        "frame": "store:124",
         "calls": [],
         "text_parts": [],
-        "body_changed": 119,
+        "body_changed": 124,
         "prose_bytes": 11,
         "origin_uuid": "page-94",
         "status": "stored",
@@ -7736,7 +8114,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:119",
+            "frame": "store:124",
             "frame_hash": "2a69253d49275275f37e4e1f524cdda09cb99b04d39574867829306ba63c89b5",
             "source_block": 0,
             "genuine": true,
@@ -7752,17 +8130,17 @@
         "origin_hash": "2a69253d49275275f37e4e1f524cdda09cb99b04d39574867829306ba63c89b5"
       },
       {
-        "origin": "store:120",
+        "origin": "store:125",
         "generation": 2,
         "scope": "main",
-        "time": 1800000119,
-        "ordinal": 110,
+        "time": 1800000124,
+        "ordinal": 113,
         "kind": "assistant",
         "uuid": "page-95",
-        "frame": "store:120",
+        "frame": "store:125",
         "calls": [],
         "text_parts": [],
-        "body_changed": 120,
+        "body_changed": 125,
         "prose_bytes": 11,
         "origin_uuid": "page-95",
         "status": "stored",
@@ -7771,7 +8149,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:120",
+            "frame": "store:125",
             "frame_hash": "9a7b8bb612ce5d375036101156f94b857c20bcb522155248ea6b88a0dc2d1ecd",
             "source_block": 0,
             "genuine": true,
@@ -7787,17 +8165,17 @@
         "origin_hash": "9a7b8bb612ce5d375036101156f94b857c20bcb522155248ea6b88a0dc2d1ecd"
       },
       {
-        "origin": "store:121",
+        "origin": "store:126",
         "generation": 2,
         "scope": "main",
-        "time": 1800000120,
-        "ordinal": 111,
+        "time": 1800000125,
+        "ordinal": 114,
         "kind": "assistant",
         "uuid": "page-96",
-        "frame": "store:121",
+        "frame": "store:126",
         "calls": [],
         "text_parts": [],
-        "body_changed": 121,
+        "body_changed": 126,
         "prose_bytes": 11,
         "origin_uuid": "page-96",
         "status": "stored",
@@ -7806,7 +8184,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:121",
+            "frame": "store:126",
             "frame_hash": "974d964ae3e7cd5e8221fe67a176d57a6b2352b90f201a35479f305297697fe1",
             "source_block": 0,
             "genuine": true,
@@ -7822,17 +8200,17 @@
         "origin_hash": "974d964ae3e7cd5e8221fe67a176d57a6b2352b90f201a35479f305297697fe1"
       },
       {
-        "origin": "store:122",
+        "origin": "store:127",
         "generation": 2,
         "scope": "main",
-        "time": 1800000121,
-        "ordinal": 112,
+        "time": 1800000126,
+        "ordinal": 115,
         "kind": "assistant",
         "uuid": "page-97",
-        "frame": "store:122",
+        "frame": "store:127",
         "calls": [],
         "text_parts": [],
-        "body_changed": 122,
+        "body_changed": 127,
         "prose_bytes": 11,
         "origin_uuid": "page-97",
         "status": "stored",
@@ -7841,7 +8219,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:122",
+            "frame": "store:127",
             "frame_hash": "35fb19d047ea1eba449aad830a0b956e27f7c54516004c872a61bd732639036f",
             "source_block": 0,
             "genuine": true,
@@ -7857,17 +8235,17 @@
         "origin_hash": "35fb19d047ea1eba449aad830a0b956e27f7c54516004c872a61bd732639036f"
       },
       {
-        "origin": "store:123",
+        "origin": "store:128",
         "generation": 2,
         "scope": "main",
-        "time": 1800000122,
-        "ordinal": 113,
+        "time": 1800000127,
+        "ordinal": 116,
         "kind": "assistant",
         "uuid": "page-98",
-        "frame": "store:123",
+        "frame": "store:128",
         "calls": [],
         "text_parts": [],
-        "body_changed": 123,
+        "body_changed": 128,
         "prose_bytes": 11,
         "origin_uuid": "page-98",
         "status": "stored",
@@ -7876,7 +8254,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:123",
+            "frame": "store:128",
             "frame_hash": "4a4b1a3aa4f45fe8456e448612578f54f4c097f3082f0114a64e543890529ba6",
             "source_block": 0,
             "genuine": true,
@@ -7892,17 +8270,17 @@
         "origin_hash": "4a4b1a3aa4f45fe8456e448612578f54f4c097f3082f0114a64e543890529ba6"
       },
       {
-        "origin": "store:124",
+        "origin": "store:129",
         "generation": 2,
         "scope": "main",
-        "time": 1800000123,
-        "ordinal": 114,
+        "time": 1800000128,
+        "ordinal": 117,
         "kind": "assistant",
         "uuid": "page-99",
-        "frame": "store:124",
+        "frame": "store:129",
         "calls": [],
         "text_parts": [],
-        "body_changed": 124,
+        "body_changed": 129,
         "prose_bytes": 11,
         "origin_uuid": "page-99",
         "status": "stored",
@@ -7911,7 +8289,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:124",
+            "frame": "store:129",
             "frame_hash": "315a8172f90945c3ab4fc1821c22aab14deb58fc1ecbc4bf98709b9141888e32",
             "source_block": 0,
             "genuine": true,
@@ -7927,17 +8305,17 @@
         "origin_hash": "315a8172f90945c3ab4fc1821c22aab14deb58fc1ecbc4bf98709b9141888e32"
       },
       {
-        "origin": "store:125",
+        "origin": "store:130",
         "generation": 2,
         "scope": "main",
-        "time": 1800000124,
-        "ordinal": 115,
+        "time": 1800000129,
+        "ordinal": 118,
         "kind": "assistant",
         "uuid": "page-100",
-        "frame": "store:125",
+        "frame": "store:130",
         "calls": [],
         "text_parts": [],
-        "body_changed": 125,
+        "body_changed": 130,
         "prose_bytes": 12,
         "origin_uuid": "page-100",
         "status": "stored",
@@ -7946,7 +8324,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:125",
+            "frame": "store:130",
             "frame_hash": "6bf60bcd79c61c32ed7383d10b16bbf7c019adfd3d2f198deb8a8cf136f8287e",
             "source_block": 0,
             "genuine": true,
@@ -7962,17 +8340,17 @@
         "origin_hash": "6bf60bcd79c61c32ed7383d10b16bbf7c019adfd3d2f198deb8a8cf136f8287e"
       },
       {
-        "origin": "store:126",
+        "origin": "store:131",
         "generation": 2,
         "scope": "main",
-        "time": 1800000125,
-        "ordinal": 116,
+        "time": 1800000130,
+        "ordinal": 119,
         "kind": "assistant",
         "uuid": "page-101",
-        "frame": "store:126",
+        "frame": "store:131",
         "calls": [],
         "text_parts": [],
-        "body_changed": 126,
+        "body_changed": 131,
         "prose_bytes": 12,
         "origin_uuid": "page-101",
         "status": "stored",
@@ -7981,7 +8359,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:126",
+            "frame": "store:131",
             "frame_hash": "5981f2171c0bb78f11a51d07a4aa41f93dff58308b54ac4cd67298ba5078ba84",
             "source_block": 0,
             "genuine": true,
@@ -7997,17 +8375,17 @@
         "origin_hash": "5981f2171c0bb78f11a51d07a4aa41f93dff58308b54ac4cd67298ba5078ba84"
       },
       {
-        "origin": "store:127",
+        "origin": "store:132",
         "generation": 2,
         "scope": "main",
-        "time": 1800000126,
-        "ordinal": 117,
+        "time": 1800000131,
+        "ordinal": 120,
         "kind": "assistant",
         "uuid": "page-102",
-        "frame": "store:127",
+        "frame": "store:132",
         "calls": [],
         "text_parts": [],
-        "body_changed": 127,
+        "body_changed": 132,
         "prose_bytes": 12,
         "origin_uuid": "page-102",
         "status": "stored",
@@ -8016,7 +8394,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:127",
+            "frame": "store:132",
             "frame_hash": "b1e5ac2b7e290cf710e337f4ee86f055cbe080b65596453a6775cfacf55a6c0c",
             "source_block": 0,
             "genuine": true,
@@ -8032,17 +8410,17 @@
         "origin_hash": "b1e5ac2b7e290cf710e337f4ee86f055cbe080b65596453a6775cfacf55a6c0c"
       },
       {
-        "origin": "store:128",
+        "origin": "store:133",
         "generation": 2,
         "scope": "main",
-        "time": 1800000127,
-        "ordinal": 118,
+        "time": 1800000132,
+        "ordinal": 121,
         "kind": "assistant",
         "uuid": "page-103",
-        "frame": "store:128",
+        "frame": "store:133",
         "calls": [],
         "text_parts": [],
-        "body_changed": 128,
+        "body_changed": 133,
         "prose_bytes": 12,
         "origin_uuid": "page-103",
         "status": "stored",
@@ -8051,7 +8429,7 @@
         "final_blocks": {
           "0": {
             "type": "text",
-            "frame": "store:128",
+            "frame": "store:133",
             "frame_hash": "109dea4cde7806397c2a2441b25e7d5c9ac08b4ab7c8256030e8a05222ed7346",
             "source_block": 0,
             "genuine": true,

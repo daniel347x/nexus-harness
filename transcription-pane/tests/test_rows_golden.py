@@ -30,6 +30,18 @@ def synthetic(host):
     host.frame('user', [{'type': 'tool_result', 'tool_use_id': 'call-1', 'content': 'output'}], 'output-1')
     host.frame('user', [{'type': 'tool_result', 'tool_use_id': 'call-1', 'content': 'duplicate output',
                         'is_error': True}], 'output-2')
+    host.frame('assistant', [
+        {'type': 'tool_use', 'id': 'stored-call', 'name': 'Read', 'input': {}},
+        {'type': 'tool_use', 'id': 'error-call', 'name': 'Bash', 'input': {}},
+        {'type': 'tool_use', 'id': 'pending-call', 'name': 'Read', 'input': {}}], 'join-cases')
+    host.frame('user', [{'type': 'tool_result', 'tool_use_id': 'stored-call', 'content': 'stored'},
+                       {'type': 'tool_result', 'tool_use_id': 'error-call', 'content': 'error',
+                        'is_error': True}], 'join-results')
+    host.stream({'type': 'message_start', 'message': {'id': 'stream-tool', 'role': 'assistant'}})
+    host.stream({'type': 'content_block_start', 'index': 0,
+                 'content_block': {'type': 'tool_use', 'id': 'stream-call', 'name': 'Read'}})
+    host.stream({'type': 'content_block_delta', 'index': 0,
+                 'delta': {'type': 'input_json_delta', 'partial_json': '{"file_path":"/fixture"}'}})
     host.stream({'type': 'message_start', 'message': {'id': 'stream-conflict', 'role': 'assistant'}})
     host.stream({'type': 'content_block_start', 'index': 0,
                  'content_block': {'type': 'text', 'text': 'partial'}})
