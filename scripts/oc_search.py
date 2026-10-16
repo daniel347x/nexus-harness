@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc_search.py — search EVERY OpenCode session at once: what was said, thought and run, across all programs.
+"""oc_search.py — search EVERY session at once, OpenCode and Claude Code: what was said, thought and run, across all programs.
 
 The boom (oc_view) answers *what's the status?* for one program; oc_peek greps one program's sessions through the API.
 This reads OpenCode's own database directly (read-only), so a question about the whole history takes seconds instead
@@ -22,6 +22,12 @@ each session block ends with the oc_peek command that opens it. Run it like ever
 Windows it re-runs itself inside WSL, where the database lives: ~/.local/share/opencode/opencode.db). Read-only: it
 opens the database with mode=ro and never writes, sends or pushes to the modal. Sessions deleted through OpenCode are
 gone from the database too, so they cannot be found. (Built Manager-Session-146.)
+
+Claude Code sessions (`cc-…`: Conductors, seats, quick workers and helpers on the Claude host, Managers too) are
+searched alongside: the host's `list` (one call) gives their titles, agents and times for the same filters, and each
+admitted session's native Claude Code transcript is read through oc_claude_view, in OpenCode's message shapes, so
+`#N` is the same index `oc_peek --sid cc-… --at N` takes. A Claude host that does not answer is said in one line;
+OpenCode's sessions are still searched. `--claude-only` / `--opencode-only` narrow to one backend.
 """
 from __future__ import annotations
 
@@ -71,6 +77,33 @@ def connect() -> sqlite3.Connection:
     return sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
 
 
+def claude_sessions(args: argparse.Namespace) -> dict[str, dict]:
+    """The Claude host's sessions the same filters admit, in sessions()'s shape (one host `list`, any age)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from oc_claude_view import inventory
+    found = inventory()
+    if found["note"]:
+        print(f"(note: {found['note']})")
+    since = since_ms(args.since) if args.since else None
+    admitted = {}
+    for s in found["sessions"]:
+        title, agent = s.get("title") or "", s.get("agent") or ""
+        if args.sid and not s["id"].startswith(args.sid):
+            continue
+        if args.program and args.program.strip() not in title:
+            continue
+        if args.title and args.title.lower() not in title.lower():
+            continue
+        if args.agent and agent != args.agent:
+            continue
+        if since is not None and ((s.get("time") or {}).get("updated") or 0) < since:
+            continue
+        md = s.get("metadata") or {}
+        admitted[s["id"]] = {"title": title, "agent": agent, "parent": md.get("parent_seat") or md.get("conductor_sid"),
+                             "created": (s.get("time") or {}).get("created"), "claude": True}
+    return admitted
+
+
 def sessions(con: sqlite3.Connection, args: argparse.Namespace) -> dict[str, dict]:
     """The sessions the filters admit: id → {title, agent, parent, created}."""
     where, params = [], []
@@ -90,7 +123,7 @@ def sessions(con: sqlite3.Connection, args: argparse.Namespace) -> dict[str, dic
 
 def fields(mtype: str, data: dict):
     """(label, text) for everything searchable in one stored message. Encrypted reasoning is skipped."""
-    if mtype in ("user", "system"):
+    if mtype in ("user", "system", "synthetic"):
         yield mtype, data.get("text") or ""
         return
     for c in data.get("content") or []:
@@ -125,10 +158,26 @@ def matcher(args: argparse.Namespace):
     return rx
 
 
+def claude_rows(sid: str) -> list[tuple[str, int, str]]:
+    """One Claude session's history as (type, created, data JSON) rows, oldest first (the transcript, read once)."""
+    from oc_claude_view import messages as claude_messages
+    try:
+        return [(m["type"], (m.get("time") or {}).get("created") or 0, json.dumps(m, separators=(",", ":")))
+                for m in claude_messages(sid)]
+    except Exception as e:  # noqa: BLE001 — one unreadable transcript never stops the search
+        print(f"(note: {sid}: history unavailable: {str(e)[:160]})")
+        return []
+
+
 def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None):
     """(session, position, type, created, data) for the admitted sessions, oldest first within each session.
     A literal search narrows rows in SQL first (instr on the raw JSON); the position is still the true one."""
     for sid in sids:
+        if sid.startswith("cc-"):
+            for pos, (mtype, created, data) in enumerate(claude_rows(sid)):
+                if prefilter is None or prefilter in data.lower():
+                    yield sid, pos, mtype, created, data
+            continue
         rows = con.execute("select type, time_created, data from session_message where session_id=? order by seq, time_created, id",
                            (sid,)).fetchall()
         for pos, (mtype, created, data) in enumerate(rows):
@@ -140,7 +189,11 @@ def messages(con: sqlite3.Connection, sids: list[str], prefilter: str | None):
 def cmd_tools(con: sqlite3.Connection, admitted: dict[str, dict], by_agent: bool) -> None:
     counts, where, agents = collections.Counter(), collections.defaultdict(set), collections.defaultdict(collections.Counter)
     for sid in admitted:
-        for (data,) in con.execute("select data from session_message where session_id=? and type='assistant'", (sid,)):
+        if sid.startswith("cc-"):
+            rows = [(data,) for mtype, _, data in claude_rows(sid) if mtype == "assistant"]
+        else:
+            rows = con.execute("select data from session_message where session_id=? and type='assistant'", (sid,))
+        for (data,) in rows:
             for c in json.loads(data).get("content") or []:
                 if c.get("type") == "tool":
                     n = c.get("name") or "?"
@@ -192,7 +245,8 @@ def cmd_search(con: sqlite3.Connection, admitted: dict[str, dict], args: argpars
                 if current is not None:
                     footer(current, per[current], args)
                 s = admitted[sid]
-                kind = "child" if s["parent"] else "top-level"
+                kind = ("Claude Code" + (f" ← {s['parent'][:11]}" if s["parent"] else "")) if s.get("claude") else \
+                    "child" if s["parent"] else "top-level"
                 print(f"\n▶ {sid} · {s['title'][:90]} · {s['agent'] or '?'} · {kind} · {day(s['created'])}")
                 current = sid; shown_sessions += 1
             print(f"   #{pos} {day(created)[11:]} [{mtype}/{label}] {hit}")
@@ -212,10 +266,10 @@ def footer(sid: str, hits: int, args: argparse.Namespace) -> None:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Search every OpenCode session at once (text, reasoning, tool inputs and outputs) or count tool calls, straight from OpenCode's database, read-only; re-runs itself in WSL from Windows. Manager-Session-146.,
+#   comment=Search every session at once (text, reasoning, tool inputs and outputs) or count tool calls: OpenCode's from its database, Claude Code's from the host list and native transcripts (oc_claude_view), read-only; re-runs itself in WSL from Windows. Manager-Session-146.,
 # ]
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Search every OpenCode session at once (read-only, from OpenCode's database).")
+    ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database) and Claude Code (the host's transcripts); read-only.")
     ap.add_argument("--grep", help="text to find in messages: text, reasoning, tool inputs and outputs, user/system")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")
     ap.add_argument("--case", action="store_true", help="case-sensitive")
@@ -226,7 +280,10 @@ def main() -> int:
     ap.add_argument("--title", help="sessions whose title contains this text")
     ap.add_argument("--agent", help="sessions run as this agent (conductor = a conductor since Manager-Session-149, build before it; manager = a Manager Session)")
     ap.add_argument("--since", help="sessions active in the last 30m / 6h / 7d")
-    ap.add_argument("--sid", help="one session id, or a unique prefix")
+    ap.add_argument("--sid", help="one session id, or a unique prefix (ses_… or cc-…)")
+    only = ap.add_mutually_exclusive_group()
+    only.add_argument("--claude-only", action="store_true", help="search only Claude Code sessions (cc-…)")
+    only.add_argument("--opencode-only", action="store_true", help="search only OpenCode sessions (ses_…)")
     ap.add_argument("--max-hits", type=int, default=60)
     ap.add_argument("--per-session", type=int, default=5)
     ap.add_argument("--crop", type=int, default=220)
@@ -238,7 +295,9 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     con = connect()
-    admitted = sessions(con, args)
+    admitted = {} if args.claude_only or (args.sid or "").startswith("cc-") else sessions(con, args)
+    if not args.opencode_only and not (args.sid or "").startswith("ses_"):
+        admitted.update(claude_sessions(args))
     if not admitted:
         print("No session matches those filters.")
         return 1

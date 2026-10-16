@@ -133,8 +133,15 @@ def sessions_by_id(sessions: list[dict] | None = None) -> dict[str, dict]:
 
 
 def children_of(parent_sid: str, sessions: list[dict]) -> list[dict]:
-    """Direct children (workers) of a session, most recently updated first."""
-    kids = [s for s in sessions if s.get("parentID") == parent_sid]
+    """Direct children (workers) of a session, most recently updated first. A Claude Code session (`cc-…`) has no
+    native children: its workers are the sessions that name it as parent seat or dispatching conductor."""
+    if str(parent_sid).startswith("cc-"):
+        def linked(s: dict) -> bool:
+            md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+            return parent_sid in (s.get("parentID"), md.get("parent_seat"), md.get("conductor_sid"), md.get("conductor"))
+        kids = [s for s in sessions if s.get("id") != parent_sid and linked(s)]
+    else:
+        kids = [s for s in sessions if s.get("parentID") == parent_sid]
     return sorted(kids, key=lambda s: (s.get("time") or {}).get("updated", 0), reverse=True)
 
 

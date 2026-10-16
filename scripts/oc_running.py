@@ -314,7 +314,8 @@ def short_ids(sids):
     sids = sorted(sids)
     result = {}
     for i, sid in enumerate(sids):
-        width = min(12, len(sid))
+        # cc-<uuid>: the cc- and the uuid's first 8-hex segment, without its trailing dash.
+        width = min(11 if sid.startswith("cc-") else 12, len(sid))
         neighbors = sids[max(0, i - 1):i] + sids[i + 1:i + 2]
         while width < len(sid) and any(other.startswith(sid[:width]) for other in neighbors):
             width += 1
@@ -360,6 +361,9 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
     retry = (proxy or {}).get(sid)
     if isinstance(retry, dict) and retry.get("phase") == "backoff":
         parts.append(f"proxy backoff {brief(retry.get('attempt'), 6)}/{brief(retry.get('max_retries'), 6)} · next {brief(retry.get('next_in_s'), 8)}s")
+    from oc_claude_view import phase_note
+    if phase_note(s):
+        parts.append(brief(phase_note(s), 100))
     problem = owners.owner(sid).problem
     if problem:
         parts.append("! " + brief(problem, 100))
@@ -454,10 +458,14 @@ async def run_running(no_workflowy=False, verify_programs=False):
         print(f"RUNNING · status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}")
         print("Cannot enumerate running sessions; this is not a zero-running result.")
         return 2
-    if not active:
-        print(render_running(active, []))
+    # The Claude host's live sessions join OpenCode's active ones, with the host's own status (busy · bg-wait · …).
+    from oc_claude_view import inventory as claude_inventory
+    claude = claude_inventory()
+    notes = [claude["note"]] if claude["note"] else []
+    if not active and not claude["status"]:
+        print(render_running(active, [], notes=notes))
         return 0
-    notes = []
+    active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
     result = 0
     try:
         sessions = oc_list("/api/session", timeout=4, deadline=time.monotonic() + 4)
@@ -465,6 +473,7 @@ async def run_running(no_workflowy=False, verify_programs=False):
         sessions = []
         notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
         result = 2
+    sessions = sessions + claude["sessions"]
     owners = RunningOwners(sessions)
     roots = {}
     if verify_programs and not no_workflowy and sessions:

@@ -13,6 +13,8 @@ from oc_client import msg_created, msg_text, msg_type, oc_list
 from oc_running import brief, metadata, program_handle, short_ids
 from oc_view_entries import activity, links
 from oc_binding import row_session_id
+from oc_claude_view import is_claude_id, phase_note
+from oc_claude_view import messages as claude_messages
 
 ACCOUNT_CALLS = 24
 ACCOUNT_BYTES = 64 * 1024
@@ -260,7 +262,10 @@ async def fetch_accounts(requests):
 
 
 def report_messages(sid):
-    """A complete history or an honest failure, bounded over all cursor pages."""
+    """A complete history or an honest failure, bounded over all cursor pages; a Claude session's is its native
+    transcript (oc_claude_view), one local file read."""
+    if is_claude_id(sid):
+        return claude_messages(sid)
     return oc_list(f"/api/session/{sid}/message", {"order": "asc"}, timeout=4,
                    deadline=time.monotonic() + 4)
 
@@ -326,7 +331,8 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
         current = row is rows[-1]
         s = inventory.by_id.get(sid)
         st = status.get(sid, "idle") if status_ok and s else "UNKNOWN"
-        lines.append(f"  {label} · {ids.get(sid, sid or 'unbound')} · {st} · {'current' if current else 'handed off'}")
+        lines.append(f"  {label} · {ids.get(sid, sid or 'unbound')} · {st} · {'current' if current else 'handed off'}"
+                     + (f" · {brief(phase_note(s), 120)}" if phase_note(s) else ""))
         msgs = histories.get(sid, [])
         created = (s.get("time") or {}).get("created") if s else None
         own_msgs = [m for m in msgs if not created or not msg_created(m) or msg_created(m) >= created]
@@ -361,7 +367,8 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
         sid = worker["id"]
         st = ("LIVE" if status.get(sid, "idle") != "idle" else "finished/idle") if status_ok else "UNKNOWN"
         agent = worker.get("agent") or metadata(worker).get("agent") or "?"
-        lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(activity(worker))}")
+        lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(activity(worker))}"
+                     + (f" · {brief(phase_note(worker), 100)}" if phase_note(worker) else ""))
         socket = socket_of_worker(worker, histories.get(sid, []))
         account = found.get(socket)
         if account:

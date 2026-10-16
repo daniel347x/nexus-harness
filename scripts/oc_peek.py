@@ -2,7 +2,7 @@
 """oc_peek.py — grep → pin → window over a session's history. The boom answers *what's the status?*;
 oc_peek answers *what exactly happened here?*
 
-    oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default
+    oc.sh peek ("[ap:PROG]" [--worker current|all|N] | --sid SID)     # Conductor by default; ses_… or cc-…
         --index                        one line per message for the WHOLE history:
                                        '#126 13:48 assistant (build) [thinking, tool:shell, tool:context_status] "first ~90 chars"'
         --grep TEXT [--regex]          search EVERYTHING — reasoning, text, tool inputs, tool outputs —
@@ -17,6 +17,13 @@ stable pin: grep to find, window to read (the node.search → node.read(offset, 
 an assistant's thinking, text and tool calls; a user, synthetic or system message's text; a shell command and its
 output; a compaction's summary; the idle marker closing each run, with its outcome. --sid accepts a unique prefix
 (the boom's `--workers` prints sid8 = ses_ + 8 hex). Plain UTF-8 text, never a modal push, never a send. Default mode: --index.
+
+Claude Code sessions (`cc-…`, a Conductor, seat, quick worker or helper on the Claude host) read the same way: --sid
+takes the exact id, a bare UUID or cc- plus at least 8 hex characters (never corrected), and a program whose current
+Conductor runs on Claude peeks it (its workers: the sessions it dispatched). The history is the session's native Claude
+Code transcript, in the same shapes (oc_claude_view): one assistant message per model response with its tool calls and
+their results, prompts and steers as user, background-task notifications (a worker's return) as synthetic; the index is
+the position in that list, append-only like OpenCode's. Status is the host's: busy · bg-wait · starting · recovering.
 """
 from __future__ import annotations
 
@@ -27,6 +34,10 @@ import re
 import sys
 import time
 
+from oc_backend import is_claude_handle
+from oc_claude_view import inventory as claude_inventory
+from oc_claude_view import is_claude_id, phase_note, resolve_claude_session
+from oc_claude_view import messages as claude_messages
 from oc_client import tool_output_text
 from oc_common import (
     Workflowy,
@@ -61,6 +72,8 @@ WS = re.compile(r"\s+")
 
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
     if args.sid:
+        if is_claude_handle(args.sid):
+            return [resolve_claude_session(args.sid, sessions)]
         return [resolve_sid_prefix(args.sid, sessions)]
     if not args.program:
         raise SystemExit("give a program handle (with optional --worker) or --sid")
@@ -71,10 +84,9 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
     row = newest_live_row(rows, by_id, claude_live=claude_live_checker())
     if not row:
         raise SystemExit(f"{args.program}: no registry row has a live session (rows: {len(rows)}) — use --sid")
-    if row_backend(row) == "claude":
-        cid = row_session_id(row)
-        raise SystemExit(f"{args.program}: the current Conductor is a Claude Code session, {cid}; oc_peek reads OpenCode "
-                         f"transcripts only: `oc.sh seat info {cid}` (or the pane) shows it")
+    if row_backend(row) == "claude" and row_session_id(row) not in by_id:
+        raise SystemExit(f"{args.program}: the current Conductor is the Claude Code session {row_session_id(row)}, and "
+                         "the Claude host did not list it (host unavailable?): `oc.sh seat info` it, then peek --sid")
     conductor = by_id[row_session_id(row)]
     if not args.worker:
         return [conductor]
@@ -278,21 +290,33 @@ async def run(args: argparse.Namespace) -> int:
     tools = args.tools or ("io" if args.at is not None else "names")
     crop_n = None if args.full else args.crop
 
+    claude_only = bool(args.sid) and is_claude_handle(args.sid)
     try:
-        sessions = oc_sessions()
+        sessions = [] if claude_only else oc_sessions()
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"OpenCode unavailable: {e}")
-    status_ok, status = oc_status()
+    status_ok, status = (True, {}) if claude_only else oc_status()
+    claude = claude_inventory()
+    if claude["note"]:
+        print(f"  (note: {claude['note']})")
+    sessions = sessions + claude["sessions"]
+    status = {**status, **claude["status"]}
     targets = await select_sessions(args, sessions, status)
 
     for s in targets:
         sid = s["id"]
-        msgs = oc_messages(sid)
+        msgs = claude_messages(sid) if is_claude_id(sid) else oc_messages(sid)
         st = status.get(sid, "idle") if status_ok else "unknown"
         parent = f"  parent={s['parentID'][:12]}…" if s.get("parentID") else ""
+        md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
+        if is_claude_id(sid):
+            link = md.get("parent_seat") or md.get("conductor_sid")
+            parent = f"  parent={link}" if link else ""
         print(RULE)
         print(f"▶ {s.get('title') or '(untitled)'}")
         print(f"  sid={sid}  agent={s.get('agent') or '?'}  status={st}  messages={len(msgs)}{parent}")
+        if phase_note(s):
+            print(f"  {phase_note(s)}")
         print(RULE)
         if not msgs:
             print("(no messages)")
@@ -325,10 +349,10 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="grep → pin → window over an OpenCode session's history")
+    ap = argparse.ArgumentParser(description="grep → pin → window over a session's history (OpenCode ses_… or Claude Code cc-…)")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] — its live Conductor by default")
     ap.add_argument("--worker", help="instead of the Conductor: current | all | N of its worker (child) sessions")
-    ap.add_argument("--sid", help="explicit OpenCode session id or unique prefix (any session, child or top-level)")
+    ap.add_argument("--sid", help="explicit session id or unique prefix: OpenCode ses_… (any session, child or top-level) or Claude cc-…")
     ap.add_argument("--index", action="store_true", help="one line per message, whole history (default mode)")
     ap.add_argument("--grep", help="search reasoning, text, tool inputs and tool outputs")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")

@@ -592,8 +592,11 @@ started before the steer keeps the between-turns rule until its guarded restart.
 program label, or started by one of its sessions): running, background waits, a scheduled recovery,
 unknown ownership or a silent host block the seal. `oc_preflight` checks the host and the quota guard
 when the Conductor (`--model`, else a Claude newest row) or a cast/seats row runs on Claude, requires
-a Claude row's level, and refuses while a Conductor of either backend still runs. `oc_peek` points at
-`oc.sh seat info cc-…`.
+a Claude row's level, and refuses while a Conductor of either backend still runs. The boom (`oc_view`),
+`oc_peek` and `oc_search` read Claude sessions as they read OpenCode ones (`scripts/oc_claude_view.py`): one
+`list` gives every record as a session with its launch-label links and the host's live status (`busy`, `bg-wait`
+for background tasks only, `starting`, `recovering`, `unknown`), and each session's native Claude Code transcript
+(`native_transcript_path_expected`) gives its history in OpenCode's message shapes.
 
 **Seat prompts** (`claude_headless/seat_prompt.py`, appended to Claude Code's own prompt): the quick
 worker prompt is a short top-level preamble, the agent body, the quick-worker folder's `AGENTS.md`

@@ -19,6 +19,10 @@ Joins the two sources of truth the Manager otherwise stitches by hand:
   * OpenCode (the background service, default http://127.0.0.1:4096; client: oc_client.py):
       - session tree (parentID => workers), /api/session/active (idle|busy)
       - last N bytes of message TEXT only (no tool payloads) per session
+  * Claude Code (the local headless host on Dan's Max subscription; oc_claude_view.py), in the same shapes:
+      - every host record as a session (`cc-…`; program/socket/conductor links from its launch labels), its live
+        status from the host (busy · bg-wait = waiting on background tasks · starting · recovering · unknown)
+      - message histories from each session's native Claude Code transcript
 
 Usage:
     oc.sh view                                  # server-wide running sessions, one line each; no histories or modal
@@ -32,7 +36,7 @@ Usage:
     oc.sh view "[ap:PROG]" --modal human         # every human account, not just the Navigator's
     oc.sh view "[ap:PROG]" --no-modal
     oc.sh view --title "Onboarding"             # any sessions whose title contains this (repeatable)
-    oc.sh view --sid ses_abc123                  # explicit OpenCode session id (repeatable)
+    oc.sh view --sid ses_abc123                  # explicit session id, OpenCode ses_… or Claude cc-… (repeatable)
     oc.sh view --recent 5 --no-workflowy          # 5 logical jobs/groups, by observed update/activity (not creation)
     oc.sh view "[ap:PROG]" --modal all            # everything under the program root, raw
     oc.sh view "[ap:PROG]" --tags prog-navigator prog-report   # a tag subset (implies --modal tags)
@@ -115,6 +119,8 @@ from oc_client import (  # noqa: E402  — the one OpenCode client
     who,
 )
 from oc_binding import row_session_id  # noqa: E402  — a registry row's binding, OpenCode or Claude (D4)
+from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
+from oc_claude_view import messages as claude_messages  # noqa: E402
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -122,6 +128,12 @@ THIN = "-" * 96
 
 
 # ----------------------------------------------------------------------------- OpenCode
+
+
+def history(sid: str) -> list[dict]:
+    """One session's whole history, oldest first, on either backend: OpenCode's API for ses_…, the native Claude Code
+    transcript for cc-… (oc_claude_view, in OpenCode's message shapes)."""
+    return claude_messages(sid) if is_claude_id(sid) else oc_messages(sid)
 
 
 def ago(ms: int | None) -> str:
@@ -145,7 +157,7 @@ def ago(ms: int | None) -> str:
 # ]
 def tail_text(sid: str, budget: int, show_tools: bool) -> tuple[list[str], int]:
     """Return (lines, total_messages): the most recent message TEXT up to `budget` bytes, oldest first."""
-    msgs = oc_messages(sid)
+    msgs = history(sid)
     chunks: list[str] = []
     used = 0
     for m in reversed(msgs):
@@ -470,7 +482,7 @@ def ledger_open_count(note: str) -> tuple[int, int]:
 
 def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[list[str], int]:
     """Recent text-message first lines, oldest first; optional first purpose line stays within n, never duplicated."""
-    msgs = oc_messages(sid)
+    msgs = history(sid)
     out: list[str] = []
     for m in msgs:
         if msg_type(m) not in ("user", "assistant"):
@@ -753,13 +765,17 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         except Exception as e:  # noqa: BLE001
             workflowy_err = f"Workflowy unavailable: {str(e)[:200]}"
 
-    # ---- OpenCode side
+    # ---- OpenCode side, then the Claude host's sessions in the same shapes (status: busy · bg-wait · …)
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
         print(f"OpenCode unavailable at {OPENCODE_BASE}: {e}")
         return 2
     status_ok, status = oc_status()
+    from oc_claude_view import inventory as claude_inventory
+    claude = claude_inventory()
+    sessions = sessions + claude["sessions"]
+    status = {**status, **claude["status"]}
 
     from oc_running import Owner, brief, metadata, program_handle, verify_running_roots
     from oc_view_entries import ViewEntries, activity, links
@@ -821,6 +837,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             emit(f"    · {w['id']} · {st_of(w['id'], {}):7} · {ago((w.get('time') or {}).get('updated')):>8} · "
                   f"{brief(md.get('kind') or 'worker', 20)}/{brief(w.get('agent') or md.get('agent') or '?', 35)} · {brief(w.get('title'), 70)}"
                   + (f" ← {brief(parent, 36)}" if parent else "")
+                  + (f" · {brief(phase_note(w), 80)}" if phase_note(w) else "")
                   + (f" · ! {brief(owner.problem, 100)}" if owner.problem else ""))
         if len(chosen) < len(workers):
             emit(f"    … {len(workers) - len(chosen)} older worker/helper rows omitted (--workers all; peek --sid to read one)")
@@ -840,6 +857,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             emit()
         emit(f"▶ {brief(s.get('title') or '(untitled)', 180)}")
         emit(f"  sid={sid}  status={st}  updated={ago(t.get('updated'))}  created={ago(t.get('created'))}  [{why}]")
+        if phase_note(s):
+            emit(f"  {brief(phase_note(s), 180)}")
         owner = inventory.owners.owner(sid)
         if owner.kind == "unknown":
             emit("  ownership: UNKNOWN/unclassified")
@@ -880,7 +899,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         print(f"registry ({len(registry)} sessions):")
         for row in sorted(registry, key=lambda r: int(r.get("number") or 0)):
             sid = row_session_id(row)
-            live = "live" if sid in by_id else ("Claude Code" if (sid or "").startswith("cc-") else "deleted/absent" if sid else "unbound")
+            claude_unknown = (sid or "").startswith("cc-") and not claude["ok"]
+            live = "live" if sid in by_id else ("Claude host UNKNOWN" if claude_unknown else "deleted/absent" if sid else "unbound")
             print(f"  -{int(row.get('number', 0)):03d} {row.get('entry_action', '?'):7} state={row.get('state', '?'):10} "
                   f"human_present={row.get('human_present')!s:5} sid={sid or 'null'} [{live}] report={row.get('report') or 'null'}")
 
@@ -902,23 +922,28 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
     for sid in args.sid or []:
         # an explicit --sid selects ANY session, a worker (child) included; resolved by the shared, typo-tolerant
         # resolver (exact · unique prefix · a near miss corrected; Manager-Session-110)
+        from oc_backend import is_claude_handle
+        from oc_claude_view import resolve_claude_session
         from oc_common import resolve_session_id
         try:
-            explicit_sids.append(resolve_session_id(sid, sessions)["id"])
+            resolve = resolve_claude_session if is_claude_handle(sid) else resolve_session_id
+            explicit_sids.append(resolve(sid, sessions)["id"])
         except SystemExit as e:
             print(f"  (note: --sid {sid}: {str(e).strip()})")
     if args.recent:
         for e in inventory.job_recent[:args.recent]:
             selected.setdefault(e.key, "recent activity")
 
-    n_top = len([s for s in sessions if not s.get("parentID")])
+    opencode_sessions = [s for s in sessions if s.get("backend") != "claude"]
+    n_top = len([s for s in opencode_sessions if not s.get("parentID")])
     banner = "ONE BOOM" if len(programs) <= 1 else f"ONE BOOM × {len(programs)} PROGRAMS"
     if programs:
         banner += " · " + " · ".join(programs)
     print(RULE)
     print(banner)
-    print(f"OpenCode {OPENCODE_BASE}: {len(sessions)} sessions total, {n_top} top-level"
+    print(f"OpenCode {OPENCODE_BASE}: {len(opencode_sessions)} sessions total, {n_top} top-level"
           + ("" if status_ok else "  (status UNKNOWN — endpoint unavailable; timestamps are not liveness)"))
+    print(claude["note"] or f"Claude host: {len(sessions) - len(opencode_sessions)} sessions, {len(claude['status'])} live")
     if args.recent:
         print(f"Recent: {min(args.recent, len(inventory.job_recent))} of {len(inventory.job_recent)} logical entries, grouped BEFORE limiting; Manager conversations excluded BEFORE selecting N; newest update/activity first, not creation.")
     for note in verification_notes:
@@ -1020,7 +1045,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification")
     ap.add_argument("program", nargs="*", help="program root handle(s), e.g. [ap:K7M2QF] — several = sectioned boom, one chronological modal")
     ap.add_argument("--title", action="append", help="select sessions whose title contains this (repeatable)")
-    ap.add_argument("--sid", action="append", help="select an explicit OpenCode session id (repeatable)")
+    ap.add_argument("--sid", action="append", help="select an explicit session id, OpenCode ses_… or Claude cc-… (repeatable)")
     # --r was the unambiguous abbreviation for --recent before --running existed.
     ap.add_argument("--recent", "--r", type=int, default=0, help="lean N logical entries by update/activity, NOT creation: active sessions or newest conductor/lead + up to two workers; grouping and Manager exclusion precede limiting; --detail restores blocks")
     ap.add_argument("--bytes", type=int, default=5000, help="--full only: tail budget per session (default 5000)")

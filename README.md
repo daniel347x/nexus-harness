@@ -131,6 +131,11 @@ Report/account reads are guarded and count/byte/deadline bounded; unavailable re
 `--full` requests `--bytes` tails for every owned session, excluding parked bases.
 `--sid` still selects exactly the requested session, children included;
 `--title` uses the same grouping, including Manager-direct native jobs. No program identities are created by viewing.
+**Both backends:** Claude Code sessions (`cc-…`, on the headless host) appear wherever OpenCode sessions do. The host's
+records supply title, ownership links (program, socket, dispatching conductor) and live status (`busy`, `bg-wait` =
+only background tasks, `starting`, `recovering`, `unknown`, with the host's reasons); each session's native Claude Code
+transcript supplies its messages (`scripts/oc_claude_view.py`). `oc.sh peek --sid cc-…` and `oc.sh search` read the
+same transcripts. An unreachable host is said in the header, never read as "no Claude sessions".
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 
