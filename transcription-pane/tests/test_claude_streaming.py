@@ -389,6 +389,50 @@ class StreamingTests(unittest.TestCase):
         self.add(kind='incident', detail={'category': 'silence_recovered'})
         self.assertEqual(self.page(page)['liveState']['activity']['lastEventAt'], stamp)
 
+    def test_subagent_activity_anchor_clamps_to_frozen_main_path(self):
+        self.host.user('first', 'first')
+        first = self.page()
+        frozen = self.reader.context(first['targetRef'], 1)
+        self.host.frame('assistant', [{'type': 'text', 'text': 'later main'}], 'main-later')
+        self.host.frame('assistant', [{'type': 'text', 'text': 'child later'}], 'child-later',
+                        parent_tool_use_id='agent')
+
+        pinned = self.reader.events(targetRef=first['targetRef'], leafRef=frozen['leafRef'],
+                                    fileEpoch=frozen['fileEpoch'])
+        self.assertEqual([r['uuid'] for r in pinned['events']], ['first'])
+        self.assertEqual(frozen['text'], '[USER]\nfirst')
+        self.assertEqual(len(pinned['subagentActivity']), 1)
+        self.assertEqual(pinned['subagentActivity'][0]['after'], pinned['events'][0]['recordRef'])
+        # Clamping is a read projection, never a rewrite of the stored witness.
+        idx = self.reader.indexes[EX]
+        child = next(r for r in idx.rows if r['uuid'] == 'child-later')
+        later = next(r for r in idx.rows if r['uuid'] == 'main-later')
+        self.assertEqual(child['after_origin'], later['origin'])
+
+    def test_subagent_activity_anchor_is_unchanged_on_ordinary_path_and_clamps_any_view(self):
+        self.host.user('first', 'first')
+        self.host.add({'type': 'result', 'uuid': 'internal', 'result': 'not an anchor'})
+        self.host.frame('assistant', [{'type': 'text', 'text': 'later main'}], 'main-later')
+        self.host.frame('assistant', [{'type': 'text', 'text': 'child later'}], 'child-later',
+                        parent_tool_use_id='agent')
+        self.host.frame('assistant', [{'type': 'text', 'text': 'newer main'}], 'main-newer')
+        ordinary = self.page()
+        later = next(r for r in ordinary['events'] if r['uuid'] == 'main-later')
+        self.assertEqual(ordinary['subagentActivity'][0]['after'], later['recordRef'])
+
+        idx = self.reader.indexes[EX]
+        rows = [r for r in idx.rows if r['scope'] == 'main']
+        # All views use the same rule. Internal rows never become primary anchors,
+        # and a view wholly after the witness must not invent an earlier anchor.
+        for view, expected_uuid in ((rows, 'main-later'), (rows[:1], 'first'),
+                                    (rows[:2], 'first'), (rows[-1:], None), ([], None)):
+            with self.subTest(view=[r['uuid'] for r in view]):
+                entries, _ = self.reader._subagent_activity(idx, view, 0, len(view),
+                                                           'forward', idx.revision, False, {})
+                self.assertEqual(len(entries), 1)
+                expected = next((r for r in view if r['uuid'] == expected_uuid), None)
+                self.assertEqual(entries[0]['after'], self.reader._record_ref(idx, expected) if expected else None)
+
     def test_host_permission_stdin_ack_restores_only_a_witnessed_tool(self):
         self.add({'type': 'stream_event', 'event': {'type': 'message_start', 'message': {'id': 'p'}}})
         self.add({'type': 'stream_event', 'event': {'type': 'content_block_start', 'index': 0,

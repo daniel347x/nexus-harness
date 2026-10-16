@@ -6,7 +6,6 @@ an ended registered Manager keeps a read-only archived authority for Refine and 
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import math
@@ -18,6 +17,7 @@ import struct
 import time
 import uuid
 from functools import wraps
+from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,12 +32,11 @@ from claude_headless.settlement import reconnect_blockers as host_reconnect_bloc
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 
-from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT, SLASH_COMMAND,
+from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
                            INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
-                           parse_record, projection, result_projection,
-                           preview_data, scalar, utf8_tail, unwrap_paste, open_contained,
-                           thinking_projection, call_facts)
+                           projection, result_projection, scalar, utf8_tail, open_contained,
+                           thinking_projection)
 
 # One viewer request drains durable replay continuations for at most this long before
 # handing the honest partial index back; _settle passes its own absolute observer
@@ -1703,9 +1702,9 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._subagent_activity,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Display-only subagent activity for the Manager view from the host's forwarded child frames (parent_tool_use_id) and attributed native task events: one compact entry per child call/text/background task, anchored to the preceding primary turn; never main rows, leaf, cursor or Refine context.,
+    #   comment=Display-only child calls/text/tasks anchored at or before their stored after_origin within the selected main path; one rule for ordinary and truncated views, never main rows or Refine context.,
     # ]
     def _subagent_activity(self, idx, rows, start, end, mode, old_revision, continued, cache, budget=1024 * 1024):
         """Child rows interleaved with this page's main rows, as compact display entries.
@@ -1714,9 +1713,15 @@ class ClaudeFacade:
         start-1, before main row end, or to the tail); a delta page sends only entries
         changed since its cursor, wherever they sit, so a running call's status updates
         in place. ``after`` names the preceding primary turn (Dan's message or an
-        assistant row) so the browser groups per subagent between primary turns."""
+        assistant row) so the browser groups per subagent between primary turns.
+        Its stored origin is clamped to the latest anchor in this selected main
+        path at or before it; a truncated path never names an anchor outside it."""
         low = rows[start - 1]['ordinal'] if 0 < start <= len(rows) else -1
         high = rows[end]['ordinal'] if end < len(rows) else None
+        # Index only the supplied response path, not the full index's anchors.
+        # The stored after_origin, not the child's arrival, remains the witness.
+        anchors = [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
+        anchor_ordinals = [r['ordinal'] for r in anchors]
         entries = []
         for row in idx.rows:
             if not row['scope'].startswith('agent:'):
@@ -1729,8 +1734,10 @@ class ClaudeFacade:
                     continue
             elif ordinal <= low:
                 continue
+            stored_anchor = idx.by_origin.get(row.get('after_origin'))
+            at = bisect_right(anchor_ordinals, stored_anchor['ordinal']) - 1 if stored_anchor else -1
+            after_origin = anchors[at]['origin'] if at >= 0 else None
             for entry in self._activity_entries(idx, row, cache):
-                after_origin = row.get('after_origin')
                 entry['after'] = self._ref('record', (idx.execution, idx.epoch, after_origin)) if after_origin else None
                 entries.append(entry)
         # Bounded like any page: the newest entries win (they are where the work is now).
