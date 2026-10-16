@@ -28,7 +28,7 @@ def main():
     parser.add_argument('--collection-threshold', type=float, default=10800,
                         help='continuous verified native settlement seconds before proof-gated EOF (default 3 hours)')
     parser.add_argument('--collection-cadence', type=float, default=180,
-                        help='seconds between rotating one-process collector observations')
+                        help='seconds between collector passes (each pass checks every eligible session)')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('serve', help='foreground service; stdin/pane are not its lifetime')
     commands.add_parser('start', help='explicit detached start; does not reuse/restart any existing host')
