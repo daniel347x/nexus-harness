@@ -224,7 +224,7 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
     (None, None, why): the caller decides what an unknown answer means."""
     try:
         host = host or oc_claude.connect(require_seats=required)
-        return host, {r.get("execution_id"): r for r in host.call("list")}, None
+        return host, {r.get("execution_id"): r for r in host.call("list", all=True)}, None  # every record: registry ids and title clashes
     except oc_backend.SeatError as e:
         if required:
             raise

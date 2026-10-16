@@ -190,7 +190,7 @@ def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple
     blockers: list[str] = []
     try:
         host = oc_claude.connect(require_seats=False)
-        records = host.call("list", summary=True)   # state and settlement fields only; an older host answers in full
+        records = host.call("list", summary=True, all=True)   # every record (a program may outlive the list window); state and settlement fields only
     except oc_backend.SeatError as e:
         if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
             notes.append("no Claude host (no socket file): no Claude Code session can exist")

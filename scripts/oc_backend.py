@@ -347,7 +347,8 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
     flat = body.replace("-", "")
     if not re.fullmatch(r"[0-9a-f]+", flat) or len(flat) < 8:
         raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
-    rows = host.call("list") if records is None else records
+    # A prefix names one session among ALL of them (the default list is two weeks plus live/busy).
+    rows = host.call("list", summary=True, all=True) if records is None else records
     hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return "cc-" + hits[0]
