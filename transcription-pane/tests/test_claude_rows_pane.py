@@ -688,6 +688,161 @@ class RowsPaneTests(unittest.TestCase):
         code,_,body = self.request('/api/claude/events?'+urlencode({**address, 'cursor':adopted['deltaCursor']}))
         self.assertEqual((code, body['status']), (409, 'stale-epoch'))
 
+    def native_twin(self, uid=UUID):
+        Path(self.temp.name, uid+'.jsonl').write_text(json.dumps({'type':'assistant',
+            'uuid':'22222222-2222-4222-8222-222222222222', 'parentUuid':None,
+            'sessionId':uid, 'version':'synthetic-v1',
+            'message':{'role':'assistant', 'content':[{'type':'text','text':'synthetic'}]}})+'\n')
+
+    def whole_inventory(self, reader):
+        page = reader.sessions()
+        rows = list(page['sessions'])
+        while page['hasMore']:
+            page = reader.sessions(cursor=page['nextCursor'])
+            rows.extend(page['sessions'])
+        return rows
+
+    def inventory_fixture(self, count, failure):
+        uids = [f'{n:08d}-1111-4111-8111-111111111111' for n in range(1, count+1)]
+        for uid in uids:
+            self.native_twin(uid)
+        config = [{'id':'fixture', 'root':self.temp.name}]
+        # Choose B by actual native discovery, not filesystem enumeration assumptions.
+        order = [r['uuid'] for r in self.whole_inventory(ClaudeReader(config))]
+        self.assertEqual(set(order), set(uids))
+        bad = order[-1]
+        host = RowsHost()
+        host.frame('assistant', [{'type':'text','text':'synthetic'}],
+                   '22222222-2222-4222-8222-222222222222')
+        host.build()
+        records = [{**host.record, 'native_uuid':uid, 'execution_id':'cc-'+uid} for uid in uids]
+        checked, calls = CheckedClient(host), []
+        state = {'failure':failure, 'health':0, 'failed':[]}
+        class Client:
+            def call(client, method, **params):
+                calls.append((method, params))
+                if method == 'list':
+                    return copy.deepcopy(records)
+                if method == 'health':
+                    state['health'] += 1
+                fails = ((state['failure'] == 'head' and method == 'rows' or
+                          state['failure'] == 'witnesses' and method == 'row_witnesses') and
+                         params.get('execution_id') == 'cc-'+bad)
+                fails = fails or (state['failure'] == 'health' and method == 'health' and
+                                  state['health'] >= count)
+                if fails:
+                    state['failed'].append(method)
+                    raise ReaderError(502, 'read-failure', 'synthetic owner rows failure')
+                return checked.call(method, **params)
+        return live.ClaudeFacade(ClaudeReader(config), Client()), order, calls, state
+
+    def test_sidebar_keeps_fallback_epoch_and_ten_event_drain(self):
+        # WorkOrder Test A: the real sidebar probes X between EVERY two reads.
+        for n in range(60):
+            self.host.frame('assistant', [{'type':'text','text':'synthetic'}], 'a'+str(n))
+        self.host.build(); self.host.fail = 'row_diagnostics'; self.native_twin()
+        original = live.project_through
+        def ten(source, sid, projector, frames=None, **kwargs):
+            return original(source, sid, projector, frames, limit=10, **kwargs)
+        observed = []
+        for rows in (True, False):
+            reader = self.facade(rows)
+            other = reader.sessions()['sessions'][0]
+            args = dict(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+            epochs, progress, cursors, retained = [], [], [], []
+            with patch.object(live, 'project_through', side_effect=ten):
+                for n in range(6):
+                    page = reader.events(**args)
+                    idx = reader.indexes[EX]
+                    self.assertEqual(page['rowSource'], 'fallback')
+                    epochs.append(page['fileEpoch'])
+                    progress.append((idx.revision, page['status']))
+                    cursors.append(idx.cursor)
+                    if n < 5:
+                        self.host.calls.clear()
+                        self.whole_inventory(reader)
+                        retained.append(reader.indexes[EX] is idx and
+                            (reader.indexes[EX].epoch, reader.indexes[EX].cursor) == (epochs[-1], cursors[-1]))
+                        if rows:
+                            self.assertEqual(sum(m == 'row_witnesses' for m,p in self.host.calls), 1)
+            self.assertEqual([p[0] for p in progress], [10,20,30,40,50,60])
+            self.assertEqual([p[1] for p in progress], ['indexing']*5+['complete'])
+            self.assertEqual(len(set(epochs)), 1)
+            self.assertEqual(cursors, ['store:'+str(n) for n in (10,20,30,40,50,60)])
+            self.assertTrue(all(retained))
+            observed.append(progress)
+        self.assertEqual(*observed)
+
+    def test_sidebar_keeps_fallback_http_cursors_and_leaf(self):
+        # WorkOrder Test B: first-read cursors and its leaf survive a whole list().
+        self.seed(230); self.host.fail = 'row_diagnostics'; self.native_twin()
+        address = self.address()
+        first = self.page({**address, 'fromSeq':0})
+        self.assertEqual(first['rowSource'], 'fallback')
+        self.assertTrue(first['nextCursor']); self.assertTrue(first['deltaCursor']); self.assertTrue(first['leafRef'])
+        pinned = dict(targetRef=first['targetRef'], leafRef=first['leafRef'], fileEpoch=first['fileEpoch'])
+        idx, drain_cursor = self.reader.indexes[EX], self.reader.indexes[EX].cursor
+        self.whole_inventory(self.reader)
+        for selector, args in (('nextCursor', {**address, 'cursor':first['nextCursor']}),
+                               ('deltaCursor', {**address, 'cursor':first['deltaCursor']}), ('leaf', pinned)):
+            with self.subTest(selector=selector):
+                code,_,body = self.request('/api/claude/events?'+urlencode(args))
+                self.assertEqual(code, 200, body)
+                self.assertEqual((body['rowSource'], body['fileEpoch']), ('fallback', first['fileEpoch']))
+        self.assertIs(self.reader.indexes[EX], idx)
+        self.assertEqual((idx.epoch, idx.cursor), (first['fileEpoch'], drain_cursor))
+
+    def test_inventory_final_page_owner_failures_stay_in_same_pass(self):
+        # WorkOrder Test C: 8 then 1, including the native reader's closed last scan.
+        for failure in ('head', 'health', 'witnesses'):
+            with self.subTest(failure=failure):
+                reader, order, calls, state = self.inventory_fixture(9, failure)
+                self.httpd.claude_reader = reader
+                code,_,page = self.request('/api/claude/sessions')
+                self.assertEqual(code, 200, page)
+                self.assertEqual(len(page['sessions']), 9)
+                sizes, visible = [], []
+                original = reader.history.sessions
+                def native_page(**kwargs):
+                    result = original(**kwargs)
+                    sizes.append(len(result['sessions']))
+                    return result
+                with patch.object(reader.history, 'sessions', side_effect=native_page) as scan:
+                    while page['hasMore']:
+                        scan.reset_mock()
+                        code,_,page = self.request('/api/claude/sessions?'+urlencode({'cursor':page['nextCursor']}))
+                        self.assertEqual(code, 200, page)
+                        self.assertEqual(scan.call_count, 1)
+                        visible.extend(page['sessions'])
+                self.assertEqual(sizes, [8,1])
+                self.assertEqual([r['uuid'] for r in visible], [order[-1]])
+                self.assertTrue(visible[0]['hostTwin'])
+                self.assertTrue(visible[0]['title'].startswith('Native history boundary'))
+                self.assertEqual(state['failed'], [{'head':'rows', 'health':'health',
+                    'witnesses':'row_witnesses'}[failure]])
+                self.assertEqual(sum(m == 'health' for m,p in calls), 9)
+                self.assertEqual(sum(m == 'row_witnesses' for m,p in calls), 9 if failure == 'witnesses' else 8)
+
+    def test_inventory_one_bad_owner_keeps_other_exact_mirror_hidden(self):
+        # WorkOrder Test D, with a healthy control over the same two exact mirrors.
+        reader, order, calls, state = self.inventory_fixture(2, None)
+        healthy = self.whole_inventory(reader)
+        self.assertEqual([r for r in healthy if r['source'] != 'host'], [])
+        state['failure'] = 'head'
+        self.httpd.claude_reader = reader
+        code,_,first = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200, first)
+        calls.clear()
+        with patch.object(reader.history, 'sessions', wraps=reader.history.sessions) as scan:
+            code,_,native = self.request('/api/claude/sessions?'+urlencode({'cursor':first['nextCursor']}))
+        self.assertEqual(code, 200, native)
+        self.assertEqual(len(native['sessions']), 1)
+        self.assertEqual([r['uuid'] for r in native['sessions']], [order[-1]])
+        self.assertTrue(native['sessions'][0]['hostTwin'])
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(sum(m == 'rows' for m,p in calls), 2)
+        self.assertEqual([p['execution_id'] for m,p in calls if m == 'row_witnesses'], ['cc-'+order[0]])
+
 
 if __name__ == '__main__':
     unittest.main()

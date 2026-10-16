@@ -176,7 +176,10 @@ class PaneReplaySource:
 
 
 class RowsUnavailable(Exception):
-    """A row-family failure retries this read through the unchanged replay path."""
+    """One execution's rows failed; its reader chooses the unchanged non-rows path."""
+    def __init__(self, execution, message):
+        super().__init__(message)
+        self.execution = execution
 
 
 @dataclass
@@ -220,7 +223,7 @@ class StoredScope:
                 from_seq=start, limit=min(PAGE_EVENTS, self.count - start))
             self.known.update((r['seq'], r) for r in page['rows'])
         if number not in self.known:
-            raise RowsUnavailable('missing stored row position')
+            raise RowsUnavailable(self.idx.execution, 'missing stored row position')
         return self.known[number]
 
 
@@ -233,19 +236,17 @@ def reader_operation(fn):
             depth = self.__dict__.get('_read_depth', 0)
             self._read_depth = depth + 1
             if depth == 0:
-                self._row_reads, self._rows_failed = {}, False
+                self._row_reads, self._rows_failed = {}, set()
                 self._row_origins = {}
             if previous is None:
                 self._deadline = time.monotonic() + 12
             try:
                 try:
                     value = fn(self, *args, **kwargs)
-                except RowsUnavailable:
+                except RowsUnavailable as error:
                     if depth != 0:
                         raise
-                    self._rows_failed = True
-                    self._row_reads.clear()
-                    self._row_origins.clear()
+                    self._discard_rows(error.execution)
                     # Re-arm the existing observer budget for replay, never shorten an
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)
@@ -253,18 +254,12 @@ def reader_operation(fn):
                 if time.monotonic() > self._deadline:
                     raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 if depth == 0:
-                    # A head is only a candidate. Publish rows indexes after the WHOLE
-                    # read succeeds, so failed rows never evict a retained replay drain.
-                    for execution, idx in self._row_reads.items():
-                        if idx is not None:
-                            self.indexes[execution] = idx
-                            self.indexes.move_to_end(execution)
-                    while len(self.indexes) > INDEX_FILES:
-                        self.indexes.popitem(last=False)
+                    self._publish_rows(value)
                 return value
             finally:
                 if depth == 0:
                     self._row_reads.clear()
+                    self._rows_failed.clear()
                     self._row_origins.clear()
                 self._deadline = previous
                 self._read_depth = depth
@@ -793,11 +788,18 @@ class ClaudeFacade:
                     visible.append(row)
                     continue  # A child is neither its parent's native mirror nor its Send target.
                 if owner:
-                    stored = self._rows_available(owner['execution_id'])
-                    idx = self._row_set(owner['execution_id']) if stored else self.indexes.get(owner['execution_id'])
-                    if stored:
-                        witnesses = {tuple(w) for w in self._row_reply(idx, 'row_witnesses')['witnesses']}
-                    else:
+                    execution = owner['execution_id']
+                    try:
+                        stored = self._rows_available(execution)
+                        idx = self._row_set(execution) if stored else self.indexes.get(execution)
+                        if stored:
+                            witnesses = {tuple(w) for w in self._row_reply(idx, 'row_witnesses')['witnesses']}
+                    except RowsUnavailable:
+                        # Inventory has already advanced the native scan. Only this
+                        # owner's proof falls back; never repeat the page or its peers.
+                        self._discard_rows(execution)
+                        stored, idx = False, self.indexes.get(execution)
+                    if not stored:
                         witnesses = idx.content_witnesses if isinstance(idx, LiveIndex) else set()
                     with self.history.lock:
                         index = self.history._session(row['sessionRef'])
@@ -875,11 +877,38 @@ class ClaudeFacade:
             self.indexes.popitem(last=False)
         return idx
 
+    def _discard_rows(self, execution):
+        self._rows_failed.add(execution)
+        self._row_reads.pop(execution, None)
+        for key in [key for key in self._row_origins if key[0] == execution]:
+            self._row_origins.pop(key)
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._publish_rows,
+    #   slice_labels=opc-pane,opc-rows,
+    #   kind=ast,
+    #   comment=Publishes only the execution actually served from rows by a successful outer read; inventory and incidental heads stay read-local and cannot replace a retained replay drain.,
+    # ]
+    def _publish_rows(self, result):
+        if not isinstance(result, dict) or result.get('rowSource') != 'host':
+            return
+        execution = result.get('executionId')
+        if execution is None:
+            call = self.handles.get(result.get('callRef'))
+            execution = call[1][0] if call and call[0] == 'call' else None
+        idx = self._row_reads.get(execution)
+        if idx is None or idx.epoch != result.get('fileEpoch'):
+            return
+        self.indexes[execution] = idx
+        self.indexes.move_to_end(execution)
+        while len(self.indexes) > INDEX_FILES:
+            self.indexes.popitem(last=False)
+
     # @beacon[
     #   id=opc-pane@ClaudeFacade._rows_available,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Per-read capability and complete-row-set gate; a failed rows attempt leaves the retained replay index untouched and retries the shared renderer, never a TTL decision.,
+    #   comment=Per-execution per-read capability and complete-row-set gate; failed rows leave retained replay untouched and other executions enabled, never a TTL decision.,
     # ]
     def _rows_available(self, execution):
         return self._row_set(execution) is not None
@@ -888,10 +917,10 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._row_set,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Stages a fresh complete rows head for this read; only reader_operation publishes it after the whole read succeeds so replay progress survives downstream failures.,
+    #   comment=Stages fresh complete metadata per execution for this read; only a successful rows-served response may publish its own execution so sibling probes and downstream failures preserve replay progress.,
     # ]
     def _row_set(self, execution):
-        if getattr(self, '_rows_failed', False):
+        if execution in self._rows_failed:
             return None
         reads = self._row_reads
         if execution not in reads:
@@ -912,17 +941,17 @@ class ClaudeFacade:
                 reads[execution] = idx
                 self._row_origins.update(((execution, r['origin']), r) for r in head['rows'])
             except ReaderError as error:
-                raise RowsUnavailable(str(error)) from error
+                raise RowsUnavailable(execution, str(error)) from error
         return reads[execution]
 
     def _row_reply(self, idx, method, **params):
         try:
             page = self._call(method, execution_id=idx.execution, **params)
         except ReaderError as error:
-            raise RowsUnavailable(str(error)) from error
+            raise RowsUnavailable(idx.execution, str(error)) from error
         if (page.get('status') != 'complete' or page.get('epoch') != idx.epoch or
                 (method == 'rows' and 'agent_info' not in page)):
-            raise RowsUnavailable('stored rows changed availability')
+            raise RowsUnavailable(idx.execution, 'stored rows changed availability')
         idx.revision = min(idx.revision, page['as_of'])
         self._row_maps(page)
         self._row_origins.update(((idx.execution, r['origin']), r) for r in page.get('rows', []))
@@ -954,7 +983,7 @@ class ClaudeFacade:
                 break
             point = tuple(page['next'])
             if point <= (changed, after):
-                raise RowsUnavailable('stored changes made no progress')
+                raise RowsUnavailable(idx.execution, 'stored changes made no progress')
             changed, after = point
 
     # @beacon[
@@ -979,7 +1008,7 @@ class ClaudeFacade:
                 return values
             next_offset = page['next_offset']
             if next_offset is None or next_offset <= offset:
-                raise RowsUnavailable('stored diagnostics made no progress')
+                raise RowsUnavailable(idx.execution, 'stored diagnostics made no progress')
             offset = next_offset
 
     def _rows_activity_tail(self, idx, state):
