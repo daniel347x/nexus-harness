@@ -1025,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar's two OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows) and /api/opencode/glance?id=ses_… (one session's status and last few text messages); bounded and validated, OpenCode's password stays server-side.,
+    #   comment=The sidebar's OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows), /api/opencode/glance?id=ses_… (one session's status and last few text messages) and /api/opencode/turns?id=ses_… (its first/last turn times, for the row hover); bounded and validated, OpenCode's password stays server-side.,
     # ]
     def _opencode_route(self, path, query):
         try:
@@ -1037,15 +1037,16 @@ class Handler(BaseHTTPRequestHandler):
                 if query:
                     raise ReaderError(400, "schema", "programs takes no query")
                 return self._json(200, programs.programs())
-            if path == "/api/opencode/glance":
+            if path in ("/api/opencode/glance", "/api/opencode/turns"):
                 try:
                     q = parse_qs(query, strict_parsing=True, max_num_fields=2)
                 except ValueError:
                     q = {}
                 if set(q) != {"id"} or len(q["id"]) != 1:
-                    raise ReaderError(400, "schema", "glance needs exactly one id")
+                    raise ReaderError(400, "schema", path.rsplit("/", 1)[1] + " needs exactly one id")
                 try:
-                    return self._json(200, programs.glance(q["id"][0]))
+                    read = programs.glance if path == "/api/opencode/glance" else programs.turns
+                    return self._json(200, read(q["id"][0]))
                 except ValueError as e:
                     raise ReaderError(400, "schema", str(e)) from e
             raise ReaderError(404, "missing", "unknown OpenCode sidebar route")

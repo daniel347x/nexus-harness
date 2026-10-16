@@ -107,6 +107,13 @@ def _span_fact(fields, key):
     return None if node is None or node.kind == "null" else node.scalar if node.kind == "string" else _INVALID
 
 
+def _turn_stamp(value):
+    """A record's own ISO-8601 timestamp with an explicit zone -> epoch seconds; else None."""
+    if not isinstance(value, str) or not re.search(r"(?:Z|[+-]\d\d:?\d\d)\Z", value):
+        return None
+    return stamp_seconds(value)
+
+
 class TurnLedger:
     """One transcript's recorded per-call model/thinking facts, scanned incrementally (display only).
 
@@ -114,6 +121,9 @@ class TurnLedger:
     transcript, the agent's records of a subagent transcript) by UUID to (message id, model,
     level); `models`/`levels` keep first-use order. The aggregate is complete only when the
     whole file was read and every own record stated its model (and, for levels, its level).
+    `first`/`last` are the earliest and latest timestamps on the session's own turn records
+    (user and assistant: prompts, answers, tool calls and results). A record that could not
+    be read before the first (or after the last) known one makes that end unknown.
     """
 
     def __init__(self):
@@ -125,21 +135,46 @@ class TurnLedger:
         self.entries = {}
         self.models, self.levels = {}, {}
         self.records = self.unknown_models = self.unknown_levels = self.unreadable = 0
+        self.first = self.last = None
+        self.head_unknown = self.tail_unknown = False
         self.status = "scanning"
 
+    def unreadable_line(self, call=True):
+        """An oversize or unparseable record: it may hide a turn (and, when `call`, a model call),
+        so the ends it could hide are unknown."""
+        self.unreadable += 1 if call else 0
+        self.tail_unknown = True
+        if self.first is None:
+            self.head_unknown = True
+
+    def _stamp(self, record):
+        stamp = _turn_stamp(record.get("timestamp"))
+        if stamp is None:
+            self.tail_unknown = True
+            if self.first is None:
+                self.head_unknown = True
+            return
+        self.first = stamp if self.first is None else min(self.first, stamp)
+        self.last = stamp if self.last is None else max(self.last, stamp)
+        self.tail_unknown = False
+
     def observe(self, line, agent):
-        if line.startswith(b'{"type":"api-request') or b'"assistant"' not in line:
+        if line.startswith(b'{"type":"api-request') or (b'"assistant"' not in line and b'"user"' not in line):
             return
         try:
             record = json.loads(line)
         except (ValueError, UnicodeError, RecursionError):
-            if b'"type":"assistant"' in line:
-                self.unreadable += 1
+            if b'"type":"assistant"' in line or b'"type":"user"' in line:
+                self.unreadable_line(call=b'"type":"assistant"' in line)
             return
-        if not isinstance(record, dict) or record.get("type") != "assistant":
+        if not isinstance(record, dict) or record.get("type") not in ("assistant", "user"):
             return
         side = record.get("agentId")
         own = side in (None, agent) if agent else side is None and record.get("isSidechain") is not True
+        if own:
+            self._stamp(record)
+        if record.get("type") != "assistant":
+            return
         message = record.get("message") if isinstance(record.get("message"), dict) else {}
         stated, model, level = call_facts(message.get("model"), _json_fact(record, "effort"),
                                           _json_fact(record, "perTurnEffort"), record.get("isApiErrorMessage") is True)
@@ -164,10 +199,16 @@ class TurnLedger:
 
     def summary(self):
         complete = self.status == "complete" and not self.unreadable
-        return {"status": self.status, "records": self.records,
-                "models": list(self.models), "levels": list(self.levels),
-                "modelsComplete": complete and not self.unknown_models,
-                "levelsComplete": complete and not self.unknown_models and not self.unknown_levels}
+        out = {"status": self.status, "records": self.records,
+               "models": list(self.models), "levels": list(self.levels),
+               "modelsComplete": complete and not self.unknown_models,
+               "levelsComplete": complete and not self.unknown_models and not self.unknown_levels}
+        # Turn times (epoch seconds): the first once seen, the last only once the whole file is read.
+        if self.first is not None and not self.head_unknown:
+            out["firstAt"] = self.first
+        if self.status == "complete" and self.last is not None and not self.tail_unknown:
+            out["lastAt"] = self.last
+        return out
 
 
 class ReaderError(Exception):
@@ -1227,7 +1268,7 @@ class ClaudeReader:
     #   id=opc-pane@ClaudeReader.turn_ledger,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Model/thinking labels: one transcript's recorded per-call facts (message.model, effort/perTurnEffort) read incrementally within a byte budget; a rewrite or replaced file starts over, an incomplete tail waits for its newline.,
+    #   comment=Model/thinking labels and first/last turn times: one transcript's recorded per-call facts (message.model, effort/perTurnEffort) and its own user/assistant record timestamps, read incrementally within a byte budget; a rewrite or replaced file starts over, an incomplete tail waits for its newline.,
     # ]
     def turn_ledger(self, sid, path, budget=TURN_FACT_BUDGET):
         """Advance one transcript's TurnLedger by at most `budget` bytes; (ledger, bytes read)."""
@@ -1270,7 +1311,7 @@ class ClaudeReader:
                     ledger.offset += len(line)
                     if ledger.skipping or len(line) > SOURCE_LIMIT:
                         if not ledger.skipping:
-                            ledger.unreadable += 1  # an oversize record may hide a call: not complete
+                            ledger.unreadable_line()  # an oversize record may hide a call or a turn
                         ledger.skipping = not line.endswith(b"\n")
                         continue
                     ledger.observe(line, agent)
@@ -1289,7 +1330,7 @@ class ClaudeReader:
             return self.turn_ledger(sid, path, budget)[0] if sid is not None else None
 
     def attach_turn_facts(self, rows, budget=TURN_FACT_BUDGET):
-        """Attach `turnFacts` (the models and thinking levels a session's own turns recorded) in place.
+        """Attach `turnFacts` (the models, thinking levels and first/last turn times a session's own turns recorded) in place.
 
         Display only, within one shared byte budget per request: a row whose transcript is not
         read to its end yet says so (`status: scanning`) and the sidebar shows nothing for it.

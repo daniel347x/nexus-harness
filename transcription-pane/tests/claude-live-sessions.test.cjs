@@ -782,3 +782,54 @@ test('Dan: a native subagent\'s dim line names its agent type with the model and
   assert.equal(sub(3),'manager-quick · Opus 5.5 · medium');
   assert.match(f.el('subagents-list').children[0].title,/Recorded by its own turns: claude-opus-5-5 · thinking high/);
 });
+const at=iso=>Date.parse(iso)/1000;
+test('Dan: hovering a Claude row shows its first and last turn in Eastern time; an end not recorded or not read yet says unknown',async()=>{
+  const facts=(firstAt,lastAt,status='complete')=>({status,records:4,models:['claude-opus-5-5'],levels:['high'],modelsComplete:status==='complete',levelsComplete:status==='complete',
+    ...(firstAt?{firstAt}:{}),...(lastAt?{lastAt}:{})});
+  const rows=[{...host,sessionRef:'m1',uuid:'u1',executionId:'cc-u1',displayRole:'manager',sessionLabel:'Manager-Session-185',createdAt:9,turnFacts:facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:30Z'))},
+    {...host,sessionRef:'m2',uuid:'u2',executionId:'cc-u2',displayRole:'manager',sessionLabel:'Manager-Session-184',createdAt:8,turnFacts:facts(at('2026-10-15T20:00:00Z'),null,'scanning')},
+    {...host,sessionRef:'m3',uuid:'u3',executionId:'cc-u3',displayRole:'manager',sessionLabel:'Manager-Session-183',createdAt:7},
+    {...host,sessionRef:'m4',uuid:'u4',executionId:'cc-u4',displayRole:'manager',sessionLabel:'Manager-Session-182',createdAt:6,turnFacts:facts(at('2025-12-31T23:30:00Z'),at('2026-01-01T05:10:00Z'))}];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  f.setNow(Date.parse('2026-10-16T02:00:00Z'));await f.api.list();
+  const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n')[1];
+  assert.equal(hover('Manager-Session-185'),'First: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET');            // EDT, the evening across UTC midnight
+  assert.equal(hover('Manager-Session-184'),'First: Thu Oct 15, 4:00 PM ET · last turn: unknown (transcript still being read)');
+  assert.equal(hover('Manager-Session-183'),'first turn: unknown · last turn: unknown');                                // no native transcript: no guess
+  assert.equal(hover('Manager-Session-182'),'First: Wed Dec 31, 2025, 6:30 PM ET · Last: Thu Jan 1, 12:10 AM ET');      // EST, a past year named
+  // A native subagent's row carries the same line.
+  const parent={...host,capabilities:{nativeInput:true,subagents:true}};
+  const kid={...host,source:'native',role:'subagent',parentUuid:host.uuid,sessionRef:'child-a',agentId:'a',agentType:'manager-quick',description:'task a',
+    title:'Manager-Session-185 ▸ manager-quick · task a',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a',scopeRef:'scope-a'}],turnFacts:facts(at('2026-07-04T23:02:00Z'),at('2026-07-04T23:09:00Z'))};
+  const g=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[kid],hasMore:false,status:'complete'}):undefined);
+  g.setNow(Date.parse('2026-10-16T02:00:00Z'));await g.api.browse(parent);g.api.state.childNextPoll=0;await g.api.poll();
+  assert.match(g.el('subagents-list').children[0].title,/\nFirst: Sat Jul 4, 7:02 PM ET · Last: Sat Jul 4, 7:09 PM ET\n/);
+});
+test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
+  const rows=[['2026-03-08T06:59:00Z','2026-03-08T07:00:00Z','Sun Mar 8, 1:59 AM ET','Sun Mar 8, 3:00 AM ET'],     // spring forward: 1:59 EST, then 3:00 EDT
+    ['2026-11-01T05:30:00Z','2026-11-01T06:30:00Z','Sun Nov 1, 1:30 AM ET','Sun Nov 1, 1:30 AM ET']]                  // fall back: 1:30 EDT, then 1:30 EST again
+    .map(([a,b],i)=>({...host,sessionRef:'d'+i,uuid:'d'+i,executionId:'cc-d'+i,displayRole:'manager',sessionLabel:'Manager-Session-'+(170+i),createdAt:i,
+      turnFacts:{status:'complete',records:2,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:at(a),lastAt:at(b)}}));
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  f.setNow(Date.parse('2026-12-01T00:00:00Z'));await f.api.list();
+  const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n')[1];
+  assert.equal(hover('Manager-Session-170'),'First: Sun Mar 8, 1:59 AM ET · Last: Sun Mar 8, 3:00 AM ET');
+  assert.equal(hover('Manager-Session-171'),'First: Sun Nov 1, 1:30 AM ET · Last: Sun Nov 1, 1:30 AM ET');
+});
+test('Dan: an OpenCode row reads its turn times on hover, once, cached while its stamps stand; OpenCode down says unknown',async()=>{
+  const c=cond(1,'TTTTTT',1),oc=ocRow('turns1',{program:'TTTTTT',kind:'seat',quick:true,conductorN:1,updatedAt:100,idleAt:200,title:'[ap:TTTTTT]-001 ▸ ⚡ quick worker · ask'});
+  let answer={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')};
+  const f=fixture(sessionsOf(c),{opencode:url=>url.startsWith('/api/opencode/turns?')?answer:ocEnv([oc])});
+  f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TTTTTT',true);await f.api.list();await f.api.ocList();
+  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0];
+  assert.match(button().title,/\nTurn times: reading …\n/);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0,'nothing read before a hover');
+  button().onpointerenter();await f.flush();await f.flush();
+  assert.match(button().title,/\nFirst: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET\n/);
+  assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),['/api/opencode/turns?id='+oc.id]);
+  f.api.inventory();assert.match(button().title,/Last: Thu Oct 15, 9:48 PM ET/,'a rebuilt row keeps the cached times');
+  button().onpointerenter();await f.flush();assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1,'cached while its stamps stand');
+  // OpenCode down: the hover says unknown, never a stale or guessed time.
+  answer={schemaVersion:1,backend:'opencode',status:'unavailable',id:oc.id,error:'OpenCode unreachable'};
+  f.api.state.oc.rows[0]={...oc,idleAt:300};f.api.inventory();button().onfocus();await f.flush();await f.flush();
+  assert.match(button().title,/\nfirst turn: unknown \(OpenCode did not answer\) · last turn: unknown \(OpenCode did not answer\)\n/);
+});

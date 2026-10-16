@@ -28,6 +28,9 @@ MAX_ROWS = 2500                      # list at most this many program sessions
 WINDOW_DAYS = 45                     # program sessions created within this window
 GLANCE_MESSAGES = 5
 GLANCE_TEXT = 1200                   # characters per glance message
+TURN_PAGE = 20                       # messages read from each end for the first/last turn times
+TURN_CACHE = 2500                    # sessions whose turn times are kept (8 s each)
+TURN_TYPES = ("user", "assistant", "synthetic")  # turns; idle and agent/model-switch markers are not
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9]{8,64}")
 CLAUDE_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CORE = re.compile(r"\[ap:([A-Z0-9]{6})\]")
@@ -218,6 +221,7 @@ class OpenCodePrograms:
         self.request, self.clock = request, clock
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
+        self.turn_cache: dict[str, tuple[float, dict]] = {}
 
     def _list(self) -> list:
         sessions, cursor, deadline = [], None, time.monotonic() + LIST_TIMEOUT
@@ -308,3 +312,43 @@ class OpenCodePrograms:
                 "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
                 "updatedAt": _ms(times.get("updated")), "idleAt": _ms(times.get("idle")),
                 "messages": list(reversed(messages))}
+
+    def _turn_page(self, sid: str, order: str, timeout: float) -> list:
+        parsed = self.request("/api/session/" + urllib.parse.quote(sid, safe="") + "/message?" +
+                              urllib.parse.urlencode({"order": order, "limit": TURN_PAGE}), timeout)
+        page = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
+        if not isinstance(page, list):
+            raise Unavailable("OpenCode message list has an unexpected shape")
+        return [m for m in page if isinstance(m, dict) and m.get("type") in TURN_TYPES
+                and isinstance(m.get("time"), dict)]
+
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms.turns,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last turn times for the sidebar hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the oldest message's created, the newest message's latest stamp. Read lazily on hover, cached 8 s; unknown stays null.,
+    # ]
+    def turns(self, sid: str) -> dict:
+        """The first and last turn times one OpenCode session's messages recorded (epoch seconds, display only)."""
+        if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            raise ValueError("an exact ses_ id is required")
+        now = self.clock()
+        with self.lock:
+            hit = self.turn_cache.get(sid)
+            if hit and now - hit[0] < CACHE_SECONDS:
+                return hit[1]
+        try:
+            first = self._turn_page(sid, "asc", GLANCE_TIMEOUT)
+            last = self._turn_page(sid, "desc", GLANCE_TIMEOUT)
+        except Unavailable as e:
+            return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "id": sid, "error": str(e)}
+        stamps = [_ms(v) for v in last[0]["time"].values()] if last else []
+        stamps = [s for s in stamps if s is not None]
+        result = {"schemaVersion": 1, "backend": "opencode", "status": "complete", "id": sid,
+                  "firstAt": _ms(first[0]["time"].get("created")) if first else None,
+                  "lastAt": max(stamps) if stamps else None}
+        with self.lock:
+            self.turn_cache[sid] = (now, result)
+            while len(self.turn_cache) > TURN_CACHE:
+                self.turn_cache.pop(next(iter(self.turn_cache)))
+        return result

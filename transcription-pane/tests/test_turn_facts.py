@@ -127,6 +127,35 @@ class NativeFactsTests(unittest.TestCase):
         summary = self.reader.turn_ledger("test", self.path)[0].summary()
         self.assertEqual((summary["models"], summary["levels"]), (["claude-haiku-5-5"], ["low"]))
 
+    def test_the_ledger_records_the_first_and_last_own_turn_times(self):
+        stamp = lambda minute: {"timestamp": f"2026-10-15T23:{minute:02d}:00.000Z"}
+        result = {**human(3, 2), **stamp(5), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}
+        rows = [{"type": "queue-operation", "operation": "enqueue", **stamp(0)},  # not a turn
+                {**human(1), **stamp(2)}, said(2, parent=1, **stamp(3)), result,
+                said(4, isSidechain=True, parent=3, **stamp(40)),                # another agent's turn
+                {"type": "api-request", **stamp(50)}]                           # not a turn
+        self.path.write_text(lines(rows))
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        first, last = cr.stamp_seconds("2026-10-15T23:02:00Z"), cr.stamp_seconds("2026-10-15T23:05:00Z")
+        self.assertEqual((summary["firstAt"], summary["lastAt"]), (first, last))
+        # A record still being written: the first stands, the last is not known yet.
+        with self.path.open("a") as stream:
+            stream.write(json.dumps(said(6, parent=3, **stamp(7)))[:40])
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual((summary.get("firstAt"), "lastAt" in summary), (first, False))
+        # An unreadable record after the last known turn, or a turn with no zoned stamp: that end is unknown.
+        self.path.write_text(lines(rows) + '{"type":"user","broken\n')
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual((summary.get("firstAt"), "lastAt" in summary, summary["modelsComplete"]), (first, False, True))
+        self.path.write_text(lines([{**human(1), "timestamp": "2026-10-15T23:02:00"}] + rows[2:4]))
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual(("firstAt" in summary, summary.get("lastAt")), (False, last))
+        # A newer turn moves the last; the route rows carry both.
+        self.path.write_text(lines(rows + [said(7, parent=3, **stamp(9))]))
+        self.assertEqual(self.reader.turn_ledger("test", self.path)[0].summary()["lastAt"],
+                         cr.stamp_seconds("2026-10-15T23:09:00Z"))
+
     def test_a_subagent_transcript_counts_its_own_records_and_rows_carry_turn_facts(self):
         self.path.write_text(lines([human(1), said(2, parent=1)]))
         child = self.path.with_suffix("") / "subagents" / "agent-a1.jsonl"

@@ -264,6 +264,11 @@ title (without the scripts' `[ap:CORE]-001 ▸ ⚡ quick worker ·` prefix) and,
 recorded, e.g. `(Opus 5.5 · high)` or `(Opus 5.5, Fable 5.1 · medium, high)` (up to three models, else
 `multiple models`; levels only when every turn recorded one), from `turnFacts`: the server's incremental read of that
 session's own native transcript (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
+Hovering any row (Claude rows, native subagents, OpenCode rows) shows its first and last turn in Eastern time,
+e.g. `First: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET` (DST-correct; a past year is named). A turn is
+any own user or assistant record (prompt, answer, tool call or result). Claude rows take them from the same ledger
+(`turnFacts.firstAt`/`lastAt`); OpenCode rows read `/api/opencode/turns` on first hover, kept while the row's
+updated/idle stamps stand. An end not recorded, not read yet, or behind an unreadable record says `unknown`.
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
@@ -352,13 +357,17 @@ handling; no cross-origin OPTIONS grant; no-store):
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
   `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title). Rows here and from
   `/api/claude/subagents` carry display-only `turnFacts` (`status`, `records`, first-use `models`/`levels`,
-  `modelsComplete`, `levelsComplete`).
+  `modelsComplete`, `levelsComplete`; `firstAt`/`lastAt` epoch seconds of its own first and last turn
+  record, `lastAt` only once read to its end; absent when unknown).
 - `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
   (Basic auth stays in the server), 4 s bound, cached 8 s, returned as program-tree rows
   (`opencode_programs.program_rows`); OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost
   and its last five text messages (text parts only, 1200 characters each); never a write. Rows and
   glances carry the session's `directory` (OpenCode's `location.directory`).
+- `GET /api/opencode/turns` — exactly one `id=ses_…`; the session's `firstAt` (its oldest user/assistant/
+  synthetic message's `created`) and `lastAt` (its newest such message's latest stamp), idle and switch markers
+  skipped; `null` when unknown; cached 8 s; OpenCode down answers `status:"unavailable"`.
 - `POST /api/focus-request` — same-origin JSON only: `sessionId` (`ses_…`), absolute `directory`,
   optional `title`/`parentId`, a fresh `nonce`; replaces any earlier request (`superseded`).
   `GET /api/focus-request` returns it (`pending` → `claimed` → `done`/`failed`; `expired` after 60 s

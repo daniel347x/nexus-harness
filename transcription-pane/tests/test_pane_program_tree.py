@@ -168,6 +168,39 @@ class Reader(unittest.TestCase):
         self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')['status'], 'unavailable')
 
 
+class TurnTimes(unittest.TestCase):
+    def test_first_and_last_turn_come_from_the_session_messages_markers_skipped_cached_briefly(self):
+        ms = lambda s: int(s * 1000)
+        messages = [{'type': 'user', 'time': {'created': ms(NOW - 600)}, 'text': 'go'},
+                    {'type': 'assistant', 'time': {'created': ms(NOW - 590), 'streamed': ms(NOW - 585), 'completed': ms(NOW - 580)}},
+                    {'type': 'model-switched', 'time': {'created': ms(NOW - 570)}},
+                    {'type': 'assistant', 'time': {'created': ms(NOW - 300), 'streamed': ms(NOW - 200)}},   # still running
+                    {'type': 'idle', 'time': {'created': ms(NOW - 100)}}]
+        calls = []
+
+        def fake(path, timeout):
+            calls.append(path)
+            order = 'asc' if 'order=asc' in path else 'desc'
+            return {'data': messages if order == 'asc' else list(reversed(messages))}
+        clock = [NOW]
+        reader = OpenCodePrograms(request=fake, clock=lambda: clock[0])
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['status'], got['firstAt'], got['lastAt']), ('complete', NOW - 600, NOW - 200))
+        self.assertEqual(calls, ['/api/session/ses_seat0000001/message?order=asc&limit=20',
+                                 '/api/session/ses_seat0000001/message?order=desc&limit=20'])
+        reader.turns('ses_seat0000001')
+        self.assertEqual(len(calls), 2)                                              # cached
+        clock[0] += 9
+        messages[:] = [{'type': 'idle', 'time': {'created': ms(NOW)}}]                # no turn recorded: unknown, never a guess
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['firstAt'], got['lastAt']), (None, None))
+        for bad in ('ses_x', '../api/credential', None):
+            with self.assertRaises(ValueError):
+                reader.turns(bad)
+        self.assertEqual(OpenCodePrograms(request=FakeOpenCode(fail='OpenCode unreachable')).turns('ses_seat0000001')['status'],
+                         'unavailable')
+
+
 class Routes(unittest.TestCase):
     def setUp(self):
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
@@ -191,11 +224,15 @@ class Routes(unittest.TestCase):
         self.assertEqual((status, reply['backend'], reply['status'], len(reply['sessions'])), (200, 'opencode', 'complete', 5))
         status, reply = self.request('/api/opencode/glance?id=ses_seat0000001')
         self.assertEqual((status, reply['id']), (200, 'ses_seat0000001'))
+        status, reply = self.request('/api/opencode/turns?id=ses_seat0000001')
+        self.assertEqual((status, reply['id']), (200, 'ses_seat0000001'))
         for route, method, headers, code in (
                 ('/api/opencode/programs', 'GET', {'Origin': 'http://evil.example'}, 403),
                 ('/api/opencode/programs', 'POST', {}, 405),
                 ('/api/opencode/programs?x=1', 'GET', {}, 400),
                 ('/api/opencode/glance?id=../credential', 'GET', {}, 400),
+                ('/api/opencode/turns?id=../credential', 'GET', {}, 400),
+                ('/api/opencode/turns', 'GET', {}, 400),
                 ('/api/opencode/glance?id=ses_seat0000001&id=ses_seat0000002', 'GET', {}, 400),
                 ('/api/opencode/credential', 'GET', {}, 404),
                 ('/api/opencode/programs', 'OPTIONS', {}, 403)):

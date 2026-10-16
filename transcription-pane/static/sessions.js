@@ -47,7 +47,7 @@
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null,
-      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map() };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
@@ -289,6 +289,31 @@
       return {text:'('+name+(level?' · '+level:'')+')',
         title:'Recorded on this message: '+event.model+(level?' · thinking '+level:' · no thinking level recorded for it')};
     }
+    // Eastern time for the sidebar hover, DST-correct: "Thu Oct 15, 7:02 PM ET" (a past year is named).
+    function easternTime(seconds) {
+      if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return null;
+      try {
+        const zone='America/New_York',parts={};
+        for(const p of new Intl.DateTimeFormat('en-US',{timeZone:zone,weekday:'short',month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true}).formatToParts(new Date(seconds*1000)))parts[p.type]=p.value;
+        const year=new Intl.DateTimeFormat('en-US',{timeZone:zone,year:'numeric'}).format(new Date(Date.now()));
+        return `${parts.weekday} ${parts.month} ${parts.day}${parts.year!==year?', '+parts.year:''}, ${parts.hour}:${parts.minute} ${String(parts.dayPeriod || '').toUpperCase()} ET`;
+      } catch(_) {return null;}
+    }
+    // @beacon[
+    //   id=opc-pane@turnTimes,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Sidebar hover line: a session's first and last recorded turn (any user/assistant/tool record) in Eastern time; an end not recorded, or not read yet, says unknown, never a guess.,
+    // ]
+    function turnTimes(firstAt,lastAt,why='unknown') {
+      const first=easternTime(firstAt),last=easternTime(lastAt);
+      return (first?'First: '+first:'first turn: '+why)+' · '+(last?'Last: '+last:'last turn: '+why);
+    }
+    // A Claude row's turn times, from its fully read transcript ledger (turnFacts).
+    function claudeTurnTimes(row) {
+      const f=row?.turnFacts;
+      return turnTimes(f?.firstAt,f?.lastAt,f?.status==='scanning'?'unknown (transcript still being read)':'unknown');
+    }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
     // Sidebar groups: every true Manager in one group; everything else by working folder.
     function groupOf(row) {
@@ -361,7 +386,7 @@
       const sub=facts?[desc?base:null,facts.models,levels.join(', ')].filter(Boolean).join(' · '):desc?type:'';
       const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
       if(sub)button.append(element('span',sub,'child-sub'));
-      button.title=(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
+      button.title=(row.title || type)+'\n'+claudeTurnTimes(row)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
@@ -597,6 +622,31 @@
       finally {state.focusBusy=false;state.focusNextPoll=Date.now()+FOCUS_POLL_MS;}
       if(changed)inventory();
     }
+    // An OpenCode row's turn times are read on hover (one small server read, cached per session) and
+    // kept while the row's own stamps (updated, idle, busy) stand; a busy row re-reads after 10 s.
+    const ocTurnSig=r=>[r.updatedAt,r.idleAt,r.busy===true].join('|');
+    function ocTurnLine(r) {
+      const t=state.ocTurns.get(r.id);
+      if(!t || t.sig!==ocTurnSig(r))return 'Turn times: reading …';
+      if(t.error)return turnTimes(null,null,'unknown (OpenCode did not answer)');
+      return turnTimes(t.data.firstAt,t.data.lastAt);
+    }
+    function ocTurns(r) {
+      const t=state.ocTurns.get(r.id),sig=ocTurnSig(r);
+      if(t?.loading)return t.loading;
+      if(t && t.sig===sig && !t.error && (r.busy!==true || Date.now()-t.at<10000))return Promise.resolve();
+      const loading=(async()=>{
+        let next;
+        try {
+          const data=await json('/api/opencode/turns?'+new URLSearchParams({id:r.id}));
+          if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || data.id!==r.id)throw new Error('invalid OpenCode turn times');
+          next=data.status==='complete'?{data,sig,at:Date.now()}:{error:data.error || 'unavailable',sig,at:Date.now()};
+        } catch(e) {next={error:e.message,sig,at:Date.now()};}
+        state.ocTurns.set(r.id,next);
+      })();
+      state.ocTurns.set(r.id,{...t,loading});
+      return loading;
+    }
     function ocItem(it,crumb=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale;
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',r.busy===true && !stale);item.classList.toggle('glancing',open);
@@ -608,7 +658,10 @@
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
-      button.title=[r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
+      const title=()=>[r.title,ocTurnLine(r),r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
+      button.title=title();
+      const hover=()=>void ocTurns(r).then(()=>{button.title=title();});
+      button.onpointerenter=hover;button.onfocus=hover;
       button.setAttribute('aria-expanded',String(open));
       button.onclick=()=>void toggleGlance(r.id); // a glance only: the conversation view never changes
       item.append(button);
@@ -686,7 +739,7 @@
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=[name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
+        open.title=[name,claudeTurnTimes(row),'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
         open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
