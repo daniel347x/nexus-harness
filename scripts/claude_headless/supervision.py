@@ -186,6 +186,7 @@ class Supervisor:
                 'generation': gen, 'time': self.clock(), 'category': category, 'handler': handler,
                 'source_cursor': source_cursor, 'message_uuids': mids or [], 'detail': detail or {},
                 'task_acceptance': 'unjudged', 'escalation': escalation(record, category) if attention else None}
+        # Store.event's host rows hook projects this incident in its append batch, including ended sessions.
         cursor = self.store.event(sid, gen, 'incident', body)
         body['cursor'] = cursor
         self.store.put('incidents', sid, body, key)

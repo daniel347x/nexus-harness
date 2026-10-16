@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from claude_headless.lexical import ReaderError, SOURCE_LIMIT, parse_record, projection
-from claude_headless.rows import MemoryRows, RowProjector, join_status, project_through, read_frame
+from claude_headless.rows import MemoryRows, SqliteRows, RowsSource, RowProjector, join_status, project_through, read_frame
 from claude_headless.store import Store
 from claude_rows_compare import Normalizer, checked_store_dir, compare, open_copy
 
@@ -111,6 +111,61 @@ def test_direct_projector_reproduces_pre_move_structural_goldens_without_facade(
                        'command_lifecycle', 'control_request', 'control_response'}
     assert len(source.reads) == sum(e['kind'] == 'native_frame' and e.get('stream') == 'stdout'
         and e['detail'].get('type') in permitted_types for e in host.events)
+
+
+@pytest.mark.parametrize('case', ['last-reply', 'u06b-stream', 'synthetic'])
+def test_sqlite_projector_reproduces_the_same_goldens_and_reloads_every_event(tmp_path, case):
+    sys.path.insert(0, str(PANE_TESTS))
+    from test_rows_golden import fixture_host, projection_rows, GOLDEN
+    host = fixture_host(case)
+    store = Store(tmp_path)
+    store.identity = 'store'
+    try:
+        for mid, receipt in host.receipts.items():
+            store.put('receipts', SID, receipt, mid)
+        for e in host.events:
+            with store.batch():
+                raw = host.raw.get(e['cursor'])
+                if raw is not None:
+                    from claude_headless.store import private_dir
+                    private_dir(store.path(SID, e['generation'], 'stdout').parent)
+                    offset = store.append_bytes(SID, e['generation'], 'stdout', raw)
+                else:
+                    offset = None
+                cursor = store.event(SID, e['generation'], e['kind'], e['detail'], e.get('stream'),
+                                     offset, len(raw) if raw is not None else None, e['time'])
+                assert cursor == e['cursor']
+                backend = SqliteRows(store, SID)  # a restart/eviction seam at every event, not just at the end
+                assert project_through(RowsSource(store), SID, RowProjector(backend))
+                assert backend.built_through == cursor
+        rows = [SqliteRows.decode(r[0]) for r in store.db.execute('SELECT body FROM rows ORDER BY ordinal')]
+        for row in rows:
+            row.pop('seq')
+        assert projection_rows(rows) == json.loads(GOLDEN.read_text())[case]['projection']
+        assert store.db.execute('SELECT COUNT(*) FROM row_parts').fetchone()[0] > 0
+    finally:
+        store.db.close()
+
+
+def test_sqlite_writes_require_an_open_batch_and_rollback_invalidates_its_tag(tmp_path):
+    store = Store(tmp_path)
+    backend = SqliteRows(store, SID)
+    try:
+        with pytest.raises(RuntimeError, match='Store.batch'):
+            backend.save()
+        with store.batch():
+            store.event(SID, 1, 'ignored')
+            backend.save()
+        tag = backend.cache_tag
+        with pytest.raises(RuntimeError, match='fixture'):
+            with store.batch():
+                backend.data['status'] = 'queued'
+                backend.save()
+                raise RuntimeError('fixture')
+        backend.sync()
+        assert backend.cache_tag == tag and backend.data['status'] == 'complete'
+    finally:
+        store.db.close()
 
 
 @pytest.mark.parametrize('peers', [0, 1, 2])

@@ -18,6 +18,7 @@ from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, user_origin
 from .settlement import RECONNECT_POLICY
+from .rows import SqliteRows, RowProjector, RowsSource, project_through
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -249,6 +250,7 @@ class NativeSession:
         self.host, self.store = host, host.store
         self.record, self.process, self.lock_fd = record, process, lock_fd
         self.sid, self.generation = record['native_uuid'], record['generation']
+        self.rows = SqliteRows(self.store, self.sid)
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
         self.command_lock = asyncio.Lock()
         self.control_start_lock = asyncio.Lock()
@@ -321,6 +323,7 @@ class NativeSession:
         its rollback, and inputs its lost frames may have answered stay pending, as clear_infrastructure_error says."""
         try:
             stored = self.store.get('sessions', self.sid)
+            self.rows.reload()
         except Exception:
             return  # the store cannot even be read: the live state stays the only truthful surface
         if stored is not None:
@@ -601,7 +604,7 @@ class NativeSession:
         typ = event.get('type')
         kind = 'native_frame' if typ in KNOWN_TYPES else 'unknown_frame'
         cursor = self.event(kind, {key: event.get(key) for key in
-            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, **raw_ref)
+            ('type', 'subtype', 'uuid', 'session_id', 'parent_tool_use_id')}, _frame=data, **raw_ref)
         self.update(last_native_cursor=cursor)
         self.frame_number += 1
         if kind == 'unknown_frame' or unterminated:
@@ -1269,6 +1272,7 @@ class Host:
         self.host_lock = owner_lock(self.root / 'host.lock')
         self.store = Store(self.root)
         self.sessions = {}
+        self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
         self.launch_lock = asyncio.Lock()
@@ -1285,6 +1289,14 @@ class Host:
                 self.reconstruct(record)
             except Exception as error:
                 self.reconstruction_failed(record, error)
+
+    def append_rows(self, sid, frames=None):
+        """Shared synchronous Store.event hook covers reads, supervisor, controls and stored sessions alike."""
+        session = self.sessions.get(sid)
+        backend = getattr(session, 'rows', None) or SqliteRows(self.store, sid)
+        backend.sync()
+        if backend.data['status'] == 'complete':
+            project_through(RowsSource(self.store), sid, RowProjector(backend), frames)
 
     # @beacon[
     #   id=opc@Host.reconstruct,
@@ -1370,6 +1382,8 @@ class Host:
         elif missing:
             self.supervisor.incident(record, 'session_directory_missing', 'retain',
                 detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
+        with self.store.batch():
+            SqliteRows.requeue(self.store, sid)
 
     def reconstruction_failed(self, record, error):
         """A record startup could not reconstruct: marked, never a host that does not start. Its owner stays

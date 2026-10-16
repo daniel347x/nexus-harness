@@ -77,6 +77,19 @@ class Store:
         CREATE INDEX IF NOT EXISTS results_by_seq ON results(sid, background, seq);
         -- One session's events without walking every session's (startup gap checks, replay/incidents by session).
         CREATE INDEX IF NOT EXISTS events_by_session ON events(sid);
+        CREATE TABLE IF NOT EXISTS rows(sid TEXT, scope TEXT, seq INTEGER, ordinal INTEGER,
+          origin TEXT, generation INTEGER, kind TEXT, uuid TEXT, changed INTEGER, body_changed INTEGER,
+          body TEXT NOT NULL, PRIMARY KEY(sid, scope, seq));
+        CREATE INDEX IF NOT EXISTS rows_by_origin ON rows(sid, origin);
+        CREATE INDEX IF NOT EXISTS rows_by_changed ON rows(sid, scope, changed);
+        CREATE TABLE IF NOT EXISTS row_parts(sid TEXT, origin TEXT, part INTEGER, body TEXT NOT NULL,
+          PRIMARY KEY(sid, origin, part));
+        CREATE TABLE IF NOT EXISTS row_keys(sid TEXT, kind TEXT, k TEXT, body TEXT NOT NULL,
+          PRIMARY KEY(sid, kind, k));
+        CREATE TABLE IF NOT EXISTS row_diagnostics(sid TEXT, scope TEXT, n INTEGER, body TEXT NOT NULL,
+          PRIMARY KEY(sid, scope, n));
+        CREATE TABLE IF NOT EXISTS row_incidents(sid TEXT, n INTEGER, body TEXT NOT NULL, PRIMARY KEY(sid, n));
+        CREATE TABLE IF NOT EXISTS row_sets(sid TEXT PRIMARY KEY, body TEXT NOT NULL);
         ''')
         indexing = None if indexed else round(time.monotonic() - started, 3)
         if indexing is not None and not self.db.execute('SELECT EXISTS(SELECT 1 FROM events)').fetchone()[0]:
@@ -89,6 +102,7 @@ class Store:
         self.batch_high = 0     # highest event seq handed out in the open transaction
         self.seq_floor = 0      # after a rolled-back batch: no later event reuses a seq it handed out
         self.synced = set()     # raw files whose directory entry this process has fsynced
+        self.rows_writer = None  # the host installs its synchronous append hook, never a second connection
         self.migrate(indexing)
 
     # @beacon[
@@ -102,6 +116,7 @@ class Store:
         and the result copies a session record used to carry (``result_identities``, ``synthetic_results``), moved
         into their own rows. On a copy of the live store (787K events, 72 records): about 0.6 s for the index, 16 ms
         for the result copies; a second open finds nothing to do."""
+        self.migrate_rows()
         started, moved = time.monotonic(), 0
         rows = self.db.execute("SELECT sid, record FROM sessions WHERE record LIKE '%\"result_identities\"%' "
                                "OR record LIKE '%\"synthetic_results\"%'").fetchall()
@@ -130,6 +145,20 @@ class Store:
         self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_unit2', json.dumps(done)))
         self.db.commit()
         print(f'claude host store: one-time migration {json.dumps(done)}', file=sys.stderr, flush=True)
+
+    def migrate_rows(self):
+        from .rows import SqliteRows
+        started = time.monotonic()
+        registered = self.db.execute("SELECT value FROM meta WHERE key='row_schema'").fetchone()
+        with self.batch():
+            queued = SqliteRows.requeue(self)
+            if registered is None:
+                done = {'at': time.time(), 'queued_sessions': queued,
+                        'seed_seconds': round(time.monotonic() - started, 6)}
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('row_schema', '1'))
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_rows', json.dumps(done)))
+        if registered is None:
+            print(f'claude host store: rows migration {json.dumps(done)}', file=sys.stderr, flush=True)
 
     # @beacon[
     #   id=opc@Store.batch,
@@ -278,22 +307,26 @@ class Store:
             self.synced.add(path)
         return offset
 
-    def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None):
-        values = (sid, generation, time.time() if arrival_time is None else arrival_time,
-                  kind, json.dumps(detail or {}, ensure_ascii=False), stream, offset, length)
-        seq = None
-        if self.seq_floor:
-            # A rolled-back batch handed out cursors up to seq_floor: skip past them, so a cursor once handed out
-            # never names a different event.
-            if self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0] < self.seq_floor:
-                seq = self.seq_floor + 1
-            self.seq_floor = 0
-        cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
-                                 'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
-        if self.depth:
+    def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None,
+              _frame=None):
+        # CF-04: outside a read, the append and its rows share one batch too. Nested batches remain no-ops.
+        with self.batch():
+            values = (sid, generation, time.time() if arrival_time is None else arrival_time,
+                      kind, json.dumps(detail or {}, ensure_ascii=False), stream, offset, length)
+            seq = None
+            if self.seq_floor:
+                # A rolled-back batch handed out cursors up to seq_floor: skip past them, so a cursor once handed out
+                # never names a different event.
+                if self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0] < self.seq_floor:
+                    seq = self.seq_floor + 1
+                self.seq_floor = 0
+            cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
+                                     'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
             self.batch_high = max(self.batch_high, cursor.lastrowid)
-        self.commit()
-        return self.cursor(cursor.lastrowid)
+            result = self.cursor(cursor.lastrowid)
+            if self.rows_writer is not None:
+                self.rows_writer(sid, {result: _frame} if _frame is not None else None)
+            return result
 
     def cursor(self, seq):
         return f'{self.identity}:{seq}'

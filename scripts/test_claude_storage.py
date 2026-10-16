@@ -12,6 +12,7 @@ import pytest
 import oc_claude
 from claude_headless.host import Host, NativeSession
 from claude_headless.store import Store, private_dir
+from claude_headless.rows import SqliteRows, RowProjector
 from test_claude_headless_host import auth, builder, until
 from test_claude_headless_supervision import cleanup, setup
 
@@ -344,5 +345,96 @@ def test_every_live_process_is_checked_each_collection_pass(tmp_path, monkeypatc
             await asyncio.sleep(0)
             assert 'slow' not in host.collection_tasks
         finally:
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def _assistant_frames():
+    return [_line({'type': 'stream_event', 'event': event}) for event in [
+        {'type': 'message_start', 'message': {'id': 'message'}},
+        {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'hello'}}]]
+
+
+def _row_tables(store):
+    return {table: [tuple(r) for r in store.db.execute(f'SELECT * FROM {table} ORDER BY 1,2')]
+            for table in ('rows', 'row_parts', 'row_keys', 'row_diagnostics', 'row_incidents', 'row_sets')}
+
+
+def test_rows_and_events_share_the_one_read_commit_after_fsync(tmp_path, monkeypatch):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        trace, order = [], []
+        host.store.db.set_trace_callback(trace.append)
+        append = host.store.append_bytes
+        def fsynced(*args):
+            result = append(*args)
+            order.append(len(trace))
+            return result
+        monkeypatch.setattr(host.store, 'append_bytes', fsynced)
+        try:
+            await _read(process, b''.join(_assistant_frames()))
+            assert trace.count('COMMIT') == 1
+            writes = [n for n, sql in enumerate(trace) if sql.startswith(('INSERT INTO events',
+                'INSERT OR REPLACE INTO rows ', 'INSERT OR IGNORE INTO row_parts', 'INSERT OR REPLACE INTO row_sets'))]
+            assert len(writes) >= 7 and min(writes) >= order[0] and max(writes) < trace.index('COMMIT')
+            row = json.loads(host.store.db.execute('SELECT body FROM rows').fetchone()[0])
+            assert row['seq'] == 0 and row['prose_bytes'] == 5 and len(row['text_parts']) == 1
+            assert session.rows.built_through == session.record['last_native_cursor']
+            assert not session.infrastructure_error
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_row_projection_exception_is_a_diagnostic_not_a_rolled_back_read(tmp_path, monkeypatch):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        real = RowProjector.project
+        def broken(self, event, frame):
+            if event['kind'] == 'native_frame':
+                raise ValueError('fixture projection')
+            return real(self, event, frame)
+        monkeypatch.setattr(RowProjector, 'project', broken)
+        try:
+            await _read(process, _assistant_frames()[0])
+            assert not session.infrastructure_error
+            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 1
+            item = json.loads(host.store.db.execute('SELECT body FROM row_diagnostics').fetchone()[0])
+            assert item['status'] == 'unsupported:fixture projection'
+            assert session.rows.built_through == session.record['last_native_cursor']
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_rollback_restores_all_row_tables_and_dense_positions(tmp_path):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        try:
+            await _read(process, b''.join(_assistant_frames()))
+            before = _row_tables(host.store)
+            frame = _line({'type': 'assistant', 'uuid': 'next',
+                           'message': {'role': 'assistant', 'content': 'next'}})
+            offset = host.store.append_bytes(session.sid, 1, 'stdout', frame)
+            with pytest.raises(RuntimeError, match='fixture'):
+                with host.store.batch():
+                    session.frame(frame, offset, len(frame))
+                    host.supervisor.incident(session.record, 'fixture')
+                    assert host.store.db.execute('SELECT COUNT(*) FROM rows').fetchone()[0] == 2
+                    raise RuntimeError('fixture')
+            session.restore_committed()
+            assert _row_tables(host.store) == before
+            assert session.rows.cache_tag == SqliteRows.tag(session.rows.state())
+            with host.store.batch():
+                session.frame(frame, offset, len(frame))
+            assert [r[0] for r in host.store.db.execute('SELECT seq FROM rows ORDER BY seq')] == [0, 1]
+        finally:
+            process.stdout.feed_eof()
+            await task
             host.store.db.close()
     asyncio.run(scenario())

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import uuid as uuid_module
 from typing import Protocol
 
 from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call_facts,
@@ -17,6 +18,263 @@ from .lexical import (BODY_LIMIT, SOURCE_LIMIT, SLASH_COMMAND, ReaderError, call
 
 
 BLOCK_INDEX_LIMIT = 100_000
+
+
+class RowsSource:
+    """Store-shaped host reads with the pane's read-failure envelope."""
+    def __init__(self, store):
+        self.store = store
+
+    def replay(self, **params):
+        try:
+            return self.store.replay(**params)
+        except (OSError, RuntimeError, ValueError, AttributeError) as error:
+            raise ReaderError(502, 'read-failure', 'host rows replay unavailable') from error
+
+    def raw(self, **params):
+        try:
+            return self.store.raw(**params)
+        except (OSError, RuntimeError, ValueError, AttributeError) as error:
+            raise ReaderError(502, 'read-failure', 'host rows raw unavailable') from error
+
+
+def _row_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+# @beacon[
+#   id=opc@SqliteRows,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=Durable RowBackend on the host connection and current batch: indexed keys, stable scope positions, raw part witnesses and the event watermark; state reloads by epoch/status/watermark after rollback or ownership change.,
+# ]
+class SqliteRows:
+    def __init__(self, store, sid):
+        self.store, self.sid = store, sid
+        self.reload()
+
+    @staticmethod
+    def empty(status='complete'):
+        return {'epoch': 'rows-' + uuid_module.uuid4().hex, 'status': status, 'built_through': 0,
+                'generations': {}, 'agent_tasks': [], 'child_tasks': [], 'agent_info': [],
+                'counts': {}, 'as_of': 0, 'revision': 0, 'diagnostics': {}, 'incidents': 0}
+
+    def state(self):
+        row = self.store.db.execute('SELECT body FROM row_sets WHERE sid=?', (self.sid,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def tag(state):
+        return (state['epoch'], state['status'], state['built_through']) if state else None
+
+    def reload(self):
+        stored = self.state()
+        self.data = stored or self.empty()
+        self.cache_tag = self.tag(stored)
+        self.agent_tasks = {tuple(k): v for k, v in self.data['agent_tasks']}
+        self.child_tasks = {tuple(k): v for k, v in self.data['child_tasks']}
+        self.agent_info = {tuple(k): v for k, v in self.data['agent_info']}
+        self._rows, self._accessed = {}, {}
+
+    def sync(self):
+        if self.tag(self.state()) != self.cache_tag:
+            self.reload()
+
+    def _writing(self):
+        if not self.store.depth:
+            raise RuntimeError('rows writes require Store.batch')
+
+    def save(self):
+        self._writing()
+        self.data.update(agent_tasks=list(self.agent_tasks.items()), child_tasks=list(self.child_tasks.items()),
+                         agent_info=list(self.agent_info.items()))
+        self.store.db.execute('INSERT OR REPLACE INTO row_sets VALUES (?,?)', (self.sid, _row_json(self.data)))
+        self.cache_tag = self.tag(self.data)
+
+    @property
+    def built_through(self):
+        seq = self.data['built_through']
+        return self.store.cursor(seq) if seq else None
+
+    @staticmethod
+    def decode(body):
+        row = json.loads(body)
+        # JSON object keys are strings; the projector's block maps have integer keys.
+        for key in ('stream_types', 'final_blocks', 'thinking', 'text_bytes'):
+            row[key] = {int(k): v for k, v in row[key].items()}
+        return row
+
+    def row(self, origin):
+        if origin not in self._rows:
+            found = self.store.db.execute('SELECT body FROM rows WHERE sid=? AND origin=?',
+                                          (self.sid, origin)).fetchone()
+            if found is None:
+                raise ValueError('row key names no row')
+            self._rows[origin] = self.decode(found[0])
+        self._accessed[origin] = self._rows[origin]
+        return self._rows[origin]
+
+    def new_row(self, event, kind, scope, uuid=None):
+        self._writing()
+        counts = self.data['counts']
+        seq = counts.get(scope, 0)
+        stamp = event.get('time')
+        row = {'origin': event['cursor'], 'generation': event['generation'], 'scope': scope,
+               'seq': seq, 'ordinal': sum(counts.values()),
+               'time': stamp if type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0 else None,
+               'kind': kind, 'uuid': uuid, 'frame': None, 'calls': [], 'text_parts': [],
+               'changed': self.stamp, 'body_changed': self.stamp, 'prose_bytes': 0,
+               'origin_uuid': uuid, 'status': 'partial', 'genuine': False,
+               'stream_types': {}, 'final_blocks': {}, 'thinking': {}, 'text_bytes': {}}
+        if scope != 'main':
+            row['after_origin'] = self.last_anchor_origin()
+        counts[scope] = seq + 1
+        self._rows[row['origin']] = self._accessed[row['origin']] = row
+        return row
+
+    def touch(self, row, body=True):
+        row['changed'] = self.stamp
+        if body:
+            row['body_changed'] = self.stamp
+        self._accessed[row['origin']] = row
+
+    def open_row(self, generation, scope):
+        origin = self.data['generations'].get(str(generation), {}).get(scope, {}).get('open_origin')
+        return self.row(origin) if origin else None
+
+    def set_open(self, generation, scope, row_or_None):
+        scopes = self.data['generations'].setdefault(str(generation), {})
+        scopes[scope] = {'open_origin': row_or_None['origin'] if row_or_None else None}
+
+    def _key(self, kind, key):
+        row = self.store.db.execute('SELECT body FROM row_keys WHERE sid=? AND kind=? AND k=?',
+                                   (self.sid, kind, _row_json(key))).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _put_key(self, kind, key, value):
+        self._writing()
+        self.store.db.execute('INSERT OR REPLACE INTO row_keys VALUES (?,?,?,?)',
+                              (self.sid, kind, _row_json(key), _row_json(value)))
+
+    def identity(self, generation, scope, kind, key):
+        value = self._key('identity', (generation, scope, kind, key))
+        return (value[0], self.row(value[1])) if value else None
+
+    def set_identity(self, generation, scope, kind, key, fingerprint, row):
+        self._put_key('identity', (generation, scope, kind, key), (fingerprint, row['origin']))
+
+    def calls(self, generation, scope, call_id):
+        result = []
+        for origin, block, frame, path in self._key('call', (generation, scope, call_id)) or []:
+            row = self.row(origin)
+            call = next(c for c in row['calls'] if (c['block'], c['frame'], c['input_path']) == (block, frame, path))
+            result.append((row, call))
+        return result
+
+    def add_call(self, generation, scope, call_id, row, call):
+        self.replace_calls(generation, scope, call_id, self.calls(generation, scope, call_id) + [(row, call)])
+
+    def replace_calls(self, generation, scope, call_id, entries):
+        self._put_key('call', (generation, scope, call_id),
+                      [(r['origin'], c['block'], c['frame'], c['input_path']) for r, c in entries])
+        for row, call in entries:
+            if call.get('peers') != len(entries):
+                call['peers'] = len(entries)
+                self.touch(row, body=False)
+            call['results'] = list(self.results(generation, scope, call_id))
+
+    def results(self, generation, scope, call_id):
+        return self._key('result', (generation, scope, call_id)) or []
+
+    def add_result(self, generation, scope, call_id, result):
+        self._put_key('result', (generation, scope, call_id), self.results(generation, scope, call_id) + [result])
+        for row, call in self.calls(generation, scope, call_id):
+            call['results'].append(result)
+            self.touch(row, body=False)
+
+    def witness(self, kind, scope, uuid, fingerprint):
+        self._put_key('witness', (kind, scope, uuid, fingerprint), True)
+
+    def diagnostic(self, event, status):
+        self._writing()
+        scope = 'agent:' + str(event['detail']['parent_tool_use_id']) if event['detail'].get('parent_tool_use_id') else 'main'
+        counts = self.data['diagnostics']
+        n = counts.get(scope, 0)
+        item = {'cursor': event['cursor'], 'status': status, 'generation': event['generation'],
+                'revision': self.data['revision']}
+        self.store.db.execute('INSERT INTO row_diagnostics VALUES (?,?,?,?)', (self.sid, scope, n, _row_json(item)))
+        counts[scope] = n + 1
+
+    def incident(self, event, item):
+        self._writing()
+        n = self.data['incidents']
+        self.store.db.execute('INSERT INTO row_incidents VALUES (?,?,?)', (self.sid, n,
+            _row_json({**item, 'cursor': event['cursor'], 'revision': self.data['revision']})))
+        self.data['incidents'] = n + 1
+
+    def receipt(self, message_uuid):
+        return self.store.get('receipts', self.sid, message_uuid)
+
+    def observe(self, event, fields=None, text=None):
+        pass  # Activity remains a read-side pane observation, not a second projection.
+
+    def last_anchor_origin(self):
+        # The primary-key index supplies scope order, not a scan of the event log.
+        row = self.store.db.execute("SELECT origin FROM rows WHERE sid=? AND scope='main' AND "
+            "(kind='assistant' OR (kind='user' AND json_extract(body,'$.genuine'))) ORDER BY seq DESC LIMIT 1",
+            (self.sid,)).fetchone()
+        return row[0] if row else None
+
+    def begin(self, event):
+        self._writing()
+        self.stamp = int(event['cursor'].rsplit(':', 1)[1])
+        self.data['revision'] += 1
+        # Only open rows survive in memory between events. All other keys use indexed SELECTs.
+        opened = {item['open_origin'] for scopes in self.data['generations'].values() for item in scopes.values()}
+        self._rows = {k: v for k, v in self._rows.items() if k in opened}
+        self._accessed = {}
+
+    def abandon(self, event):
+        self.reload()
+
+    def advance(self, event):
+        self._writing()
+        for row in self._accessed.values():
+            # Keep each stream part's original witness, including parts superseded by a final.
+            cursor = event['cursor']
+            parts = [('text', p) for p in row['text_parts'] if p[0] == cursor]
+            parts += [('thinking', n, p) for n, t in row['thinking'].items() for p in t.get('parts', []) if p[0] == cursor]
+            parts += [('input', c['block'], cursor, c.get('partial_hashes', {}).get(cursor))
+                      for c in row['calls'] if cursor in c.get('partial_hashes', {})]
+            if parts:
+                self.store.db.execute('INSERT OR IGNORE INTO row_parts VALUES (?,?,?,?)',
+                                      (self.sid, row['origin'], self.stamp, _row_json(parts)))
+            self.store.db.execute('INSERT OR REPLACE INTO rows VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (self.sid, row['scope'], row['seq'], row['ordinal'], row['origin'], row['generation'], row['kind'],
+                 row['uuid'], row['changed'], row['body_changed'], _row_json(row)))
+        self.data.update(built_through=self.stamp, as_of=self.stamp)
+        self.save()
+
+    @classmethod
+    def requeue(cls, store, sid=None):
+        """Seed existing logs and forward-only requeue after an older writer or startup gaps."""
+        if not store.depth:
+            raise RuntimeError('rows migration requires Store.batch')
+        changed = 0
+        sql, args = ('SELECT sid, MAX(seq) FROM events', ())
+        if sid is not None:
+            sql, args = sql + ' WHERE sid=?', (sid,)
+        for found_sid, newest in store.db.execute(sql + ' GROUP BY sid', args).fetchall():
+            backend = cls(store, found_sid)
+            if backend.state() is None or (backend.data['status'] == 'complete' and backend.data['built_through'] < newest):
+                backend.data['status'] = 'queued'
+                backend.save()
+                changed += 1
+            elif backend.data['status'] == 'running':
+                backend.data['status'] = 'queued'
+                backend.save()
+                changed += 1
+        return changed
 
 
 class RowBackend(Protocol):
