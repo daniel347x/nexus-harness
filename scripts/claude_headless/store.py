@@ -82,6 +82,7 @@ class Store:
           body TEXT NOT NULL, PRIMARY KEY(sid, scope, seq));
         CREATE INDEX IF NOT EXISTS rows_by_origin ON rows(sid, origin);
         CREATE INDEX IF NOT EXISTS rows_by_changed ON rows(sid, scope, changed);
+        CREATE INDEX IF NOT EXISTS rows_by_ordinal ON rows(sid, ordinal);
         CREATE TABLE IF NOT EXISTS row_parts(sid TEXT, origin TEXT, part INTEGER, body TEXT NOT NULL,
           PRIMARY KEY(sid, origin, part));
         CREATE TABLE IF NOT EXISTS row_keys(sid TEXT, kind TEXT, k TEXT, body TEXT NOT NULL,

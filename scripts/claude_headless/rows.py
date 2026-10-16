@@ -277,6 +277,26 @@ class SqliteRows:
         return changed
 
 
+# @beacon[
+#   id=opc@backfill_rows_page,
+#   slice_labels=opc-rows,
+#   kind=ast,
+#   comment=One resumable background page on the host connection: at most 250 events in its own batch; queued/running ownership and the complete handover are durable together; callable on a copy without starting a Host.,
+# ]
+def backfill_rows_page(store, sid, backend=None):
+    backend = backend or SqliteRows(store, sid)
+    backend.sync()
+    if backend.data['status'] == 'complete':
+        return backend
+    with store.batch():
+        backend.data['status'] = 'running'
+        backend.save()
+        if project_through(RowsSource(store), sid, RowProjector(backend), limit=250):
+            backend.data['status'] = 'complete'
+            backend.save()
+    return backend
+
+
 class RowBackend(Protocol):
     """Mutable row/key storage and event hooks shared by memory and durable rows.
 

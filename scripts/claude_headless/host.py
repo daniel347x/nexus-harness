@@ -18,7 +18,7 @@ from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, user_origin
 from .settlement import RECONNECT_POLICY
-from .rows import SqliteRows, RowProjector, RowsSource, project_through
+from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -1279,6 +1279,9 @@ class Host:
         self.server = None
         self.supervisor = Supervisor(self, clock, silence_threshold)
         self.supervisor_task = None
+        self.rows_backfill_task = None
+        self.rows_unreadable = []
+        self.rows_backfill_status = 'idle'
         # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
         self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
         # A lost writer is NOT permission to spawn another process. Inherited flock
@@ -1297,6 +1300,156 @@ class Host:
         backend.sync()
         if backend.data['status'] == 'complete':
             project_through(RowsSource(self.store), sid, RowProjector(backend), frames)
+
+    # @beacon[
+    #   id=opc@Host.backfill_rows,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch and an await between; unreadable sessions stay queued and are named in health while the walk continues.,
+    # ]
+    async def backfill_rows(self):
+        self.rows_backfill_status = 'running'
+        self.rows_unreadable = []
+        sessions = [(r[0], r[1]) for r in self.store.db.execute(
+            "SELECT r.sid, COALESCE(MAX(e.seq),0) FROM row_sets r LEFT JOIN events e ON e.sid=r.sid "
+            "WHERE json_extract(r.body,'$.status')!='complete' GROUP BY r.sid")]
+        sessions.sort(key=lambda item: (item[0] not in self.sessions, -item[1]))
+        for sid, _ in sessions:
+            backend = SqliteRows(self.store, sid)
+            while backend.data['status'] != 'complete':
+                try:
+                    backend = backfill_rows_page(self.store, sid, backend)
+                except Exception:
+                    backend.reload()  # the page, including any partial mutations, rolled back
+                    with self.store.batch():
+                        backend.data['status'] = 'queued'
+                        backend.save()
+                    self.rows_unreadable.append('cc-' + sid)
+                    break
+                await asyncio.sleep(0)  # no transaction spans a yield
+            await asyncio.sleep(0)
+        self.rows_backfill_status = 'complete'
+
+    def rows_health(self):
+        states = [(sid, json.loads(body)) for sid, body in self.store.db.execute('SELECT sid, body FROM row_sets')]
+        return {'status': self.rows_backfill_status,
+                'remaining_sessions': sum(body['status'] != 'complete' for _, body in states),
+                'built_through': {'cc-' + sid: body['built_through'] for sid, body in states},
+                'unreadable': list(self.rows_unreadable)}
+
+    def row_state(self, execution_id):
+        sid = native_id(execution_id)
+        state = SqliteRows(self.store, sid).state()
+        newest = self.store.db.execute('SELECT COALESCE(MAX(seq),0) FROM events WHERE sid=?', (sid,)).fetchone()[0]
+        return sid, {'epoch': state['epoch'] if state else None, 'status': state['status'] if state else 'queued',
+                     'built_through': state['built_through'] if state else 0,
+                     'counts': state['counts'] if state else {}, 'as_of': newest}
+
+    # @beacon[
+    #   id=opc@Host.rows,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read-only durable row pages: scope tail/forward position, exact origin or exclusive agent ordinal window; lossless ordinal continuation across scopes, stable epoch/status/watermark and a bounded incidents page.,
+    # ]
+    def rows(self, execution_id, scope=None, from_seq=None, by_origin=None, agent_window=None,
+             incident_offset=0, limit=100):
+        sid, result = self.row_state(execution_id)
+        limit = min(max(int(limit), 1), 500)
+        if sum(value is not None for value in (from_seq, by_origin, agent_window)) > 1:
+            raise ValueError('row selectors are mutually exclusive')
+        args, sql, order = [sid], 'SELECT body FROM rows WHERE sid=?', 'seq'
+        if agent_window is not None:
+            if scope is not None and (not isinstance(scope, str) or not scope.startswith('agent:')):
+                raise ValueError('agent_window requires absent scope or one agent: scope, never main')
+            if (not isinstance(agent_window, list) or len(agent_window) != 2 or
+                    type(agent_window[0]) is not int or agent_window[0] < -1 or
+                    (agent_window[1] is not None and
+                     (type(agent_window[1]) is not int or agent_window[1] < agent_window[0]))):
+                raise ValueError('agent_window must be exclusive [lo,hi], lo>=-1 and hi integer or null')
+            sql += " AND scope LIKE 'agent:%' AND ordinal>?"
+            args.append(agent_window[0])
+            if agent_window[1] is not None:
+                sql += ' AND ordinal<?'
+                args.append(agent_window[1])
+            if scope is not None:
+                sql += ' AND scope=?'
+                args.append(scope)
+            order = 'ordinal'
+        elif by_origin is not None:
+            sql += ' AND origin=?'
+            args.append(by_origin)
+            if scope is not None:
+                sql += ' AND scope=?'
+                args.append(scope)
+            order = 'ordinal'
+        else:
+            scope = scope or 'main'
+            if from_seq is None:
+                from_seq = max(0, result['counts'].get(scope, 0) - limit)
+            if type(from_seq) is not int or from_seq < 0:
+                raise ValueError('from_seq must be a nonnegative row position')
+            sql += ' AND scope=? AND seq>=?'
+            args.extend((scope, from_seq))
+        found = self.store.db.execute(sql + f' ORDER BY {order} LIMIT ?', (*args, limit + 1)).fetchall()
+        values = [SqliteRows.decode(row[0]) for row in found[:limit]]
+        offset = max(0, int(incident_offset))
+        incidents = [json.loads(r[0]) for r in self.store.db.execute(
+            'SELECT body FROM row_incidents WHERE sid=? AND n>=? ORDER BY n LIMIT 100', (sid, offset))]
+        count = self.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0]
+        result.update(rows=values, incidents=incidents, incident_count=count, has_more=len(found) > limit,
+                      next_from_seq=(values[-1]['seq'] + 1 if values and len(found) > limit and agent_window is None else None))
+        if agent_window is not None and result['has_more']:
+            result['next_after_ordinal'] = values[-1]['ordinal']
+        return result
+
+    # @beacon[
+    #   id=opc@Host.rows_changed,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read-only event-seq change pages in (changed,seq) order with an exact continuation, so capped tie groups cannot lose rows; every answer includes the committed session as_of.,
+    # ]
+    def rows_changed(self, execution_id, scope='main', since_changed=0, after_seq=-1, limit=100):
+        sid, result = self.row_state(execution_id)
+        limit = min(max(int(limit), 1), 500)
+        found = self.store.db.execute('SELECT body FROM rows WHERE sid=? AND scope=? AND '
+            '(changed,seq)>(?,?) ORDER BY changed,seq LIMIT ?',
+            (sid, scope, int(since_changed), int(after_seq), limit + 1)).fetchall()
+        values = [SqliteRows.decode(r[0]) for r in found[:limit]]
+        result.update(rows=values, has_more=len(found) > limit)
+        if result['has_more']:
+            result['next'] = [values[-1]['changed'], values[-1]['seq']]
+        return result
+
+    # @beacon[
+    #   id=opc@Host.row_witnesses,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read-only exact-mirror content witness keys for one conversation, never an event-history replay.,
+    # ]
+    def row_witnesses(self, execution_id):
+        sid, result = self.row_state(execution_id)
+        result['witnesses'] = [json.loads(r[0]) for r in self.store.db.execute(
+            "SELECT k FROM row_keys WHERE sid=? AND kind='witness' ORDER BY k", (sid,))]
+        return result
+
+    # @beacon[
+    #   id=opc@Host.row_diagnostics,
+    #   slice_labels=opc-rows,
+    #   kind=ast,
+    #   comment=Read-only diagnostic pages, optionally scoped, in projection order; raw bodies and exception payloads are never logged.,
+    # ]
+    def row_diagnostics(self, execution_id, scope=None, offset=0, limit=100):
+        sid, result = self.row_state(execution_id)
+        offset, limit = max(0, int(offset)), min(max(int(limit), 1), 500)
+        sql, args = 'SELECT body FROM row_diagnostics WHERE sid=?', [sid]
+        if scope is not None:
+            sql += ' AND scope=?'
+            args.append(scope)
+        found = self.store.db.execute(sql + " ORDER BY json_extract(body,'$.revision'),scope,n LIMIT ? OFFSET ?",
+                                      (*args, limit + 1, offset)).fetchall()
+        result.update(diagnostics=[json.loads(r[0]) for r in found[:limit]], has_more=len(found) > limit,
+                      next_offset=offset + limit if len(found) > limit else None)
+        return result
 
     # @beacon[
     #   id=opc@Host.reconstruct,
@@ -2030,7 +2183,8 @@ class Host:
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
-                        'release_input', 'clear_infrastructure_error'],
+                        'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'],
+                    'row_schema': 1, 'rows_backfill': self.rows_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
                     'list_window_days': LIST_WINDOW_DAYS,
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
@@ -2146,6 +2300,8 @@ class Host:
                 await self.changed.wait()  # pending forever; disconnect never touches native process
         if method == 'raw':
             return self.store.raw(**params)
+        if method in ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'):
+            return getattr(self, method)(**params)  # no intervening await: one committed state
         if method == 'tool_snapshot':
             return self.tool_snapshot(**params)
         if method == 'close_input':
@@ -2245,12 +2401,15 @@ class Host:
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         self.socket_path.chmod(0o600)
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
+        self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
+            self.rows_backfill_task.cancel()
+            await asyncio.gather(self.rows_backfill_task, return_exceptions=True)
             running = [task for task in self.collection_tasks.values() if not task.done()]
             for task in running:
                 task.cancel()

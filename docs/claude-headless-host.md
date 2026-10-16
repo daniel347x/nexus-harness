@@ -84,6 +84,10 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `permission_receipt` | `execution_id`, `generation`, `request_id` → full original lexical request/input, all reason fields, allow decision and exact response. |
 | `replay`, `subscribe` | Optional `execution_id`, opaque `cursor` (null starts at beginning), `limit` (1–500, default100). Bounded metadata page: `events`, next `cursor`, `has_more`, `gap:false`. `subscribe` waits for a nonempty page; client `async for page in client.subscribe(...)` pulls pages. Foreign/ahead cursors refuse visibly. Disconnect cancels only that reader. |
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
+| `rows` | `execution_id`, optional `scope` (default main for ordinary paging), `from_seq`, `by_origin`, `agent_window`, `incident_offset:0`, `limit:100` (1–500). Read-only durable row page; selectors and continuations below. |
+| `rows_changed` | `execution_id`, optional `scope:"main"`, `since_changed:0`, `after_seq:-1`, `limit:100` (1–500) → rows strictly after `(since_changed,after_seq)`, ordered by `(changed,seq)`, `has_more`, and when more, `next:[changed,seq]` from the last returned row. Pass both coordinates back; a tie group may span pages. |
+| `row_witnesses` | `execution_id` → `witnesses`, the whole exact-mirror list of `[kind,scope,uuid,fingerprint]` keys, not bodies or an event replay. |
+| `row_diagnostics` | `execution_id`, optional `scope`, `offset:0`, `limit:100` (1–500) → `diagnostics` in projection order, `has_more`, `next_offset` (null at end). An absent scope includes every scope. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
 | `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues EOF behind the single writer; observed new work before actual EOF revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
 | `release_input` | `execution_id`, nonempty `disposition`, optional `message_uuids` (list) or `recovery_id` (its source inputs); default every unfinished, unreleased input. The general way out of an input no process can answer: an owner proved gone, an input an earlier generation accepted, one the writer never wrote (`withheld`), or a live process natively idle with its turn closed (its result was lost). Each is marked `released_by_operator` (status `uncertain`, never completed, **never replayed**) and stops gating Send/close; one a process may still answer is returned under `held` with the reason (ownership unknown, a draining exit, a running turn), never released. The recovery that covered the released inputs is dispositioned (`resolve_recovery`), escalations that exist only because those inputs never got a result (`recovery_failed`, `startup_failure`, `ownership_unknown`, …) are acknowledged with the same disposition; auth, billing and model alerts stay open. A recovery claimed or sending refuses the call. Returns `released`, `held`, `completed`, `already_released`, `recovery`, `acknowledged_escalations`, `pending_escalations`, `message_replayed:false`; journaled as `input_released`. |
@@ -401,6 +405,58 @@ durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_recei
 `events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
 only that session's events. The first start of this version builds it and moves old records' result
 copies into rows (about 0.5 s on a copy of the live store), journaled in `meta` and `service.log`.
+
+### Durable conversation rows (prepared host interface; pane switch is separate)
+
+The same private `host.sqlite3` also holds display-row structure and raw-frame witnesses, not prose
+bodies: `rows`, append-only `row_parts`, `row_keys`, `row_diagnostics`, `row_incidents`, `row_sets`.
+One shared `RowProjector`/`project_through` interprets the log for both the live writer and backfill.
+Every host append passes the synchronous rows hook, inside the existing native-read batch (or one
+append batch outside reads); rows never commit independently. A rollback erases that read's rows too.
+Row `seq` is dense from zero **within each scope**, permanent across process generations; `ordinal`
+is arrival order across scopes. `changed`/`body_changed` are durable global **event** seqs.
+
+Each row-family response includes `epoch`, `status`, `built_through`, `counts` (scope → row count),
+and `as_of`. The last two watermarks are numeric global event seqs, not cursor strings: built_through
+is the consumed prefix, as_of the newest committed event of this session when the synchronous read
+answered. No await splits a reply's reads. The backend's internal built_through property converts its
+stored number to `identity:seq` for replay; this does not change event cursor semantics.
+Epochs are durable `rows-…` identities; `complete|queued|running` records exclusive ownership.
+Absent rows answer `epoch:null,status:"queued",built_through:0,counts:{}`; a consumer falls back.
+Only a complete set is current; while queued/running the live writer appends events but never projects
+them, and only the background backfill does. A new session starts complete and empty.
+
+`rows` returns `{rows,epoch,status,built_through,counts,incidents,incident_count,as_of,has_more,
+next_from_seq}`. Every row includes `scope`, `seq`, `ordinal` and the projector's structure/witnesses.
+With no selector, it returns the last `limit` rows of the named scope (main when absent).
+`from_seq` is an inclusive scope position, with forward pages; if has_more, next_from_seq is the next
+scope position, otherwise null. `by_origin` selects the exact creating event cursor (optional scope
+filters it). The three selectors `from_seq`, `by_origin`, `agent_window` are mutually exclusive.
+`incidents` is independently paged, at most 100 from incident_offset, with the full incident_count;
+advance incident_offset by the returned count until that total is reached, even if rows are empty.
+
+**Agent windows use another coordinate, never scope seq.** `agent_window:[lo,hi]` selects every
+`agent:*` scope in global ordinal order with **exclusive** bounds `lo < ordinal < hi`. `lo` may be
+-1, `hi` may be null (to the tail). Absent scope includes all agents; one explicit `agent:…` scope
+filters to it; explicit `scope:"main"` is contradictory and refused. Window replies have
+next_from_seq:null; when has_more, `next_after_ordinal` is the last returned ordinal. Continue with
+`agent_window:[next_after_ordinal,hi]`. This loses or repeats no rows across interleaved scopes.
+The `(sid,ordinal)` index bounds the read to that window, rather than replaying the conversation.
+
+On first open, migration registers `row_schema:1`, seeds queued sets using the session-events index,
+and journals `migration_rows` plus one service-log line; it does not build rows on the startup path.
+Startup requeues a complete set left behind its log by an older host, without changing epoch or positions.
+`Host.backfill_rows` starts after the supervisor: live sessions first, then newest logs, at most 250
+events per transaction, with an await **between** pages so list/state/Send keep running. The page that
+reaches the log tail marks complete in the same transaction. Interruption resumes at built_through.
+An unreadable session stays queued, is named in health, and never stops the remaining walk.
+
+Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,remaining_sessions,
+built_through,unreadable}`. Backfill status is idle/running/complete; complete means the walk finished,
+not that unreadable sessions were silently accepted. remaining_sessions includes those not complete;
+built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane still
+uses its existing replay until its separate rows-first change. Operator activation/restarts remain gated;
+never start a Host on a copy containing real records (reconstruction can schedule real recoveries).
 
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.
