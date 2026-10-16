@@ -475,7 +475,7 @@ native inventory 4096 summaries with ≤8 newly discovered files/index refreshes
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
 readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor. The host inventory has no record cap: it reads the host's summary `list` once per
-refresh and pages it 64 rows at a time. Complete host rows read only the addressed page. A host
+refresh and pages it 64 rows at a time. Complete host rows read the addressed page plus its activity window and metadata, looking up each missing activity anchor at most once per read. A host
 conversation's **replay fallback** drains forward from event zero without an event, row-count or
 per-conversation summary-byte refusal. Its existing two-second budget and continuations stay;
 the 32-index LRU and aggregate summary-byte eviction bound total pane memory, not one conversation.

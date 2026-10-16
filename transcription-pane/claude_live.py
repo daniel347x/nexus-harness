@@ -225,7 +225,7 @@ class StoredScope:
 
 
 def reader_operation(fn):
-    """One observer budget across all read slices; nested facade reads share it."""
+    """Nested reads share a budget; a failed rows attempt leaves replay independent."""
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         with self.lock:
@@ -234,6 +234,7 @@ def reader_operation(fn):
             self._read_depth = depth + 1
             if depth == 0:
                 self._row_reads, self._rows_failed = {}, False
+                self._row_origins = {}
             if previous is None:
                 self._deadline = time.monotonic() + 12
             try:
@@ -244,11 +245,27 @@ def reader_operation(fn):
                         raise
                     self._rows_failed = True
                     self._row_reads.clear()
+                    self._row_origins.clear()
+                    # Re-arm the existing observer budget for replay, never shorten an
+                    # outer budget (the offline comparison tool supplies infinity).
+                    self._deadline = max(self._deadline, time.monotonic() + 12)
                     value = fn(self, *args, **kwargs)
                 if time.monotonic() > self._deadline:
                     raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
+                if depth == 0:
+                    # A head is only a candidate. Publish rows indexes after the WHOLE
+                    # read succeeds, so failed rows never evict a retained replay drain.
+                    for execution, idx in self._row_reads.items():
+                        if idx is not None:
+                            self.indexes[execution] = idx
+                            self.indexes.move_to_end(execution)
+                    while len(self.indexes) > INDEX_FILES:
+                        self.indexes.popitem(last=False)
                 return value
             finally:
+                if depth == 0:
+                    self._row_reads.clear()
+                    self._row_origins.clear()
                 self._deadline = previous
                 self._read_depth = depth
     return bounded
@@ -369,7 +386,8 @@ class ClaudeFacade:
             else:
                 result[key] = value
                 used += size
-        idx = self.indexes.get(record.get('execution_id'))
+        execution = record.get('execution_id')
+        idx = self.__dict__.get('_row_reads', {}).get(execution) or self.indexes.get(execution)
         result['activity'] = self._activity(record, idx)
         return result
 
@@ -861,11 +879,17 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._rows_available,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Per-read capability and complete-row-set gate; every unavailable or failed row read retries the shared renderer over today's replay, never a TTL decision.,
+    #   comment=Per-read capability and complete-row-set gate; a failed rows attempt leaves the retained replay index untouched and retries the shared renderer, never a TTL decision.,
     # ]
     def _rows_available(self, execution):
         return self._row_set(execution) is not None
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._row_set,
+    #   slice_labels=opc-pane,opc-rows,
+    #   kind=ast,
+    #   comment=Stages a fresh complete rows head for this read; only reader_operation publishes it after the whole read succeeds so replay progress survives downstream failures.,
+    # ]
     def _row_set(self, execution):
         if getattr(self, '_rows_failed', False):
             return None
@@ -885,13 +909,10 @@ class ClaudeFacade:
                 old = self.indexes.get(execution)
                 if isinstance(old, RowsIndex) and old.epoch == idx.epoch:
                     idx.facts_pending, idx.activity, idx.permission_requests = old.facts_pending, old.activity, old.permission_requests
-                self.indexes[execution] = idx
-                self.indexes.move_to_end(execution)
-                while len(self.indexes) > INDEX_FILES:
-                    self.indexes.popitem(last=False)
                 reads[execution] = idx
-            except ReaderError:
-                return None
+                self._row_origins.update(((execution, r['origin']), r) for r in head['rows'])
+            except ReaderError as error:
+                raise RowsUnavailable(str(error)) from error
         return reads[execution]
 
     def _row_reply(self, idx, method, **params):
@@ -904,6 +925,7 @@ class ClaudeFacade:
             raise RowsUnavailable('stored rows changed availability')
         idx.revision = min(idx.revision, page['as_of'])
         self._row_maps(page)
+        self._row_origins.update(((idx.execution, r['origin']), r) for r in page.get('rows', []))
         return page
 
     @staticmethod
@@ -913,9 +935,14 @@ class ClaudeFacade:
             for key in ('stream_types', 'final_blocks', 'thinking', 'text_bytes'):
                 row[key] = {int(n): value for n, value in row[key].items()}
 
-    def _row_origin(self, idx, origin):
-        page = self._row_reply(idx, 'rows', by_origin=origin, limit=1)
-        return page['rows'][0] if page['rows'] else None
+    def _row_origin(self, idx, origin, *, reuse=False):
+        key = (idx.execution, origin)
+        # Activity can reuse all rows this read already holds. Explicit inspection
+        # keeps its addressed by-origin witness read, as before.
+        if not reuse or key not in self._row_origins:
+            page = self._row_reply(idx, 'rows', by_origin=origin, limit=1)
+            self._row_origins[key] = page['rows'][0] if page['rows'] else None
+        return self._row_origins[key]
 
     def _rows_changes(self, idx, scope, revision):
         changed, after = revision, -1
@@ -1632,6 +1659,7 @@ class ClaudeFacade:
                                        fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
         with self.lock:
+            stale_epoch = False
             if targetRef:
                 # A host targetRef is the session's authority — exact execution, generation
                 # and live role/capabilities — never the selection-time leaf. Transcript
@@ -1660,15 +1688,20 @@ class ClaudeFacade:
                 epoch = idx.epoch
                 boundary, revision = None, None
                 if fileEpoch is not None and fileEpoch != epoch:
-                    raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+                    if not stored:
+                        raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+                    stale_epoch = True
                 if leafRef:
                     # Frozen-context pin: the path witness is validated against the durable
                     # complete index; unlike session authority it must observe every
                     # pending replacement before claiming the frozen read unchanged.
                     ex, ep, sc, count, pinned = self._get_live(leafRef, 'leaf')
-                    if (ex, ep, sc) != (execution, epoch, scope):
+                    if (ex, sc) != (execution, scope) or (ep != epoch and not stored):
                         raise ReaderError(409, 'stale-epoch', 'host frozen path identity changed; reselect')
-                    boundary, revision = count, pinned
+                    if ep != epoch:
+                        stale_epoch = True
+                    else:
+                        boundary, revision = count, pinned
             else:
                 execution, generation = self._get_live(sessionRef, 'session')
                 ex, gen, scope = self._get_live(scopeRef, 'scope')
@@ -1680,7 +1713,7 @@ class ClaudeFacade:
                 idx = self._row_set(execution) if stored else self._index_live(execution, epoch)
                 if stored:
                     if epoch is not None and epoch != idx.epoch:
-                        raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+                        stale_epoch = True
                 else:
                     self._refresh(idx)
             rows = StoredScope(self, idx, scope) if stored else [r for r in idx.rows if r['scope'] == scope]
@@ -1693,13 +1726,23 @@ class ClaudeFacade:
                 value = self._get_live(cursor, 'events')
                 ex, ep, sc, gen, start, mode, old_revision = value[:7]
                 diagnostic_start, incident_start = value[7:9] if len(value) >= 9 else (0, 0)
-                if (ex, ep, sc, gen) != (execution, idx.epoch, scope, generation):
+                if (ex, sc, gen) != (execution, scope, generation) or (ep != idx.epoch and not stored):
                     raise ReaderError(409, 'stale-epoch', 'host cursor identity changed')
+                if ep != idx.epoch:
+                    # Establish that rows can serve this read before refusing a mode
+                    # switch. Never compare a fallback revision with a rows revision;
+                    # a downstream failure must still get to try the original cursor
+                    # against the retained fallback index.
+                    stale_epoch = True
+                    start, old_revision = min(start, len(rows)), idx.revision
+                    diagnostic_start, incident_start = 0, 0
             if leafRef:
                 ex, ep, sc, count, rev = self._get_live(leafRef, 'leaf')
-                if (ex, ep, sc) != (execution, idx.epoch, scope):
+                if (ex, sc) != (execution, scope) or (ep != idx.epoch and not stored):
                     raise ReaderError(409, 'stale-epoch', 'host leaf identity changed')
-                if mode != 'delta':
+                if ep != idx.epoch:
+                    stale_epoch = True
+                elif mode != 'delta':
                     rows = rows[:count]
             if boundary is not None and mode != 'delta':
                 rows = rows[:boundary]
@@ -1816,6 +1859,8 @@ class ClaudeFacade:
                 'sourceBytes': self._host_raw_bytes(state), 'status': idx.status, 'kind': 'host-raw'}
             if target:
                 result['targetInfo'] = self.target_info(result, state)
+            if stale_epoch:
+                raise ReaderError(409, 'stale-epoch', 'host mode/epoch changed; reselect')
             return result
 
     def _late_facts(self, idx, rows, start, scope, turns, cache, updates, used):
@@ -1862,7 +1907,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._subagent_activity,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Display-only child calls/text/tasks anchored at or before their stored after_origin within the selected main path; one rule for ordinary and truncated views, never main rows or Refine context.,
+    #   comment=Display-only child calls/text/tasks anchored within the selected main path; anchors reuse every row already fetched in this read and each missing origin is looked up at most once, including truncated views.,
     # ]
     def _subagent_activity(self, idx, rows, start, end, mode, old_revision, continued, cache, budget=1024 * 1024):
         """Child rows interleaved with this page's main rows, as compact display entries.
@@ -1903,7 +1948,7 @@ class ClaudeFacade:
             elif ordinal <= low:
                 continue
             if stored:
-                stored_anchor = self._row_origin(idx, row['after_origin']) if row.get('after_origin') else None
+                stored_anchor = self._row_origin(idx, row['after_origin'], reuse=True) if row.get('after_origin') else None
                 after_origin = None
                 # The same Q1 clamp as the bisect below, including a frozen prefix.
                 if stored_anchor:

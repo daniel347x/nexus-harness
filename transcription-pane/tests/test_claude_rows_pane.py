@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from collections import Counter
 from http.server import ThreadingHTTPServer
@@ -260,9 +261,11 @@ class RowsPaneTests(unittest.TestCase):
                     self.host.enabled=False
                     first=self.page(address)
                     self.host.enabled=True
-                    # Mode changes are intentionally stale-epoch, never revision comparisons.
+                    # Conductor -005 ruling in [ap:02WZL3]: a failed rows attempt
+                    # is not a browser-visible mode switch; W2.3 keeps this cursor.
                     code,_,body=self.request('/api/claude/events?'+urlencode({**address,'cursor':first['deltaCursor']}))
-                    self.assertEqual((code,body['status']),(409,'stale-epoch'))
+                    self.assertEqual((code,body['rowSource'],body['fileEpoch']),
+                                     (200,'fallback',first['fileEpoch']))
                     continue
                 page = self.page(address)
                 self.assertEqual(page['rowSource'],'fallback')
@@ -535,6 +538,155 @@ class RowsPaneTests(unittest.TestCase):
         self.assertEqual(second['rowSource'],'fallback')
         self.assertEqual(self.reader._deadline,float('inf'))
         self.assertNotEqual(first['fileEpoch'],second['fileEpoch'])
+
+    def test_activity_origins_are_read_once_and_equal_unoptimized_reference(self):
+        for held in (False, True):
+            with self.subTest(anchor_already_held=held):
+                self.host = RowsHost()
+                self.reader = self.facade(); self.httpd.claude_reader = self.reader
+                self.host.user('synthetic user')
+                if held:
+                    for n in range(120):
+                        self.host.frame('assistant', [{'type':'text','text':'prefix'}], 'prefix'+str(n))
+                self.host.frame('assistant', [{'type':'text','text':'anchor'},
+                    {'type':'tool_use','id':'A','name':'Agent','input':{'description':'synthetic work'}}], 'anchor')
+                self.host.add({'type':'system','subtype':'task_started','task_type':'local_agent',
+                    'task_id':'agent-task','tool_use_id':'A','description':'synthetic work','subagent_type':'Explore'})
+                if not held:
+                    # These displayed but non-genuine rows leave the real anchor outside
+                    # both the fetched tail and the activity boundary's one-row lookup.
+                    for n in range(120):
+                        self.host.frame('user', 'internal', 'internal'+str(n), isMeta=True)
+                for n in range(240):
+                    self.host.frame('assistant', [{'type':'text','text':'child '+str(n)},
+                        {'type':'tool_use','id':'read'+str(n),'name':'Read','input':{'n':n}}],
+                        'child'+str(n), parent_tool_use_id='A')
+                self.host.build()
+                main = [r for r in self.host.projection.rows if r['scope'] == 'main']
+                low = main[-live.PAGE_EVENTS-1]['ordinal']
+                children = [r for r in self.host.projection.rows
+                            if r['scope'].startswith('agent:') and r['ordinal'] > low]
+                self.assertGreaterEqual(len(children), 200)
+                self.assertLessEqual(len({r['after_origin'] for r in children}), 5)
+                address = self.address(); self.host.calls.clear()
+                actual = self.page(address)
+                lookups = [p for m,p in self.host.calls if m == 'rows' and 'by_origin' in p]
+                self.assertEqual(actual['rowSource'], 'host')
+                self.assertLessEqual(len(lookups), 5)
+                self.assertEqual(len(lookups), 0 if held else 1)
+                self.assertEqual(len({p['by_origin'] for p in lookups}), len(lookups))
+
+                reference = self.facade()
+                other = reference.sessions()['sessions'][0]
+                def unoptimized(idx, origin, **kwargs):
+                    page = reference._row_reply(idx, 'rows', by_origin=origin, limit=1)
+                    return page['rows'][0] if page['rows'] else None
+                self.host.calls.clear()
+                with patch.object(reference, '_row_origin', side_effect=unoptimized):
+                    expected = reference.events(sessionRef=other['sessionRef'],
+                        scopeRef=other['scopes'][0]['scopeRef'])
+                self.assertEqual(sum(m == 'rows' and 'by_origin' in p for m,p in self.host.calls), len(children))
+                for key in ('subagentActivity', 'subagents'):
+                    self.assertTrue(actual[key])
+                    self.assertEqual(normalized(actual[key]), normalized(expected[key]))
+                # Metadata and the anchor map are refreshed, not reused across reads.
+                self.host.calls.clear()
+                self.page(address)
+                self.assertEqual(sum(m == 'rows' and 'by_origin' in p for m,p in self.host.calls),
+                                 0 if held else 1)
+
+    def test_spent_rows_budget_rearms_replay_without_shortening_outer_budget(self):
+        class Clock:
+            offset = 0
+            def monotonic(self):
+                return time.monotonic() + self.offset
+            def __getattr__(self, name):
+                return getattr(time, name)
+        self.seed(230)
+        original = self.host.call
+        for outer in (None, 60, float('inf')):
+            with self.subTest(outer_budget=outer):
+                clock = Clock()
+                reader = self.facade()
+                reader.history.host_turn_ledger = lambda *a, **kw: None
+                other = reader.sessions()['sessions'][0]
+                previous = None if outer is None else clock.monotonic() + outer
+                reader._deadline = previous
+                def slow(method, **params):
+                    if method == 'row_diagnostics':
+                        clock.offset += 13
+                    if method == 'replay':
+                        self.assertGreaterEqual(reader._deadline, clock.monotonic() + 11)
+                        if previous is not None:
+                            self.assertGreaterEqual(reader._deadline, previous)
+                    return original(method, **params)
+                with patch.object(live, 'time', clock), patch.object(self.host, 'call', side_effect=slow):
+                    # A 60s/infinite outer budget is not spent by 13s, so explicitly
+                    # fail the downstream read in those cases as well.
+                    self.host.fail = None if outer is None else 'row_diagnostics'
+                    page = reader.events(sessionRef=other['sessionRef'],
+                        scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                self.assertEqual((page['rowSource'], page['status']), ('fallback', 'complete'))
+                self.assertEqual([r['seq'] for r in page['events']], list(range(100)))
+                self.assertEqual(reader._deadline, previous)
+        self.host.fail = None
+
+    def test_failed_rows_keep_one_fallback_epoch_and_resume_ten_event_drain(self):
+        for n in range(60):
+            self.host.frame('assistant', [{'type':'text','text':'synthetic '+str(n)}], 'a'+str(n))
+        self.host.build(); self.host.fail = 'row_diagnostics'
+        original = live.project_through
+        def ten(source, sid, projector, frames=None, **kwargs):
+            return original(source, sid, projector, frames, limit=10, **kwargs)
+        observed = []
+        for rows in (True, False):
+            reader = self.facade(rows)
+            other = reader.sessions()['sessions'][0]
+            epochs, progress, cursors = [], [], []
+            with patch.object(live, 'project_through', side_effect=ten):
+                for n in range(6):
+                    page = reader.events(sessionRef=other['sessionRef'],
+                        scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                    idx = reader.indexes[EX]
+                    self.assertEqual(page['rowSource'], 'fallback')
+                    epochs.append(page['fileEpoch'])
+                    progress.append((idx.revision, page['status']))
+                    cursors.append(idx.cursor)
+            self.assertEqual([p[0] for p in progress], [10,20,30,40,50,60])
+            self.assertEqual([p[1] for p in progress], ['indexing']*5 + ['complete'])
+            self.assertEqual(len(set(epochs)), 1)
+            self.assertEqual(cursors, ['store:'+str(n) for n in (10,20,30,40,50,60)])
+            observed.append(progress)
+        self.assertEqual(*observed)
+
+    def test_fallback_http_cursors_and_leaf_survive_rows_failures_then_resync(self):
+        self.seed(230); self.host.fail = 'row_diagnostics'
+        address = self.address()
+        first = self.page({**address, 'fromSeq':0})
+        self.assertEqual((first['rowSource'], first['status']), ('fallback', 'complete'))
+        self.assertTrue(first['nextCursor']); self.assertTrue(first['deltaCursor'])
+        for key in ('nextCursor', 'deltaCursor'):
+            code,_,body = self.request('/api/claude/events?'+urlencode({**address, 'cursor':first[key]}))
+            self.assertEqual(code, 200, body)
+            self.assertEqual((body['rowSource'], body['fileEpoch']), ('fallback', first['fileEpoch']))
+            self.assertEqual([r['seq'] for r in body['events']], list(range(100,200)))
+        pin = self.context_page(first['targetRef'])
+        pinned = dict(targetRef=first['targetRef'], leafRef=pin['leafRef'], fileEpoch=pin['fileEpoch'])
+        for _ in range(2):
+            code,_,body = self.request('/api/claude/events?'+urlencode(pinned))
+            self.assertEqual(code, 200, body)
+            self.assertEqual((body['rowSource'], body['fileEpoch']), ('fallback', first['fileEpoch']))
+        self.host.fail = None
+        for args in ({**address, 'cursor':first['nextCursor']},
+                     {**address, 'cursor':first['deltaCursor']}, pinned):
+            code,_,body = self.request('/api/claude/events?'+urlencode(args))
+            self.assertEqual((code, body['status']), (409, 'stale-epoch'))
+        adopted = self.page({**address, 'fromSeq':100})
+        self.assertEqual((adopted['rowSource'], adopted['fileEpoch']), ('host', self.host.epoch))
+        self.assertEqual([r['seq'] for r in adopted['events']], list(range(100,200)))
+        self.host.fail = 'row_diagnostics'
+        code,_,body = self.request('/api/claude/events?'+urlencode({**address, 'cursor':adopted['deltaCursor']}))
+        self.assertEqual((code, body['status']), (409, 'stale-epoch'))
 
 
 if __name__ == '__main__':
