@@ -66,7 +66,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   this conversation's native Claude session UUID (or its `cc-…` form), or a native transcript id, to
   any `oc.sh` command or through OpenCode's fuzzy `ses_` resolvers,
   and never ask OpenCode to drive, resume or fork this conversation.
-- **Manager-controlled quick work:** use the native **Agent** tool with
+- **Manager-controlled quick work** has two equal ways here, chosen as the Manager Sessions
+  description's *⚡ Quick workers straight from the Manager* says: a native child (this bullet's
+  first half) or a top-level quick seat (its second half). For a native child, use the **Agent** tool with
   `subagent_type: "manager-quick"`, your socket in `prompt`, a short `description`, and
   `run_in_background: true` when the conversation should go on. Do not wait in foreground
   merely to collect it: native task completion notifications are your doorbell. Read its socket's
@@ -75,9 +77,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   the call: `manager-quick` uses the session default, and `manager-quick-medium`,
   `manager-quick-high`, `manager-quick-xhigh` and `manager-quick-max` are the same worker at that
   effort (pick by the job's difficulty). Never use another agent type (for example
-  `general-purpose`) for real work; these native children belong to this Manager. **Work that
-  must outlive this conversation** goes through the scripts: a Conductor-owned quick program
-  (`oc.sh quick`), or a quick worker as a top-level seat of its own, on Claude Code
+  `general-purpose`) for real work; these native children belong to this Manager. **A top-level
+  quick seat** (preferred when the job may well outlive this conversation; for the strongest
+  tracking, a Conductor-owned quick program, `oc.sh quick`) is a quick worker as a session of its own, on Claude Code
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --no-wait` prints a `cc-…`
   id; `quick-fable51-‹level›` for Fable 5.1) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
   `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`; 2 still
