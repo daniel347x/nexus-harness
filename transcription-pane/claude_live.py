@@ -238,14 +238,17 @@ def reader_operation(fn):
     def bounded(self, *args, **kwargs):
         with self.lock:
             previous = getattr(self, '_deadline', None)
+            depth = self.__dict__.get('_read_depth', 0)
+            self._read_depth = depth + 1
+            if depth == 0:
+                self._row_reads, self._rows_failed = {}, False
             if previous is None:
                 self._deadline = time.monotonic() + 12
-                self._row_reads, self._rows_failed = {}, False
             try:
                 try:
                     value = fn(self, *args, **kwargs)
                 except RowsUnavailable:
-                    if previous is not None:
+                    if depth != 0:
                         raise
                     self._rows_failed = True
                     self._row_reads.clear()
@@ -255,6 +258,7 @@ def reader_operation(fn):
                 return value
             finally:
                 self._deadline = previous
+                self._read_depth = depth
     return bounded
 
 
@@ -2376,7 +2380,9 @@ class ClaudeFacade:
             kind, (execution, generation) = self._get_target(targetRef)
             archived = kind == 'archive'
             state = self._authority_state(execution, generation, archived)
-            idx = self._row_set(execution) if self._rows_available(execution) else self._index_live(execution)
+            # This is session authority, not a path read: use the observed epoch without
+            # probing rows (or draining history) on a Send/control validation path.
+            idx = self.indexes.get(execution) or self._index_live(execution)
             return envelope(targetRef=targetRef, fileEpoch=idx.epoch, indexRevision=idx.revision,
                             executionId=execution, generation=generation, status='valid',
                             authority=self._authority(archived), archived=archived,

@@ -481,6 +481,17 @@ class RowsPaneTests(unittest.TestCase):
         self.assertNotIn('answer 1',context['text'])
         self.assertTrue(any(d['uuid']==row['uuid'] and 'late touched diagnostic' in d['reason'] for d in context['exclusions']))
 
+    def test_external_observer_budget_still_refreshes_row_metadata_per_read(self):
+        self.seed(3); address=self.address()
+        self.reader._deadline=float('inf')  # the existing offline comparison-tool pattern
+        first=self.reader.events(**address)
+        self.assertEqual(first['rowSource'],'host')
+        self.host.status='running'
+        second=self.reader.events(**address)
+        self.assertEqual(second['rowSource'],'fallback')
+        self.assertEqual(self.reader._deadline,float('inf'))
+        self.assertNotEqual(first['fileEpoch'],second['fileEpoch'])
+
 
 if __name__ == '__main__':
     unittest.main()
