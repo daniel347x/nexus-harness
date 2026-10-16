@@ -33,7 +33,9 @@ subject; the confirming receipt replaces it (accepted, then delivered, saying wh
 retained draft was sent) unless a newer line already did.
 
 Host-registered Manager/Conductor/worker/helper/base sessions use the independent
-headless host's **durable event feed** through `claude_live.py`; unmanaged sessions
+headless host's **durable conversation rows** through `claude_live.py` when complete; missing,
+building or unreadable rows (and an older host) automatically use today's durable-event replay.
+The page's diagnostic `rowSource` is `host` or `fallback`; the browser does not branch on it. Unmanaged sessions
 still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
@@ -127,7 +129,13 @@ sidebar row of a working Manager (its own turn open, however it started, or a Se
 running subagent (in the Manager's native background-task registry) gets a yellow spinner; pending
 background tasks show as a secondary `◌ N in background` on the row and the banner. Missing evidence/history/offline is explicitly unknown; silence
 never triggers an action. Host assistant text and tool starts update the same keyed
-rows until their final replacements. Host replay drains 500 raw events per host
+rows until their final replacements. A complete stored conversation opens at its newest ≤100 rows;
+scrolling up, Load earlier and ⤒ First still reach position zero. Its epoch survives a pane-server restart;
+process-local handles are re-adopted by position through the existing resync. Row bodies, tool witnesses,
+subagent groups and Refine exclusions use the same renderer as replay. Activity is observed through a
+throwaway shared-projector tail starting at the newest main row, within the existing two-second budget;
+a permission request predating that row, an older-generation seed or an unfinished tail may stay unknown.
+The fallback alone drains 500 raw events per host
 page within a two-second refresh budget; tail-only indexing continuations follow
 back to back with UI yields and a neutral loading/event-count label. They automatically
 finish scanning the indexed tail, including an already-completed last reply on
@@ -349,8 +357,8 @@ Otherwise the plain confirmation is **Ready: sending to …**. A standalone `/se
 view explicitly refuses targeting. Absent parent says not applied; timeout
 withholds an applied claim. Manual target actions do not retry automatically; automatic live-row
 selection retries only validation of that same deliberate choice, neutrally, never Send/control.
-While connecting, the old destination cannot receive a hotkey Send. Paging: history
-starts chronologically (later pages continue their cursor, Jump to latest
+While connecting, the old destination cannot receive a hotkey Send. Paging: complete host rows open at
+the tail; native history and the replay fallback start chronologically (later pages continue their cursor, Jump to latest
 exhausts later pages, earlier pages reload a checkpoint/prepend while preserving an
 event/pixel anchor, and the start is always page one); a unique append while scrolled up retains the viewport. A
 unique append may update earlier tool status/counts through reader-owned
@@ -470,13 +478,14 @@ native inventory 4096 summaries with ≤8 newly discovered files/index refreshes
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
 readers (a second tab, the sidebar refresh beside a Reconnect) never reset each other's cursor. The host inventory has no record cap: it reads the host's summary `list` once per
-refresh and pages it 64 rows at a time. A host conversation's index stops at its memory bounds (the
+refresh and pages it 64 rows at a time. A host conversation's **replay fallback** index stops at its memory bounds (the
 rows and summary bytes above; a two-day Manager uses about 0.3 KB per host event) or after **250,000
 host events**, a count of streamed deltas rather than memory (Dan's ruling). Beyond a ceiling the
 line under the newest message says which bound and why (**⚠ Later history not indexed: …**); the event
 bound carries **Keep indexing**, which lifts it for that session in this pane-server process. A Refine
 context read refuses an incomplete index with the way through (Keep indexing, or Refine without
-context), since its newest turns are the ones missing.
+context), since its newest turns are the ones missing. Complete stored row reads have no event/index-memory
+bound and no Keep indexing step; fallback bounds remain until their separate retirement.
 Detected rewrite/append validates old-prefix witnesses (including same-length
 rewrites) and each referenced record hash at open; index eviction invalidates
 epoch refs; oversize lines drain to their newline in bounded continuations; an

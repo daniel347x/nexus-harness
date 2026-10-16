@@ -1,6 +1,7 @@
 """Rows IPC versus the same replay fixture, through real ephemeral pane HTTP. Never a Host."""
 import copy
 import json
+from pathlib import Path
 import tempfile
 import threading
 import unittest
@@ -9,7 +10,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode
 from unittest.mock import patch
 
-from test_claude_live import InertHost, EX
+from test_claude_live import InertHost, EX, UUID
 import test_claude_live as fixtures
 import server
 import claude_live as live
@@ -21,6 +22,7 @@ class RowsHost(InertHost):
         super().__init__()
         self.enabled, self.status, self.epoch = False, 'complete', 'rows-fixture'
         self.fail, self.hook, self.registry = None, None, True
+        self.change_page_size = 500
         self.record['activity'] = {'state': 'writing', 'lastEventAt': None}
 
     def build(self):
@@ -51,6 +53,8 @@ class RowsHost(InertHost):
             status=self.status if self.status != 'absent' else 'queued', counts=self.counts,
             as_of=len(self.events), built_through=len(self.events))
         limit = min(params.get('limit', 100), 500)
+        if method == 'rows_changed':
+            limit = min(limit, self.change_page_size)
         if method == 'row_witnesses':
             result['witnesses'] = list(idx.content_witnesses)
         elif method == 'row_diagnostics':
@@ -118,8 +122,11 @@ def normalized(value):
             continue
         if k.endswith('Ref') or k.endswith('Cursor') or k in ('fileEpoch', 'contextIdentity', 'indexingContinuation'):
             out[k] = bool(v)
-        elif k == 'key' or k == 'after':
-            # Activity keys include per-process refs; compare their stable presence/type.
+        elif k == 'key' and isinstance(v,str):
+            # Only the record-ref prefix is process-local; keep the text/call suffix.
+            _, separator, suffix = v.partition(':')
+            out[k] = 'REF'+separator+suffix
+        elif k == 'after':
             out[k] = bool(v)
         else:
             out[k] = normalized(v)
@@ -189,6 +196,7 @@ class RowsPaneTests(unittest.TestCase):
         incidents, diagnostics = [], []
         while True:
             a, b = self.page(current), fallback.events(**args)
+            self.assertEqual(a['rowSource'],'host')
             self.assertEqual(normalized(a), normalized(b))
             incidents.extend(a['incidents']); diagnostics.extend(a['diagnostics'])
             if not a['hasMore']:
@@ -249,7 +257,8 @@ class RowsPaneTests(unittest.TestCase):
         self.assertEqual(first['fileEpoch'],again['fileEpoch'])
         self.assertEqual(old,[(r['seq'],r['uuid'],r['kind']) for r in again['events']])
         self.assertNotEqual(first['events'][0]['recordRef'],again['events'][0]['recordRef'])
-        self.assertFalse(any(m=='replay' for m,p in self.host.calls))
+        self.assertTrue(all(int(p['cursor'].rsplit(':',1)[1])>=529
+                            for m,p in self.host.calls if m=='replay'))
 
     def test_byte_cut_then_delta_delivers_existing_unsent_rows(self):
         self.seed(20)
@@ -258,8 +267,10 @@ class RowsPaneTests(unittest.TestCase):
         with patch.object(live,'PAGE_LIMIT', 68*1024), patch.object(self.reader, '_prose',
                 side_effect=lambda r,c: prose(r,c)+'x'*1500):
             first=self.page({**address,'fromSeq':0})
+            self.assertEqual(first['rowSource'],'host')
             self.assertTrue(first['hasMore'])
             later=self.page({**address,'cursor':first['deltaCursor']})
+            self.assertEqual(later['rowSource'],'host')
         self.assertGreater(len(later['events']),0)
         self.assertEqual(later['events'][0]['seq'],first['events'][-1]['seq']+1)
 
@@ -280,6 +291,195 @@ class RowsPaneTests(unittest.TestCase):
         self.assertEqual(middle['indexRevision'],old_revision)
         last=self.page({**address,'cursor':middle['deltaCursor']})
         self.assertTrue(any(e['text']=='CHANGED' for e in last['eventUpdates']))
+
+    def context_page(self, target):
+        code,_,body=self.request('/api/claude/context?'+urlencode({'targetRef':target,'targetRevision':1}))
+        self.assertEqual(code,200,body)
+        return body
+
+    def test_context_exclusions_all_diagnostics_and_frozen_pin_equal_replay(self):
+        self.host.user('Dan 🌈')
+        self.host.frame('assistant',[{'type':'thinking','thinking':'THINKING SECRET','signature':'private'},
+            {'type':'text','text':'genuine answer'},
+            {'type':'tool_use','id':'read','name':'Read','input':{'secret':'TOOL SECRET'}}], 'good')
+        self.host.frame('user','INTERNAL SECRET','internal',isMeta=True)
+        for n in range(620):
+            self.host.add(kind='malformed_frame',detail={})
+        self.host.frame('assistant',[{'type':'text','text':'DAMAGED SECRET'},
+            {'type':'future_block','text':'unknown'}], 'damaged')
+        self.host.build()
+        address=self.address(); page=self.page(address)
+        a=self.context_page(page['targetRef'])
+        fallback=self.facade(False); other=fallback.sessions()['sessions'][0]
+        bpage=fallback.events(sessionRef=other['sessionRef'],scopeRef=other['scopes'][0]['scopeRef'])
+        b=fallback.context(bpage['targetRef'],1)
+        self.assertEqual(a['rowSource'],'host')
+        self.assertEqual(normalized(a),normalized(b))
+        self.assertEqual(a['text'],'[USER]\nDan 🌈\n\n---\n\n[ASSISTANT]\ngenuine answer')
+        self.assertTrue(any(d['reason'].startswith('replay diagnostic') for d in a['exclusions']))
+        self.assertTrue(any(m=='row_diagnostics' and p.get('offset',0)>=500 for m,p in self.host.calls))
+        args={'targetRef':page['targetRef'],'leafRef':a['leafRef'],'fileEpoch':a['fileEpoch']}
+        self.page(args)
+        self.host.frame('assistant',[{'type':'text','text':'later'}],'later'); self.host.build()
+        pinned=self.page(args)
+        self.assertNotIn('later',[e['uuid'] for e in pinned['events']])
+        self.host.status='running'
+        code,_,refused=self.request('/api/claude/events?'+urlencode(args))
+        self.assertEqual((code,refused['status']),(409,'stale-epoch'))
+        context=self.context_page(page['targetRef'])
+        self.assertEqual(context['rowSource'],'fallback')
+        self.assertIn('later',context['text'])
+        self.host.status='complete'
+        code,_,refused=self.request('/api/claude/events?'+urlencode({**args,'leafRef':context['leafRef'],'fileEpoch':context['fileEpoch']}))
+        self.assertEqual((code,refused['status']),(409,'stale-epoch'))
+
+    def test_frozen_stream_pin_refuses_replacement_in_rows_mode(self):
+        self.host.user('Dan')
+        self.host.stream({'type':'message_start','message':{'id':'open','role':'assistant'}})
+        self.host.stream({'type':'content_block_start','index':0,'content_block':{'type':'text','text':'draft'}})
+        self.host.build(); page=self.page(self.address()); context=self.context_page(page['targetRef'])
+        self.assertEqual(page['rowSource'],'host'); self.assertEqual(context['rowSource'],'host')
+        self.host.frame('assistant',[{'type':'text','text':'finished'}],'final',message_id='open'); self.host.build()
+        code,_,body=self.request('/api/claude/events?'+urlencode({'targetRef':page['targetRef'],
+            'leafRef':context['leafRef'],'fileEpoch':context['fileEpoch']}))
+        self.assertEqual((code,body['status']),(409,'changed-context'))
+
+    def test_cold_open_activity_and_origin_inspection_never_drain_history(self):
+        self.seed(1600)
+        self.host.record.pop('activity')
+        self.host.record.update(native_retry_active=False, background_unsettled=False, background_tasks={})
+        self.host.add({'type':'system','subtype':'thinking_tokens','estimated_tokens':42})
+        self.host.build()
+        self.host.calls.clear()
+        page=self.page(self.address())
+        self.assertEqual(page['rowSource'],'host')
+        self.assertEqual(page['liveState']['activity']['state'],'thinking')
+        self.assertEqual(page['liveState']['activity']['thinkingTokens'],42)
+        replays=[p for m,p in self.host.calls if m=='replay']
+        self.assertEqual(len(replays),1)
+        self.assertEqual(replays[0]['cursor'],'store:1599')
+        row_reads=[p for m,p in self.host.calls if m=='rows']
+        self.assertEqual(len(row_reads),1)  # no duplicate tail read in Handler.target_info
+        raw=[p['cursor'] for m,p in self.host.calls if m=='raw']
+        self.assertTrue(all(int(c.split(':')[1])>=1501 for c in raw))
+        self.assertLessEqual(len(raw),103)
+        call=next(c for e in page['events'] for c in e['calls'])
+        self.host.calls.clear()
+        witness=self.reader.witness(call['callRef'],page['fileEpoch'])
+        snapshot=self.reader.snapshot(call['callRef'],page['fileEpoch'])
+        self.assertEqual(witness['rowSource'],'host'); self.assertEqual(snapshot['rowSource'],'host')
+        self.assertIn('TOOL',snapshot['input'])
+        self.assertFalse(any(m=='replay' for m,p in self.host.calls))
+        self.assertTrue(any(m=='rows' and 'by_origin' in p for m,p in self.host.calls))
+
+    def test_activity_mode_switch_and_named_tail_limits(self):
+        self.seed(3)
+        self.host.record.pop('activity')
+        self.host.record['native_retry_active']=False
+        address=self.address()
+        self.host.status='running'; self.page(address)
+        self.host.add({'type':'system','subtype':'thinking_tokens','estimated_tokens':99}); self.host.build()
+        self.host.status='complete'
+        current=self.page(address)
+        self.assertEqual(current['liveState']['activity']['thinkingTokens'],99)
+        with patch.object(live,'DRAIN_BUDGET_SECONDS',0):
+            limited=self.page(address)
+        self.assertEqual(limited['rowSource'],'host')
+        self.assertEqual(limited['liveState']['activity']['state'],'unknown')
+        self.host.record['generation']=2
+        fresh=self.address(); self.host.calls.clear()
+        older=self.page(fresh)
+        self.assertEqual(older['liveState']['activity']['state'],'unknown')
+        self.assertFalse(any(m=='replay' for m,p in self.host.calls))
+
+    def test_rows_changed_ties_exhaust_both_coordinates_and_overflow_refuses(self):
+        self.seed(160); address=self.address(); first=self.page({**address,'fromSeq':120})
+        self.host.add(kind='ignored',detail={}); stamp=len(self.host.events)
+        self.host.change_page_size=7
+        for row in self.host.projection.rows[:60]:
+            row['changed']=row['body_changed']=stamp
+        self.host.calls.clear()
+        delta=self.page({**address,'cursor':first['deltaCursor']})
+        self.assertEqual([r['seq'] for r in delta['eventUpdates']],list(range(60)))
+        calls=[p for m,p in self.host.calls if m=='rows_changed']
+        self.assertGreater(len(calls),8)
+        self.assertTrue(any(p['since_changed']==stamp and p['after_seq']>=0 for p in calls))
+        self.host.add(kind='ignored',detail={}); stamp=len(self.host.events)
+        for row in self.host.projection.rows[:120]:
+            row['changed']=row['body_changed']=stamp
+        code,_,body=self.request('/api/claude/events?'+urlencode({**address,'cursor':delta['deltaCursor']}))
+        self.assertEqual((code,body['status']),(409,'reload-required'))
+
+    def test_subagent_registry_and_frozen_prefix_activity_equal_fallback(self):
+        self.host.user('Dan')
+        self.host.frame('assistant',[{'type':'text','text':'anchor'}, {'type':'tool_use','id':'A','name':'Agent',
+            'input':{'description':'work','subagent_type':'Explore','prompt':'private'}}],'anchor')
+        self.host.add({'type':'system','subtype':'task_started','task_type':'local_agent',
+            'task_id':'agent-task','tool_use_id':'A','description':'work','subagent_type':'Explore'})
+        self.host.build()
+        address=self.address(); page=self.page(address); pin=self.context_page(page['targetRef'])
+        fallback=self.facade(False); other=fallback.sessions()['sessions'][0]
+        bpage=fallback.events(sessionRef=other['sessionRef'],scopeRef=other['scopes'][0]['scopeRef'])
+        bpin=fallback.context(bpage['targetRef'],1)
+        self.host.frame('assistant',[{'type':'text','text':'new main anchor'}],'new-main')
+        for n in range(510):
+            self.host.frame('assistant',[{'type':'text','text':'child '+str(n)},
+                {'type':'tool_use','id':'read'+str(n),'name':'Read','input':{'n':n}}], 'child'+str(n),parent_tool_use_id='A')
+        self.host.build()
+        a=self.page({'targetRef':page['targetRef'],'leafRef':pin['leafRef'],'fileEpoch':pin['fileEpoch']})
+        b=fallback.events(targetRef=bpage['targetRef'],leafRef=bpin['leafRef'],fileEpoch=bpin['fileEpoch'])
+        self.assertEqual(normalized(a),normalized(b))
+        self.assertTrue(a['subagents']); self.assertTrue(a['subagentActivity'])
+        self.assertTrue(all(v['after']==a['events'][-1]['recordRef'] for v in a['subagentActivity']))
+        self.assertTrue(any(m=='rows' and p.get('agent_window',[None])[0] not in (-1,None)
+                            for m,p in self.host.calls))
+        # A delta fans out through all scopes, rather than silently ignoring changed child calls.
+        self.host.calls.clear()
+        self.page({**address,'cursor':a['deltaCursor']})
+        self.assertTrue(any(m=='rows_changed' and p.get('scope')=='agent:A' for m,p in self.host.calls))
+
+    def test_rows_witness_mirror_and_error_keep_native_boundary(self):
+        uid='22222222-2222-4222-8222-222222222222'
+        content=[{'type':'text','text':'same'}]
+        self.host.frame('assistant',content,uid); self.host.build()
+        Path(self.temp.name,UUID+'.jsonl').write_text(json.dumps({'type':'assistant','uuid':uid,
+            'parentUuid':None,'sessionId':UUID,'version':'synthetic-v1',
+            'message':{'role':'assistant','content':content}})+'\n')
+        first=self.reader.sessions(); self.host.calls.clear()
+        native=self.reader.sessions(cursor=first['nextCursor'])
+        self.assertEqual(native['sessions'],[])
+        self.assertTrue(any(m=='row_witnesses' for m,p in self.host.calls))
+        self.host.fail='row_witnesses'
+        first=self.reader.sessions(); native=self.reader.sessions(cursor=first['nextCursor'])
+        self.assertTrue(native['sessions'][0]['hostTwin'])
+
+    def test_context_row_errors_and_cross_mode_cursors_never_compare_revisions(self):
+        self.seed(3); address=self.address(); page=self.page(address)
+        self.host.fail='row_diagnostics'
+        context=self.context_page(page['targetRef'])
+        self.assertEqual(context['rowSource'],'fallback')
+        self.host.fail=None
+        code,_,body=self.request('/api/claude/events?'+urlencode({**address,'cursor':page['deltaCursor'],
+            'fileEpoch':context['fileEpoch']}))
+        self.assertEqual((code,body['status']),(409,'stale-epoch'))
+        self.host.fail='rows_changed'
+        # The row read fails, fallback selects its own epoch; the browser must re-adopt by position.
+        code,_,body=self.request('/api/claude/events?'+urlencode({**address,'cursor':page['deltaCursor']}))
+        self.assertEqual((code,body['status']),(409,'stale-epoch'))
+        new=self.page({**address,'fromSeq':0})
+        self.assertEqual(new['rowSource'],'host')
+
+    def test_late_diagnostic_excludes_the_stored_row_it_touches(self):
+        self.seed(3)
+        row=self.host.projection.rows[-1]
+        self.host.projection.diagnostics=[{'cursor':'not-a-row:'+str(n),'status':'unsupported fixture',
+            'generation':1,'revision':n} for n in range(620)]
+        self.host.projection.diagnostics.append({'cursor':row['frame'],'status':'late touched diagnostic',
+            'generation':1,'revision':621})
+        page=self.page(self.address())
+        context=self.context_page(page['targetRef'])
+        self.assertNotIn('answer 1',context['text'])
+        self.assertTrue(any(d['uuid']==row['uuid'] and 'late touched diagnostic' in d['reason'] for d in context['exclusions']))
 
 
 if __name__ == '__main__':
