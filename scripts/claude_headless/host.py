@@ -96,8 +96,30 @@ def owner_lock(path):
 
 
 def safe_auth(value):
-    return {key: value.get(key) for key in
-            ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')}
+    """The auth facts the preflight judges and reports; no email, account id or credential value."""
+    auth = {key: value.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')}
+    auth['apiKey'] = bool(value.get('apiKeySource') or value.get('apiKey'))
+    return auth
+
+
+def subscription_problems(auth):
+    """What stands between this native login and a Max-only launch (an empty list = admitted).
+
+    The property is real: no API billing. So exactly what matters is checked: logged in, the
+    first-party provider, no API key in play, and a Max subscription (``'max' in subscriptionType``,
+    as initialize confirms it). Any other field, or a new spelling of one (a renamed auth method, a
+    ``max_20x`` tier), is not a refusal."""
+    problems = []
+    if auth.get('loggedIn') is not True:
+        problems.append('not logged in')
+    if auth.get('apiProvider') != 'firstParty':
+        problems.append('API provider is not firstParty')
+    method = str(auth.get('authMethod') or '').lower()
+    if auth.get('apiKey') or ('api' in method and 'key' in method):
+        problems.append('an API key is in play (API billing)')
+    if 'max' not in str(auth.get('subscriptionType') or '').lower():
+        problems.append('the subscription is not Max')
+    return problems
 
 
 async def subscription_preflight():
@@ -110,11 +132,13 @@ async def subscription_preflight():
     out, _ = await process.communicate()  # no host deadline
     try:
         auth = safe_auth(json.loads(out))
-    except (ValueError, UnicodeError):
-        raise RuntimeError('native auth status unavailable') from None
-    if process.returncode or auth != {'loggedIn': True, 'authMethod': 'claude.ai',
-                                      'apiProvider': 'firstParty', 'subscriptionType': 'max'}:
-        raise RuntimeError('Max-only launch refused: native claude.ai/firstParty/Max required')
+    except (ValueError, UnicodeError, AttributeError):
+        raise RuntimeError(f'native auth status unavailable (exit {process.returncode})') from None
+    problems = subscription_problems(auth)
+    if problems:
+        raise RuntimeError('Max-only launch refused: ' + '; '.join(problems) + ' (observed: '
+                           + ', '.join(f'{key}={value!r}' for key, value in auth.items())
+                           + f', exit {process.returncode})')
     version = await asyncio.create_subprocess_exec(CLI, '--version', env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     out, _ = await version.communicate()
@@ -753,9 +777,11 @@ class NativeSession:
                             self.store.put('receipts', self.sid, receipt, mid)
 
     def verify_model_witness(self, model, cursor):
-        from .controls import model_matches
+        from .controls import compare_model
         expected = (self.record.get('controls_effective') or {}).get('model')
-        if isinstance(model, str) and expected and not model_matches(expected, model):
+        # Only a model the native positively names differently blocks (cost and billing); one the
+        # comparison cannot place (an alias, an empty value) is not a difference.
+        if isinstance(model, str) and expected and compare_model(expected, model) == 'differs':
             self.update(setting_control_pending=True, settings_mismatch=True,
                 setting_control_state='mismatch', setting_control_request_id=None,
                 setting_control_disclosure=f'native execution model {model} differs from applied readback {expected}')
@@ -943,11 +969,11 @@ class NativeSession:
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
             if self.record.get('pending_escalations'):
-                if self.record.get('role') != 'Manager':
-                    # A seat's escalation goes to its owning Conductor, who dispositions it first.
-                    raise RuntimeError('pending escalation; explicit operator disposition required')
-                # A Manager's escalations are addressed to Dan, and Dan is the one sending: they are
-                # shown beside the conversation and recorded on this receipt, never a refusal.
+                # An escalation is addressed to whoever writes next: Dan for a Manager, the owning
+                # Conductor (or the Manager) for a seat. Their message is the disposition, so open
+                # escalations are recorded on this receipt and stay listed until resolved, never a
+                # refusal. What really must stop input (launch_blocked, financial attention, a positive
+                # settings mismatch) blocks through state above.
                 receipt['escalations_open_at_send'] = list(self.record['pending_escalations'])
             if superseded:
                 receipt['superseded_recovery'] = superseded
@@ -1003,16 +1029,19 @@ class NativeSession:
         return body
 
     async def verify_initial_settings(self):
-        from .controls import dispatch_control
+        from .controls import dispatch_control, open_unverified
         try:
             await dispatch_control(self, 'get_settings', {})
         except Exception as error:
             if isinstance(error, (OSError, sqlite3.Error)):
                 self.failed_storage(error)
-            else:
-                self.update(settings_mismatch=True)
-                self.host.supervisor.incident(self.record, 'settings_unverified', 'escalate',
-                    detail={'failure': type(error).__name__}, attention=True)
+            elif self.process.returncode is None:
+                # The readback could not run (an unexpected failure, not a different choice): the
+                # launch-fixed model/effort are unverified, never "mismatched". Send opens with a loud
+                # settings_unverified warning; a readback that names a different choice still blocks.
+                open_unverified(self, None, None, ['model', 'effort'], source='initial',
+                                disclosure=f'the initial settings readback failed ({type(error).__name__}: '
+                                           f'{str(error)[:300]})')
 
 
 # @beacon[
@@ -1586,6 +1615,9 @@ class Host:
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
+                    # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
+                    # read this to tell a host started before that change from one after it).
+                    'escalations_at_send': 'recorded',
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,

@@ -4,9 +4,10 @@
 The restart script (restart_oc_server.sh) refuses while any session is running, and the Manager's own turn IS a running
 session. So this script detaches a background job and returns at once; the Manager then ends its turn. The job polls
 until no session is running, runs restart_oc_server.sh once, and tells Dan with a TOPMOST Windows pop-up:
-  ✅ restarted · ❌ restart failed (last lines of its output) · ⏱️ timed out, nothing restarted (which sessions were busy).
+  ✅ restarted (or restarted WITHOUT Workflowy MCP, when its daemon was unreachable) · ❌ restart failed (last lines of
+  its output) · ⏱️ timed out, nothing restarted (which sessions were busy).
 
-  oc.sh restart [--timeout 60]      # seconds to wait for every session to go idle (default 60)
+  oc.sh restart [--timeout 3600]    # seconds to wait for every session to go idle (default an hour: waiting is harmless)
 
 Run it as the LAST action of the turn. A detached job survives the restart (verified 161-a). Log: /tmp/opencode/oc_restart.log
 """
@@ -50,7 +51,11 @@ def worker(timeout: int) -> None:
     out = (r.stdout + r.stderr).strip()
     print(out, flush=True)
     tail = "\n".join(out.splitlines()[-8:])
-    if r.returncode == 0:
+    if r.returncode == 0 and "READY WITHOUT WORKFLOWY MCP" in out:
+        popup("OpenCode restart: DONE, NO WORKFLOWY",
+              f"OpenCode restarted and its agents can be reached, but Workflowy MCP is not connected (its daemon was "
+              f"unreachable). Start the daemon, then restart again.\n\n{tail}")
+    elif r.returncode == 0:
         popup("OpenCode restart: DONE", f"OpenCode restarted and is ready.\n\n{tail}")
     else:
         popup("OpenCode restart: FAILED", f"The restart script failed (exit {r.returncode}).\n\n{tail}")
@@ -58,7 +63,8 @@ def worker(timeout: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--timeout", type=int, default=60, help="seconds to wait for every session to go idle (default 60)")
+    ap.add_argument("--timeout", type=int, default=3600,
+                    help="seconds to wait for every session to go idle (default 3600: waiting harms nothing)")
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a._worker:

@@ -576,12 +576,31 @@ def test_final_guard_rechecks_late_unsettled_work():
     assert h.kills == [] and h.starts == 0
 
 
-@pytest.mark.parametrize('source_change,expected', [
-    ('no-frontmatter', 'the Manager source has no YAML frontmatter to strip'),
-    ('anchor-drift', 'Manager doctrine drift:'),
-])
-def test_restart_composition_error_is_exact_and_precedes_all_host_contact(
-        tmp_path, monkeypatch, capsys, source_change, expected):
+LAUNCH = ['--launch-manager', '--model', 'claude-opus-5-5', '--effort', 'high']
+
+
+def test_launch_manager_composition_error_is_exact_and_precedes_all_host_contact(tmp_path, monkeypatch, capsys):
+    """Only a restart that composes a prompt (--launch-manager) can be refused by a composition that fails outright."""
+    from claude_headless import manager
+    source = tmp_path / 'manager.md'
+    source.write_text('# No frontmatter\n', encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    with pytest.raises(ValueError) as error:
+        manager.compose_manager_prompt()
+    exact = str(error.value)
+    def forbidden(args):
+        raise AssertionError('must not contact host')
+    monkeypatch.setattr(restart, 'open_client', forbidden)
+    assert restart.main(['--close-idle', *LAUNCH]) == restart.REFUSED_EXIT
+    captured = capsys.readouterr()
+    assert 'the Manager source has no YAML frontmatter to strip' in exact
+    assert captured.err == exact + '\n'
+    assert captured.out == ''
+
+
+@pytest.mark.parametrize('source_change', ['no-frontmatter', 'anchor-drift'])
+def test_plain_restart_never_refused_by_composition(tmp_path, monkeypatch, capsys, source_change):
+    """Dan, Manager-Session-185: a restart that composes no prompt (plain, or --resume) only warns about the template."""
     from claude_headless import manager
     source = tmp_path / 'manager.md'
     body = manager.MANAGER_PATH.read_text(encoding='utf-8')
@@ -591,18 +610,28 @@ def test_restart_composition_error_is_exact_and_precedes_all_host_contact(
         body = body.replace(manager.BODY_OVERRIDES[0][1], 'drifted tool paragraph', 1)
     source.write_text(body, encoding='utf-8')
     monkeypatch.setattr(manager, 'MANAGER_PATH', source)
-    try:
-        manager.compose_manager_prompt()
-    except ValueError as error:
-        exact = str(error)
-    def forbidden(args):
-        raise AssertionError('must not contact host')
-    monkeypatch.setattr(restart, 'open_client', forbidden)
-    assert restart.main(['--close-idle']) == restart.REFUSED_EXIT
+    h = Harness([])
+    install(monkeypatch, h)
+    monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
+    assert restart.main([]) == 0
     captured = capsys.readouterr()
-    assert expected in exact
-    assert captured.err == exact + '\n'
-    assert captured.out == ''
+    assert ('DOCTRINE DRIFT' if source_change == 'anchor-drift' else 'does not compose') in captured.err
+    assert h.kills == [HOST_PID]
+
+
+def test_launch_manager_restart_with_doctrine_drift_goes_ahead_with_the_warning(tmp_path, monkeypatch, capsys):
+    from claude_headless import manager
+    source = tmp_path / 'manager.md'
+    source.write_text(manager.MANAGER_PATH.read_text(encoding='utf-8').replace(
+        manager.BODY_OVERRIDES[0][1], 'drifted tool paragraph', 1), encoding='utf-8')
+    monkeypatch.setattr(manager, 'MANAGER_PATH', source)
+    h = Harness([])
+    install(monkeypatch, h)
+    monkeypatch.setattr(restart, 'open_client', lambda args: h.client)
+    monkeypatch.setattr(restart, 'run_followup', lambda client, **kw: {'status': 'launch_requested'})
+    assert restart.main(LAUNCH) == 0
+    assert 'DOCTRINE DRIFT' in capsys.readouterr().err
+    assert h.kills == [HOST_PID]
 
 
 def test_restart_publishes_and_prints_residual_warning_before_host_contact(

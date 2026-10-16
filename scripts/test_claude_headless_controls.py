@@ -253,24 +253,76 @@ def test_native_error_reply_refused_blocks_send():
     asyncio.run(scenario())
 
 
-def test_unusable_readback_shape_stays_blocked():
+def test_unusable_readback_shape_opens_send_with_a_loud_warning():
+    """Finding #4 (Manager-Session-185): a readback this code cannot read (a Claude Code update that renames or nests
+    a field) is unverifiable, not different: Send opens with a durable warning instead of closing for good."""
     async def scenario():
         session = FakeSession()
         session.script('set_model', lambda rid, request: reply(rid))
         session.script('get_settings', lambda rid, request: reply(rid))  # no usable applied.model/effort
         result = await controls.dispatch_control(session, 'set_model', {'model': 'sonnet'})
-        assert result['state'] == 'unverified' and result['blocks_send'] is True
-        assert 'unverified' in result['disclosure']
+        assert result['state'] == 'applied_unverified' and result['blocks_send'] is False
+        assert result['applied'] is False and 'settings unverified' in result['disclosure']
         gate = controls.settings_gate(session)
-        assert gate['blocked'] is True and gate['reason'] == 'readback_unverified'
-        # an effective-only reply is acknowledged but never applied
+        assert gate['blocked'] is False
+        assert session.record['settings_unverified'] is True and session.record['setting_control_pending'] is False
+        assert 'Send is open' in session.record['settings_unverified_disclosure']
+        assert any(event['kind'] == 'control_unverified_open' for event in session.events)
+        warned = [i for i in session.host.supervisor.incidents if i['category'] == 'settings_unverified']
+        assert len(warned) == 1 and warned[0]['handler'] == 'warn' and warned[0]['attention'] is False
+        assert not [i for i in session.host.supervisor.incidents if i['attention']]   # nothing escalates
+        # an effective-only reply is still never applied (no laundering), and still not a difference
         only_effective = FakeSession(sid='fake-effective-only')
         only_effective.script('set_model', lambda rid, request: reply(rid))
         only_effective.script('get_settings', lambda rid, request: reply(
-            rid, response={'effective': {'model': 'claude-sonnet-5-5', 'effortLevel': 'low'}}))
+            rid, response={'effective': {'model': 'claude-haiku-4-5', 'effortLevel': 'low'}}))
         result = await controls.dispatch_control(only_effective, 'set_model', {'model': 'sonnet'})
-        assert result['state'] == 'unverified' and result['applied'] is False
-        assert controls.settings_gate(only_effective)['blocked'] is True
+        assert result['state'] == 'applied_unverified' and result['applied'] is False
+        assert controls.settings_gate(only_effective)['blocked'] is False
+        assert 'actual_model' not in only_effective.record
+        # a reshaped effort (an object, a new spelling) with the model verified: open with the warning
+        reshaped = FakeSession(sid='fake-reshaped', requested_effort='high')
+        reshaped.script('set_model', lambda rid, request: reply(rid))
+        reshaped.script('get_settings', lambda rid, request: reply(
+            rid, response={'applied': {'model': 'claude-sonnet-5-5', 'effort': {'level': 'high'}}}))
+        result = await controls.dispatch_control(reshaped, 'set_model', {'model': 'sonnet'})
+        assert result['state'] == 'applied_unverified' and result['unverified'] == ['effort']
+        # ... but a readback that NAMES a different model still blocks, even with the effort unreadable
+        different = FakeSession(sid='fake-different')
+        different.script('set_model', lambda rid, request: reply(rid))
+        different.script('get_settings', lambda rid, request: reply(
+            rid, response={'applied': {'model': 'claude-haiku-4-5'}}))
+        result = await controls.dispatch_control(different, 'set_model', {'model': 'sonnet'})
+        assert result['state'] == 'mismatch' and result['blocks_send'] is True
+    asyncio.run(scenario())
+
+
+def test_failed_or_unknown_get_settings_opens_a_launch_gate_with_a_warning_and_a_setter_status_is_verified():
+    async def scenario():
+        launched = FakeSession(sid='fake-launch-error')
+        launched.record.update(requested_model='sonnet', requested_effort='medium', setting_control_pending=True)
+        launched.script('get_settings', lambda rid, request: {
+            'status': 'error', 'response': {'subtype': 'error', 'request_id': rid, 'error': 'unknown subtype'}})
+        result = await controls.read_settings(launched, authority='initialize')
+        assert result['blocks_send'] is False and result['disposition']['disposition'] == 'applied_unverified'
+        assert launched.record['settings_unverified'] is True and 'unknown subtype' in \
+            launched.record['settings_unverified_disclosure']
+        odd = FakeSession(sid='fake-launch-odd')
+        odd.record.update(requested_model='sonnet', requested_effort='medium', setting_control_pending=True)
+        odd.script('get_settings', lambda rid, request: {'status': 'accepted_v2', 'response': {}})
+        assert (await controls.read_settings(odd, authority='initialize'))['blocks_send'] is False
+        # a setter reply with a status this code does not know is not a failure: the readback decides
+        setter = FakeSession(sid='fake-setter-status')
+        setter.script('set_model', lambda rid, request: {'status': 'ok', 'response': {}})
+        setter.script('get_settings', lambda rid, request: reply(
+            rid, response=readback(model='claude-sonnet-5-5', effort='low')))
+        result = await controls.dispatch_control(setter, 'set_model', {'model': 'sonnet'})
+        assert result['state'] == 'applied' and result['blocks_send'] is False
+        # a native error reply to the setter is the native saying no: still blocked
+        refused = FakeSession(sid='fake-setter-refused')
+        refused.script('set_model', lambda rid, request: {
+            'status': 'error', 'response': {'subtype': 'error', 'request_id': rid, 'error': 'not entitled'}})
+        assert (await controls.dispatch_control(refused, 'set_model', {'model': 'opus'}))['blocks_send'] is True
     asyncio.run(scenario())
 
 
@@ -663,14 +715,28 @@ def test_launch_baseline_gate_verified_by_initial_readback():
         assert remapped.record['settings_mismatch'] is True
         assert [incident['category'] for incident in remapped.host.supervisor.incidents] == ['control_mismatch']
 
-        unknown = FakeSession(sid='fake-unknown')  # no baseline effort anywhere: fail closed
+        unknown = FakeSession(sid='fake-unknown')  # no baseline effort anywhere: unverifiable, opens with a warning
         unknown.record.pop('requested_effort')
         unknown.script('set_model', lambda rid, request: reply(rid))
         unknown.script('get_settings', lambda rid, request: reply(
             rid, response=readback(model='claude-sonnet-5-5', effort='low')))
         result = await controls.dispatch_control(unknown, 'set_model', {'model': 'sonnet'})
-        assert result['state'] == 'unverified' and result['blocks_send'] is True
-        assert 'effort' in result['disclosure']
+        assert result['state'] == 'applied_unverified' and result['blocks_send'] is False
+        assert 'effort' in result['disclosure'] and unknown.record['settings_unverified'] is True
+
+        dated = FakeSession(sid='fake-dated')  # a release-dated id of the requested model is that model
+        dated.record.update(requested_model='claude-opus-5-5', requested_effort='high', setting_control_pending=True)
+        dated.script('get_settings', lambda rid, request: reply(
+            rid, response=readback(model='claude-opus-5-5-20261001', effort='high')))
+        result = await controls.read_settings(dated, authority='initialize')
+        assert result['disposition']['disposition'] == 'applied_baseline' and result['gate']['blocked'] is False
+
+        paid = FakeSession(sid='fake-1m')  # the paid 1M-context route is a different choice: blocked
+        paid.record.update(requested_model='claude-opus-5-5', requested_effort='high', setting_control_pending=True)
+        paid.script('get_settings', lambda rid, request: reply(
+            rid, response=readback(model='claude-opus-5-5[1m]', effort='high')))
+        result = await controls.read_settings(paid, authority='initialize')
+        assert result['disposition']['disposition'] == 'mismatch' and result['gate']['blocked'] is True
     asyncio.run(scenario())
 
 
@@ -761,14 +827,27 @@ def test_parse_readback_shapes_and_matching():
     both = controls.parse_readback({'status': 'success', 'response': {'response': {
         'applied': {'model': 'claude-haiku-4-5', 'effort': 'low'},
         'effective': {'effortLevel': 'low'}}}})
-    assert both['model'] == 'claude-haiku-4-5' and both['effort'] == 'low'
-    assert controls.parse_readback({'status': 'success', 'response': {'response': {
-        'applied': {'effort': 'high'}, 'effective': {'effortLevel': 'high'}}}}) is None
-    assert controls.parse_readback({'status': 'success', 'response': {'response': {
-        'effective': {'model': 'claude-sonnet-5-5', 'effortLevel': 'low'}}}}) is None
+    assert both['model'] == 'claude-haiku-4-5' and both['effort'] == 'low' and both['complete'] is True
+    # incomplete shapes are readbacks with the missing value None: unverifiable, never applied, never "different"
+    partial = controls.parse_readback({'status': 'success', 'response': {'response': {
+        'applied': {'effort': 'high'}, 'effective': {'effortLevel': 'high'}}}})
+    assert partial['model'] is None and partial['effort'] == 'high' and partial['complete'] is False
+    effective_only = controls.parse_readback({'status': 'success', 'response': {'response': {
+        'effective': {'model': 'claude-sonnet-5-5', 'effortLevel': 'low'}}}})
+    assert effective_only['model'] is None and effective_only['effort'] is None and not effective_only['complete']
     assert controls.parse_readback({'status': 'pending'}) is None
     assert controls.parse_readback({'status': 'error', 'response': {'subtype': 'error'}}) is None
-    assert controls.parse_readback({'status': 'success', 'response': {'response': {}}}) is None
+    assert controls.parse_readback({'status': 'success', 'response': {'response': {}}})['complete'] is False
+    assert controls.parse_readback({'status': 'success', 'response': 'v3'})['complete'] is False
+    assert controls.compare_model('claude-opus-5-5', 'claude-opus-5-5-20261001') == 'match'
+    assert controls.compare_model('claude-opus-5-5', 'claude-opus-5-5[1m]') == 'differs'
+    assert controls.compare_model('claude-opus-5-5', 'opus') == 'unknown'
+    assert controls.compare_model('claude-opus-5-5', 'sonnet') == 'differs'
+    assert controls.compare_model('claude-opus-5-5', None) == 'unknown'
+    assert controls.compare_effort('high', 'HIGH') == 'match'
+    assert controls.compare_effort('high', 'low') == 'differs'
+    assert controls.compare_effort('high', 'x-high') == 'unknown'
+    assert controls.compare_effort('high', {'level': 'high'}) == 'unknown'
     assert controls.model_matches('sonnet', 'claude-sonnet-5-5')
     assert controls.model_matches('opus', 'claude-opus-4-6')
     assert controls.model_matches('fable', 'claude-fable-5-1')               # Claude Code's `fable` alias on Max

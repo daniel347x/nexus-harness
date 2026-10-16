@@ -16,7 +16,8 @@ move.
            read from host state; nothing is recomposed and nothing is sent
   prepare  [--out FILE] [--strict]
            composes/checks the prompt, publishes the stable readable preview and prints hashes and
-           residual warnings; no host call, no process, no inference
+           warnings (DOCTRINE DRIFT, residual OpenCode text; --strict refuses either); no host call,
+           no process, no inference
 
 Start the host first (``bash …/scripts/claude_host.sh start``); the full contract, hashes and
 limitations are in ``docs/claude-headless-manager.md``.
@@ -60,23 +61,32 @@ def _prompt_facts(prompt: dict) -> dict:
         "prompt_sha256": prompt["prompt_sha256"],
         "bytes": prompt["bytes"],
         "warnings": prompt["warnings"],
+        "drifted": prompt.get("drifted") or [],
     }
 
 
 def prepared_prompt(args: argparse.Namespace) -> tuple[dict, str]:
-    """Compose/check/publish before any launch or restart touches the host."""
+    """Compose/check/publish before any launch or restart touches the host. Doctrine drift is a loud
+    warning here (the drifted override is skipped), never a refusal; --strict still refuses it."""
     prompt = compose_manager_prompt(strict=getattr(args, 'strict', False))
     for warning in prompt['warnings']:
         print(f'WARNING: {warning}', file=sys.stderr)
     return prompt, publish_manager_prompt(prompt['text'])
 
 
+def drift_labels(prompt: dict) -> dict | None:
+    """Launch labels naming the overrides a doctrine drift skipped, so the launch record carries them; None (no
+    labels at all, as before) when nothing drifted."""
+    drifted = prompt.get("drifted") or []
+    return {"prompt_drift": ", ".join(drifted)[:2000]} if drifted else None
+
+
 def build_launch_params(prompt_text: str, *, native_uuid: str, cwd: str, model: str, effort: str,
                         agent: str | None = None, program: str | None = None,
                         socket_handle: str | None = None, parent: str | None = None,
-                        workflowy_url: str | None = None) -> dict:
+                        workflowy_url: str | None = None, labels: dict | None = None) -> dict:
     """The exact one host ``launch`` request for a fresh native Manager session; sends nothing."""
-    return {
+    params = {
         "native_uuid": native_uuid,
         "cwd": str(cwd),
         "model": model,
@@ -90,6 +100,9 @@ def build_launch_params(prompt_text: str, *, native_uuid: str, cwd: str, model: 
         "parent": parent,
         "workflowy_url": workflowy_url,
     }
+    if labels:
+        params["labels"] = labels
+    return params
 
 
 # @beacon[
@@ -162,7 +175,8 @@ def run_launch(client, args: argparse.Namespace) -> dict:
     record = client.call("launch", **build_launch_params(
         prompt["text"], native_uuid=native_uuid, cwd=args.cwd or MANAGER_CWD, model=args.model,
         effort=args.effort, agent=args.agent, program=args.program,
-        socket_handle=args.socket_handle, parent=args.parent, workflowy_url=args.workflowy_url))
+        socket_handle=args.socket_handle, parent=args.parent, workflowy_url=args.workflowy_url,
+        labels=drift_labels(prompt)))
     return {"status": "launch_requested", "sent": False, **_prompt_facts(prompt),
             "latest_prompt_path": latest, "record": record}
 

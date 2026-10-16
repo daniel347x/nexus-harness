@@ -15,8 +15,9 @@ terminal-only guidance dropped, and the doctrine itself otherwise untouched:
   the generic WSL manager guidance but with its terminal-only directions removed — no ``/context``
   command, no Remote Control, no pane history. The shared native context overlay follows it.
 
-Composition is deterministic and fail-closed: every override anchor must appear exactly once in the
-source, so doctrine drift stops the launch instead of silently composing a stale prompt. This module
+Composition is deterministic: every override anchor must appear exactly once in the source. Doctrine
+drift never stops a launch, and is never silent: the drifted override is skipped with a loud DOCTRINE
+DRIFT warning (stderr and the launch record), and the suite's drift test fails on it. This module
 performs no inference and never talks to the host. The composer is read-only; the separate
 publication helper atomically writes an owner-readable latest-prompt preview.
 """
@@ -200,8 +201,9 @@ BODY_OVERRIDES = (
 )
 """The exact OpenCode-only passages replaced for the native harness: (name, anchor, replacement).
 
-Each anchor must match the source body exactly once; :func:`compose_manager_prompt` refuses when an
-anchor is missing (doctrine drift) rather than composing a stale prompt.
+Each anchor must match the source body exactly once. One that is missing or repeated (doctrine drift)
+is skipped with a loud DOCTRINE DRIFT warning, never a refused launch; ``test_claude_doctrine_drift.py``
+fails on it, so whoever edits ``manager.md`` sees it at edit time.
 """
 
 
@@ -212,17 +214,24 @@ def _without_frontmatter(source: str, path: Path) -> str:
     return source[match.end():]
 
 
-def _apply_overrides(body: str, path: Path) -> tuple[str, list[str]]:
+def _apply_overrides(body: str, path: Path) -> tuple[str, list[str], list[str], list[str]]:
+    """(body, applied names, skipped names, drift warnings): a drifted anchor skips only its own override."""
     applied: list[str] = []
+    skipped: list[str] = []
+    drift: list[str] = []
     for name, anchor, replacement in BODY_OVERRIDES:
         found = body.count(anchor)
         if found != 1:
-            raise ValueError(
-                f"Manager doctrine drift: the {name} override anchor must match exactly once in "
-                f"{path} (found {found}); refusing to compose a stale prompt")
+            skipped.append(name)
+            drift.append(
+                f"DOCTRINE DRIFT: the Manager override {name!r} was skipped: its anchor must match exactly once in "
+                f"{path} (found {found}), so this prompt carries that passage in its OpenCode wording. Update the "
+                f"anchor in scripts/claude_headless/manager.py to the template's new wording "
+                f"(test_claude_doctrine_drift.py names every one).")
+            continue
         body = body.replace(anchor, replacement, 1)
         applied.append(name)
-    return body, applied
+    return body, applied, skipped, drift
 
 
 RESIDUAL_OPENCODE_MARKERS = (
@@ -278,31 +287,33 @@ def publish_manager_prompt(text: str, path: Path | None = None) -> str:
 #   id=opc@compose_manager_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Composes native Manager doctrine with exact-anchor drift refusal and residual OpenCode warnings; strict mode rejects new unsupported mechanics.,
+#   comment=Composes native Manager doctrine; a drifted anchor skips its override with a loud DOCTRINE DRIFT warning (never a refusal), residual OpenCode text warns; strict mode rejects both.,
 # ]
 def compose_manager_prompt(*, strict: bool = False) -> dict:
-    """Compose the body-only native Manager prompt; fail loudly on any doctrine drift.
+    """Compose the body-only native Manager prompt; doctrine drift warns loudly, never refuses.
 
     Reads :data:`MANAGER_PATH`, strips its frontmatter, applies every :data:`BODY_OVERRIDES`
-     replacement (all or nothing), :data:`NATIVE_RUNTIME`, and the shared native context overlay.
+    replacement whose anchor still matches exactly once, :data:`NATIVE_RUNTIME`, and the shared
+    native context overlay.
 
-    Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides", "warnings"}``:
-    the composed system prompt as text, the doctrine file's path and byte SHA-256, the composed
-    text's byte SHA-256 and size, and the names of the overrides that were applied. Raises
-    ``ValueError`` for a missing frontmatter, a drifted anchor, or residual warnings in strict mode;
-    it never writes, launches or infers anything. The intentional NATIVE_RUNTIME is excluded from
-    the residual scan; adapted doctrine and the context overlay are checked.
+    Returns ``{"text", "source_path", "source_sha256", "prompt_sha256", "bytes", "overrides", "warnings",
+    "drifted", "drift"}``: the composed system prompt as text, the doctrine file's path and byte SHA-256,
+    the composed text's byte SHA-256 and size, the names of the overrides that were applied, every warning
+    (drift first, then residual OpenCode text), the override names a drift skipped and their DOCTRINE DRIFT
+    lines. Raises ``ValueError`` for a missing frontmatter, or for any warning in strict mode; it never
+    writes, launches or infers anything. The intentional NATIVE_RUNTIME is excluded from the residual
+    scan; adapted doctrine and the context overlay are checked.
     """
     raw_bytes = MANAGER_PATH.read_bytes()
     source = raw_bytes.decode("utf-8")
     body = _without_frontmatter(source, MANAGER_PATH)
-    body, applied = _apply_overrides(body, MANAGER_PATH)
+    body, applied, skipped, drift = _apply_overrides(body, MANAGER_PATH)
     # Restart's mandatory composition preflight catches a missing/invalid quick doctrine
     # BEFORE contacting or closing the host. The actual launch regenerates its snapshot.
     from .quick_agent import manager_quick_definition
     _, quick_provenance = manager_quick_definition()
     from .context import RUNTIME
-    warnings = residual_opencode_warnings(body.rstrip() + '\n\n' + RUNTIME)
+    warnings = drift + residual_opencode_warnings(body.rstrip() + '\n\n' + RUNTIME)
     if strict and warnings:
         raise ValueError('\n'.join(warnings))
     text = body.rstrip() + "\n\n" + NATIVE_RUNTIME.strip() + "\n\n" + RUNTIME
@@ -314,5 +325,7 @@ def compose_manager_prompt(*, strict: bool = False) -> dict:
         "bytes": len(text.encode("utf-8")),
         "overrides": applied,
         "warnings": warnings,
+        "drifted": skipped,
+        "drift": drift,
         "manager_quick": quick_provenance,
     }

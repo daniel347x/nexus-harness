@@ -222,12 +222,13 @@ def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = Fal
 
 def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False) -> dict:
     """Read-only admission of a Claude Code Conductor before a quick program writes anything: its model and level, the
-    composed Conductor prompt (doctrine drift refuses), a usable host and the Max quota guard (oc_launch repeats every
-    check before it reserves the row). A dry run prints what a real launch would refuse. → the launch choice."""
+    composed Conductor prompt (doctrine drift warns loudly, never refuses), a usable host and the Max quota guard
+    (oc_launch repeats every check before it reserves the row). A dry run prints what a real launch would refuse. → the
+    launch choice."""
     from claude_headless.seat_prompt import compose_conductor_prompt
     choice = oc_backend.claude_launch_choice(model=model, variant=variant)
     try:
-        compose_conductor_prompt()
+        compose_conductor_prompt()   # its warnings print once, at oc_launch
     except ValueError as e:
         raise oc_backend.SeatError(f"❌ {e}") from None
     try:

@@ -1,6 +1,6 @@
 """The Claude seat prompt composer (claude_headless/seat_prompt.py), offline: the quick worker and cast worker prompts are
 the real doctrine with only the declared OpenCode-only passages replaced, end in the native seat runtime and the context
-binding, never carry a seat's own id, and refuse loudly on doctrine drift."""
+binding, never carry a seat's own id, and warn loudly on doctrine drift (never refuse; strict mode refuses)."""
 import hashlib
 
 import pytest
@@ -79,15 +79,23 @@ def test_no_seat_identity_in_the_system_prompt_and_composition_is_deterministic(
 
 
 @pytest.mark.parametrize("mutation", ["missing", "repeated"])
-def test_doctrine_drift_refuses_naming_the_anchor(tmp_path, mutation):
+def test_doctrine_drift_composes_anyway_with_a_loud_warning_naming_the_anchor(tmp_path, mutation):
+    """Dan, Manager-Session-185: a doctrine edit never stops a launch. The drifted override is skipped (its passage
+    keeps the OpenCode wording), every other override still applies, and the warning names it; strict refuses."""
     source = sp.QUICK_SOURCE.read_text(encoding="utf-8")
-    name, anchor, _ = sp.QUICK_OVERRIDES[2]
+    name, anchor, replacement = sp.QUICK_OVERRIDES[2]
     drifted = source.replace(anchor, "reworded") if mutation == "missing" else source + "\n" + anchor + "\n"
     path = tmp_path / "AGENTS.md"
     path.write_text(drifted, encoding="utf-8")
-    with pytest.raises(ValueError, match=f"{name} override anchor must match exactly once") as e:
-        sp.compose_quick_worker_prompt("quick-opus55-high", source=path)
-    assert "seat_prompt.py" in str(e.value)
+    r = sp.compose_quick_worker_prompt("quick-opus55-high", source=path)
+    assert r["drifted"] == [name] and name not in r["overrides"]
+    assert r["overrides"] == [n for n, _, _ in sp.QUICK_OVERRIDES if n != name]
+    assert len(r["drift"]) == 1 and r["drift"][0] in r["warnings"]
+    assert "DOCTRINE DRIFT" in r["drift"][0] and repr(name) in r["drift"][0] and "seat_prompt.py" in r["drift"][0]
+    assert replacement not in r["text"] and r["text"].endswith(RUNTIME)
+    assert sp.drift_label(r) == name
+    with pytest.raises(ValueError, match="DOCTRINE DRIFT"):
+        sp.compose_quick_worker_prompt("quick-opus55-high", source=path, strict=True)
 
 
 def test_new_opencode_only_text_warns_and_strict_refuses(tmp_path):
@@ -163,20 +171,25 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
 
 @pytest.mark.parametrize("where", ["conductor", "agents"])
 @pytest.mark.parametrize("mutation", ["missing", "repeated"])
-def test_conductor_drift_refuses_naming_the_anchor(tmp_path, where, mutation):
+def test_conductor_drift_composes_anyway_with_a_loud_warning(tmp_path, where, mutation):
     if where == "conductor":
         source = (sp.AGENT_DIR / "conductor.md").read_text(encoding="utf-8")
         name, anchor, _ = sp.CONDUCTOR_OVERRIDES[0]
+        skipped = "conductor:" + name
     else:
         source = sp.CAST_SOURCE.read_text(encoding="utf-8")
         name, anchor, _ = sp.CAST_OVERRIDES[0]
+        skipped = name
     drifted = source.replace(anchor, "reworded") if mutation == "missing" else source + "\n" + anchor + "\n"
     path = tmp_path / "doctrine.md"
     path.write_text(drifted, encoding="utf-8")
     kw = {"agent_source": path} if where == "conductor" else {"source": path}
-    with pytest.raises(ValueError, match=f"{name} override anchor must match exactly once") as e:
-        sp.compose_conductor_prompt(**kw)
-    assert "seat_prompt.py" in str(e.value)
+    r = sp.compose_conductor_prompt(**kw)
+    assert r["drifted"] == [skipped] and skipped not in r["overrides"]
+    assert len(r["drift"]) == 1 and "DOCTRINE DRIFT" in r["drift"][0] and "seat_prompt.py" in r["drift"][0]
+    assert r["text"].endswith(RUNTIME)
+    with pytest.raises(ValueError, match="DOCTRINE DRIFT"):
+        sp.compose_conductor_prompt(strict=True, **kw)
 
 
 def test_conductor_residual_subagent_text_warns_and_strict_refuses(tmp_path):

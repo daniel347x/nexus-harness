@@ -20,7 +20,9 @@ is absent (exit 8) or predates the seat interface (it needs Dan's guarded host r
 
 QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
 freshest native rate-limit frame across the host's records must show five-hour utilization below 0.80 and seven-day
-below 0.85 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". At most
+below 0.85 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A
+follow-up to a seat that already exists is never refused for quota, only warned (Dan, Manager-Session-185); overage in
+use refuses both. A rate-limit status this code does not know warns and passes. At most
 5 seats (roles worker · helper · base) may be busy at once (Dan's ruling), else exit 7. Thresholds: .oc_config.json
 `claude_quota_five_hour` · `claude_quota_seven_day` · `claude_max_seats`, or env OC_CLAUDE_QUOTA_FIVE_HOUR ·
 OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
@@ -81,6 +83,15 @@ def report(error: SeatError, stream=None) -> int:
     """Print a SeatError the way the scripts do and return its exit code (for a script's main)."""
     print(str(error), file=stream or sys.stderr, flush=True)
     return error.exit_code
+
+
+def composition_warnings(composed: dict) -> None:
+    """Print a composed Claude prompt's warnings (claude_headless.seat_prompt). DOCTRINE DRIFT goes to stderr, loudly:
+    the launch goes ahead with that one passage in its OpenCode wording, and the seat's `prompt_drift` label keeps the
+    record; residual OpenCode-only text is a note on stdout, as before."""
+    drift = set(composed.get("drift") or [])
+    for warning in composed.get("warnings") or []:
+        print(f"⚠️  {warning}", file=sys.stderr if warning in drift else sys.stdout, flush=True)
 
 
 def ap_core(handle: str | None) -> str | None:
@@ -372,6 +383,10 @@ def seat_busy(record: dict) -> bool:
     return False
 
 
+QUOTA_ALLOWED_STATUSES = ("allowed", "allowed_warning")
+QUOTA_EXHAUSTED_STATUSES = ("rejected", "limited", "rate_limited", "blocked")   # = supervision's rejected statuses
+
+
 def cursor_seq(cursor: Any) -> int:
     try:
         return int(str(cursor).rsplit(":", 1)[1])
@@ -409,10 +424,14 @@ def quota_snapshot(records: list[dict], now: float | None = None) -> dict:
         windows[name] = {"utilization": 0.0 if passed else util, "raw_utilization": util,
                          "resets_at": reset, "reset_passed": passed}
     resets = info.get("resetsAt")
-    exhausted = (str(info.get("status") or "allowed") not in ("allowed", "allowed_warning")
+    status = str(info.get("status") or "allowed")
+    # Only a status known to mean "no more quota" counts as exhausted. A status this code has never seen warns and
+    # passes (the utilization lines still apply): a renamed value from Claude Code must not refuse every start.
+    exhausted = (status in QUOTA_EXHAUSTED_STATUSES
                  and not (isinstance(resets, (int, float)) and resets <= now))
     return {"known": True, "status": info.get("status"), "type": info.get("rateLimitType"), "resets_at": resets,
-            "exhausted": exhausted, "using_overage": bool(info.get("isUsingOverage")), "windows": windows,
+            "exhausted": exhausted, "status_unknown": status not in QUOTA_ALLOWED_STATUSES + QUOTA_EXHAUSTED_STATUSES,
+            "using_overage": bool(info.get("isUsingOverage")), "windows": windows,
             "source": best.get("execution_id"), "as_of": best.get("last_rate_limit_at")}
 
 
@@ -442,6 +461,8 @@ def quota_line(snap: dict) -> str:
     line = "🔋 Max quota: " + (" · ".join(parts) or "no utilization windows in the frame") + age
     if snap.get("exhausted"):
         line += f" · ⏸️ EXHAUSTED ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}"
+    elif snap.get("status_unknown"):
+        line += f" · ⚠️ status {snap.get('status')!r} not recognised (not counted as exhausted)"
     return line
 
 
@@ -473,28 +494,39 @@ def start_lock(host: HostConnection, budget: float = 120.0):
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable.,
+#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
-                exclude: str | None = None, now: float | None = None, out: Callable = print) -> dict:
-    """Admit or refuse one new Claude launch (or a follow-up that wakes an idle seat: `exclude` = its own id)."""
+                exclude: str | None = None, now: float | None = None, out: Callable = print,
+                follow_up: bool = False) -> dict:
+    """Admit or refuse one new Claude launch. `follow_up=True` (a message to a seat that already exists, `exclude` = its
+    own id): the quota lines (exhausted, five-hour, seven-day) only warn, by Dan's ruling (Manager-Session-185: the
+    guard refuses new seats only); overage in use (extra billing beyond Max) and the seat cap (when it wakes an idle
+    seat) still refuse. An unrecognised rate-limit status warns and passes."""
     settings = load_settings() if settings is None else settings
     rows = host.call("list") if records is None else records
     snap = quota_snapshot(rows, now)
     out(quota_line(snap))
     five, seven = settings["claude_quota_five_hour"], settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"
+    if snap.get("status_unknown"):
+        out(f"⚠️  Max quota guard: rate-limit status {snap.get('status')!r} is not one this code knows; not counted as "
+            "exhausted (the utilization lines still apply)")
     if snap.get("using_overage"):
-        raise SeatError("❌ Max quota guard: the newest native frame reports overage in use; no new Claude seat. "
-                        + fallback, EXIT_QUOTA)
+        raise SeatError("❌ Max quota guard: the newest native frame reports overage in use (extra usage billed beyond "
+                        f"Max); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
+    problems = []
     if snap.get("exhausted"):
-        raise SeatError(f"❌ Max quota exhausted ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}; "
-                        "no new Claude seat: " + fallback, EXIT_QUOTA)
+        problems.append(f"Max quota exhausted ({snap.get('type') or '?'}), resets {hhmm(snap.get('resets_at'))}")
     for name, limit in (("five_hour", five), ("seven_day", seven)):
         util = (snap.get("windows") or {}).get(name, {}).get("utilization")
         if isinstance(util, (int, float)) and util >= limit:
-            raise SeatError(f"❌ Max quota high: {name.replace('_', '-')} utilization {util:.0%} ≥ {limit:.0%}; no new "
-                            "Claude seat: " + fallback, EXIT_QUOTA)
+            problems.append(f"Max quota high: {name.replace('_', '-')} utilization {util:.0%} ≥ {limit:.0%}")
+    if problems and follow_up:
+        out(f"⚠️  {'; '.join(problems)}: a follow-up to a running seat is never refused for quota (a capacity error "
+            "is continued automatically after the reset)")
+    elif problems:
+        raise SeatError(f"❌ {problems[0]}; no new Claude seat: " + fallback, EXIT_QUOTA)
     busy = [r for r in rows if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
     cap = settings["claude_max_seats"]
     if role in SEAT_ROLES and len(busy) >= cap:

@@ -181,7 +181,8 @@ def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
     assert P(live(settings_mismatch=True))[0] == "attention"
     assert P(live(state="launch_blocked"))[0] == "attention"
     assert P(live(), now=NOW + 10)[0] == "starting"                      # start is still sending
-    assert P(live(), now=NOW + 3600) == ("attention", ["no input was ever sent to this session"])
+    assert P(live(), now=NOW + 3600)[0] == "starting"                    # its ready watch lasts an hour
+    assert P(live(), now=NOW + oc_claude.UNSENT_GRACE + 1) == ("attention", ["no input was ever sent to this session"])
     assert P(live(last_input_uuid="m", pending_escalations=["i"]), receipt=done)[0] == "attention"
     assert P(live(last_input_uuid="m", recovery_attempt_failed=True), receipt=done)[0] == "attention"
     assert P(live(last_input_uuid="m"), receipt={"completed": False, "status": "uncertain"})[0] == "attention"
@@ -422,8 +423,7 @@ def test_lost_send_reads_the_same_receipt_and_never_resends(tmp_path):
 
 def test_follow_up_refusals(tmp_path):
     eid = eid_of()
-    cases = ((dict(pending_message_uuids=["m"]), "busy", 1), (dict(pending_recovery="r"), "cancel", 1),
-             (dict(pending_escalations=["i"]), "escalation", oc_backend.EXIT_ATTENTION),
+    cases = ((dict(pending_message_uuids=["m"]), "busy", 1),
              (dict(role="Manager"), "pane", 1), (dict(owner="unknown"), "ownership unknown", oc_backend.EXIT_UNKNOWN),
              (dict(state="launch_failed", owner="gone"), "never started", 1))
     for patch, match, code in cases:
@@ -431,8 +431,56 @@ def test_follow_up_refusals(tmp_path):
         with pytest.raises(SeatError, match=match) as e:
             oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
         assert e.value.exit_code == code and "send" not in host.methods()
+    # a recovery already claimed or accepted is sending its continue right now: wait for it (exit 2)
+    for status in ("claimed", "accepted"):
+        host = FakeHost(tmp_path, live(last_input_uuid="m", pending_recovery="r"))
+        host.recs[eid] = [{"recovery_id": "r", "status": status}]
+        with pytest.raises(SeatError, match="sending its `continue` right now") as e:
+            oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
+        assert e.value.exit_code == oc_backend.EXIT_RUNNING and "send" not in host.methods()
+    # a host started before escalations stopped blocking a seat's Send still refuses (until the guarded restart)
+    host = FakeHost(tmp_path, live(last_input_uuid="m", pending_escalations=["i"]))
+    with pytest.raises(SeatError, match="guarded host restart") as e:
+        oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
+    assert e.value.exit_code == oc_backend.EXIT_ATTENTION and "send" not in host.methods()
     with pytest.raises(SeatError, match="empty"):
         oc_claude.follow_up(eid, " ", host=FakeHost(tmp_path, live()), out=lambda _: None)
+
+
+def test_follow_up_supersedes_a_scheduled_recovery(tmp_path):
+    """Finding #12: a follow-up replaces a still-scheduled `continue` (cancelled with a note first, so it can neither
+    race the follow-up nor wake the seat again) instead of demanding `cancel`, which also closed the seat."""
+    eid = eid_of()
+    host = FakeHost(tmp_path, live(last_input_uuid="m", pending_recovery="r"))
+    host.recs[eid] = [{"recovery_id": "r", "status": "scheduled"}]
+    lines = []
+    res = oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lines.append, sleep=nosleep)
+    assert res["superseded_recovery"] == "r" and host.sent == ["next"]
+    resolved = [p for m, p in host.calls if m == "resolve_recovery"]
+    assert resolved and resolved[0]["recovery_id"] == "r" and "follow-up" in resolved[0]["disposition"]
+    assert host.methods().index("resolve_recovery") < host.methods().index("send")
+    assert any("superseded by this follow-up" in line for line in lines)
+
+
+def test_follow_up_goes_through_an_open_escalation_and_quota_only_warns(tmp_path):
+    """Finding #8 and Dan's ruling (Manager-Session-185): a follow-up to a running seat is never refused for an open
+    escalation (the receipt records it) or for the quota lines (they warn); overage still refuses (billing)."""
+    eid = eid_of()
+    frame = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": NOW + 3600,
+             "unifiedWindows": {"five_hour": {"utilization": 0.97, "resetsAt": NOW + 3600}}}
+    host = FakeHost(tmp_path, live(last_input_uuid="m", pending_escalations=["i"], last_rate_limit_info=frame,
+                                   last_rate_limit_cursor="x:9"))
+    host.health["escalations_at_send"] = "recorded"
+    lines = []
+    oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lines.append, sleep=nosleep)
+    assert host.sent == ["next"]
+    assert any("open escalation(s) go on this follow-up's receipt" in line for line in lines)
+    assert any("never refused for quota" in line for line in lines)
+    host = FakeHost(tmp_path, live(last_input_uuid="m", last_rate_limit_info={**frame, "isUsingOverage": True},
+                                   last_rate_limit_cursor="x:9"))
+    with pytest.raises(SeatError, match="overage") as e:
+        oc_claude.follow_up(eid, "next", host=host, settings=S(), out=lambda _: None, sleep=nosleep)
+    assert e.value.exit_code == oc_backend.EXIT_QUOTA and host.sent == []
 
 
 def test_follow_up_context_target_then_live_send_and_resume_of_a_gone_seat(tmp_path):

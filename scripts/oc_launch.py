@@ -40,7 +40,8 @@ OC_CLAUDE_BACKEND=opencode sends it back to OpenCode) seats the Conductor on CLA
 the local Claude host instead of creating an OpenCode session. Same reservation, title, ignition and one-active rule;
 --variant is required (a Claude effort is fixed at launch). Before anything is written: the composed Conductor prompt
 (claude_headless/seat_prompt.compose_conductor_prompt: the conductor body + ~/AGENTS.md adapted + the native Conductor
-runtime, replace mode; doctrine drift refuses), a usable host (exit 8) and the Max quota guard (exit 6). Then the id is
+runtime, replace mode; doctrine drift warns loudly and is labelled, never refused), a usable host (exit 8) and the Max
+quota guard (exit 6). Then the id is
 preallocated (`cc-…`), the host launches role `conductor` in $HOME with immutable labels (title, program, registry
 number); the launch record's title, role, model and level are verified before the ignition is sent; the host reads the
 model and level back before the send; Claude's echo of the ignition is its acknowledgement. The row is then bound with
@@ -255,11 +256,15 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
 def claude_conductor_labels(*, title: str, program: str, n: int, entry_action: str, quick: bool, choice: dict,
                             composed: dict) -> dict:
     """The immutable host labels of a Claude Conductor (the OpenCode session's title and metadata, in one place)."""
-    return {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
-            "entry_action": entry_action, "quick_program": bool(quick),
-            "manager_session": str(load_config().get("manager_session") or "?"),
-            "model_ref": choice["model_ref"], "variant": choice["effort"], "composer": composed["kind"],
-            "prompt_sha256": composed["prompt_sha256"][:16]}
+    from claude_headless.seat_prompt import drift_label
+    labels = {"title": title, "kind": "conductor", "registry_n": int(n), "program_core": ap_core(program) or "",
+              "entry_action": entry_action, "quick_program": bool(quick),
+              "manager_session": str(load_config().get("manager_session") or "?"),
+              "model_ref": choice["model_ref"], "variant": choice["effort"], "composer": composed["kind"],
+              "prompt_sha256": composed["prompt_sha256"][:16]}
+    if drift := drift_label(composed):
+        labels["prompt_drift"] = drift   # a doctrine drift skipped these overrides (loud at launch, kept here)
+    return labels
 
 
 NOT_CONDUCTOR_KINDS = ("seat", "worker", "helper", "warm")
@@ -310,13 +315,16 @@ async def run(args: argparse.Namespace) -> int:
     briefs: list[str] = args.brief or []
     entry_action = "resume" if args.resume else "seeded"
 
-    # ---- OpenCode reachable first: a launch that cannot create must not reserve a row
+    # ---- OpenCode reachable first: an OpenCode launch that cannot create must not reserve a row. A Claude Conductor
+    # does not need OpenCode: it goes ahead with a warning once the backend is known (below), unless an OpenCode-bound
+    # registry row might still be running (the one-active rule cannot be checked without OpenCode).
+    oc_down = None
     try:
         sessions = oc_sessions()
     except Exception as e:  # noqa: BLE001
-        raise SystemExit(f"OpenCode unavailable: {e}")
+        oc_down, sessions = str(e)[:200] or type(e).__name__, []
     by_id = sessions_by_id(sessions)
-    status_ok, status = oc_status()
+    status_ok, status = oc_status() if oc_down is None else (False, {})
 
     # ---- 1. read the root LIVE; NNN = max+1
     async with Workflowy() as wf:
@@ -394,7 +402,8 @@ async def run(args: argparse.Namespace) -> int:
         records: dict | None = None
         if backend == "claude":
             # Everything a Claude launch needs is checked BEFORE a row is reserved: the level, the composed prompt
-            # (doctrine drift refuses), a usable host and the Max quota guard (a dry run reports a refusal instead).
+            # (doctrine drift warns loudly and goes ahead), a usable host and the Max quota guard (a dry run reports
+            # a refusal instead).
             from claude_headless.seat_prompt import compose_conductor_prompt
             try:
                 choice = oc_backend.claude_launch_choice(model=args.model, variant=args.variant)
@@ -411,12 +420,16 @@ async def run(args: argparse.Namespace) -> int:
                     print(f"⚠️  pending: a real launch would refuse now: {e}")
             except oc_backend.SeatError as e:
                 raise SystemExit(oc_backend.report(e, sys.stdout)) from None
-            for w in composed["warnings"]:
-                print(f"⚠️  {w}")
+            oc_backend.composition_warnings(composed)
             provider, model_id = "anthropic", choice["model"]
             args.variant = choice["effort"]
         else:
             provider, model_id = parse_model(args.model)
+        if oc_down and backend != "claude":
+            raise SystemExit(f"OpenCode unavailable: {oc_down}")
+        if oc_down:
+            print(f"⚠️  OpenCode is unavailable ({oc_down}): a Claude Conductor does not need it, so the launch goes "
+                  "ahead; OpenCode sessions are not glanced at (an OpenCode-bound registry row still refuses below)")
         if backend != "claude" and not args.variant:
             print("⚠️  no --variant: this conductor gets NO thinking level, so the provider's default applies (a silent "
                   "choice, like a default model). Name one (low|medium|high|xhigh|max) unless that is obviously fine.")
@@ -488,9 +501,16 @@ async def run(args: argparse.Namespace) -> int:
                      and status_ok and status.get(row_session_id(r), "idle") != "idle"
                      and not (me is not None and row_session_id(r) == me_id)]
         cc_busy, cc_unknown = claude_busy_rows(rows, records, me_id)
-        if (busy_rows or cc_busy or cc_unknown) and not args.force:
+        # OpenCode down: an OpenCode-bound row not marked stopped may still be running, and nobody can tell.
+        oc_unknown = [r for r in rows if oc_down and row_backend(r) == "opencode"
+                      and str(r.get("state") or "").strip() != "stopped"
+                      and not (me is not None and row_session_id(r) == me_id)]
+        if (busy_rows or cc_busy or cc_unknown or oc_unknown) and not args.force:
             for r in busy_rows:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} session {row_session_id(r)} is still BUSY")
+            for r in oc_unknown:
+                print(f"❌ registry row -{int(r.get('number') or 0):03d} OpenCode Conductor {row_session_id(r)}: UNKNOWN "
+                      f"whether it still runs (OpenCode is unavailable: {oc_down})")
             for r, why in cc_busy:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)} is still BUSY ({why})")
             for r, why in cc_unknown:

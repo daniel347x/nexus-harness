@@ -48,7 +48,8 @@ HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/o
 """How messages name a follow-on command; a wrapping script (oc_seat, U1b) may set its own."""
 
 RULE = "-" * 96
-UNSENT_GRACE = 900.0   # start's own observation budgets (ready 600 s + acknowledgement 120 s) plus margin
+READY_BUDGET = 3600.0  # how long start/follow-up watch a launch become ready before handing it back (never a kill)
+UNSENT_GRACE = READY_BUDGET + 300.0   # start's own observation budgets (ready + acknowledgement 120 s) plus margin
 
 
 # ------------------------------------------------------------------------------------ reading a record
@@ -136,8 +137,8 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
         return "running", ["the process exited; its output is still draining"]
     escalations = record.get("pending_escalations") or []
     if escalations:
-        return "attention", [f"{len(escalations)} pending escalation(s) awaiting a disposition (its Send stays "
-                             "blocked until then)"]
+        return "attention", [f"{len(escalations)} pending escalation(s) awaiting a disposition (a follow-up is still "
+                             "accepted and records them on its receipt)"]
     if record.get("recovery_attempt_failed"):
         return "attention", ["an automatic recovery failed; inspect, then resolve it"]
     if not record.get("last_input_uuid"):
@@ -261,16 +262,19 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 #   id=oc-claude@wait_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observes one launch until ready with the initial applied settings read back; a blocked/failed launch is attention, a long initialize is reported after an observation budget, never killed.,
+#   comment=Observes one launch until ready with the initial applied settings read back (an unverifiable readback is ready with a loud warning; a positively different one is attention); a long initialize is reported every 30 s for up to an hour, never killed.,
 # ]
-def wait_ready(host: HostConnection, eid: str, *, budget: float = 600.0, out: Callable = print, poll: float = 0.5,
-               sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
+def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, out: Callable = print,
+               poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
     t0 = clock()
     shown = 0
     while True:
         record = host.call("state", execution_id=eid)
         state = record.get("state")
         if state == "ready" and not record.get("setting_control_pending") and not record.get("settings_mismatch"):
+            if record.get("settings_unverified"):
+                out(f"⚠️  {eid}: {record.get('settings_unverified_disclosure') or 'settings unverified'} — sending "
+                    f"anyway (nothing names a different model or effort); `{HINT} info {eid}` shows it")
             return record
         if record.get("settings_mismatch"):
             raise SeatError(f"❌ {eid}: the initial settings readback did not verify {record.get('requested_model')} · "
@@ -329,6 +333,12 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
 def host_steers(host: HostConnection) -> bool:
     """The host accepts a steer mid-turn (its `steer` method); a host started before it refuses one."""
     return "steer" in ((getattr(host, "health", None) or {}).get("implemented") or [])
+
+
+def host_records_escalations(host: HostConnection | None) -> bool:
+    """The host records a seat's open escalations on the Send's receipt instead of refusing the Send; a host started
+    before that change (until Dan's next guarded host restart) still refuses."""
+    return ((getattr(host, "health", None) or {}).get("escalations_at_send") == "recorded")
 
 
 # @beacon[
@@ -396,8 +406,8 @@ def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str
           owning_conductor: str | None = None, context_target: float | None = None, labels: dict | None = None,
           execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
-          ready_budget: float = 600.0, ack_budget: float = 120.0, poll: float = 0.5, sleep: Callable = time.sleep,
-          clock: Callable = time.monotonic) -> dict:
+          ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
+          sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
@@ -603,6 +613,11 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))
     for reason in s["reasons"]:
         out(f"   - {reason}")
+    if record.get("settings_unverified"):
+        out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
+    if labels.get("prompt_drift"):
+        out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
+            f"wording): {labels['prompt_drift']}")
     out("   " + _context_line(context_report(host, eid, record)))
     out("   " + _quota(host))
     for line in _escalation_lines(host, eid, record) + _result_lines(s["last_result"], tail, record):
@@ -628,13 +643,16 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A follow-up to an IDLE Claude seat: refuses busy/recovering/escalated/unknown, context check (exit 3 at/past target), quota guard, host resume (same UUID) when the process is gone, then send + acknowledged.,
+#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; a still-scheduled recovery is superseded (cancelled with a note), open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn, host resume (same UUID) when the process is gone, then send + acknowledged.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
-              out: Callable = print, ready_budget: float = 600.0, ack_budget: float = 120.0, poll: float = 0.5,
+              out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
               sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
-    """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context"}."""
+    """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context", "superseded_recovery"}.
+    A still-scheduled automatic recovery is superseded (the follow-up replaces its `continue`); one that is claimed or
+    accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
+    Conductor writing is their addressee, and the host records them on the receipt."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the follow-up message is empty")
     host = host or connect()
@@ -644,16 +662,25 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
         raise SeatError(f"❌ {eid} is a Manager conversation: Dan writes to it through the pane, never a script")
     if record.get("owner") == "unknown" or record.get("state") == "ownership_unknown":
         raise SeatError(f"❌ {eid}: ownership unknown; no second writer. Wait for the host to reconcile it.", EXIT_UNKNOWN)
-    if record.get("pending_recovery"):
-        raise SeatError(f"❌ {eid} has a scheduled automatic recovery ({record['pending_recovery']}): it will wake on its "
-                        f"own. To follow up instead, first `{HINT} cancel {eid} --note \"…\"` (that also closes it), "
-                        "then follow up.")
-    if seat_busy(record):
-        raise SeatError(f"❌ {eid} is busy ({'; '.join(busy_reasons(record)) or record.get('state')}): a follow-up goes "
-                        f"only to an idle seat; `{HINT} wait {eid}` first (Claude Send is idle-only).")
-    if record.get("pending_escalations"):
-        raise SeatError(f"❌ {eid} has {len(record['pending_escalations'])} pending escalation(s): its Send stays blocked "
-                        f"until they are dispositioned (`{HINT} info {eid}`, then `{HINT} resolve …`).", EXIT_ATTENTION)
+    rid = record.get("pending_recovery")
+    recovery = _recovery(host, eid, record) if rid else None
+    if rid and (recovery or {}).get("status") in ("claimed", "accepted"):
+        raise SeatError(f"❌ {eid}: automatic recovery {rid} is sending its `continue` right now; `{HINT} wait {eid}`, "
+                        "then follow up", EXIT_RUNNING)
+    # A scheduled (or blocked) recovery is superseded below, so it is not "busy" here.
+    busy_view = {**record, "pending_recovery": None} if rid else record
+    if seat_busy(busy_view):
+        raise SeatError(f"❌ {eid} is busy ({'; '.join(busy_reasons(busy_view)) or record.get('state')}): a follow-up "
+                        f"goes only to an idle seat; `{HINT} wait {eid}` first (Claude Send is idle-only).")
+    escalations = record.get("pending_escalations") or []
+    if escalations and not host_records_escalations(host):
+        raise SeatError(f"❌ {eid} has {len(escalations)} pending escalation(s), and this Claude host (started before "
+                        "escalations stopped blocking a seat's Send; that activates at Dan's next guarded host restart) "
+                        f"withholds the Send until they are dispositioned (`{HINT} info {eid}`, then `{HINT} resolve …`).",
+                        EXIT_ATTENTION)
+    if escalations:
+        out(f"⚠️  {eid}: {len(escalations)} open escalation(s) go on this follow-up's receipt (`{HINT} info {eid}`); "
+            "resolve them once handled")
     if record.get("state") == "launch_failed" or not record.get("initialized") and record.get("owner") == "gone" \
             and not record.get("last_input_uuid"):
         raise SeatError(f"❌ {eid} never started (state {record.get('state')}); start a fresh seat instead.")
@@ -664,9 +691,20 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             raise SeatError(f"⛔ {eid} is at or past its context target: do NOT follow up. Start a fresh seat with the "
                             "continuation as its task (or pass force).", EXIT_CONTEXT)
     resumed = False
+    superseded = None
     with start_lock(host):
         if enforce_quota:
-            quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out)
+            quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
+                        follow_up=True)
+        if rid:
+            # The follow-up replaces the scheduled `continue`: cancel it first (the host refuses if it has just
+            # been claimed), so it can neither race the resume below nor wake the seat a second time.
+            host.call("resolve_recovery", execution_id=eid, recovery_id=rid,
+                      disposition="superseded by an oc_claude follow-up (the follow-up replaces its continue)")
+            superseded = rid
+            out(f"⏭️  {eid}: automatic recovery {rid} ({(recovery or {}).get('status') or '?'}) superseded by this "
+                "follow-up")
+            record = host.call("state", execution_id=eid)
         if record.get("state") == "input_closing" or record.get("owner") == "draining":
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("owner") == "gone":
@@ -681,7 +719,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''})")
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "resumed": resumed,
-            "context": ctx}
+            "context": ctx, "superseded_recovery": superseded}
 
 
 # ------------------------------------------------------------------------------------ sockets

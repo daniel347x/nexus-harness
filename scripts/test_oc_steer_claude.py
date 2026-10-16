@@ -112,8 +112,14 @@ def test_the_gate_mirrors_the_hosts_send_gate():
     assert g({**gone, "last_input_uuid": None})[0] == "refuse"                                # never started
     assert g({**base, "role": "Manager"})[0] == "refuse"
     assert g({**base, "owner": "unknown"})[0] == "refuse"
+    # An open escalation never refuses (finding #8): the sender is its addressee, the host records it on the receipt.
     verdict, why = g({**base, "pending_escalations": ["inc-1"]})
-    assert verdict == "refuse" and "seat resolve" in why
+    assert verdict == "open" and "1 open escalation(s) go on this message's receipt, not a block" in why
+    assert g({**base, "pending_escalations": ["inc-1"], "native_session_state": "running",
+              "primary_turn_open": True})[0] == "steer"
+    # ... except on a host started before that change, which still refuses (until the guarded restart)
+    verdict, why = g({**base, "pending_escalations": ["inc-1"]}, records_escalations=False)
+    assert verdict == "refuse" and "seat resolve" in why and "guarded host restart" in why
     assert g({**base, "state": "launch_failed"})[0] == "refuse"
 
 

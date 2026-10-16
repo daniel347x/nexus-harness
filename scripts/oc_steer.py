@@ -329,9 +329,28 @@ def _turn_reason(record: dict) -> str | None:
 #   id=oc_steer@claude_gate,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (Manager, unknown ownership, escalation).,
+#   comment=Can a steer reach a Claude session now? The host's Send gate read off one record: open (idle or waiting in background; supersedes a scheduled recovery) · resume (process ended) · wait (own turn open: --queue) · refuse (Manager, unknown ownership, failed launch). An open escalation is noted, never a refusal (the host records it on the receipt).,
 # ]
-def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True) -> tuple[str, str]:
+def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True,
+                records_escalations: bool = True) -> tuple[str, str]:
+    """Whether a message can reach this Claude Code session now (see _claude_gate). Open escalations never refuse: the
+    sender is their addressee, so the host records them on the message's receipt; the reason says so.
+    `records_escalations=False` (oc_claude.host_records_escalations: a host started before that change) keeps the old
+    host's refusal until Dan's next guarded host restart."""
+    verdict, reason = _claude_gate(record, recovery, steers=steers)
+    escalations = record.get("pending_escalations") or []
+    if escalations and verdict in ("open", "steer", "resume") and not records_escalations:
+        return "refuse", (f"{len(escalations)} escalation(s) await a disposition, and this Claude host (started before "
+                          "escalations stopped blocking a seat's Send; that activates at Dan's next guarded host "
+                          f"restart) withholds every message until then: `oc.sh seat info {record.get('execution_id')}`, "
+                          "then `oc.sh seat resolve … --incident … --note …`")
+    if escalations and verdict in ("open", "steer", "resume"):
+        reason += (f" · {len(escalations)} open escalation(s) go on this message's receipt, not a block "
+                   f"(`oc.sh seat info {record.get('execution_id')}`, then `oc.sh seat resolve …`)")
+    return verdict, reason
+
+
+def _claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = True) -> tuple[str, str]:
     """Whether a message can reach this Claude Code session now: the host's own Send gate (NativeSession.send) read
     off one host record, plus what waiting would or would not fix. → (verdict, plain reason):
       open    the host accepts a message now: idle, or its own turn closed while it waits on background tasks (a
@@ -343,7 +362,7 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
       wait    it is starting, closing, reading back settings or sending a recovery's `continue` (or, its turn
               closed or the host predating the steer, inside a native API retry): the host withholds the message
               until that clears; --queue waits for it
-      refuse  nothing a wait fixes: a Manager, unknown ownership, an escalation awaiting a disposition, a failed launch."""
+      refuse  nothing a wait fixes: a Manager, unknown ownership, a failed launch or a positive settings mismatch."""
     eid = record.get("execution_id")
     owner, state = record.get("owner"), record.get("state")
     if record.get("role") == "Manager":
@@ -353,10 +372,6 @@ def claude_gate(record: dict, recovery: dict | None = None, *, steers: bool = Tr
     if owner == "unknown" or state == "ownership_unknown":
         return "refuse", ("ownership unknown: the host lost sight of its process (a host restart or crash); no second "
                           "writer until the host reconciles it")
-    escalations = record.get("pending_escalations") or []
-    if escalations:
-        return "refuse", (f"{len(escalations)} escalation(s) await a disposition, and the host withholds every message "
-                          f"until then: `oc.sh seat info {eid}`, then `oc.sh seat resolve {eid} --incident … --note …`")
     if state in ("launch_failed", "launch_blocked") or record.get("settings_mismatch"):
         return "refuse", f"its launch did not complete ({state}{', settings mismatch' if record.get('settings_mismatch') else ''})"
     rid = record.get("pending_recovery")
@@ -413,7 +428,8 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
     t0 = clock()
     while True:
         record = host.call("state", execution_id=eid)
-        verdict, reason = claude_gate(record, claude_recovery(host, eid, record))   # `steer` = still mid-turn here
+        verdict, reason = claude_gate(record, claude_recovery(host, eid, record),   # `steer` = still mid-turn here
+                                      records_escalations=oc_claude.host_records_escalations(host))
         if verdict in ("open", "resume"):
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
@@ -467,7 +483,8 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     steers = oc_claude.host_steers(host)
-    verdict, reason = claude_gate(record, claude_recovery(host, eid, record), steers=steers)
+    verdict, reason = claude_gate(record, claude_recovery(host, eid, record), steers=steers,
+                                  records_escalations=oc_claude.host_records_escalations(host))
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
     if is_worker:

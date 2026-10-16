@@ -160,17 +160,16 @@ def test_unknown_escalation_and_operator_disposition(tmp_path,role,target):
             assert incident['escalation']['owning_conductor']=='[ap:CONDUCTOR]'
             assert incident['escalation']['status']=='pending'
             assert not host.store.records('recoveries')
+            # A Manager's escalation is addressed to Dan, a seat's to its owning Conductor: either way the
+            # sender is the addressee, so the Send proceeds and the receipt records which escalations were open
+            # (finding #8; the Manager since the guard sweep). The escalation stays listed until resolved.
+            receipt = await session.send(str(uuid.uuid4()), 'x','x')
+            assert receipt['escalations_open_at_send'] == [incident['incident_id']]
+            assert session.record['pending_escalations'] == [incident['incident_id']]
             if role == 'Manager':
-                # Guard sweep: a Manager's escalation is addressed to Dan, who is the sender; his
-                # Send proceeds and the receipt records which escalations were open at the time.
-                receipt = await session.send(str(uuid.uuid4()), 'x','x')
-                assert receipt['escalations_open_at_send'] == [incident['incident_id']]
                 return
-            with pytest.raises(RuntimeError,match='escalation'):
-                await session.send(str(uuid.uuid4()), 'x','x')
             host.supervisor.resolve_incident(session.sid, incident['incident_id'], 'Operator inspected fixture; next turn authorized')
             assert not session.record['pending_escalations']
-            await session.send(str(uuid.uuid4()), 'next','next')
         finally:
             await cleanup(host)
     asyncio.run(scenario())

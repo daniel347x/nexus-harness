@@ -122,6 +122,27 @@ def retry_due(event, now):
     return max(candidates) if candidates else (now + DEFAULT_RETRY_DELAY, 'conservative_one_hour')
 
 
+RECOVERY_BLOCKING_CATEGORIES = ('auth', 'financial_entitlement', 'recovery_failed', 'execution_model_mismatch')
+"""Escalations that stop every automatic continue of their session, whatever input they name: no login, a billing or
+entitlement problem (no API/overage spend), a recovery that already failed (no resend storm), a native model that
+differs from the applied one (cost)."""
+
+
+def recovery_escalations(store, record, recovery):
+    """The pending escalations that concern this recovery: a blocking category, or an incident naming one of the
+    recovery's own source inputs. Any other open escalation (an old unrelated error, a settings warning) never
+    silently disables a later capacity or crash recovery; it stays listed for its own disposition."""
+    sid = record.get('native_uuid') or recovery['execution_id'][3:]
+    mids = set(recovery.get('source_message_uuids') or [])
+    related = []
+    for key in record.get('pending_escalations') or []:
+        body = store.get('incidents', sid, key) or {}
+        if (body.get('category') in RECOVERY_BLOCKING_CATEGORIES or key == recovery.get('recovery_id')
+                or mids & set(body.get('message_uuids') or [])):
+            related.append(key)
+    return related
+
+
 def escalation(record, category):
     target = 'Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement') else 'owning_conductor'
     return {'status': 'pending', 'target': target,
@@ -302,7 +323,7 @@ class Supervisor:
             sid = recovery['execution_id'][3:]
             record = self.host.state(sid)
             if (record.get('native_retry_active') or record.get('background_unsettled')
-                    or record.get('pending_escalations') or record.get('infrastructure_error')):
+                    or recovery_escalations(self.store, record, recovery) or record.get('infrastructure_error')):
                 continue
             session = self.host.sessions.get(sid)
             if recovery['reason'] == 'crash' or record.get('owner') == 'gone':
@@ -330,8 +351,8 @@ class Supervisor:
                 await asyncio.sleep(.05)  # pending native initialize/readback has no deadline
             if session.record.get('native_retry_active') or session.record.get('background_unsettled'):
                 raise RuntimeError('native work became unsettled; no recovery input sent')
-            if session.record.get('settings_mismatch') or session.record.get('pending_escalations'):
-                raise RuntimeError('unverified settings/escalation; recovery input withheld')
+            if session.record.get('settings_mismatch') or recovery_escalations(self.store, session.record, recovery):
+                raise RuntimeError('settings mismatch or an escalation about this recovery; recovery input withheld')
             for mid in recovery['source_message_uuids']:
                 receipt = self.store.get('receipts', sid, mid)
                 if receipt and not receipt.get('completed'):

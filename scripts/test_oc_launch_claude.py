@@ -384,10 +384,24 @@ def test_dry_run_and_the_admission_checks_write_nothing(env, monkeypatch):
     assert code == oc_backend.EXIT_QUOTA and not env.wf.edits
     code, out = launch(dry_run=True)                                                    # a dry run reports it instead
     assert code == 0 and "a real launch would refuse now" in out
+    # Doctrine drift (finding #2) never refuses: the dry run goes ahead, and the label would carry the skipped override.
     monkeypatch.setattr(sp, "CONDUCTOR_OVERRIDES", (("x", "no such doctrine text", "y"),))
     env.host.records.pop(eid_of(8))
-    code, _ = refused()
-    assert code == 1 and not env.wf.edits and not env.host.records                    # drift: nothing started
+    code, out = launch(dry_run=True)
+    assert code == 0 and "DRY RUN" in out and '"prompt_drift": "conductor:x"' in out and not env.wf.edits
+
+
+def test_a_claude_conductor_launches_while_opencode_is_down_unless_an_opencode_row_may_still_run(env, monkeypatch):
+    """Finding #5: a Claude Conductor does not need OpenCode. With OpenCode down it launches with a warning, unless an
+    OpenCode-bound registry row not marked stopped might still be running (the one-active rule needs OpenCode)."""
+    def down(**_):
+        raise OSError("connection refused")
+    monkeypatch.setattr(oc_launch, "oc_sessions", down)
+    code, out = launch(dry_run=True)
+    assert code == 0 and "OpenCode is unavailable" in out and "DRY RUN" in out
+    env.wf.note = env.wf.note.replace("state: stopped", "state: running", 1)     # the old OpenCode row may still run
+    code, out = refused()
+    assert "UNKNOWN whether it still runs (OpenCode is unavailable" in out and not env.wf.edits
 
 
 def test_a_launch_record_that_does_not_verify_is_never_ignited(env, monkeypatch):

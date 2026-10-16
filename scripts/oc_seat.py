@@ -615,7 +615,12 @@ def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
     core = ap_core(socket) or socket
     ok, status = oc_status()
     hits = []
-    for s in oc_sessions():
+    try:
+        sessions = oc_sessions() if ok else []
+    except Exception as e:  # noqa: BLE001 - OpenCode down or restarting: its seats are unknown, never a traceback
+        print(f"  (note: OpenCode's session list is unavailable: {str(e)[:160]})", flush=True)
+        ok, sessions = False, []
+    for s in sessions:
         md = s.get("metadata") or {}
         on = md.get("socket") or ""
         if md.get("kind") in ("seat", "helper") and (ap_core(on) or on) == core and s.get("id") in status:
@@ -779,15 +784,20 @@ def fork_boundary(messages: list[dict]) -> str | None:
     return messages[last + 1].get("id") if last + 1 < len(messages) else None
 
 
-def guard_socket(socket: str, force: bool) -> None:
-    """One running session per socket: refuse while another is busy on it, and refuse when the server's busy list
-    cannot be read (a quick start is never a guess). --force overrides both."""
+def guard_socket(socket: str, force: bool, *, claude: bool = False) -> None:
+    """One running session per socket: refuse while another is busy on it. An OpenCode start also refuses when
+    OpenCode's busy list cannot be read (it needs that server anyway). A Claude start (`claude=True`) does not need
+    OpenCode: an unreadable OpenCode list is a loud warning and the Claude half of the check still runs, mirroring an
+    OpenCode start whose Claude host does not answer. --force overrides the refusals."""
     known, busy = busy_seats_on_socket(socket)
     if busy and not force:
         rows = "\n".join(f"   {s['id']} · {(s.get('title') or '')[:80]} · BUSY" for s in busy)
         raise SystemExit(f"❌ refusing to start: socket {socket} already has a session that is still running:\n{rows}\n"
                          f"   Wait for it (`oc_seat wait {busy[0]['id']}`), or `--force` only if you are certain.")
-    if not known and not force:
+    if not known and claude:
+        print(f"⚠️  OpenCode does not answer, so OpenCode seats on {socket} were not checked (the Claude seats were); "
+              "starting the Claude session anyway", flush=True)
+    elif not known and not force:
         raise SystemExit("❌ could not read /api/session/active, so whether a session is already running on "
                          f"{socket} is unknown: nothing started (`--force` only if you are certain)")
 
@@ -876,16 +886,26 @@ def quick_parent(handle: str) -> tuple[str, str | None]:
 
 
 def compose_quick_prompt(agent: str) -> dict:
-    """The Claude quick worker's system prompt (claude_headless.seat_prompt); doctrine drift → a SeatError, nothing
-    started. Residual OpenCode-only text is printed, not fatal."""
+    """The Claude quick worker's system prompt (claude_headless.seat_prompt). Doctrine drift is a loud warning on
+    stderr and the seat's `prompt_drift` label, never a refusal; residual OpenCode-only text is printed. Only a prompt
+    that cannot be composed at all (no agent file, an empty doctrine) is a SeatError, nothing started."""
     from claude_headless.seat_prompt import compose_quick_worker_prompt
     try:
         composed = compose_quick_worker_prompt(agent)
     except ValueError as e:
         raise oc_backend.SeatError(f"❌ {e}") from None
-    for w in composed["warnings"]:
-        print(f"⚠️  {w}", flush=True)
+    oc_backend.composition_warnings(composed)
     return composed
+
+
+def prompt_labels(composed: dict) -> dict:
+    """The composer facts a Claude seat's labels carry: composer kind, prompt hash and, after a doctrine drift, the
+    skipped overrides (`prompt_drift`, shown by `oc_seat info`)."""
+    from claude_headless.seat_prompt import drift_label
+    labels = {"composer": composed["kind"], "prompt_sha256": composed["prompt_sha256"][:16]}
+    if drift := drift_label(composed):
+        labels["prompt_drift"] = drift
+    return labels
 
 
 # @beacon[
@@ -908,7 +928,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     parent_program = None
     if parent_seat:
         parent_seat, parent_program = quick_parent(parent_seat)
-    guard_socket(socket, force)
+    guard_socket(socket, force, claude=True)
     if not program and parent_seat:
         program = parent_program
     composed = compose_quick_prompt(agent)
@@ -918,8 +938,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     who = "helper" if helper else "worker"
     full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {title or socket}".strip()
     labels = {"title": full_title, "kind": kind, "quick": True, "manager_session": manager_session(),
-              "variant": choice["effort"], "model_ref": choice["model_ref"], "composer": composed["kind"],
-              "prompt_sha256": composed["prompt_sha256"][:16]}
+              "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if parent_seat:
         labels["parent_seat"] = parent_seat
     if cond:
@@ -949,7 +968,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@validate_claude_quick,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=oc_quick's read-only admission for a Claude quick worker before any write: model/level, the composed prompt (doctrine drift), the host and the Max quota guard + seat cap; a dry run reports what a real launch would refuse.,
+#   comment=oc_quick's read-only admission for a Claude quick worker before any write: model/level, the composed prompt (doctrine drift warns), the host and the Max quota guard + seat cap; a dry run reports what a real launch would refuse.,
 # ]
 def validate_claude_quick(agent: str, *, dry_run: bool = False) -> dict:
     """Read-only checks for a Claude quick worker, run before a quick program writes anything (oc_quick): the agent's
@@ -1190,15 +1209,14 @@ def validate_cast_runtime(model_ref: dict, agent: str) -> None:
 
 
 def compose_cast_prompt(agent: str) -> dict:
-    """A Claude fresh seat's system prompt (claude_headless.seat_prompt.compose_cast_worker_prompt); doctrine drift →
-    a SeatError, nothing started. Residual OpenCode-only text is printed, not fatal."""
+    """A Claude fresh seat's system prompt (claude_headless.seat_prompt.compose_cast_worker_prompt). Same warnings and
+    refusals as compose_quick_prompt: doctrine drift warns loudly, never refuses."""
     from claude_headless.seat_prompt import compose_cast_worker_prompt
     try:
         composed = compose_cast_worker_prompt(agent)
     except ValueError as e:
         raise oc_backend.SeatError(f"❌ {e}") from None
-    for w in composed["warnings"]:
-        print(f"⚠️  {w}", flush=True)
+    oc_backend.composition_warnings(composed)
     return composed
 
 
@@ -1268,15 +1286,14 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
     Role `worker` (the host's seat policy: append, Bash/Read/Edit/Write/Grep/Glob/TaskStop, no Agent) for a worker and
     a lead seat alike; the first message says which."""
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
-    guard_socket(socket, force)
+    guard_socket(socket, force, claude=True)
     composed = compose_cast_prompt(agent)
     cond = conductor_of(program) if lookup_conductor else None
     who = "LEAD SEAT" if lead else "WORKER"
     full_title = f"{title_prefix(program, cond)} ▸ {'seat' if lead else 'worker'} · {title or socket}".strip()
     labels = {"title": full_title, "kind": "seat", "fresh": True, "seat_role": "lead" if lead else "worker",
               "manager_session": manager_session(),
-              "variant": choice["effort"], "model_ref": choice["model_ref"], "composer": composed["kind"],
-              "prompt_sha256": composed["prompt_sha256"][:16]}
+              "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if cond:
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
     eid = oc_claude.new_execution_id()
@@ -1520,13 +1537,15 @@ def cmd_info(a) -> int:
     code, s = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(s, dict):
         raise SystemExit(f"❌ {sid}: GET → {code}")
-    _, status = oc_status()
+    status_ok, status = oc_status()
     md = s.get("metadata") or {}
     msgs = oc_messages(sid)
-    print(f"ℹ️  {sid} · {'BUSY' if sid in status else 'idle'} · {s.get('title') or ''}")
+    # An unreadable busy list is "?", never "idle": a running seat must not look finished.
+    state = "BUSY" if sid in status else "idle" if status_ok else "? (busy list unreadable)"
+    print(f"ℹ️  {sid} · {state} · {s.get('title') or ''}")
     print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
           f"model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
-          + ("" if sid in status else f" · last outcome {outcome_of(msgs)}"))
+          + ("" if sid in status or not status_ok else f" · last outcome {outcome_of(msgs)}"))
     rs = proxy_retry_state(sid)
     if rs:
         print("   " + fmt_retry_state(rs))

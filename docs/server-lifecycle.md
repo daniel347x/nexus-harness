@@ -12,7 +12,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ```
 
 The script:
-1. Requires the Workflowy MCP daemon the config dials (the Windows-hosted daemon) to be reachable.
+1. Checks that the Workflowy MCP daemon the config dials (the Windows-hosted daemon) is reachable. If it is not, it
+   warns loudly and restarts anyway (the agents stay reachable); the run then ends `READY WITHOUT WORKFLOWY MCP`
+   instead of `READY`: start the daemon, then restart again.
 2. **Checks the candidate config** on a throwaway `opencode serve` (port 4098, its own config, data and state homes,
    its own password): any configuration diagnostic, any plugin that fails to load, or any repo agent missing from
    `/api/agent` refuses the restart. OpenCode itself does not reject a bad config: it drops the bad value (or the

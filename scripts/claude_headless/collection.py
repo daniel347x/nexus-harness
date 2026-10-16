@@ -293,8 +293,15 @@ def process_tree_refusal(session, revision, *, descendants_fn=process_descendant
     others = [row for row in seen if not context_helper(row.get('argv'))]
     if others:
         return ('child process(es) other than the context helper: ' + '; '.join(
-            f"{row['pid']} {' '.join(row.get('argv') or ['?'])[:120]}" for row in others)), seen
+            f"{row['pid']} {command_line(row.get('argv'))}" for row in others)), seen
     return None, seen
+
+
+def command_line(argv, limit=400):
+    """A child's command for a refusal reason. A long one keeps its head and its tail, where the script and its
+    arguments are: a long interpreter or virtualenv path must never crop away the very name the operator needs."""
+    text = ' '.join(argv or ['?'])
+    return text if len(text) <= limit else text[:120] + ' … ' + text[-(limit - 123):]
 
 
 # @beacon[

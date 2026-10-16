@@ -17,19 +17,23 @@ Policy this module implements:
   held only around issuing a setter, so issuing serializes with Send.
 * **A receipt is not settlement.** An interrupt receipt names the native result/task evidence
   still required (:func:`interrupt_settlement`); it never completes the human input.
-* **Uncertain settings keep Send blocked.** ``setting_control_pending`` is persisted before a
-  setter is queued and is cleared only by a readback whose native effective model/effort matches
-  the request (or an explicit same-value no-op). A fresh launch/resume gate with no setter is
-  verified against the launch-fixed ``requested_model``/``requested_effort`` (state
-  ``awaiting_initial_readback`` until then). A cancelled/disconnected caller, a native error
-  reply, an unusable readback or a differing effective value keeps the gate closed and discloses
-  why: no secretly remapped Send.
+* **A different choice keeps Send blocked; an unverifiable one warns.** ``setting_control_pending``
+  is persisted before a setter is queued. A readback whose native applied model/effort matches the
+  request (or an explicit same-value no-op) clears it; one that positively names a different model
+  or effort keeps it closed and discloses both: no secretly remapped Send. A readback that cannot
+  verify the choice (an incomplete or reshaped reply, a failed get_settings, a value this code does
+  not recognize) is NOT a difference: :func:`open_unverified` opens the gate with a loud, durable
+  ``settings_unverified`` warning, so a Claude Code update can never close Send for good. A fresh
+  launch/resume gate with no setter is verified against the launch-fixed
+  ``requested_model``/``requested_effort`` (state ``awaiting_initial_readback`` until then). A
+  setter still in flight, refused by the native, or lost with its caller stays closed until a readback.
 * **Nothing is silently applied.** Every method returns its durable receipt, and every receipt
   stays reachable through the host's existing ``control_receipt`` (same ``controls`` index).
-* **Readbacks are strict.** The native ``applied.model`` AND ``applied.effort`` are both
-  required; an ``effective``-only or incomplete reply is acknowledged but unverified, never
-  applied. An explicit native model name must match exactly; only ``haiku``/``sonnet``/``opus``/
-  ``fable`` resolve to a narrower ``claude-*`` name.
+* **Readbacks verify only what they name.** Only the native ``applied.model`` / ``applied.effort``
+  can verify a choice; a value missing from ``applied`` (an ``effective``-only reply) is
+  unverifiable, never applied. An explicit native model name must match exactly or up to a
+  release-date suffix; only ``haiku``/``sonnet``/``opus``/``fable`` resolve to a narrower
+  ``claude-*`` name (:func:`compare_model`, :func:`compare_effort`).
 * **The whole choice is verified.** A model operation may not silently alter effort (and vice
   versa): the dimension the request did not name is checked against the unchanged baseline. A
   mismatch sets ``settings_mismatch``, is recorded with both values, and is reported.
@@ -55,7 +59,7 @@ __all__ = [
     'CONTROL_METHODS', 'SETTING_METHODS', 'POLL_SECONDS', 'dispatch_control', 'read_settings',
     'settings_gate', 'restore_setting_gate', 'reconcile_setting_state', 'resolve_readback',
     'receipt', 'interrupt_settlement', 'model_matches', 'effort_matches', 'parse_readback',
-    'escalate_control_incident', 'await_control',
+    'escalate_control_incident', 'await_control', 'compare_model', 'compare_effort', 'open_unverified',
 ]
 
 CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings')
@@ -70,11 +74,20 @@ POLL_SECONDS = 0.25
 MODEL_ALIASES = ('haiku', 'sonnet', 'opus', 'fable')
 """The documented family aliases; an alias may resolve to a narrower claude-* name, nothing else."""
 
-SETTLED_STATES = ('applied', 'no_op_applied', 'superseded', 'replied', 'refused', 'unsupported')
+SETTLED_STATES = ('applied', 'no_op_applied', 'applied_unverified', 'superseded', 'replied', 'refused', 'unsupported')
 """Terminal receipt states a later cancellation must not downgrade."""
 
-CLEARED_SETTING_STATES = ('applied', 'no_op_applied', 'superseded')
-"""States in which a setting operation no longer blocks Send."""
+CLEARED_SETTING_STATES = ('applied', 'no_op_applied', 'applied_unverified', 'superseded')
+"""States in which a setting operation no longer blocks Send. ``applied_unverified``: the readback could not
+verify the choice but named nothing different, so Send is open with a loud warning (``settings_unverified``)."""
+
+UNVERIFIABLE_READBACK_STATES = ('refused', 'unsupported')
+"""A get_settings that itself failed (a native error reply, or a reply status this code does not know): the
+choice cannot be verified, which is not evidence that it differs."""
+
+OPENABLE_SETTING_STATES = ('replied', 'uncertain', 'unverified', 'unsupported')
+"""Setter states an unverifiable readback may open (with a warning): nothing in them positively names a different
+choice. ``pending`` (still in flight), ``mismatch`` and ``refused`` (the native said no) stay blocked."""
 
 UNRESOLVED_SETTING_STATES = ('pending', 'replied', 'mismatch', 'refused', 'unsupported',
                              'unverified', 'uncertain')
@@ -129,34 +142,67 @@ def _reject_leftovers(params):
         raise ValueError(f'unexpected control params: {sorted(params)}')
 
 
-def model_matches(requested, applied):
-    """A requested model matches the native applied model exactly, or through a known alias.
+_DATED = re.compile(r'(.+?)[-@](\d{8})')
+"""A model id with a release-date suffix (``claude-opus-5-5-20261001``): the same model as its base id."""
 
-    Only the documented family aliases (``haiku``/``sonnet``/``opus``/``fable``) may resolve to a narrower
-    ``claude-<alias>…`` native name. An explicit native name must match exactly: a suffixed
-    remap such as ``claude-haiku-4-5-remap`` never satisfies ``claude-haiku-4-5``.
+
+def _undated(model):
+    match = _DATED.fullmatch(model)
+    return match.group(1) if match else model
+
+
+def compare_model(requested, applied):
+    """``'match'`` · ``'differs'`` · ``'unknown'`` for a requested model against the native applied one.
+
+    Equal names match, as does the same id with a release-date suffix on either side, and a documented
+    family alias (``haiku``/``sonnet``/``opus``/``fable``) requested and resolved to a narrower
+    ``claude-<alias>…`` name. A readback that names no usable model, or only the family alias of the
+    requested id (less specific: the version cannot be told), is ``unknown``: unverifiable, not different.
+    Anything else is ``differs``: a suffixed remap such as ``claude-haiku-4-5-remap`` or a paid
+    ``…[1m]`` route never satisfies ``claude-haiku-4-5``.
     """
-    if not isinstance(requested, str) or not isinstance(applied, str):
-        return False
+    if not isinstance(requested, str) or not requested.strip():
+        return 'unknown'
+    if not isinstance(applied, str) or not applied.strip():
+        return 'unknown'
     requested, applied = requested.strip().lower(), applied.strip().lower()
-    if not requested or not applied:
-        return False
-    if requested == applied:
-        return True
-    if requested not in MODEL_ALIASES:
-        return False
+    if requested == applied or _undated(requested) == _undated(applied):
+        return 'match'
     tokens = [token for token in re.split(r'[^a-z0-9]+', applied) if token]
-    return bool(tokens) and tokens[0] in (requested, 'claude') and requested in tokens
+    if requested in MODEL_ALIASES:
+        return 'match' if tokens and tokens[0] in (requested, 'claude') and requested in tokens else 'differs'
+    if applied in MODEL_ALIASES:
+        family = [token for token in re.split(r'[^a-z0-9]+', requested) if token]
+        return 'unknown' if applied in family else 'differs'
+    return 'differs'
+
+
+def compare_effort(requested, applied):
+    """``'match'`` · ``'differs'`` · ``'unknown'`` for effort: equal levels match; another known level
+    differs; a missing or unrecognized value (a new spelling, a number, an object) is unverifiable."""
+    from .launch import EFFORT_LEVELS
+    if not isinstance(requested, str) or not requested.strip():
+        return 'unknown'
+    if not isinstance(applied, str) or not applied.strip():
+        return 'unknown'
+    requested, applied = requested.strip().lower(), applied.strip().lower()
+    if requested == applied:
+        return 'match'
+    return 'differs' if applied in EFFORT_LEVELS else 'unknown'
+
+
+def model_matches(requested, applied):
+    """A requested model is verified by the native applied model (:func:`compare_model` says match)."""
+    return compare_model(requested, applied) == 'match'
 
 
 def effort_matches(requested, applied):
-    """Effort is compared exactly: an unverifiable or substituted level is a mismatch."""
-    return (isinstance(requested, str) and isinstance(applied, str)
-            and requested.strip().lower() == applied.strip().lower())
+    """A requested effort is verified by the native applied effort (:func:`compare_effort` says match)."""
+    return compare_effort(requested, applied) == 'match'
 
 
-def _dimension_matches(field, expected, applied):
-    return model_matches(expected, applied) if field == 'model' else effort_matches(expected, applied)
+def _compare(field, expected, applied):
+    return compare_model(expected, applied) if field == 'model' else compare_effort(expected, applied)
 
 
 def _prior_effective(session, field, prior=None):
@@ -175,16 +221,19 @@ def _verify_dimensions(session, record, readback, prior=None):
 
     A model operation must not silently alter effort (and vice versa): the dimension the request
     did not name is compared against the last verified effective value (or the launch choice when
-    none exists yet). An expectation that cannot be established at all is ``unknown`` — the
-    readback is then acknowledged but unverified, never applied.
+    none exists yet). ``differing`` holds what the readback positively names differently (Send stays
+    blocked); ``unknown`` what cannot be verified: no expectation at all, or a readback that names no
+    usable value (Send opens with a loud warning, never applied silently).
     """
     requested = record.get('requested') or {}
-    expected = {}
+    differing, unknown = {}, []
     for field in ('model', 'effort'):
-        expected[field] = requested[field] if field in requested else _prior_effective(session, field, prior)
-    unknown = [field for field, value in expected.items() if value is None]
-    differing = {field: value for field, value in expected.items()
-                 if value is not None and not _dimension_matches(field, value, readback.get(field))}
+        value = requested[field] if field in requested else _prior_effective(session, field, prior)
+        verdict = 'unknown' if value is None else _compare(field, value, readback.get(field))
+        if verdict == 'differs':
+            differing[field] = value
+        elif verdict == 'unknown':
+            unknown.append(field)
     return differing, unknown
 
 
@@ -200,26 +249,26 @@ def _matches_effective(requested, previous):
 
 
 def parse_readback(record):
-    """Extract the native ``applied.model`` AND ``applied.effort`` from a get_settings record.
+    """Extract the native ``applied.model`` and ``applied.effort`` from a successful get_settings record.
 
-    Strict by the lead's rule: the native ``applied`` block must carry BOTH a model and an effort
-    string. An ``effective``-only (or otherwise incomplete) reply is acknowledged but unverified
-    — never treated as applied — so a fallback/remap can never be laundered through it.
+    → ``{'model', 'effort', 'applied', 'effective', 'complete'}``, or None when the record is not a
+    success. Only the native ``applied`` block can verify a choice: an ``effective``-only (or otherwise
+    incomplete, nested or renamed) reply leaves that value None and ``complete`` False, so it is
+    unverifiable — never applied, and never "different" either: a Claude Code update that reshapes the
+    reply opens Send with a loud warning instead of closing it for good. A fallback/remap can still never
+    be laundered through ``effective``.
     """
     if not isinstance(record, dict) or record.get('status') != 'success':
         return None
-    response = record.get('response')
-    if not isinstance(response, dict):
-        return None
-    body = response.get('response')
-    if not isinstance(body, dict):
-        return None
+    response = record.get('response') if isinstance(record.get('response'), dict) else {}
+    body = response.get('response') if isinstance(response.get('response'), dict) else {}
     applied = body.get('applied') if isinstance(body.get('applied'), dict) else {}
     effective = body.get('effective') if isinstance(body.get('effective'), dict) else {}
     model, effort = applied.get('model'), applied.get('effort')
-    if not isinstance(model, str) or not model or not isinstance(effort, str) or not effort:
-        return None
-    return {'model': model, 'effort': effort, 'applied': applied, 'effective': effective}
+    model = model if isinstance(model, str) and model else None
+    effort = effort if isinstance(effort, str) and effort else None
+    return {'model': model, 'effort': effort, 'applied': applied, 'effective': effective,
+            'complete': model is not None and effort is not None}
 
 
 def _readback_values(readback):
@@ -604,7 +653,59 @@ def _merge_effective(session, readback, request_id, source):
 def _verified_fields(readback):
     """The session fields a verified native readback establishes."""
     return {'actual_model': readback['model'], 'actual_effort': readback['effort'],
-            'settings_mismatch': False}
+            'settings_mismatch': False, 'settings_unverified': False, 'settings_unverified_disclosure': None}
+
+
+def _warn_incident(session, *, category, key, detail):
+    """One durable, non-escalating incident (no attention: it never blocks a Send, a recovery or a seat's `done`)."""
+    supervisor = getattr(getattr(session, 'host', None), 'supervisor', None)
+    incident = getattr(supervisor, 'incident', None)
+    record = session.record
+    if not callable(incident) or 'native_uuid' not in record or 'generation' not in record:
+        return None
+    return incident(record, category, 'warn', detail=detail, key=key)
+
+
+# @beacon[
+#   id=opc@open_unverified,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Unverifiable is not different: a settings readback that names no usable model/effort (a reshaped reply, a failed get_settings) opens Send with a loud durable warning (settings_unverified, an event, a non-escalating incident); a positive difference still blocks.,
+# ]
+def open_unverified(session, request_id, readback, unknown, *, source, disclosure=None):
+    """Open the Send gate on a choice that cannot be verified but that nothing names differently.
+
+    A Claude Code update that renames or nests a get_settings field must never close Send for good:
+    the setter row (if any) becomes ``applied_unverified``, the gate opens, and the session record
+    carries ``settings_unverified`` with its disclosure (``oc_seat info``, the pane) beside an event and
+    a non-escalating ``settings_unverified`` incident. A recorded ``settings_mismatch`` (positive
+    evidence of a different model) is never cleared here: the gate stays as it is.
+    """
+    if session.record.get('settings_mismatch'):
+        return {'disposition': 'mismatch_kept', 'request_id': request_id}
+    values = _readback_values(readback or {})
+    text = disclosure or (f'native readback {values} names no usable {" or ".join(unknown) or "value"}, '
+                          'so the choice cannot be verified')
+    warning = (f'settings unverified: {text}; nothing names a different model or effort, so Send is open '
+               '(press Re-check settings to verify)')
+    if request_id:
+        row = _record(session, request_id) or {}
+        if row.get('state') not in CLEARED_SETTING_STATES:
+            _record_update(session, request_id, state='applied_unverified', applied=False, blocks_send=False,
+                           disclosure=warning, readback=readback, unverified=sorted(unknown),
+                           verified_generation=session.generation, verified_at=time.time())
+    session.update(setting_control_pending=False, setting_control_state='applied_unverified',
+                   setting_control_block_reason=None, setting_control_disclosure=None,
+                   setting_control_request_id=request_id, settings_unverified=True,
+                   settings_unverified_disclosure=warning)
+    session.event('control_unverified_open', {'request_id': request_id, 'source': source,
+                                              'unverified': sorted(unknown), **values})
+    _warn_incident(session, category='settings_unverified',
+                   key=f'settings-unverified-{session.record.get("generation")}-{request_id or source}',
+                   detail={'request_id': request_id, 'source': source, 'unverified': sorted(unknown),
+                           'disclosure': warning, **values})
+    return {'disposition': 'applied_unverified', 'request_id': request_id, 'unverified': sorted(unknown),
+            'disclosure': warning}
 
 
 def _settle_applied(session, request_id, readback, *, source):
@@ -645,9 +746,15 @@ def _launch_baseline(session):
 
 
 def _settle_baseline(session, readback, baseline, effective, source):
-    """Clear (or keep closed) a launch/resume gate whose only evidence is the initial readback."""
-    differing = {key: value for key, value in baseline.items()
-                 if not _matches_effective({key: value}, readback)}
+    """Clear (or keep closed) a launch/resume gate whose only evidence is the initial readback: a match
+    opens it, a positive difference keeps it closed, an unverifiable value opens it with a warning."""
+    verdicts = {key: _compare(key, value, readback.get(key)) for key, value in baseline.items()}
+    differing = {key: value for key, value in baseline.items() if verdicts[key] == 'differs'}
+    unknown = [key for key in baseline if verdicts[key] == 'unknown']
+    if not differing and unknown:
+        session.update(controls_effective=effective)
+        return {**open_unverified(session, None, readback, unknown, source=source),
+                'requested': baseline, 'effective': effective}
     if not differing:
         session.update(setting_control_pending=False, setting_control_state='applied',
                        setting_control_block_reason=None, setting_control_disclosure=None,
@@ -701,12 +808,12 @@ def resolve_readback(session, readback, *, request_id=None, source='readback'):
         return {'disposition': settled['state'], 'request_id': pending_id,
                 'requested': requested, 'effective': effective}
     if unknown and not differing:
-        _block_setting(session, pending_id, 'unverified', disclosure=(
-            f'native readback {_readback_values(readback)} is acknowledged but '
-            f'{", ".join(unknown)} cannot be verified against any baseline value'),
-            readback=readback, effective=_readback_values(readback))
-        return {'disposition': 'unverified', 'request_id': pending_id, 'requested': requested,
-                'effective': effective}
+        if session.record.get('setting_control_state') not in OPENABLE_SETTING_STATES:
+            # Still in flight (or refused by the native): its own reply and readback settle it.
+            return {'disposition': 'unverified_in_flight', 'request_id': pending_id, 'requested': requested,
+                    'effective': effective}
+        return {**open_unverified(session, pending_id, readback, unknown, source=f'readback:{source}'),
+                'requested': requested, 'effective': effective}
     if session.record.get('setting_control_state') == 'pending':
         _block_setting(session, pending_id, 'uncertain', disclosure=(
             f'native readback {_readback_values(readback)} differs from requested {requested} and no '
@@ -752,32 +859,38 @@ async def _readback_record(session, *, authority):
         _record_update(session, request_id, state='unsupported', disclosure=reason)
         return None, {'state': 'unsupported', 'reason': reason, 'request_id': request_id}
     readback = parse_readback(record)
-    if readback is None:
-        reason = ('native get_settings reply is acknowledged but unverified: applied.model and '
-                  'applied.effort are both required (effective-only is never applied)')
-        _record_update(session, request_id, state='unverified', disclosure=reason)
-        return None, {'state': 'unverified', 'reason': reason, 'request_id': request_id}
     readback['request_id'] = request_id
-    _record_update(session, request_id, state='applied', verified=True, blocks_send=False,
+    # An incomplete reply is still a readback: its missing values are unverifiable (open with a warning),
+    # and a value it does name is still compared (a positive difference blocks).
+    _record_update(session, request_id, state='applied' if readback['complete'] else 'unverified',
+                   verified=readback['complete'], blocks_send=False,
                    readback=readback, verified_generation=session.generation,
-                   readback_model=readback['model'], readback_effort=readback['effort'])
-    session.event('control_readback', {'request_id': request_id, **_readback_values(readback)})
+                   readback_model=readback['model'], readback_effort=readback['effort'],
+                   **({} if readback['complete'] else {'disclosure': (
+                       'native get_settings reply does not name both applied.model and applied.effort; '
+                       'the missing value is unverifiable (effective-only is never applied)')}))
+    session.event('control_readback', {'request_id': request_id, 'complete': readback['complete'],
+                                       **_readback_values(readback)})
     return readback, None
 
 
 def _verify_setting(session, request_id, readback, failure):
     record = _record(session, request_id) or {}
     requested = record.get('requested') or {}
-    if failure is not None:
+    if failure is not None and failure['state'] not in UNVERIFIABLE_READBACK_STATES:
         return _block_setting(session, request_id, failure['state'], disclosure=(
             f'requested {requested} is not verified: {failure["reason"]}'),
             readback_failure=failure, readback_request_id=failure.get('request_id'))
-    differing, unknown = _verify_dimensions(session, record, readback)
-    if unknown:
-        return _block_setting(session, request_id, 'unverified', disclosure=(
-            f'native readback {_readback_values(readback)} is acknowledged but '
-            f'{", ".join(unknown)} cannot be verified against any baseline value'),
-            readback=readback)
+    differing, unknown = _verify_dimensions(session, record, readback) if failure is None else ({}, ['model', 'effort'])
+    if unknown and not differing:
+        disclosure = f'requested {requested} is not verified: {failure["reason"]}' if failure else None
+        opened = open_unverified(session, request_id, readback, unknown, source='setter-readback',
+                                 disclosure=disclosure)
+        if opened['disposition'] == 'mismatch_kept':
+            return _block_setting(session, request_id, 'unverified', disclosure=(
+                f'requested {requested} cannot be verified, and an earlier readback named a different choice'),
+                readback=readback)
+        return _record(session, request_id)
     if differing:
         session.event('control_mismatch', {'request_id': request_id, 'requested': requested,
                                            'differing': differing,
@@ -827,18 +940,19 @@ async def _setting_operation(session, method, requested, *, generation, authorit
             return _block_setting(session, request_id, 'uncertain', disclosure=(
                 'the native process exited before the control reply; the requested choice must not be assumed'))
         status = record.get('status')
-        if status == 'success':
-            _record_update(session, request_id, state='replied')
-            session.update(setting_control_state='replied', setting_control_block_reason='awaiting_readback')
-            readback, failure = await _readback_record(session, authority=f'verify:{method}')
-            return _verify_setting(session, request_id, readback, failure)
         response = record.get('response') if isinstance(record.get('response'), dict) else {}
         if status == 'error':
             return _block_setting(session, request_id, 'refused', disclosure=(
                 f"native error reply: {response.get('error') or 'no error detail'}"),
                 native_response=response)
-        return _block_setting(session, request_id, 'unsupported', disclosure=(
-            f'unrecognized native control reply status {status!r}'), native_response=record.get('response'))
+        # Success, or a reply status this code does not know (not evidence that the setter failed):
+        # the native readback decides.
+        _record_update(session, request_id, state='replied',
+                       **({} if status == 'success' else {'disclosure': f'unrecognized native control reply '
+                                                          f'status {status!r}; verified by readback'}))
+        session.update(setting_control_state='replied', setting_control_block_reason='awaiting_readback')
+        readback, failure = await _readback_record(session, authority=f'verify:{method}')
+        return _verify_setting(session, request_id, readback, failure)
     except asyncio.CancelledError:
         _block_setting(session, request_id, 'uncertain', disclosure=(
             'caller cancelled or disconnected before a verified readback; the native operation may '
@@ -958,8 +1072,9 @@ async def read_settings(session, *, generation=None, authority=None):
     """Native effective settings readback; allowed while a turn or another control is in flight.
 
     Records the verified effective model/effort and settles a matching pending setter (the
-    recovery path after a lost caller or a restart). It never clears a gate without a matching
-    native readback.
+    recovery path after a lost caller or a restart). A readback that positively names a different
+    choice keeps the gate closed; one that cannot verify it (an incomplete reply, a failed
+    get_settings) opens it with a loud ``settings_unverified`` warning (:func:`open_unverified`).
     """
     _check_generation(session, generation)
     _require_alive(session)
@@ -970,14 +1085,24 @@ async def read_settings(session, *, generation=None, authority=None):
                                        source=authority or 'readback')
         gate = settings_gate(session)
         stored = _record(session, readback['request_id']) or {}
-        return {**stored, 'state': 'applied', 'applied': True, 'operation': 'get_settings',
+        return {**stored, 'state': 'applied' if readback['complete'] else 'unverified',
+                'applied': readback['complete'], 'operation': 'get_settings',
                 'model': readback['model'], 'effort': readback['effort'],
                 'effective': session.record.get('controls_effective'), 'readback': readback,
                 'disposition': disposition, 'gate': gate, 'blocks_send': gate['blocked']}
+    disposition = {'disposition': 'failed', **failure}
+    if failure['state'] in UNVERIFIABLE_READBACK_STATES and session.record.get('setting_control_pending') is True:
+        # get_settings itself failed or answered in a shape this code does not know: unverifiable, not
+        # different. A launch/resume gate (no setter) or a setter nothing names differently opens with a
+        # loud warning; an in-flight, mismatched or natively refused setter stays as it is.
+        pending_id = _pending_setting_id(session)
+        if pending_id is None or session.record.get('setting_control_state') in OPENABLE_SETTING_STATES:
+            disposition = open_unverified(session, pending_id, None, ['model', 'effort'],
+                                          source=authority or 'readback', disclosure=failure['reason'])
     gate = settings_gate(session)
     stored = _record(session, failure['request_id']) if failure.get('request_id') else {}
     return {**(stored or {}), 'state': failure['state'], 'applied': False, 'blocks_send': gate['blocked'],
-            'disclosure': failure['reason'], 'disposition': {'disposition': 'failed', **failure},
+            'disclosure': failure['reason'], 'disposition': disposition,
             'gate': gate, 'effective': session.record.get('controls_effective')}
 
 

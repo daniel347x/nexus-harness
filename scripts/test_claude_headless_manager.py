@@ -264,13 +264,20 @@ def test_composition_is_deterministic():
     assert composed() == composed()
 
 
-def test_source_drift_refuses_loudly(tmp_path, monkeypatch):
+def test_source_drift_composes_anyway_with_a_loud_warning(tmp_path, monkeypatch):
+    """Dan, Manager-Session-185: drift never stops a Manager launch; every drifted override is named, strict refuses."""
     fake = tmp_path / "manager.md"
     fake.write_text("---\nname: fake\n---\n# BODY\nNo override anchor lives here.\n",
                     encoding="utf-8")
     monkeypatch.setattr(manager, "MANAGER_PATH", fake)
-    with pytest.raises(ValueError, match="drift"):
-        manager.compose_manager_prompt()
+    result = manager.compose_manager_prompt()
+    names = [name for name, _, _ in manager.BODY_OVERRIDES]
+    assert result["drifted"] == names and result["overrides"] == []
+    assert len(result["drift"]) == len(names) and all("DOCTRINE DRIFT" in w for w in result["drift"])
+    assert result["warnings"][:len(names)] == result["drift"]
+    assert "# BODY" in result["text"] and "No override anchor lives here." in result["text"]
+    with pytest.raises(ValueError, match="DOCTRINE DRIFT"):
+        manager.compose_manager_prompt(strict=True)
 
 
 def test_source_without_frontmatter_is_refused(tmp_path, monkeypatch):

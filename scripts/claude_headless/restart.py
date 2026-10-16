@@ -568,13 +568,20 @@ def main(argv=None) -> int:
         except ValueError as error:
             parser.error(str(error))
 
-    # Every restart, even without a launch follow-up, must pass composition BEFORE host contact.
+    # Composition runs BEFORE host contact. Only --launch-manager composes a prompt, so only it (or an
+    # explicit --strict) can be refused by a composition that fails outright (no frontmatter, or strict
+    # warnings); doctrine drift is a loud warning, never a refusal. A plain restart or --resume (the
+    # stored snapshot) composes nothing: its preflight only warns.
     try:
         import claude_manager_headless as launcher
         prepared = launcher.run_prepare(argparse.Namespace(out=None, strict=args.strict))
     except Exception as error:
-        print(str(error), file=sys.stderr)  # preserve the composer's exact drift/frontmatter error
-        return REFUSED_EXIT
+        if args.launch_manager or args.strict:
+            print(str(error), file=sys.stderr)  # preserve the composer's exact frontmatter/strict error
+            return REFUSED_EXIT
+        print(f"WARNING: the Manager prompt does not compose ({error}); this restart composes no prompt, so it "
+              "goes ahead. Fix it before the next fresh Manager launch.", file=sys.stderr)
+        prepared = {"status": "not_composed", "error": str(error)}
 
     try:
         client = open_client(args)

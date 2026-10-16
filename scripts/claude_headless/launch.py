@@ -212,8 +212,12 @@ def _profile_bytes() -> bytes:
         raise RuntimeError(f"maintained launch profile is unreadable: {PROFILE_PATH}") from exc
 
 
-def _load_profile(raw: bytes, where: str | None = None) -> dict:
-    """Validate a profile's bytes; a drifted profile fails the launch loudly."""
+def _load_profile(raw: bytes, where: str | None = None, *, warnings: list | None = None) -> dict:
+    """Validate a profile's bytes; a drifted profile fails the launch loudly.
+
+    ``warnings`` (a list) marks a resume's STORED profile: it was valid when its session launched,
+    so today's policy rules only warn into that list. What protects a real property still refuses
+    on a resume too: a usable shape, and no sanitized variable or ``apiKeyHelper`` (API billing)."""
     where = where or str(PROFILE_PATH)
     try:
         profile = json.loads(raw.decode("utf-8"))
@@ -229,21 +233,28 @@ def _load_profile(raw: bytes, where: str | None = None) -> dict:
             raise ValueError(f"profile env must map names to non-empty strings: {where}")
         if _is_removed_env(name):
             raise ValueError(f"profile env must not carry the sanitized variable {name}: {where}")
+    if "apiKeyHelper" in profile:
+        raise ValueError(f"the maintained profile must not carry apiKeyHelper: {where}")
+
+    def policy(message):
+        if warnings is None:
+            raise ValueError(message)
+        warnings.append(f"stored profile {where} predates today's rule ({message}); resumed as stored")
+
     # A profile may carry the collector gates with any value: a deliberate cron enablement or
     # state-push disable is legal and is reported as ineligible by collector_envelope (the
     # Manager's ruling: never collect such a process), never silently overridden or refused.
     if "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS" in env:
-        raise ValueError(
-            "the positive capacity-wait cap must stay out of the maintained profile: "
-            f"{PROFILE_PATH}")
+        policy("the positive capacity-wait cap must stay out of the maintained profile: "
+               f"{PROFILE_PATH}")
     if env.get("CLAUDE_CODE_RETRY_WATCHDOG") != "1":
-        raise ValueError(f"the retry watchdog must stay on in the maintained profile: {PROFILE_PATH}")
+        policy(f"the retry watchdog must stay on in the maintained profile: {PROFILE_PATH}")
     for key in _REQUIRED_FALSE_PROFILE_KEYS:
         if profile.get(key) is not False:
-            raise ValueError(f"the maintained profile must set {key} to false: {PROFILE_PATH}")
+            policy(f"the maintained profile must set {key} to false: {PROFILE_PATH}")
     for key in _FORBIDDEN_PROFILE_KEYS:
-        if key in profile:
-            raise ValueError(f"the maintained profile must not carry {key}: {PROFILE_PATH}")
+        if key in profile and key != "apiKeyHelper":
+            policy(f"the maintained profile must not carry {key}: {PROFILE_PATH}")
     return profile
 
 
@@ -885,7 +896,11 @@ def build_launch(
         raise ValueError('snapshot_source is resume-only')
     policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
-    profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None)
+    # A resume validates its stored bytes against the rules that protect a real property only; a policy
+    # rule added since its launch warns (profile_warnings), so it can never refuse every sleeping session.
+    profile_warnings = [] if source else None
+    profile = _load_profile(raw_profile, where=str(source / 'settings.json') if source else None,
+                            warnings=profile_warnings)
     for name, value in profile["env"].items():
         child_env[name] = value
     for name, value in FORCED_LAUNCH_ENV.items():
@@ -1005,6 +1020,8 @@ def build_launch(
     if source is not None:
         safe['workflowy_url_previous'] = previous_url
         safe['workflowy_url_changed'] = endpoint != previous_url
+        if profile_warnings:
+            safe['profile_warnings'] = profile_warnings
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)

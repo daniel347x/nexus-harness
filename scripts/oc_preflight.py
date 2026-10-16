@@ -123,6 +123,8 @@ class Report:
     def __init__(self) -> None:
         self.fail = 0
         self.claude: list[str] = []   # what in this program runs on Claude Code (then the host and quota are checked)
+        self.opencode: list[str] = []   # what runs on OpenCode (then the OpenCode server checks count as failures)
+        self.server: list[tuple[str, str]] = []   # OpenCode server problems, judged once the routes are known
 
     def ok(self, label: str, detail: str = "") -> None:
         print(f"✅ {label}" + (f" — {detail}" if detail else ""))
@@ -476,6 +478,7 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool)
         r.ok(f"{label} → Claude Code on Max", f"{choice['model']} · {choice['effort']}"
              + (f" (≠ the agent file's {fv}: the dispatch passes the level)" if fv and variant != fv else ""))
         return
+    r.opencode.append(label)
     if not variant:
         r.note(f"{label} thinking level NOT NAMED",
                f"the agent file's level applies ({fv or 'none in the file: a config pin, e.g. GLM max, or the provider default'}); "
@@ -981,6 +984,20 @@ async def check_seats(wf: "Workflowy", r: Report, cfg: dict) -> None:
                    "or make sure the Brief says")
 
 
+def judge_server(r: Report) -> None:
+    """The OpenCode server problems collected at the start, judged now that the routes are known: each is a failure
+    when something in the program runs on OpenCode, or when nothing is known to run on Claude Code (the old default);
+    for an all-Claude program it is a loud warning (OpenCode is not needed to launch or run it)."""
+    if not r.server:
+        return
+    needed = bool(r.opencode) or not r.claude
+    for label, detail in r.server:
+        if needed:
+            r.bad(label, detail)
+        else:
+            r.note(f"⚠️ {label} (OpenCode is not needed: everything here runs on Claude Code)", detail)
+
+
 def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
     """--model (as oc_launch takes it): a Claude Code Conductor is recorded in r.claude, and its launch choice (model and
     a REQUIRED level, as oc_launch requires) is checked here, before any reservation is written."""
@@ -988,6 +1005,7 @@ def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
         return
     try:
         if oc_backend.backend_for(model) != "claude":
+            r.opencode.append(f"Conductor --model {model}")
             r.note(f"Conductor --model {model}", "runs on OpenCode")
             return
         choice = oc_backend.claude_launch_choice(model=model, variant=variant)
@@ -1075,40 +1093,48 @@ async def run(args: argparse.Namespace) -> int:
     print(f"PREFLIGHT · {program}")
     print("-" * 96)
 
-    # ---- server
+    # ---- server (OpenCode). Its problems are judged at the end, once the routes are known: a failure only when
+    # something in this program runs on OpenCode (or nothing is known to run on Claude Code); an all-Claude program
+    # gets a warning instead.
     try:
         code, info = oc_request("GET", "/api/info", timeout=20)
     except Exception as e:  # noqa: BLE001  — refused / unreachable
         code, info = 0, str(e)
-    if code == 200 and isinstance(info, dict) and info.get("version"):
+    oc_up = code == 200 and isinstance(info, dict) and bool(info.get("version"))
+    if oc_up:
         r.ok("server /api/info", f"v{info.get('version')} · pid {info.get('pid')}")
+        try:
+            code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+            if code == 200 and not mcp:            # a location boots lazily: the first answer after a start can be empty
+                time.sleep(2)
+                code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+        except Exception as e:  # noqa: BLE001
+            code, mcp = 0, str(e)
+        if code == 200 and isinstance(mcp, list):
+            states = {str(s.get("name")): str((s.get("status") or {}).get("status") or "?") for s in mcp if isinstance(s, dict)}
+            summary = ", ".join(f"{k}={v}" for k, v in states.items())
+            if states.get("workflowy") == "connected":
+                r.ok("server /api/mcp", summary)
+            else:
+                r.server.append(("server /api/mcp", summary or "(no MCP servers)"))
+        else:
+            r.server.append(("server /api/mcp", f"{code} {str(mcp)[:120]}"))
+        try:
+            sessions = oc_sessions()
+        except Exception as e:  # noqa: BLE001
+            r.server.append(("server /api/session", str(e)[:120]))
+            sessions = []
+        status_ok, status = oc_status()
     else:
-        r.bad("server /api/info", f"{code} {str(info)[:120]}")
-        print("=" * 96)
-        return 1
-    code, mcp = oc_request("GET", "/api/mcp", timeout=60)
-    if code == 200 and not mcp:            # a location boots lazily: the first answer after a start can be empty
-        time.sleep(2)
-        code, mcp = oc_request("GET", "/api/mcp", timeout=60)
-    if code == 200 and isinstance(mcp, list):
-        states = {str(s.get("name")): str((s.get("status") or {}).get("status") or "?") for s in mcp if isinstance(s, dict)}
-        summary = ", ".join(f"{k}={v}" for k, v in states.items())
-        (r.ok if states.get("workflowy") == "connected" else r.bad)("server /api/mcp", summary or "(no MCP servers)")
-    else:
-        r.bad("server /api/mcp", f"{code} {str(mcp)[:120]}")
-
-    try:
-        sessions = oc_sessions()
-    except Exception as e:  # noqa: BLE001
-        r.bad("server /api/session", str(e)[:120])
-        sessions = []
+        r.server.append(("server /api/info", f"{code} {str(info)[:120]}"))
+        sessions, status_ok, status = [], False, {}
     by_id = sessions_by_id(sessions)
-    status_ok, status = oc_status()
     conductor_route(r, args.model, args.variant)
 
     expected = parse_expected_tabs(args.tabs)
     if args.no_workflowy:
         r.note("Workflowy checks skipped (--no-workflowy)")
+        judge_server(r)
         if r.claude:
             check_claude_host(r)
         print("=" * 96)
@@ -1376,6 +1402,11 @@ async def run(args: argparse.Namespace) -> int:
                 r.ok("prior conductor session", "none registered — a fresh -001")
             else:
                 bound = sorted((x for x in rows if row_binding(x)), key=lambda x: int(x.get("number") or 0))
+                if not oc_up:
+                    # Without OpenCode an OpenCode-bound row that is not marked stopped cannot be told idle: the
+                    # server problems above then count as failures (the one-active rule needs OpenCode).
+                    r.opencode += [f"registry -{int(x.get('number') or 0):03d} (OpenCode)" for x in bound
+                                   if row_backend(x) == "opencode" and str(x.get("state") or "").strip() != "stopped"]
                 if not args.model and bound and row_backend(bound[-1]) == "claude":
                     r.claude.append(f"registry -{int(bound[-1].get('number') or 0):03d} is a Claude Code Conductor "
                                     "(a successor presumably too: pass --model to say otherwise)")
@@ -1409,6 +1440,7 @@ async def run(args: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         r.bad("Workflowy daemon", str(e)[:200])
 
+    judge_server(r)
     # the Claude host and the Max quota, whenever the Conductor or any cast/seats row runs on Claude Code
     if r.claude:
         check_claude_host(r)

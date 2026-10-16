@@ -18,10 +18,12 @@ OpenCode-only mechanics replaced by native ones:
   CONDUCTOR runtime: dispatch by script only, wait in background Bash and end the turn. Role policy
   ``replace``: Claude Code's own coding prompt is dropped, so this prompt stands on its own.
 
-Composition is deterministic and fail-closed, as in :mod:`claude_headless.manager`: every override
-anchor must match its source exactly once, so doctrine drift stops the launch (a loud refusal naming
-the anchor) instead of composing a stale prompt; a short residual watchlist reports OpenCode-only text
-that a new doctrine edit brought in (``strict`` refuses it). The seat's own ``cc-…`` id is NOT in the
+Composition is deterministic, as in :mod:`claude_headless.manager`: every override anchor must match its
+source exactly once. Doctrine drift (an anchor missing or repeated) never stops a launch: that one
+override is skipped, the prompt carries the passage in its OpenCode wording, and a loud DOCTRINE DRIFT
+warning names it (stderr and the seat's ``prompt_drift`` label); ``test_claude_doctrine_drift.py`` fails on
+it, so whoever edits a doctrine sees it at edit time. A short residual watchlist reports OpenCode-only
+text that a new doctrine edit brought in (``strict`` refuses it, and drift). The seat's own ``cc-…`` id is NOT in the
 system prompt: it arrives in the first message (a Conductor's is bound into its registry row), so
 every session of one kind and agent shares one system prompt (and its prompt cache). Nothing here
 talks to the host.
@@ -359,29 +361,44 @@ def without_frontmatter(source: str, path: Path) -> str:
     return source[match.end():]
 
 
+def drift_warning(what: str, name: str, path: Path, found: int, composer: str = 'scripts/claude_headless/seat_prompt.py') -> str:
+    """The loud line for one override whose anchor no longer matches its doctrine exactly once."""
+    return (f'DOCTRINE DRIFT: the {what} override {name!r} was skipped: its anchor must match exactly once in {path} '
+            f'(found {found}), so this prompt carries that passage in its OpenCode wording. Update the anchor in '
+            f'{composer} to the doctrine\'s new wording (test_claude_doctrine_drift.py names every one).')
+
+
+def apply_overrides(text: str, overrides: tuple, *, what: str, path: Path, prefix: str = '') -> tuple[str, list[str], list[str], list[str]]:
+    """(text, override names applied, override names skipped, drift warnings). An anchor that is missing or repeated
+    (doctrine drift) skips that one override with a loud warning; every other override still applies. A doctrine edit
+    must never stop a launch: the drift test catches it at edit time instead."""
+    applied, skipped, drift = [], [], []
+    for name, anchor, replacement in overrides:
+        found = text.count(anchor)
+        if found != 1:
+            skipped.append(prefix + name)
+            drift.append(drift_warning(what, name, path, found))
+            continue
+        text = text.replace(anchor, replacement, 1)
+        applied.append(prefix + name)
+    return text, applied, skipped, drift
+
+
 # @beacon[
 #   id=seat-prompt@adapt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One doctrine file with its exact-anchor overrides applied, all or nothing; an anchor that is missing or repeated (doctrine drift) refuses loudly instead of composing a stale seat prompt.,
+#   comment=One doctrine file with its exact-anchor overrides applied; an anchor that is missing or repeated (doctrine drift) skips that override with a loud DOCTRINE DRIFT warning, never a refused launch.,
 # ]
-def adapt(path: Path, overrides: tuple, *, what: str) -> tuple[str, list[str], str]:
-    """(adapted text, override names applied, source SHA-256) for one doctrine file."""
+def adapt(path: Path, overrides: tuple, *, what: str) -> tuple[str, list[str], str, list[str], list[str]]:
+    """(adapted text, override names applied, source SHA-256, override names skipped, drift warnings) for one
+    doctrine file. An empty doctrine still refuses: there is nothing to compose."""
     raw = Path(path).read_bytes()
     text = raw.decode('utf-8')
     if not text.strip():
         raise ValueError(f'{what} doctrine {path} is empty; refusing to compose a seat prompt')
-    applied = []
-    for name, anchor, replacement in overrides:
-        found = text.count(anchor)
-        if found != 1:
-            raise ValueError(
-                f'{what} doctrine drift: the {name} override anchor must match exactly once in {path} '
-                f'(found {found}); refusing to compose a stale Claude seat prompt. Update the anchor in '
-                f'scripts/claude_headless/seat_prompt.py to the doctrine\'s new wording.')
-        text = text.replace(anchor, replacement, 1)
-        applied.append(name)
-    return text, applied, _sha256(raw)
+    text, applied, skipped, drift = apply_overrides(text, overrides, what=what, path=path)
+    return text, applied, _sha256(raw), skipped, drift
 
 
 def agent_body(agent: str) -> tuple[str, str, Path]:
@@ -406,37 +423,47 @@ def residual_opencode_warnings(text: str, markers: tuple = RESIDUAL_OPENCODE_MAR
 
 
 def assemble(*, kind: str, agent: str | None, parts: list[str], runtime: str, sources: list[dict],
-             overrides: list[str], strict: bool = False, markers: tuple = RESIDUAL_OPENCODE_MARKERS) -> dict:
+             overrides: list[str], strict: bool = False, markers: tuple = RESIDUAL_OPENCODE_MARKERS,
+             drifted: list[str] | None = None, drift: list[str] | None = None) -> dict:
     """Join the adapted parts, scan them for residual OpenCode-only text, then append the runtime and
     the native context binding. → the composition record (see :func:`compose_quick_worker_prompt`)."""
     body = SEPARATOR.join(p.strip() for p in parts if p and p.strip())
-    warnings = residual_opencode_warnings(body, markers)
+    warnings = list(drift or []) + residual_opencode_warnings(body, markers)
     if strict and warnings:
         raise ValueError('\n'.join(warnings))
     text = body + SEPARATOR + runtime.strip() + '\n\n' + RUNTIME
     return {'text': text, 'kind': kind, 'agent': agent, 'sources': sources, 'overrides': overrides,
             'prompt_sha256': _sha256(text.encode('utf-8')), 'bytes': len(text.encode('utf-8')),
-            'warnings': warnings}
+            'warnings': warnings, 'drifted': list(drifted or []), 'drift': list(drift or [])}
+
+
+def drift_label(composed: dict) -> str | None:
+    """The seat label naming the overrides a doctrine drift skipped (None when nothing drifted), so `oc_seat info`
+    shows it beside the seat for as long as the seat lives."""
+    drifted = composed.get('drifted') or []
+    return ', '.join(drifted)[:2000] if drifted else None
 
 
 # @beacon[
 #   id=seat-prompt@compose_quick_worker_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude quick worker/helper system prompt: top-level preamble · the quick agent's body · quick-worker/AGENTS.md with its OpenCode-only passages replaced · the native seat runtime · the context binding. Fail-closed on doctrine drift.,
+#   comment=The Claude quick worker/helper system prompt: top-level preamble · the quick agent's body · quick-worker/AGENTS.md with its OpenCode-only passages replaced · the native seat runtime · the context binding. Doctrine drift skips that override with a loud warning.,
 # ]
 def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for one quick worker or helper.
 
-    Returns ``{"text", "kind", "agent", "sources", "overrides", "prompt_sha256", "bytes", "warnings"}``:
-    the prompt, ``quick-worker``, the agent name, ``[{"path", "sha256"}]`` for the agent file and the
-    doctrine, the override names applied and the residual warnings. Raises ``ValueError`` on drift (or
-    on warnings in strict mode). Workers and helpers share it: the first message says which one."""
+    Returns ``{"text", "kind", "agent", "sources", "overrides", "prompt_sha256", "bytes", "warnings", "drifted",
+    "drift"}``: the prompt, ``quick-worker``, the agent name, ``[{"path", "sha256"}]`` for the agent file and the
+    doctrine, the override names applied, every warning (drift first, then residual OpenCode text), the override
+    names a doctrine drift skipped and their DOCTRINE DRIFT lines. Raises ``ValueError`` only for a missing agent
+    file or an empty doctrine (strict mode: also on any warning, drift included). Workers and helpers share it: the
+    first message says which one."""
     body, body_sha, body_path = agent_body(agent)
     path = Path(source) if source else QUICK_SOURCE
-    doctrine, applied, doctrine_sha = adapt(path, QUICK_OVERRIDES, what='quick-worker')
+    doctrine, applied, doctrine_sha, skipped, drift = adapt(path, QUICK_OVERRIDES, what='quick-worker')
     return assemble(kind='quick-worker', agent=agent, parts=[QUICK_PREAMBLE, body, doctrine],
-                    runtime=NATIVE_SEAT_RUNTIME, overrides=applied, strict=strict,
+                    runtime=NATIVE_SEAT_RUNTIME, overrides=applied, strict=strict, drifted=skipped, drift=drift,
                     sources=[{'path': str(body_path), 'sha256': body_sha},
                              {'path': str(path), 'sha256': doctrine_sha}])
 
@@ -445,7 +472,7 @@ def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Pat
 #   id=seat-prompt@compose_cast_worker_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Fail-closed on doctrine drift.,
+#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Doctrine drift skips that override with a loud warning.,
 # ]
 def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for a dispatched cast worker or a fresh lead seat
@@ -453,9 +480,9 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
     it: the first message says which. Same record and refusals as :func:`compose_quick_worker_prompt`."""
     body, body_sha, body_path = agent_body(agent)
     path = Path(source) if source else CAST_SOURCE
-    doctrine, applied, doctrine_sha = adapt(path, CAST_OVERRIDES, what='worker')
+    doctrine, applied, doctrine_sha, skipped, drift = adapt(path, CAST_OVERRIDES, what='worker')
     return assemble(kind='cast-worker', agent=agent, parts=[CAST_PREAMBLE, body, doctrine],
-                    runtime=NATIVE_CAST_RUNTIME, overrides=applied, strict=strict,
+                    runtime=NATIVE_CAST_RUNTIME, overrides=applied, strict=strict, drifted=skipped, drift=drift,
                     sources=[{'path': str(body_path), 'sha256': body_sha},
                              {'path': str(path), 'sha256': doctrine_sha}])
 
@@ -464,7 +491,7 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
 #   id=seat-prompt@compose_conductor_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude Conductor system prompt (role policy replace, so it stands alone): preamble · the conductor agent body · agents/AGENTS.md with its OpenCode-only passages replaced · the native CONDUCTOR runtime (script dispatch only, background waits then end the turn, a waiter for every in-flight worker) · the context binding. Fail-closed on doctrine drift.,
+#   comment=The Claude Conductor system prompt (role policy replace, so it stands alone): preamble · the conductor agent body · agents/AGENTS.md with its OpenCode-only passages replaced · the native CONDUCTOR runtime (script dispatch only, background waits then end the turn, a waiter for every in-flight worker) · the context binding. Doctrine drift skips that override with a loud warning.,
 # ]
 def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                              agent_source: Path | None = None) -> dict:
@@ -475,20 +502,13 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
     body_path = Path(agent_source) if agent_source else AGENT_DIR / f'{CONDUCTOR_AGENT}.md'
     raw = body_path.read_bytes()
     body = without_frontmatter(raw.decode('utf-8'), body_path)
-    applied = []
-    for name, anchor, replacement in CONDUCTOR_OVERRIDES:
-        found = body.count(anchor)
-        if found != 1:
-            raise ValueError(
-                f'conductor doctrine drift: the {name} override anchor must match exactly once in {body_path} '
-                f'(found {found}); refusing to compose a stale Claude Conductor prompt. Update the anchor in '
-                'scripts/claude_headless/seat_prompt.py to the doctrine\'s new wording.')
-        body = body.replace(anchor, replacement, 1)
-        applied.append(f'conductor:{name}')
+    body, applied, skipped, drift = apply_overrides(body, CONDUCTOR_OVERRIDES, what='conductor', path=body_path,
+                                                    prefix='conductor:')
     path = Path(source) if source else CAST_SOURCE
-    doctrine, doctrine_applied, doctrine_sha = adapt(path, CAST_OVERRIDES, what='worker')
+    doctrine, doctrine_applied, doctrine_sha, doctrine_skipped, doctrine_drift = adapt(path, CAST_OVERRIDES, what='worker')
     return assemble(kind='conductor', agent=CONDUCTOR_AGENT, parts=[CONDUCTOR_PREAMBLE, body.strip(), doctrine],
                     runtime=NATIVE_CONDUCTOR_RUNTIME, overrides=applied + doctrine_applied, strict=strict,
-                    markers=CONDUCTOR_RESIDUAL_MARKERS,
+                    markers=CONDUCTOR_RESIDUAL_MARKERS, drifted=skipped + doctrine_skipped,
+                    drift=drift + doctrine_drift,
                     sources=[{'path': str(body_path), 'sha256': _sha256(raw)},
                              {'path': str(path), 'sha256': doctrine_sha}])

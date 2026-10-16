@@ -35,8 +35,11 @@ prompt. `scripts/claude_headless/manager.py::compose_manager_prompt` produces th
 
 The composer returns the text plus its evidence: `source_path`, `source_sha256` (the doctrine file's
 bytes), `prompt_sha256` (the composed text's bytes), `bytes`, and the applied override names.
-Composition is deterministic and fail-closed: doctrine drift (a missing override anchor or missing
-frontmatter) refuses loudly instead of silently composing a stale prompt.
+Composition is deterministic. Doctrine drift (an override anchor missing or repeated) never refuses a
+launch: that one override is skipped, the passage keeps its OpenCode wording, and a loud `DOCTRINE DRIFT`
+warning goes to stderr and the launch record (`drifted`, `drift`; the `prompt_drift` label);
+`scripts/test_claude_doctrine_drift.py` fails on it, so whoever edits the doctrine sees it at edit time.
+Missing frontmatter still refuses (there is nothing to compose), as does any warning under `--strict`.
 
 After those replacements the composer also checks a short residual watchlist: `OpenCode's own`,
 `OpenCode gotcha`, the `subagent` tool, `manager-quick`, and `--fork-from`. New unsupported mechanics
@@ -72,7 +75,7 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | `attribution:{commit:"",pr:""}`, `includeGitInstructions:false` | Same profile. No generated coauthor/model footer or conversation-start git-status reminder; honors the golden rule, does **not** turn off or configure cryptographic Git signing. | Remove/set native defaults to restore reminders/attribution intentionally. |
 | Body-only doctrine + exact native replacements + WSL runtime + context overlay | `agents/agent/manager.md` read-only source; `scripts/claude_headless/manager.py`, `context.py`. Manager-controlled quick work uses native Agent with `manager-quick`; Conductor-owned work that must outlive the conversation uses `oc.sh quick`. No native-UUID `--fork-from`. Compaction stays off; handoff/baton follow doctrine under Dan's context watch. | Edit native replacements/runtime, never the installed copy; exact anchor drift refuses. Do not restore missing-tool or automatic-summary promises. |
 | Launch-local `manager-quick` definition → `--agents` file | `scripts/claude_headless/quick_agent.py` reads the ONE `quick-worker/AGENTS.md` and prepends native mechanics. `build_launch` regenerates private `agents.json` on every Manager launch/resume; source and generated hashes recorded. `model:inherit`, **tools omitted** to inherit shell/file and Workflowy MCP tools; `disallowedTools:[Agent]` prevents native grandchildren. No project/global agent installation. | Change the one doctrine or native preamble, then launch a fresh process; never edit a per-run snapshot. Remove Agent from role tools to disable new calls. |
-| Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift; residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact, preserving exact composer errors. | Edit the short watchlist after review; omit strict to warn only. Preflight stays mandatory. |
+| Residual OpenCode watchlist, optional `--strict`; composition preflight before every restart | `manager.py`, Manager launcher, `restart.py`. Exact anchors catch drift (a warning; the drift test fails); residual warnings catch new unsupported mechanics outside them. Restart checks/publishes before any host contact; only `--launch-manager` (or `--strict`) refuses on a composition that fails outright, preserving the exact composer error; a plain restart or `--resume` only warns. | Edit the short watchlist after review; omit strict to warn only. |
 | Fixed readable latest prompt | `manager.publish_manager_prompt`, called by prepare, launch/resume and Host.launch for Managers. Atomic owner-only UTF-8 preview at `~/.local/state/opencode-companion/claude-headless/manager-prompt-latest.md`. Isolated host overrides write under their own state root. | Preview is diagnostic, not configuration: never edit it to change the persona. Source files remain authority. |
 | `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
 | `--setting-sources ""`, strict `--mcp-config`, Workflowy HTTP + bound context stdio, timeout3600000 | `launch.py`; dynamic WSL gateway/operator endpoint and environment-only broker token, no secret in argv/files. Context binding rotates per generation. | Code change + restart; widening settings/MCP sources is a new policy decision, not home-file setup. |
@@ -660,7 +663,7 @@ source body with only the declared overrides; key doctrine lines survive; no ter
 (`tmux`, `TUI`, `Arm`, `Release`, `Remote Control`, `/context`); explicitly bound native context with
 unknown/stale refusal rather than a fabricated reading; the
 native names and the intact `oc.sh` bridge with the no-native-UUID-fork rule; both hashes and the
-override manifest; drift refusal; that `launch` requires model/effort and calls only `launch`;
+override manifest; drift composes with the warning (strict refuses); that `launch` requires model/effort and calls only `launch`;
 that `resume` uses the stored snapshot (and refuses a changed one or a non-Manager record) and never
 substitutes today's prompt; that nothing ever calls `send`; and that `prepare` writes the prompt
 without any host call. The file also passes on Windows Python (no POSIX imports), so the normal

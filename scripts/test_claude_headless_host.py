@@ -739,8 +739,25 @@ def test_steer_into_a_retried_turn_is_accepted_but_a_pending_recovery_still_refu
     asyncio.run(scenario())
 
 
+def test_a_seats_open_escalation_is_recorded_on_the_receipt_never_a_refusal(tmp_path):
+    """Finding #8 (Manager-Session-185): the owning Conductor writing is the escalation's addressee, as Dan is for a
+    Manager, so a seat's steer proceeds and the receipt names the open escalations; health says so."""
+    async def scenario():
+        host, serving, client, row, session = await setup(tmp_path)
+        try:
+            assert (await client.acall('health'))['escalations_at_send'] == 'recorded'
+            held, _ = await send(client, row, 'hold')
+            await until(lambda: host.store.get('receipts', session.sid, held)['acknowledged'])
+            session.record.update(pending_escalations=['incident-1'])
+            mid, accepted = await steer(client, row, 'steer: escalation open')
+            assert accepted['escalations_open_at_send'] == ['incident-1']
+            assert session.record['pending_escalations'] == ['incident-1']     # still listed until resolved
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('hold,match', [
-    ({'pending_escalations': ['incident-1']}, 'pending escalation'),
     ({'setting_control_pending': True}, 'settings pending'),
 ])
 def test_steer_keeps_every_other_send_guard(tmp_path, hold, match):

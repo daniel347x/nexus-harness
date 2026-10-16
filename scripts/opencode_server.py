@@ -16,8 +16,10 @@ Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode
                          it runs only in Claude Code on Max, so it is never installed (an installed copy is
                          removed) and the config check does not expect it (decision D6, [ap:0OP1FK])
 
+A Workflowy MCP daemon the config dials but cannot reach is a loud warning, not a refusal: the restart goes ahead (the
+agents stay reachable) and ends "READY WITHOUT WORKFLOWY MCP" (Dan, Manager-Session-185).
+
 Nothing is installed, and the running service is not touched, unless:
-  · the Workflowy MCP daemon the config dials is reachable,
   · OpenCode accepts the candidate config: a throwaway server on PROBE_PORT, with its own config, data and state
     homes and its own password, loads it with no configuration diagnostic and no failed plugin, and lists every repo
     agent. (OpenCode does not reject a bad config: it logs a diagnostic and DROPS the bad value, or the whole file if
@@ -90,9 +92,11 @@ def repo_config() -> dict:
         raise RuntimeError(f'config/opencode.json is not valid JSON ({e}); fix it in the repo. Nothing was installed or restarted.') from e
 
 
-def workflowy_gate(cfg: dict) -> tuple[str, int, str] | None:
-    """OpenCode is a Streamable-HTTP client of the one Workflowy MCP daemon on Windows: refuse to restart into an
-    absent daemon. → (host, port, label), or None when the config has no remote Workflowy server."""
+def workflowy_gate(cfg: dict) -> tuple[str, int, str, bool] | None:
+    """OpenCode is a Streamable-HTTP client of the one Workflowy MCP daemon on Windows. An unreachable daemon is a loud
+    warning, never a refusal (Dan, Manager-Session-185: without Workflowy the agents can still be talked to); the
+    post-restart check reports the MCP state. → (host, port, label, reachable), or None when the config has no remote
+    Workflowy server."""
     wf = cfg.get('mcp', {}).get('servers', {}).get('workflowy', {})
     if wf.get('type') != 'remote':
         print('No remote Workflowy MCP server in the config; no daemon reachability check.', flush=True)
@@ -104,10 +108,12 @@ def workflowy_gate(cfg: dict) -> tuple[str, int, str] | None:
         with socket.create_connection((host, port), timeout=3):
             pass
     except OSError as e:
-        raise RuntimeError(f'{label} is not reachable. Start it on Windows (workflowy-mcp --transport http, or any '
-                           'stdio shim host such as the TypingMind connector), then rerun. Nothing was installed or restarted.') from e
+        print(f'⚠️  WARNING: {label} is not reachable ({e}). Restarting anyway: the agents stay reachable, but '
+              'Workflowy MCP will not connect until the daemon runs on Windows (workflowy-mcp --transport http, or any '
+              'stdio shim host such as the TypingMind connector); then restart OpenCode again.', flush=True)
+        return host, port, label, False
     print(f'Reachable: {label}', flush=True)
-    return host, port, label
+    return host, port, label, True
 
 
 # @beacon[
@@ -413,12 +419,22 @@ def main() -> int:
     for name, st in states.items():
         print(f'  MCP {name}: {st}', flush=True)
     if states.get('workflowy') != 'connected':
+        if gate and not gate[3]:
+            # The daemon was down before the restart: the restart itself succeeded, and says plainly what is missing.
+            print(f'\nREADY WITHOUT WORKFLOWY MCP: OpenCode is up (pid {pid}) and its agents can be reached, but '
+                  f'Workflowy MCP is {states.get("workflowy") or "absent"} because {gate[2]} was not reachable. Start '
+                  'the daemon on Windows, then restart OpenCode again.', flush=True)
+            return 0
         raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /api/mcp; do not infer '
                            'daemon readiness from HTTP 200.')
     if gate:
-        with socket.create_connection(gate[:2], timeout=3):
-            pass
-        print(f'Windows destination TCP: reachable ({gate[2]}).', flush=True)
+        try:
+            with socket.create_connection(gate[:2], timeout=3):
+                pass
+            print(f'Windows destination TCP: reachable ({gate[2]}).', flush=True)
+        except OSError as e:
+            print(f'⚠️  Windows destination TCP: not reachable from here ({gate[2]}: {e}), though OpenCode reports '
+                  'Workflowy MCP connected.', flush=True)
     print('MCP connected is separate from browser-tab registration; verify tabs with system.broker.status when needed.', flush=True)
     print('\nREADY. Attach from PowerShell (plain `opencode` attaches to the service):')
     print('wsl bash -lc "opencode"')
