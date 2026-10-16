@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_live as cl
 import claude_reader as cr
+from claude_headless.rows import RowProjector
 import server
 from test_claude_live import InertHost, DrainClock, EX, UUID
 from test_claude_reader import record, SESSION
@@ -91,12 +92,12 @@ class StreamingTests(unittest.TestCase):
         thread.start()
         mounted, pages, args = {}, [], dict(self.address)
         # Force real time-budget continuations, not the removed 100-raw-event cap.
-        clock, project = DrainClock(), self.reader._project
+        clock, project = DrainClock(), RowProjector.project
         def slow_project(*args):
             project(*args)
             clock.now += 0.019
         timing = patch.object(cl, 'time', clock)
-        projection = patch.object(self.reader, '_project', side_effect=slow_project)
+        projection = patch.object(RowProjector, 'project', slow_project)
         timing.start(); projection.start()
         try:
             for _ in range(4):

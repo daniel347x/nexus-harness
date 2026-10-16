@@ -1,0 +1,425 @@
+"""Shared row projection and driver proofs, with no facade or live host instance."""
+import base64
+import copy
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import pytest
+
+from claude_headless.lexical import ReaderError, SOURCE_LIMIT, parse_record, projection
+from claude_headless.rows import MemoryRows, RowProjector, join_status, project_through, read_frame
+from claude_headless.store import Store
+from claude_rows_compare import Normalizer, checked_store_dir, compare, open_copy
+
+
+PANE_TESTS = Path(__file__).resolve().parents[1] / 'transcription-pane/tests'
+SID = '11111111-1111-4111-8111-111111111111'
+
+
+def memory_index():
+    return SimpleNamespace(execution='cc-' + SID, cursor=None, revision=0, rows=[], active={},
+        identities={}, results={}, calls_by_id={}, by_origin={}, dirty={}, content_witnesses=set(),
+        incidents=[], diagnostics=[], summary_bytes=0, indexed_bytes=0,
+        agent_tasks={}, child_tasks={}, agent_info={})
+
+
+def event(n, kind='native_frame', detail=None, generation=1):
+    return {'cursor': f'store:{n}', 'sid': SID, 'generation': generation,
+            'time': 1800000000 + n, 'kind': kind, 'detail': detail or {'type': 'assistant'},
+            'stream': 'stdout' if kind == 'native_frame' else None, 'length': 0}
+
+
+def assistant(uuid='answer'):
+    return {'type': 'assistant', 'uuid': uuid, 'session_id': SID,
+            'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': uuid}]}}
+
+
+class MemoryStore:
+    def __init__(self, events, frames=None):
+        self.events, self.frames = events, frames or {}
+        self.replays, self.reads = [], []
+        self.gap, self.error, self.raw_hook = False, None, None
+        self.chunk_size = 4 * 1024 * 1024
+
+    def replay(self, cursor=None, sid=None, limit=100):
+        self.replays.append((cursor, sid, limit))
+        start = int((cursor or 'store:0').rsplit(':', 1)[1])
+        rows = [e for e in self.events if int(e['cursor'].rsplit(':', 1)[1]) > start
+                and e.get('sid', sid) == sid]
+        return {'events': copy.deepcopy(rows[:limit]), 'has_more': len(rows) > limit,
+                'gap': self.gap}
+
+    def raw(self, cursor, start=0, length=4 * 1024 * 1024):
+        self.reads.append((cursor, start, length))
+        if self.error:
+            raise self.error
+        raw = self.frames[cursor]
+        chunk = raw[start:start + min(length, self.chunk_size)]
+        page = {'base64': base64.b64encode(chunk).decode(), 'start': start,
+                'next_start': start + len(chunk), 'total': len(raw), 'has_more': start + len(chunk) < len(raw)}
+        return self.raw_hook(page) if self.raw_hook else page
+
+
+def source_for(values):
+    events, frames = [], {}
+    for n, value in enumerate(values, 1):
+        e = event(n, detail={'type': value['type']})
+        frames[e['cursor']] = (json.dumps(value, ensure_ascii=False) + '\n').encode()
+        e['length'] = len(frames[e['cursor']])
+        events.append(e)
+    return MemoryStore(events, frames)
+
+
+class TraceRows(MemoryRows):
+    def __init__(self, idx, **kwargs):
+        super().__init__(idx, **kwargs)
+        self.hooks = []
+
+    def begin(self, e):
+        self.hooks.append(('begin', e['cursor']))
+        super().begin(e)
+
+    def abandon(self, e):
+        self.hooks.append(('abandon', e['cursor']))
+        super().abandon(e)
+
+    def advance(self, e):
+        self.hooks.append(('advance', e['cursor']))
+        super().advance(e)
+
+
+@pytest.mark.parametrize('case', ['last-reply', 'u06b-stream', 'synthetic'])
+def test_direct_projector_reproduces_pre_move_structural_goldens_without_facade(case):
+    # Fixture assembly imports the inert source helpers; no ClaudeFacade is constructed.
+    sys.path.insert(0, str(PANE_TESTS))
+    from test_rows_golden import fixture_host, projection_rows, GOLDEN
+    host = fixture_host(case)
+    idx = memory_index()
+    backend = MemoryRows(idx, receipt=host.receipts.get)
+    source = MemoryStore(host.events, host.raw)
+    assert project_through(source, SID, RowProjector(backend))
+    expected = json.loads(GOLDEN.read_text())[case]
+    assert projection_rows(idx.rows) == expected['projection']
+    assert backend.built_through == host.events[-1]['cursor']
+    # The independently pinned wire golden and this structural golden compose the proof.
+    assert len(idx.rows) == sum(len(scope['rows']) for scope in expected['scopes'])
+    permitted_types = {'user', 'assistant', 'stream_event', 'result', 'system', 'tool_progress',
+                       'command_lifecycle', 'control_request', 'control_response'}
+    assert len(source.reads) == sum(e['kind'] == 'native_frame' and e.get('stream') == 'stdout'
+        and e['detail'].get('type') in permitted_types for e in host.events)
+
+
+@pytest.mark.parametrize('peers', [0, 1, 2])
+@pytest.mark.parametrize('count', [0, 1, 2])
+@pytest.mark.parametrize('input_path', ['stream', 'final'])
+@pytest.mark.parametrize('error', [False, True])
+def test_join_status_truth_table(peers, count, input_path, error):
+    results = [{'error': error, 'frame': f'store:{n}'} for n in range(count)]
+    call = {'peers': peers, 'results': results, 'input_path': input_path}
+    status, output = join_status(call)
+    expected = ('ambiguous' if peers != 1 or count > 1 else 'not-final-fragment'
+                if input_path == 'stream' else 'pending-or-missing' if not count else 'error' if error else 'stored')
+    assert status == expected
+    assert output is (results[0] if expected in ('stored', 'error') else None)
+
+
+@pytest.mark.parametrize('kind,genuine,anchored', [(None, False, False), ('assistant', False, True),
+                                                 ('user', True, True), ('user', False, False)])
+def test_after_origin_is_the_last_main_conversation_anchor(kind, genuine, anchored):
+    idx = memory_index()
+    backend = MemoryRows(idx)
+    if kind:
+        backend.begin(event(1))
+        row = backend.new_row(event(1), kind, 'main')
+        row['genuine'] = genuine
+        backend.advance(event(1))
+    backend.begin(event(2))
+    child = backend.new_row(event(2), 'assistant', 'agent:call')
+    assert child['after_origin'] == ('store:1' if anchored else None)
+    # Task/internal main rows and a later main anchor never rewrite an older child.
+    backend.new_row(event(3), 'task', 'main')
+    backend.new_row(event(4), 'assistant', 'main')
+    assert child['after_origin'] == ('store:1' if anchored else None)
+    assert backend.new_row(event(5), 'task', 'agent:call')['after_origin'] == 'store:4'
+
+
+def test_resume_echo_alias_and_receipt_proof_are_unchanged():
+    values = [{'type': 'user', 'uuid': 'input', 'session_id': SID, 'isReplay': True,
+               'message': {'role': 'user', 'content': 'human'}}] * 2
+    source = source_for(values)
+    source.events[1]['generation'] = 2
+    calls = []
+    def receipt(uuid):
+        calls.append(uuid)
+        return {'generation': 1, 'submitted': 'human'}
+    idx = memory_index()
+    backend = MemoryRows(idx, receipt=receipt)
+    assert project_through(source, SID, RowProjector(backend))
+    assert calls == ['input', 'input']
+    assert len(idx.rows) == 1
+    row = idx.rows[0]
+    assert row['genuine'] and row['replays'] == 1 and row['replay_generations'] == [2]
+    assert backend.identity(1, 'main', 'user', 'input')[1] is row
+    assert backend.identity(2, 'main', 'user', 'input')[1] is row
+    assert row['body_changed'] == 1 and row['changed'] == 2
+
+
+def test_receipt_consulted_once_per_main_replay_user_and_never_for_child_or_unmarked():
+    def user(uuid, **fields):
+        return {'type': 'user', 'uuid': uuid, 'session_id': SID,
+                'message': {'role': 'user', 'content': 'human'}, **fields}
+    source = source_for([user('proved', isReplay=True), user('unproved', isReplay=True),
+                         user('child', isReplay=True, parent_tool_use_id='agent'), user('not-replay')])
+    calls = []
+    def receipt(uuid):
+        calls.append(uuid)
+        return {'submitted': 'human', 'generation': 1} if uuid == 'proved' else None
+    idx = memory_index()
+    assert project_through(source, SID, RowProjector(MemoryRows(idx, receipt=receipt)))
+    assert calls == ['proved', 'unproved']
+    assert [r['genuine'] for r in idx.rows] == [True, False, False, False]
+
+
+def test_unknown_stream_block_keeps_one_open_row_and_joins_later_known_text():
+    def stream(e):
+        return {'type': 'stream_event', 'session_id': SID, 'event': e}
+    source = source_for([
+        stream({'type': 'message_start', 'message': {'id': 'message'}}),
+        stream({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'future'}}),
+        stream({'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}}),
+        stream({'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': 'later α'}})])
+    idx = memory_index()
+    backend = MemoryRows(idx)
+    assert project_through(source, SID, RowProjector(backend), frames=source.frames)
+    assert source.reads == []
+    assert len(idx.rows) == 1 and backend.open_row(1, 'main') is idx.rows[0]
+    assert idx.rows[0]['status'] == 'partial' and idx.rows[0]['prose_bytes'] == len('later α'.encode())
+    assert idx.rows[0]['text_parts'][0][0] == 'store:4'
+    assert [d['status'] for d in idx.diagnostics] == ['unsupported:unsupported partial content block']
+
+
+def test_driver_consumes_every_event_kind_in_sequence_and_accounts_once():
+    kinds = ['process_started', 'stdin_written', 'incident', 'raw_reconciliation_gap',
+             'unsupported_frame', 'malformed_frame', 'unknown_frame', 'protocol_attention',
+             'receipt_mismatch', 'infrastructure_error', 'process_exit', 'native_frame']
+    events = [event(n * 3, kind, {'type': 'rate_limit_event'}) for n, kind in enumerate(kinds, 1)]
+    source = MemoryStore(events)
+    idx = memory_index()
+    observed = []
+    backend = TraceRows(idx, observe=lambda e, *a: observed.append(e['cursor']))
+    assert project_through(source, SID, RowProjector(backend))
+    cursors = [e['cursor'] for e in events]
+    assert observed == cursors and backend.built_through == cursors[-1]
+    assert backend.hooks == [(hook, cursor) for cursor in cursors for hook in ('begin', 'advance')]
+    assert idx.revision == len(events) and idx.summary_bytes == 256 * len(events)
+    assert len(idx.incidents) == 1 and idx.incidents[0]['revision'] == 3
+    assert len(idx.diagnostics) == 6 and not idx.rows and not source.reads
+    assert source.replays[0][1:] == (SID, 500)
+
+
+@pytest.mark.parametrize('error', [ValueError('fixture'), TypeError('fixture'), KeyError('fixture'),
+    UnicodeError('fixture'), RecursionError('fixture'), ReaderError(413, 'source-limit', 'fixture'),
+    ReaderError(400, 'schema', 'fixture'), ReaderError(409, 'gap', 'fixture'),
+    ReaderError(502, 'read-failure', 'fixture')])
+def test_driver_preserves_per_event_exception_policy_and_abandon_revision(error):
+    source = source_for([assistant('bad'), assistant('good')])
+    source.events.insert(0, event(0, 'process_started'))
+    original = source.raw
+    def raw(**kwargs):
+        if kwargs['cursor'] == 'store:1':
+            raise error
+        return original(**kwargs)
+    source.raw = raw
+    # Use a consumed, non-frame prefix so a failed event must preserve its watermark.
+    idx = memory_index()
+    idx.cursor, idx.revision, idx.summary_bytes = 'store:0', 1, 256
+    backend = TraceRows(idx)
+    projector = RowProjector(backend)
+    if isinstance(error, ReaderError) and error.code in (409, 502):
+        with pytest.raises(ReaderError) as caught:
+            project_through(source, SID, projector)
+        assert caught.value is error
+        assert idx.revision == 1 and idx.cursor == 'store:0' and idx.summary_bytes == 256
+        assert backend.hooks == [('begin', 'store:1'), ('abandon', 'store:1')]
+        assert not idx.diagnostics and not idx.rows
+    else:
+        assert project_through(source, SID, projector)
+        assert idx.revision == 3 and idx.cursor == 'store:2' and len(idx.rows) == 1
+        status = error.status if isinstance(error, ReaderError) else 'unsupported:' + str(error)[:160]
+        assert idx.diagnostics == [{'cursor': 'store:1', 'status': status, 'generation': 1, 'revision': 2}]
+
+
+def test_driver_source_limit_admission_is_consumed_without_more_raw_reads():
+    source = source_for([assistant()])
+    source.raw_hook = lambda page: {**page, 'total': SOURCE_LIMIT + 1, 'has_more': True}
+    idx = memory_index()
+    assert project_through(source, SID, RowProjector(MemoryRows(idx)))
+    assert len(source.reads) == 1 and idx.cursor == 'store:1'
+    assert idx.diagnostics[0]['status'] == 'source-limit' and not idx.rows
+
+
+def test_replay_gap_aborts_before_begin_and_raw_gap_rolls_revision_back():
+    source = source_for([assistant()])
+    source.gap = True
+    idx = memory_index()
+    backend = TraceRows(idx)
+    with pytest.raises(ReaderError) as caught:
+        project_through(source, SID, RowProjector(backend))
+    assert (caught.value.code, caught.value.status) == (409, 'gap')
+    assert backend.hooks == [] and idx.revision == 0 and idx.cursor is None
+    source.gap = False
+    source.raw_hook = lambda page: {**page, 'start': 1}
+    with pytest.raises(ReaderError) as caught:
+        project_through(source, SID, RowProjector(backend))
+    assert caught.value.status == 'gap' and idx.revision == 0 and idx.cursor is None
+    assert backend.hooks == [('begin', 'store:1'), ('abandon', 'store:1')]
+
+
+@pytest.mark.parametrize('limit', [0, 1, 250, 500, 501, 520])
+def test_driver_limit_and_resume_leave_watermark_on_last_consumed_event(limit):
+    events = [event(n, 'process_started') for n in range(1, 521)]
+    source = MemoryStore(events)
+    idx = memory_index()
+    backend = TraceRows(idx)
+    projector = RowProjector(backend)
+    assert project_through(source, SID, projector, limit=limit) == (limit == 520)
+    assert idx.cursor == (f'store:{limit}' if limit else None)
+    assert idx.revision == limit
+    assert project_through(source, SID, projector)
+    assert idx.cursor == 'store:520' and idx.revision == 520
+    assert len([hook for hook, cursor in backend.hooks if hook == 'begin']) == 520
+    assert all(1 <= size <= 500 for cursor, sid, size in source.replays)
+
+
+def test_driver_stop_before_pages_and_events_and_stalled_continuation():
+    source = MemoryStore([event(n, 'process_started') for n in range(1, 4)])
+    idx = memory_index()
+    projector = RowProjector(MemoryRows(idx))
+    assert not project_through(source, SID, projector, stop=lambda e: True)
+    assert not source.replays and idx.cursor is None
+    checks = []
+    def stop(e):
+        checks.append(None if e is None else e['cursor'])
+        return idx.revision == 1
+    assert not project_through(source, SID, projector, stop=stop)
+    assert checks == [None, 'store:1', 'store:2'] and idx.cursor == 'store:1'
+    assert project_through(source, SID, projector) and idx.revision == 3
+    stalled = SimpleNamespace(replay=lambda **kw: {'events': [], 'has_more': True})
+    assert not project_through(stalled, SID, projector)
+    assert idx.cursor == 'store:3'
+
+
+@pytest.mark.parametrize('fault', ['total', 'start', 'next_start', 'incomplete', 'no-progress'])
+def test_read_frame_retains_slice_witness_failures(fault):
+    source = MemoryStore([], {'store:1': b'{"n":1.2300}'})
+    source.chunk_size = 4
+    def corrupt(page):
+        if fault == 'total' and page['start']:
+            return {**page, 'total': page['total'] + 1}
+        if fault == 'start':
+            return {**page, 'start': page['start'] + 1}
+        if fault == 'next_start':
+            return {**page, 'next_start': page['next_start'] + 1}
+        if fault == 'incomplete':
+            return {**page, 'has_more': False}
+        if fault == 'no-progress':
+            return {**page, 'base64': '', 'next_start': page['start'], 'has_more': True}
+        return page
+    source.raw_hook = corrupt
+    with pytest.raises(ReaderError) as caught:
+        read_frame('store:1', source)
+    assert (caught.value.code, caught.value.status) == (409, 'gap')
+
+
+def test_read_frame_in_hand_and_sliced_bytes_use_the_same_lexical_parser():
+    raw = b'{"n":1.2300,"big":9007199254740993,"text":"alpha"}\n'
+    source = MemoryStore([], {'store:1': raw})
+    source.chunk_size = 7
+    a = read_frame('store:1', source)
+    calls = len(source.reads)
+    b = read_frame('store:1', source, {'store:1': raw})
+    assert a == b == parse_record(raw) and calls > 1 and len(source.reads) == calls
+    assert projection(a[0], a[1].members()['n']) == '1.2300'
+    assert projection(a[0], a[1].members()['big']) == '9007199254740993'
+    with pytest.raises(ReaderError) as caught:
+        read_frame('store:2', source, {'store:2': b'x' * (SOURCE_LIMIT + 1)})
+    assert caught.value.status == 'source-limit' and len(source.reads) == calls
+
+
+def test_call_peers_results_and_metadata_touches_are_backend_owned():
+    idx = memory_index()
+    backend = MemoryRows(idx)
+    result = {'error': False, 'frame': 'store:0', 'outputBytes': 4}
+    backend.add_result(1, 'main', 'call', result)
+    backend.begin(event(1))
+    first = backend.new_row(event(1), 'assistant', 'main')
+    a = {'id': 'call', 'input_path': 'final'}
+    first['calls'].append(a)
+    backend.add_call(1, 'main', 'call', first, a)
+    assert a['peers'] == 1 and a['results'] == [result] and join_status(a)[0] == 'stored'
+    backend.advance(event(1))
+    backend.begin(event(2))
+    second = backend.new_row(event(2), 'assistant', 'main')
+    b = {'id': 'call', 'input_path': 'final'}
+    second['calls'].append(b)
+    backend.add_call(1, 'main', 'call', second, b)
+    assert a['peers'] == b['peers'] == 2 and join_status(a)[0] == 'ambiguous'
+    assert first['changed'] == 2 and first['body_changed'] == 1
+    backend.advance(event(2))
+    backend.begin(event(3))
+    backend.replace_calls(1, 'main', 'call', [(first, a)])
+    assert a['peers'] == 1 and first['changed'] == 3 and first['body_changed'] == 1
+    backend.add_result(1, 'main', 'call', {'error': True, 'frame': 'store:3'})
+    assert len(a['results']) == 2 and len(backend.results(1, 'main', 'call')) == 2
+    assert join_status(a) == ('ambiguous', None)
+    assert len(b['results']) == 1  # a detached entry is no longer registered
+
+
+def test_copy_store_is_read_only_and_live_aliases_are_refused():
+    live = Path.home() / '.local/state/opencode-companion/claude-headless'
+    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+        root = Path(directory)
+        alias = root / 'live-alias'
+        alias.symlink_to(live, target_is_directory=True)
+        with pytest.raises(ValueError, match='never the live'):
+            checked_store_dir(alias / 'child')
+        store = Store(root / 'copy')
+        identity = store.identity
+        store.db.close()
+        copied = open_copy(Store, root / 'copy', root / 'raw')
+        try:
+            assert copied.identity == identity and copied.db.total_changes == 0
+            assert copied.path(SID, 1, 'stdout') == root / 'raw' / SID / 'g000001/stdout.bin'
+            with pytest.raises(sqlite3.OperationalError, match='readonly'):
+                copied.db.execute("INSERT INTO meta VALUES ('forbidden','write')")
+        finally:
+            copied.db.rollback()
+            copied.db.close()
+
+
+def test_compare_detects_fields_and_activity_without_printing_private_values(capsys):
+    normal = Normalizer({'anchor': 7})
+    assert normal.value({'recordRef': 'r', 'activity': {'key': 'r:text', 'after': 'anchor'},
+                         'callRef': 'c', 'effort': 'omitted'}) == {
+        'recordRef': 0, 'activity': {'key': '0:text', 'after': 7}, 'callRef': 1}
+    with pytest.raises(KeyError):
+        normal.value({'after': 'unproved'})
+    left = {'sid': SID, 'scope': 'main', 'rows': [{'seq': 0, 'status': 'stored'}],
+            'activityPages': [{'subagentActivity': [{'after': 0}]}]}
+    right = copy.deepcopy(left)
+    right['rows'][0]['status'] = 'PRIVATE_VALUE_MUST_NOT_PRINT'
+    right['activityPages'][0]['subagentActivity'][0]['after'] = 1
+    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+        a, b = Path(directory) / 'a.jsonl', Path(directory) / 'b.jsonl'
+        a.write_text(json.dumps(left) + '\n')
+        b.write_text(json.dumps(right) + '\n')
+        assert compare(a, a) == 0
+        assert compare(a, b) == 1
+    output = capsys.readouterr().out
+    assert 'PRIVATE_VALUE_MUST_NOT_PRINT' not in output
+    assert 'MISMATCH ' + SID + '/main/rows/0/status' in output
+    assert 'MISMATCH ' + SID + '/main/activityPages/0/subagentActivity/0/after' in output

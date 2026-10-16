@@ -29,6 +29,8 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 # The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
 from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
+from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
+                                  permitted, project_through, read_frame, scope_for)  # noqa: E402
 
 from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT, SLASH_COMMAND,
                            HANDLE_LIMIT, INDEX_FILES, INDEX_RECORDS,
@@ -161,6 +163,24 @@ class LiveIndex:
     agent_info: dict = field(default_factory=dict)
     # Row origins sent before their transcript record (thinking level) had landed; bounded.
     facts_pending: OrderedDict = field(default_factory=OrderedDict)
+    projector: RowProjector | None = None
+
+
+# @beacon[
+#   id=opc-pane@PaneReplaySource,
+#   slice_labels=opc-pane,opc-rows,
+#   kind=ast,
+#   comment=Read-only replay/raw IPC in the Store-shaped interface used by the shared row driver and frame reader; keeps 500-event paging and existing read failures.,
+# ]
+class PaneReplaySource:
+    def __init__(self, facade):
+        self.facade = facade
+
+    def replay(self, cursor=None, sid=None, limit=100):
+        return self.facade._call('replay', execution_id='cc-' + sid, cursor=cursor, limit=limit)
+
+    def raw(self, **params):
+        return self.facade._call('raw', **params)
 
 
 def reader_operation(fn):
@@ -394,7 +414,7 @@ class ClaudeFacade:
                 elif category not in ('silence', 'silence_recovered', 'permission_request', 'permission_allow'):
                     a.update(state='unknown', tool=None)
             return
-        if self._scope(fields) != 'main':
+        if scope_for(fields) != 'main':
             return
         def value(key):
             return json.loads(text[fields[key].start:fields[key].end]) if key in fields else None
@@ -1040,27 +1060,9 @@ class ClaudeFacade:
     def _raw(self, cursor, cache):
         if cursor in cache:
             return cache[cursor]
-        chunks, start, total = [], 0, None
-        while True:
-            page = self._call('raw', cursor=cursor, start=start, length=4 * 1024 * 1024)
-            if type(page.get('total')) is not int or page['total'] > SOURCE_LIMIT:
-                raise ReaderError(413, 'source-limit', 'native frame exceeds 16 MiB reader limit; raw retained by host')
-            if total is not None and page['total'] != total:
-                raise ReaderError(409, 'gap', 'raw frame size changed')
-            total = page['total']
-            chunk = base64.b64decode(page['base64'], validate=True)
-            if page.get('start') != start or page.get('next_start') != start + len(chunk):
-                raise ReaderError(409, 'gap', 'raw slice witness mismatch')
-            chunks.append(chunk)
-            start += len(chunk)
-            if not page['has_more']:
-                if start != total:
-                    raise ReaderError(409, 'gap', 'raw frame incomplete')
-                break
-            if not chunk:
-                raise ReaderError(409, 'gap', 'raw slice made no progress')
-        value = parse_record(b''.join(chunks))
+        value = read_frame(cursor, PaneReplaySource(self))
         # Request-local only, bounded combined bodies. Repeated 40 blocks reuse one frame.
+        total = len(value[0].encode())
         if sum(len(v[0].encode()) for v in cache.values()) + total <= SOURCE_LIMIT:
             cache[cursor] = value
         return value
@@ -1070,40 +1072,6 @@ class ClaudeFacade:
         if expected_hash is None or digest(value[0].encode()) != expected_hash:
             raise ReaderError(409, 'stale-epoch', 'indexed durable raw witness changed; no substitute body')
         return value
-
-    @staticmethod
-    def _scope(fields):
-        parent = scalar(fields, 'parent_tool_use_id')
-        if parent is not None and not isinstance(parent, str):
-            raise ValueError('invalid parent tool identity')
-        return 'agent:' + parent if parent else 'main'
-
-    def _new_row(self, idx, event, kind, scope, uuid=None):
-        stamp = event.get('time')
-        row = {'origin': event['cursor'], 'generation': event['generation'], 'scope': scope,
-               'time': stamp if type(stamp) in (int, float) and math.isfinite(stamp) and stamp >= 0 else None,
-               'ordinal': len(idx.rows),
-               'kind': kind, 'uuid': uuid, 'frame': None, 'calls': [], 'text_parts': [],
-               'changed': idx.revision, 'body_changed': idx.revision, 'prose_bytes': 0,
-               'origin_uuid': uuid, 'status': 'partial', 'genuine': False,
-               'stream_types': {}, 'final_blocks': {}, 'thinking': {}, 'text_bytes': {}}
-        idx.rows.append(row)
-        idx.by_origin[row['origin']] = row
-        idx.dirty[row['origin']] = row
-        return row
-
-    @staticmethod
-    def _note_model(row, message):
-        """The model a native frame says answered this message (display only; never a guess).
-
-        Every frame of one message must name the same model: two different names leave none."""
-        node = message.get('model')
-        stated, model, _ = call_facts(node.scalar if node is not None and node.kind == 'string' else None, None, None)
-        if not stated:
-            return
-        if row.get('model', model) != model:
-            row['model_conflict'] = True
-        row['model'] = model
 
     def _turn_facts(self, idx, row, turns):
         """A Claude block's label facts: the model its own frames name and, from the session's
@@ -1122,388 +1090,6 @@ class ClaudeFacade:
             while len(idx.facts_pending) > 256:
                 idx.facts_pending.popitem(last=False)
         return {'model': model, 'effort': level}
-
-    def _touch(self, idx, row, body=True):
-        row['changed'] = idx.revision
-        idx.dirty[row['origin']] = row
-        if body:
-            row['body_changed'] = idx.revision
-
-    def _diagnostic(self, idx, event, status):
-        idx.diagnostics.append({'cursor': event['cursor'], 'status': status,
-                                'generation': event['generation'], 'revision': idx.revision})
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._project,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Block-witnessed streams/finals and keyed native task-progress rows; progress is display-only, separate from main prose/context and exact tool snapshots.,
-    # ]
-    def _project(self, idx, event, cache):
-        kind = event['kind']
-        self._observe_activity(idx, event)
-        if kind == 'incident':
-            # Full permission requests remain private host receipts/raw, never a bar-page payload.
-            item = {k: event['detail'][k] for k in ('incident_id', 'execution_id', 'generation', 'time',
-                    'category', 'handler', 'source_cursor', 'message_uuids', 'task_acceptance', 'escalation')
-                    if k in event['detail']}
-            item.update(cursor=event['cursor'], revision=idx.revision)
-            idx.incidents.append(item)
-            return
-        if kind in ('raw_reconciliation_gap', 'unsupported_frame', 'malformed_frame', 'unknown_frame',
-                    'protocol_attention', 'receipt_mismatch'):
-            self._diagnostic(idx, event, kind)
-            return
-        if kind != 'native_frame' or event.get('stream') != 'stdout':
-            return
-        typ = event['detail'].get('type')
-        if typ not in ('user', 'assistant', 'stream_event', 'result', 'system', 'tool_progress',
-                       'command_lifecycle', 'control_request', 'control_response'):
-            return
-        text, root = self._raw(event['cursor'], cache)
-        fields = root.members()
-        typ, uuid = scalar(fields, 'type', 'string'), scalar(fields, 'uuid', 'string')
-        session = scalar(fields, 'session_id', 'string')
-        if session is not None and session != idx.execution[3:]:
-            raise ValueError('foreign native session in host feed')
-        subtype = scalar(fields, 'subtype', 'string')
-        if typ == 'tool_progress' or (typ == 'system' and subtype in ('task_started', 'task_progress', 'task_notification')):
-            scope, gen = self._scope(fields), event['generation']
-            task = scalar(fields, 'task_id', 'string') or scalar(fields, 'tool_use_id', 'string')
-            if not task or len(task) > 256:
-                raise ValueError('invalid native task progress identity')
-            # Subagent attribution from native identities only: a local_agent task names the
-            # primary Agent call (tool_use_id); a task its subagent starts says
-            # owned_by_subagent + parent_task_id (the agent's task_id). Its later
-            # notification carries only task_id, so the mapping is remembered here.
-            if subtype == 'task_started' and scalar(fields, 'task_type', 'string') == 'local_agent':
-                agent_call = scalar(fields, 'tool_use_id', 'string')
-                if agent_call and len(agent_call) <= 256:
-                    idx.agent_tasks[(gen, task)] = agent_call
-                    info = idx.agent_info.setdefault((gen, agent_call), {'index': len(idx.agent_info)})
-                    info.update(agentId=task, state='running', started=event.get('time'),
-                        description=(scalar(fields, 'description', 'string') or '')[:300] or None,
-                        subagentType=(scalar(fields, 'subagent_type', 'string') or '')[:120] or None)
-            if subtype == 'task_notification' and (gen, task) in idx.agent_tasks:
-                info = idx.agent_info.get((gen, idx.agent_tasks[(gen, task)]))
-                status = scalar(fields, 'status', 'string')
-                if info is not None and status in ('completed', 'failed', 'stopped', 'killed'):
-                    info.update(state=status, finished=event.get('time'))
-            if scalar(fields, 'owned_by_subagent', default=False) is True:
-                owner = idx.agent_tasks.get((gen, scalar(fields, 'parent_task_id', 'string')))
-                if not owner:
-                    return  # Never attribute a child's own nested task to the primary session.
-                idx.child_tasks[(gen, task)] = owner
-            key = (gen, scope, 'native-task', task)
-            if (gen, task) in idx.child_tasks:
-                scope = 'agent:' + idx.child_tasks[(gen, task)]
-                key = (gen, scope, 'native-task', task)
-            elif (gen, task) in idx.agent_tasks and typ == 'system':
-                # The agent's own start/finish become entries of its activity group; its
-                # per-tool progress repeats the forwarded child calls and is not a row.
-                if subtype == 'task_progress':
-                    return
-                scope = 'agent:' + idx.agent_tasks[(gen, task)]
-                key = (gen, scope, 'native-task', task + ':' + subtype)
-            prior = idx.identities.get(key)
-            row = prior[1] if prior else self._new_row(idx, event, 'task', scope, 'task:'+key[3])
-            row.update(frame=event['cursor'], frame_hash=digest(text.encode()),
-                       status=subtype or 'tool_progress', origin_hash=row.get('origin_hash') or digest(text.encode()))
-            idx.identities[key] = (None, row)
-            self._touch(idx, row)
-            return
-        if typ not in ('user', 'assistant', 'result'):
-            self._observe_activity(idx, event, fields, text)
-        if typ not in ('user', 'assistant', 'stream_event', 'result'):
-            return
-        scope, gen = self._scope(fields), event['generation']
-        stream_key = (gen, scope)
-        if typ == 'stream_event':
-            stream = fields['event'].members()
-            sub = scalar(stream, 'type', 'string')
-            if sub == 'message_start':
-                message = stream['message'].members()
-                if stream_key in idx.active:
-                    self._diagnostic(idx, event, 'overlapping-message-stream')
-                row = self._new_row(idx, event, 'assistant', scope)
-                row['message_id'] = scalar(message, 'id', 'string')
-                self._note_model(row, message)
-                row['start_hash'] = digest(text.encode())
-                row['origin_hash'] = row['start_hash']
-                idx.active[stream_key] = row
-            else:
-                row = idx.active.get(stream_key)
-                if row is None:
-                    self._diagnostic(idx, event, 'unpaired-partial-stream')
-                    return
-                number = scalar(stream, 'index')
-                # Numeric lexical spans have no coerced scalar in the shared parser.
-                if 'index' in stream:
-                    number = json.loads(projection(text, stream['index']))
-                    if type(number) is not int or not 0 <= number < INDEX_RECORDS:
-                        raise ValueError('invalid stream block index')
-                if sub == 'content_block_start':
-                    block = stream['content_block'].members()
-                    btyp = scalar(block, 'type', 'string')
-                    if number is None or number in row['stream_types']:
-                        raise ValueError('conflicting partial content block')
-                    if btyp not in ('text', 'thinking', 'redacted_thinking', 'tool_use'):
-                        raise ValueError('unsupported partial content block')
-                    row['stream_types'][number] = btyp
-                    row['current_block'] = number
-                    row['status'] = 'partial'
-                    if btyp == 'tool_use':
-                        callid, name = scalar(block, 'id', 'string'), scalar(block, 'name', 'string')
-                        if not callid or not name or len(callid) > 256 or len(name) > 256:
-                            raise ValueError('conflicting partial tool block')
-                        row['calls'].append({'block': number, 'id': callid, 'name': name,
-                            'frame': event['cursor'], 'partial': [], 'partial_hashes': {}, 'inputBytes': None,
-                            'previewData': {'schemaVersion': 1, 'status': 'unavailable', 'reason': 'input streaming'},
-                            'status': 'not-final-fragment', 'input_path': 'stream'})
-                        idx.calls_by_id.setdefault((gen, scope, callid), []).append((row, row['calls'][-1]))
-                    elif btyp == 'text':
-                        value = scalar(block, 'text', 'string', default='')
-                        row['text_bytes'][number] = len(value.encode())
-                        if value:
-                            row['text_parts'].append((event['cursor'], 'start', digest(text.encode()), number))
-                            row['prose_bytes'] += len(value.encode())
-                    else:
-                        summary, _ = thinking_projection(block, number, BODY_LIMIT, streaming=True)
-                        row['thinking'][number] = {'type': btyp, 'bytes': summary['textBytes'],
-                            'parts': [(event['cursor'], 'start', digest(text.encode()))], 'stopped': False}
-                elif sub == 'content_block_delta':
-                    delta = stream['delta'].members()
-                    dtyp = scalar(delta, 'type', 'string')
-                    expected = {'text_delta': 'text', 'thinking_delta': 'thinking',
-                                'signature_delta': 'thinking', 'input_json_delta': 'tool_use'}.get(dtyp)
-                    if expected is None or row['stream_types'].get(number) != expected or number in row['final_blocks']:
-                        raise ValueError('unpaired content delta')
-                    if dtyp == 'text_delta':
-                        value = scalar(delta, 'text', 'string')
-                        if value is None:
-                            raise ValueError('missing text delta')
-                        row['text_parts'].append((event['cursor'], 'delta', digest(text.encode()), number))
-                        row['prose_bytes'] += len(value.encode())
-                        row['text_bytes'][number] += len(value.encode())
-                    elif dtyp == 'thinking_delta':
-                        value = scalar(delta, 'thinking', 'string')
-                        if value is None:
-                            raise ValueError('missing thinking delta')
-                        summary = row['thinking'][number]
-                        summary['parts'].append((event['cursor'], 'delta', digest(text.encode())))
-                        summary['bytes'] += len(value.encode())
-                    elif dtyp == 'input_json_delta':
-                        fragment = scalar(delta, 'partial_json', 'string')
-                        calls = [c for c in row['calls'] if c['block'] == number]
-                        if len(calls) != 1 or fragment is None:
-                            raise ValueError('unpaired input fragment')
-                        call = calls[0]
-                        call['partial'].append(event['cursor'])
-                        call['partial_hashes'][event['cursor']] = digest(text.encode())
-                        call['inputBytes'] = (call['inputBytes'] or 0) + len(fragment.encode())
-                        # A bounded parseable fragment can already drive the ordinary preview.
-                        # Never retain an unbounded growing tool body in the summary index.
-                        if call['inputBytes'] <= 64 * 1024:
-                            value = call.get('preview_fragment', '') + fragment
-                            call['preview_fragment'] = value
-                            try:
-                                preview_text, preview_root = parse_record(value.encode())
-                                call['previewData'] = preview_data(preview_text, preview_root)
-                            except (ValueError, UnicodeError, RecursionError):
-                                pass
-                        else:
-                            call.pop('preview_fragment', None)
-                            call['previewData'] = {'schemaVersion': 1, 'status': 'unavailable',
-                                                   'reason': 'partial preview limit; raw fragment available on Inspect'}
-                elif sub == 'content_block_stop':
-                    if number not in row['stream_types']:
-                        raise ValueError('unpaired block stop')
-                    if number in row['thinking']:
-                        row['thinking'][number]['stopped'] = True
-                elif sub == 'message_stop':
-                    row['stream_stopped'] = True
-                    if all(n in row['final_blocks'] for n in row['stream_types']):
-                        idx.active.pop(stream_key, None)
-                self._touch(idx, row)
-            return
-        if typ == 'result':
-            # Visible result/error/denial receipt, never an assistant context message.
-            key = (gen, scope, typ, uuid or event['cursor'])
-            fingerprint = digest(text.encode())
-            previous = idx.identities.get(key)
-            if previous:
-                if previous[0] != fingerprint:
-                    self._diagnostic(idx, event, 'conflicting-result-identity')
-                return
-            self._observe_activity(idx, event, fields, text)
-            row = self._new_row(idx, event, 'result', scope, uuid)
-            row.update(frame=event['cursor'], frame_hash=fingerprint, origin_hash=fingerprint,
-                       status='result-receipt; task acceptance unjudged')
-            idx.identities[key] = (fingerprint, row)
-            return
-        message = fields['message'].members()
-        if scalar(message, 'role', 'string') != typ:
-            raise ValueError('native role mismatch')
-        content = message.get('content')
-        if content is None or content.kind not in ('string', 'array'):
-            raise ValueError('native content unsupported')
-        message_id = scalar(message, 'id', 'string')
-        key = (gen, scope, typ, uuid) if uuid else (gen, scope, typ, event['cursor'])
-        fingerprint = digest(projection(text, content).encode())
-        previous = idx.identities.get(key)
-        if previous:
-            if previous[0] == fingerprint and previous[1].get('message_id') == message_id:
-                previous[1]['replays'] = previous[1].get('replays', 0) + 1
-                return
-            self._diagnostic(idx, event, 'conflicting-event-identity')
-            return
-        self._observe_activity(idx, event, fields, text)
-        genuine = False
-        if typ == 'user' and scope == 'main' and scalar(fields, 'isReplay', default=False) and uuid:
-            # Read proof before mutating summaries: an interrupted receipt read must
-            # not leave a half-created row which duplicates on reconnect.
-            receipt = self._call('receipt', execution_id=idx.execution, message_uuid=uuid)
-            external = content.scalar if content.kind == 'string' else (
-                scalar(content.children[0].members(), 'text', 'string') if len(content.children) == 1 and
-                scalar(content.children[0].members(), 'type', 'string') == 'text' else None)
-            genuine = bool(receipt and not receipt.get('recovery_id') and external is not None and
-                           receipt.get('submitted') == external)
-            # A resume echo can repeat an earlier *input*, not submit a new one.
-            # Its durable receipt's original generation plus UUID/exact content
-            # proves lineage. Never apply this to provider IDs or bare same text.
-            original_generation = receipt.get('generation') if receipt else None
-            prior = idx.identities.get((original_generation, scope, 'user', uuid))
-            if original_generation != gen and prior and prior[0] == fingerprint and receipt.get('submitted') == external:
-                prior_row = prior[1]
-                prior_row['replays'] = prior_row.get('replays', 0) + 1
-                prior_row.setdefault('replay_generations', []).append(gen)
-                idx.identities[key] = (fingerprint, prior_row)
-                self._touch(idx, prior_row, body=False)
-                return
-        row = idx.active.get(stream_key) if typ == 'assistant' else None
-        blocks = content.children if content.kind == 'array' else []
-        # Native 2.1.299 emits a final assistant frame for EACH block before its
-        # block_stop, not one full final message. Only the active scoped lifecycle
-        # and observed block type/tool identity authorize that join.
-        mapping = list(range(len(blocks)))
-        conflict = bool(row and (not message_id or row.get('message_id') != message_id))
-        if row and not conflict:
-            if len(blocks) == 1:
-                btyp = scalar(blocks[0].members(), 'type', 'string')
-                candidates = [n for n, t in row['stream_types'].items()
-                              if t == btyp and n not in row['final_blocks']]
-                current = row.get('current_block')
-                if current in candidates:
-                    mapping = [current]
-                elif len(candidates) == 1:
-                    mapping = candidates
-                else:
-                    conflict = True
-            elif any(row['stream_types'].get(n) != scalar(b.members(), 'type', 'string')
-                     for n, b in enumerate(blocks)):
-                conflict = True
-            if not conflict:
-                for source_block, block in enumerate(blocks):
-                    b = block.members()
-                    if scalar(b, 'type', 'string') == 'tool_use' and not any(
-                            (c['block'], c['id'], c['name']) == (mapping[source_block],
-                                scalar(b, 'id', 'string'), scalar(b, 'name', 'string')) for c in row['calls']):
-                        conflict = True
-                        break
-        if conflict:
-            self._diagnostic(idx, event, 'partial-final-identity-conflict')
-            row = None
-            mapping = list(range(len(blocks)))
-        final_calls = []
-        final_thinking = {}
-        finals = {}
-        for source_block, block in enumerate(blocks):
-            number = mapping[source_block]
-            b = block.members()
-            btyp = scalar(b, 'type', 'string')
-            finals[number] = {'type': btyp, 'frame': event['cursor'],
-                'frame_hash': digest(text.encode()), 'source_block': source_block,
-                'genuine': typ == 'assistant' and scope == 'main' and not fields.get('origin')
-                           and not scalar(fields, 'isMeta', default=False)}
-            if scalar(b, 'type', 'string') == 'tool_use':
-                callid, name = scalar(b, 'id', 'string'), scalar(b, 'name', 'string')
-                if typ != 'assistant' or not callid or not name or len(callid) > 256 or len(name) > 256:
-                    raise ValueError('invalid final tool use')
-                inp = projection(text, b.get('input'))
-                final_calls.append({'block': number, 'id': callid, 'name': name,
-                    'frame': event['cursor'], 'partial': [], 'input_path': 'final',
-                    'frame_hash': digest(text.encode()), 'source_block': source_block,
-                    'inputBytes': len(inp.encode()) if inp is not None else None,
-                    'previewData': preview_data(text, b.get('input')),
-                    'status': 'pending-or-missing'})
-            elif scalar(b, 'type', 'string') == 'tool_result':
-                callid = scalar(b, 'tool_use_id', 'string')
-                if typ != 'user' or not callid:
-                    raise ValueError('invalid model-facing result')
-                out = result_projection(text, b.get('content'))
-                result = {'frame': event['cursor'], 'block': source_block, 'uuid': uuid,
-                    'frame_hash': digest(text.encode()),
-                    'outputBytes': len(out.encode()) if out is not None else None,
-                    'error': scalar(b, 'is_error', default=False)}
-                idx.results.setdefault((gen, scope, callid), []).append(result)
-                for old, _ in idx.calls_by_id.get((gen, scope, callid), []):
-                    self._touch(idx, old, body=False)
-            elif btyp in ('thinking', 'redacted_thinking'):
-                summary, _ = thinking_projection(b, number, BODY_LIMIT)
-                final_thinking[number] = {'type': btyp, 'bytes': summary['textBytes'], 'stopped': True}
-            elif btyp == 'text':
-                value = scalar(b, 'text', 'string')
-                if value is None:
-                    raise ValueError('missing final text')
-                finals[number]['bytes'] = len(value.encode())
-            else:
-                raise ValueError('unsupported-native-block:' + str(scalar(b, 'type', 'string')))
-        # Stream->final joins need current stream lifecycle + generation/scope/message
-        # and all observed block/tool IDs. Provider message.id alone never deduplicates.
-        if row and any(c['block'] in finals and not any(
-                (c['block'], c['id'], c['name']) == (f['block'], f['id'], f['name'])
-                for f in final_calls) for c in row['calls']):
-            self._diagnostic(idx, event, 'partial-final-identity-conflict')
-            row = None
-        if row is None:
-            row = self._new_row(idx, event, typ, scope, uuid)
-        for oldcall in [c for c in row['calls'] if c['block'] in finals]:
-            k = (gen, scope, oldcall['id'])
-            idx.calls_by_id[k] = [(r, c) for r, c in idx.calls_by_id.get(k, []) if r is not row]
-        row.update(frame=event['cursor'], uuid=uuid, message_id=message_id,
-                   frame_hash=digest(text.encode()), status='stored',
-                   calls=[c for c in row['calls'] if c['block'] not in finals] + final_calls,
-                   text_parts=[p for p in row['text_parts'] if p[3] not in finals], content_hash=fingerprint)
-        if typ == 'assistant':
-            self._note_model(row, message)
-        row['final_blocks'].update(finals)
-        row['thinking'].update(final_thinking)
-        if row['stream_types'] and any(n not in row['final_blocks'] for n in row['stream_types']):
-            row['status'] = 'partial'
-        elif row.get('stream_stopped'):
-            idx.active.pop(stream_key, None)
-        if row['origin'] == event['cursor']:
-            row['origin_hash'] = row['frame_hash']
-        for call in final_calls:
-            idx.calls_by_id.setdefault((gen, scope, call['id']), []).append((row, call))
-        if typ == 'assistant':
-            row['genuine'] = (scope == 'main' and not fields.get('origin') and
-                not scalar(fields, 'isMeta', default=False) and all(b['genuine'] for b in row['final_blocks'].values()))
-        else:
-            row['genuine'] = genuine
-        # Summaries retain byte counts, not prose bodies. Tool-only bars never reread
-        # their full frame on paging; deliberately selected input/output is separate.
-        if row['stream_types']:
-            for n, b in finals.items():
-                if b['type'] == 'text':
-                    row['text_bytes'][n] = b['bytes']
-            row['prose_bytes'] = sum(row['text_bytes'].values()) + max(0, len(row['text_bytes']) - 1) * 2
-        else:
-            prose = self._frame_prose(fields, content, row)
-            row['prose_bytes'] = len(prose.encode())
-        idx.identities[key] = (fingerprint, row)
-        idx.content_witnesses.add((typ, scope, uuid, fingerprint))
-        self._touch(idx, row)
 
     def _index_bound(self, idx):
         """Which bound stops this index now: 'memory' (rows or summary bytes, the real memory
@@ -1556,7 +1142,7 @@ class ClaudeFacade:
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._refresh,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
     #   comment=Bounded durable-replay drain: 500-event continuations until the indexed tail is scanned, the budget is spent or a bound stops it (memory, or the liftable 250,000-event bound), keeping an honest partial index and cursor.,
     # ]
@@ -1569,50 +1155,27 @@ class ClaudeFacade:
         if idx.status == 'index-limit' and self._stop_at_bound(idx):
             return
         deadline = until if until is not None else time.monotonic() + DRAIN_BUDGET_SECONDS
-        while True:
+        if idx.projector is None:
+            backend = MemoryRows(idx,
+                receipt=lambda uuid: self._call('receipt', execution_id=idx.execution, message_uuid=uuid),
+                observe=lambda event, fields=None, text=None: self._observe_activity(idx, event, fields, text))
+            idx.projector = RowProjector(backend)
+
+        def stop(event):
             if self._stop_at_bound(idx):
-                return
-            if time.monotonic() >= deadline:
+                return True
+            now = time.monotonic()
+            if (now >= deadline if event is None else now > deadline):
                 idx.status = 'indexing'
-                return
-            page = self._call('replay', execution_id=idx.execution, cursor=idx.cursor, limit=500)
-            if page.get('gap'):
-                raise ReaderError(409, 'gap', 'durable replay gap; reselect')
-            cache = {}
-            for event in page['events']:
-                if self._stop_at_bound(idx):
-                    return
-                if time.monotonic() > deadline:
-                    idx.status = 'indexing'
-                    return
-                idx.revision += 1
-                idx.dirty.clear()
-                try:
-                    self._project(idx, event, cache)
-                except ReaderError as error:
-                    if error.code in (409, 502):
-                        idx.revision -= 1
-                        raise
-                    self._diagnostic(idx, event, error.status)
-                except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
-                    self._diagnostic(idx, event, 'unsupported:' + str(error)[:160])
-                # Charge retained row deltas, not every rewritten copy of a live row.
-                # The event allowance covers other cursor/identity/diagnostic metadata.
-                idx.summary_bytes += 256
-                for row in idx.dirty.values():
-                    retained = len(repr({k: v for k, v in row.items() if k != '_summary_size'}).encode())
-                    idx.summary_bytes += retained - row.get('_summary_size', 0)
-                    row['_summary_size'] = retained
-                idx.cursor = event['cursor']
-                idx.indexed_bytes += event.get('length') or 0
-            if not page['has_more']:
-                idx.status = 'complete'
-                break
-            if time.monotonic() > deadline or not page['events']:
-                # Budget spent, or a continuation made no progress: keep the honest
-                # partial status; the envelope's continuation cursor resumes it.
+                return True
+            return False
+
+        complete = project_through(PaneReplaySource(self), idx.execution[3:], idx.projector, stop=stop)
+        if not complete:
+            if idx.status != 'index-limit':
                 idx.status = 'indexing'
-                return
+            return
+        idx.status = 'complete'
         while len(self.indexes) > 1 and sum(i.summary_bytes for i in self.indexes.values()) > self.summary_limit:
             old = next(iter(self.indexes))
             if old == idx.execution:
@@ -1629,27 +1192,6 @@ class ClaudeFacade:
         frames.discard(None)
         return frames
 
-    @staticmethod
-    def _permitted(text, user=False):
-        # A message of Dan's that starts with a path (`/mnt/e/…`) or `!` is prose; only a
-        # slash-command-shaped first word (`/compact`) is a command, not conversation.
-        value = text.lstrip()
-        return not value.startswith(('<command-', '<local-command-', '<system-reminder>',
-                                     '<bash-input>', '<bash-stdout>')) and not (user and SLASH_COMMAND.match(value))
-
-    def _frame_prose(self, fields, content, row):
-        if scalar(fields, 'isMeta', default=False):
-            return ''
-        if content.kind == 'string':
-            value = content.scalar
-        else:
-            value = '\n\n'.join(scalar(b.members(), 'text', 'string') for b in content.children
-                if scalar(b.members(), 'type', 'string') == 'text' and
-                self._permitted(scalar(b.members(), 'text', 'string'), row['kind'] == 'user'))
-        if row['kind'] == 'user':
-            return unwrap_paste(value) if row['genuine'] and self._permitted(value, True) else ''
-        return value if self._permitted(value) else ''
-
     def _prose(self, row, cache):
         if row['prose_bytes'] == 0:
             return ''
@@ -1658,7 +1200,7 @@ class ClaudeFacade:
         if row['frame'] and not row['stream_types']:
             _, root = self._validated_raw(row['frame'], row['frame_hash'], cache)
             fields = root.members()
-            return self._frame_prose(fields, fields['message'].members()['content'], row)
+            return frame_prose(fields, fields['message'].members()['content'], row)
         pieces, used = {}, 0
         for number, block in row['final_blocks'].items():
             if block['type'] != 'text':
@@ -1669,7 +1211,7 @@ class ClaudeFacade:
                 continue
             content = fields['message'].members()['content']
             value = scalar(content.children[block['source_block']].members(), 'text', 'string')
-            if self._permitted(value):
+            if permitted(value):
                 pieces[number] = [value]
                 used += len(value.encode())
         for cursor, kind, expected_hash, number in row['text_parts']:
@@ -1681,10 +1223,10 @@ class ClaudeFacade:
             used += len(value.encode())
             if used > BODY_LIMIT:
                 raise ReaderError(413, 'body-limit', 'partial prose exceeds 8 MiB')
-        value = '\n\n'.join(v for n in sorted(pieces) if self._permitted(v := ''.join(pieces[n])))
+        value = '\n\n'.join(v for n in sorted(pieces) if permitted(v := ''.join(pieces[n])))
         if len(value.encode()) > BODY_LIMIT:
             raise ReaderError(413, 'body-limit', 'combined prose exceeds 8 MiB')
-        return value if self._permitted(value) else ''
+        return value if permitted(value) else ''
 
     def _thinking(self, row, cache, remaining):
         items = []
@@ -1717,22 +1259,10 @@ class ClaudeFacade:
     def _record_ref(self, idx, row):
         return self._ref('record', (idx.execution, idx.epoch, row['origin']))
 
-    def _join(self, idx, row, call):
-        key = (row['generation'], row['scope'], call['id'])
-        inputs = idx.calls_by_id.get(key, [])
-        outputs = idx.results.get(key, [])
-        if len(inputs) != 1 or len(outputs) > 1:
-            return 'ambiguous', None
-        if call['input_path'] == 'stream':
-            return 'not-final-fragment', None
-        if not outputs:
-            return 'pending-or-missing', None
-        return ('error' if outputs[0]['error'] else 'stored'), outputs[0]
-
     def _calls(self, idx, row):
         calls = []
         for call in row['calls']:
-            status_call, output = self._join(idx, row, call)
+            status_call, output = join_status(call)
             cref = self._ref('call', (idx.execution, idx.epoch, row['origin'], row['generation'],
                                     row['scope'], call['block'], call['id'], call['name']))
             calls.append({key: call[key] for key in ('block', 'id', 'name', 'inputBytes', 'previewData')})
@@ -2187,7 +1717,6 @@ class ClaudeFacade:
         assistant row) so the browser groups per subagent between primary turns."""
         low = rows[start - 1]['ordinal'] if 0 < start <= len(rows) else -1
         high = rows[end]['ordinal'] if end < len(rows) else None
-        anchors = [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
         entries = []
         for row in idx.rows:
             if not row['scope'].startswith('agent:'):
@@ -2201,13 +1730,8 @@ class ClaudeFacade:
             elif ordinal <= low:
                 continue
             for entry in self._activity_entries(idx, row, cache):
-                after = None
-                for anchor in anchors:
-                    if anchor['ordinal'] < ordinal:
-                        after = anchor
-                    else:
-                        break
-                entry['after'] = self._record_ref(idx, after) if after else None
+                after_origin = row.get('after_origin')
+                entry['after'] = self._ref('record', (idx.execution, idx.epoch, after_origin)) if after_origin else None
                 entries.append(entry)
         # Bounded like any page: the newest entries win (they are where the work is now).
         kept, used = [], 0
@@ -2692,7 +2216,7 @@ class ClaudeFacade:
                 text, root = self._validated_raw(call['frame'], call.get('frame_hash', row['frame_hash']), cache)
                 block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
                 inp = projection(text, block.get('input'))
-            status, output = self._join(idx, row, call)
+            status, output = join_status(call)
             out = None
             if output:
                 text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
