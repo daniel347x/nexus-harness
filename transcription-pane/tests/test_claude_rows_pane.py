@@ -120,13 +120,15 @@ def normalized(value):
     for k, v in value.items():
         if k in ('rowSource', 'sourceProgress', 'indexRevision', 'snapshotRevision', 'revision', 'readAt'):
             continue
-        if k.endswith('Ref') or k.endswith('Cursor') or k in ('fileEpoch', 'contextIdentity', 'indexingContinuation'):
+        if k in ('recordRef','callRef','leafRef','sessionRef','scopeRef','targetRef','storeRef',
+                 'bindingRef','artifactRef','nextCursor','deltaCursor','fileEpoch',
+                 'contextIdentity','indexingContinuation'):
             out[k] = bool(v)
-        elif k == 'key' and isinstance(v,str):
+        elif k == 'key' and 'agent' in value and 'ordinal' in value and isinstance(v,str):
             # Only the record-ref prefix is process-local; keep the text/call suffix.
             _, separator, suffix = v.partition(':')
             out[k] = 'REF'+separator+suffix
-        elif k == 'after':
+        elif k == 'after' and 'agent' in value and 'ordinal' in value:
             out[k] = bool(v)
         else:
             out[k] = normalized(v)
@@ -161,6 +163,7 @@ class RowsPaneTests(unittest.TestCase):
         self.host.build()
 
     def test_http_pages_and_tail_equal_replay_and_ordinary_tail_is_last_page(self):
+        self.assertEqual(normalized({'previewData':{'key':'secret'}}),{'previewData':{'key':'secret'}})
         self.seed()
         address = self.address()
         fallback = self.facade(rows=False)
@@ -426,6 +429,11 @@ class RowsPaneTests(unittest.TestCase):
             self.host.frame('assistant',[{'type':'text','text':'child '+str(n)},
                 {'type':'tool_use','id':'read'+str(n),'name':'Read','input':{'n':n}}], 'child'+str(n),parent_tool_use_id='A')
         self.host.build()
+        ordinary=self.page({**address,'fromSeq':0})
+        bordinary=fallback.events(sessionRef=other['sessionRef'],scopeRef=other['scopes'][0]['scopeRef'],fromSeq=0)
+        self.assertEqual(normalized(ordinary),normalized(bordinary))
+        anchor=next(e['recordRef'] for e in ordinary['events'] if e['uuid']=='new-main')
+        self.assertTrue(all(v['after']==anchor for v in ordinary['subagentActivity']))
         a=self.page({'targetRef':page['targetRef'],'leafRef':pin['leafRef'],'fileEpoch':pin['fileEpoch']})
         b=fallback.events(targetRef=bpage['targetRef'],leafRef=bpin['leafRef'],fileEpoch=bpin['fileEpoch'])
         self.assertEqual(normalized(a),normalized(b))
