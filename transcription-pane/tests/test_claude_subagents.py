@@ -119,6 +119,29 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(page["status"], "complete")
         self.assertEqual([r["text"] for r in page["events"]], ["hello", "done"])
 
+    def test_task_prompt_and_progress_rules_hold_on_any_claude_code_version(self):
+        # 2.1.300 (installed) and future releases: the child's task prompt is its first block and
+        # progress telemetry is never a second leaf, exactly as on 2.1.299. Shape, not release.
+        for version in ("2.1.299", "2.1.300", "2.2.0", "3.0.0-beta.1"):
+            with self.subTest(version=version):
+                agent = "a" + version.replace(".", "").replace("-", "")
+                rows = [child_record(1, agent, content="Manager delegated task"),
+                        {**child_record(2, agent), "type": "progress", "data": {"type": "tool_heartbeat"}},
+                        child_record(3, agent, kind="assistant", content=[{"type": "text", "text": "done"}], parentUuid=uid(1))]
+                rows[1].pop("message")
+                self.write_child(agent, [{**row, "version": version} for row in rows])
+                found, kids = self.reader.subagents(self.parent["sessionRef"]), []
+                kids += found["sessions"]
+                while found["hasMore"]:
+                    found = self.reader.subagents(self.parent["sessionRef"], found["nextCursor"])
+                    kids += found["sessions"]
+                child = next(r for r in kids if r["agentId"] == agent)
+                page = self.reader.events(sessionRef=child["sessionRef"], scopeRef=child["scopes"][0]["scopeRef"])
+                self.assertEqual(page["status"], "complete")
+                self.assertEqual(page["diagnostics"], [])
+                self.assertEqual([r["text"] for r in page["events"]], ["Manager delegated task", "done"])
+                self.assertEqual([r["status"] for r in page["events"]], ["stored", "stored"])
+
     def test_contained_sidecar_is_optional_and_symlink_children_never_open(self):
         child = self.write_child()
         child.with_suffix(".meta.json").unlink()

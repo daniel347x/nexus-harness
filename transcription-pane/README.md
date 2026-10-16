@@ -199,13 +199,13 @@ subagents no longer open empty. A growing transcript larger than one scan step r
 prefix over a few reads; meanwhile the viewer gets "nothing new yet" with the same cursor instead
 of an identity refusal.
 
-The pinned 2.1.299 CLI's native serializer places children at
+Claude Code's native serializer (read on 2.1.299; unchanged on 2.1.300) places children at
 `<projects>/<project>/<parentUUID>/subagents/agent-<agentID>.jsonl`, carrying the
 parent `sessionId`, child `agentId` and `isSidechain:true`. Optional adjacent
 `agent-<agentID>.meta.json` supplies only `agentType`/`description` labels (bounded
 16 KiB, contained/no symlinks); missing metadata falls back to the agent ID.
-This layout and metadata contract were checked read-only in the installed pinned
-CLI, not by submitting a live job. Offline Python/Node/actual-markup browser fixtures
+This layout and metadata contract were checked read-only in the installed CLI, not by
+submitting a live job. Offline Python/Node/actual-markup browser fixtures
 cover discovery, append, paging, labels, messages/thinking/tools and authority
 isolation; next fresh Manager launch remains the production proof. Activate with
 an idle pane-server stop/start and page reload; do not restart a running Claude
@@ -216,15 +216,17 @@ qualification and generation-specific hooks. The headless host is separate;
 Manager launch/resume remains an explicit operator action. Refine keeps its existing
 independent provider/API billing, not the native Max subscription.
 
-Supported transcript shapes: fixture-validated `2.1.185` and the synthetic policy
-shape `synthetic-v1`, plus the independently evidenced native layouts `2.1.296`
-and the headless-probe `2.1.299`. Other versions/blocks stay
-browse-with-diagnostics — excluded from supported prose/context and never guessed
-as supported. Exact independently sourced fixture hashes and sanitization are in
-`tests/fixtures/claude/provenance.json`. Native 2.1.299's absent-origin external SDK
-string inputs require the observed `promptSource: sdk`, `turnOrigin: sdk`,
-`entrypoint: sdk-cli`, `userType: external` combination; unknown/mixed provenance
-and tool results are not user context. A pasted prompt stored as
+Transcripts of **any Claude Code version** are read by each record's own shape, never by a
+list of releases, so an update never switches history, prose or Refine context off. Fixtures:
+Windows `2.1.185`, the synthetic policy shape `synthetic-v1`, native `2.1.296` and headless
+`2.1.299`; the installed `2.1.300` was checked on real transcripts. A record that departs from
+the shape (an unknown block kind, an unknown record kind carrying conversation identity, a
+missing or malformed `version` string) is refused alone: it shows its reason in the block's
+meta line and the diagnostics, and stays out of prose/context. Exact independently sourced
+fixture hashes and sanitization are in `tests/fixtures/claude/provenance.json`. Absent-origin
+external SDK string inputs (headless Sends, seen on 2.1.299 and 2.1.300) require the observed
+`promptSource: sdk`, `turnOrigin: sdk`, `entrypoint: sdk-cli`, `userType: external`
+combination; unknown/mixed provenance and tool results are not user context. A pasted prompt stored as
 `<pasted_content id=X>`…`</pasted_content id=X>` is unwrapped exactly
 (`unwrap_paste`) when the prompt is exactly one wrapper; session bookkeeping
 records with no conversation identity (`agent-name`, `atis-latch`, `cost-state`)

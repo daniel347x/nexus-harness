@@ -693,7 +693,12 @@ function renderTarget() {
   const t = state.target;
   if (!t) {
     pill.className = 'pill pill-none';
-    pill.textContent = ls.get(K.targetMode, 'follow') === 'follow' ? 'OpenCode · no session (CodeNomad watcher silent)' : 'OpenCode · no session';
+    // A fresh report with no session is not silence: either none is open, or CodeNomad's page
+    // changed under the watcher's selectors (read on 0.20.1). Say so rather than "silent".
+    const reporting = state.watcher && state.watcher.age_s !== null && state.watcher.age_s < 45;
+    pill.textContent = ls.get(K.targetMode, 'follow') !== 'follow' ? 'OpenCode · no session' :
+      reporting ? 'OpenCode · no session (the CodeNomad watcher sees none it recognises; if one is open, CodeNomad may have changed)' :
+      'OpenCode · no session (CodeNomad watcher silent)';
     return;
   }
   const cls = { codenomad: 'pill-live', manual: 'pill-manual', stale: 'pill-stale' }[state.targetSource] || 'pill-none';

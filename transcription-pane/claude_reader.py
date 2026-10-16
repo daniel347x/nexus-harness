@@ -1,8 +1,9 @@
 """Configured-root Claude history. Bodies stay in JSONL; opaque refs never contain paths.
 
-Windows 2.1.185, native 2.1.296, headless 2.1.299 and synthetic-v1 are independently
-fixture validated. Other versions remain browse-with-diagnostics; history is never
-native input authority.
+Records of any Claude Code version are read by their own shape (fixtures: Windows 2.1.185,
+native 2.1.296, headless 2.1.299 and synthetic-v1; real 2.1.300 transcripts checked). A record
+that departs from that shape is refused alone, with a diagnostic, never a whole version.
+History is never native input authority.
 """
 from __future__ import annotations
 
@@ -35,7 +36,20 @@ SUMMARY_FILES_PER_PAGE = 8
 PREVIEW_DATA_LIMIT = 64 * 1024
 PREVIEW_DATA_NODES = 2048
 PREVIEW_DATA_DEPTH = 32
-SUPPORTED_VERSIONS = {"2.1.185", "2.1.296", "2.1.299", "synthetic-v1"}
+# A record's `version` names the Claude Code release that wrote it (e.g. 2.1.300), or our own
+# synthetic policy shape. It is diagnosis only: nothing here gates on WHICH release wrote a record.
+# Each record is admitted by its own shape (identity fields and types, known record and block
+# kinds, provenance fields), so a Claude Code update never silently switches history, prose or
+# Refine context off; only a missing or malformed version string is refused, per record.
+SYNTHETIC_VERSION = "synthetic-v1"
+VERSION_SHAPE = re.compile(r"\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]{1,64})?\Z")
+
+
+def well_formed_version(value):
+    """A transcript `version` of the recorded shape: any release number, or synthetic-v1."""
+    return isinstance(value, str) and (value == SYNTHETIC_VERSION or VERSION_SHAPE.fullmatch(value) is not None)
+
+
 # Claude Code 2.1.2xx stores a pasted prompt as <pasted_content id=X>\nTEXT\n</pasted_content id=X>
 # (and its UserPromptSubmit hook reports it so); the human's prompt is TEXT.
 PASTE_WRAPPER = re.compile(r'\s*<pasted_content id="([^"\n]{1,64})">\n(.*)\n</pasted_content id="\1">\s*', re.S)
@@ -836,13 +850,13 @@ class ClaudeReader:
             record.scope = ("agent:" + (trace[1] if trace else agent)) if trace or agent else "sidechain" if side else "main"
             version = scalar(fields, "version", "string")
             record.version = version
-            if trace and version == "2.1.299" and kind == "progress" and "message" not in fields:
+            if trace and kind == "progress" and "message" not in fields:
                 # Native F3 excludes progress from conversational parent linkage. It is
                 # telemetry, not a second leaf or a child/parent prose/context message.
                 record.kind, record.uuid, record.parent = "metadata", None, None
                 return record
-            if version not in (None, *SUPPORTED_VERSIONS):
-                record.reason = "unsupported-version:" + version
+            if version is not None and not well_formed_version(version):
+                record.reason = "unsupported-version:" + version[:64]
             if uuid:
                 key = (record.scope, uuid)
                 prior = index.by_uuid.get(key)
@@ -938,18 +952,18 @@ class ClaudeReader:
         content = message.get("content")
         if record.kind == "user":
             origin = fields.get("origin")
-            # Observed 2.1.299 stream-json input has no origin field. Admit only
-            # that exact external SDK string-message provenance, not tool results,
+            # Headless stream-json input (seen on 2.1.299 and 2.1.300) has no origin
+            # field. Admit only that exact external SDK string-message provenance, on any
+            # version (the fields are the capability, not the release), never tool results,
             # queued/unknown/internal records or an inferred newest conversation.
-            sdk_input = (origin is None and record.version == "2.1.299" and
-                         content.kind == "string" and
+            sdk_input = (origin is None and content.kind == "string" and
                          scalar(fields, "promptSource", "string") == "sdk" and
                          scalar(fields, "turnOrigin", "string") == "sdk" and
                          scalar(fields, "entrypoint", "string") == "sdk-cli" and
                          scalar(fields, "userType", "string") == "external" and
                          "sourceToolAssistantUUID" not in fields)
             child_prompt = (not main_only and record.scope.startswith("agent:") and
-                            record.version == "2.1.299" and content.kind == "string" and
+                            content.kind == "string" and
                             scalar(fields, "isSidechain", default=False) is True and
                             scalar(fields, "agentId", "string") == record.scope[6:])
             if not sdk_input and not child_prompt and (origin is None or scalar(origin.members(), "kind", "string") != "human"):

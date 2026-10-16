@@ -44,7 +44,6 @@ import shutil
 import subprocess
 import sys
 
-REPO = Path(__file__).resolve().parents[1]
 SCRIPT = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh"
 RESTART = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh"
 KEEP_COPIES = 2
@@ -224,16 +223,6 @@ def update_state(paths: Paths, environ=None) -> dict:
     }
 
 
-def host_qualified_version() -> str | None:
-    """The CLI version the Claude host's settlement readback is qualified on (launch.py)."""
-    try:
-        text = (REPO / "scripts/claude_headless/launch.py").read_text(encoding="utf-8")
-    except OSError:
-        return None
-    match = re.search(r'^QUALIFIED_CLI_VERSION = "([^"]+)"', text, re.M)
-    return match.group(1) if match else None
-
-
 # ---------------------------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------------------------
@@ -292,10 +281,6 @@ def cmd_status(paths: Paths, out=print) -> int:
     if state["legacy_autoupdates_false_ignored"]:
         out("  note: ~/.claude.json autoUpdates=false is the installer's own npm-updater switch; "
             "ignored on this native install (autoUpdatesProtectedForNative=true)")
-    qualified = host_qualified_version()
-    if qualified:
-        flag = "" if current == qualified else "  (current differs: the host's idle-process collection stays off; nothing else depends on it)"
-        out(f"host qualified on: {qualified}{flag}")
     default = None
     try:
         default = choose_target(paths, None)

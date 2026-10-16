@@ -200,6 +200,14 @@ test('all four inlined Manager and manager-gpt decisions survive source integrat
   const f = targets(); f.api.state.target = {id:'ses_manager_gpt',title:'GPT Manager',agent:'manager-gpt'};
   f.api.renderTarget(); assert.match(f.el('target-pill').textContent,/🛰️/); assert.doesNotMatch(f.el('target-pill').textContent,/⚠/);
 });
+test('no OpenCode session: a watcher that reports but recognises none says CodeNomad may have changed, never "silent"', () => {
+  const f = targets(), pill = () => f.el('target-pill').textContent; f.api.state.target = null;
+  f.api.state.watcher = {sessionId:null,title:null,thinking:null,age_s:2};
+  f.api.renderTarget(); assert.match(pill(),/sees none it recognises.*CodeNomad may have changed/); assert.doesNotMatch(pill(),/silent/);
+  for (const watcher of [null, {sessionId:null,age_s:120}, {sessionId:null,age_s:null}]) {
+    f.api.state.watcher = watcher; f.api.renderTarget(); assert.match(pill(),/CodeNomad watcher silent/);
+  }
+});
 test('manager-gpt actual Send never asks the not-Manager confirmation', async () => {
   const f = pane(); f.api.state.target={id:'ses_gpt',title:'GPT Manager',agent:'manager-gpt'};
   f.box.value='literal whole draft'; f.ctx.confirm=()=>{throw new Error('unexpected Manager confirmation');};

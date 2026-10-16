@@ -29,6 +29,10 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
 - **Tests:** `python -X utf8 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
   (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
   `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
+- **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
+  compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
+  update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
+  per record or process, or keep working with a visible warning.
 
 ## Unattended execution readiness
 

@@ -497,6 +497,25 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(len(unrelated['sessions']), 1)  # same text/provider is not identity
         self.assertIn('Native history boundary', unrelated['sessions'][0]['title'])
 
+    def test_an_exact_mirror_is_hidden_on_any_claude_code_version_and_a_malformed_one_is_not(self):
+        # On 2.1.300 every transcript record used to carry unsupported-version, so no host
+        # session's own native transcript could ever be recognised as its exact mirror.
+        content = [{'type':'text','text':'same'}]
+        event_uuid = '22222222-2222-4222-8222-222222222222'
+        self.host.frame('assistant', content, event_uuid)
+        self.page(self.address())
+        path = Path(self.temp.name)/(UUID+'.jsonl')
+        for version, hidden in (('2.1.300', True), ('3.0.0-beta.1', True), ('future', False), ('2.2.0', True)):
+            with self.subTest(version=version):
+                path.write_text(json.dumps({'type':'assistant','uuid':event_uuid,'parentUuid':None,'sessionId':UUID,
+                                            'version':version,'message':{'role':'assistant','content':content}})+'\n')
+                _, _, inventory = self.request('/api/claude/sessions')
+                _, _, native = self.request('/api/claude/sessions?' + urlencode({'cursor':inventory['nextCursor']}))
+                if hidden:
+                    self.assertEqual(native['sessions'], [])
+                else:
+                    self.assertIn('Native history boundary', native['sessions'][0]['title'])
+
     def test_resume_user_echo_receipt_lineage_deduplicates_without_collapsing_distinct_humans(self):
         self.host.user('same human', uuid='first')
         self.host.user('same human', uuid='second')

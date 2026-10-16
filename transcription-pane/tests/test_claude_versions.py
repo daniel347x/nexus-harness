@@ -72,9 +72,17 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(snapshot["outputBytes"], len(snapshot["output"].encode()))
         self.assertEqual(len({r["uuid"] for r in page["events"]}), count)
 
-    def test_headless_origin_absent_requires_all_observed_external_sdk_fields(self):
+    def test_headless_origin_absent_requires_all_observed_external_sdk_fields_on_any_version(self):
         row = json.loads((FIXTURES / "headless-2.1.299.jsonl").read_text().splitlines()[0])
-        for key, value in (("version", "2.1.300"), ("version", "2.1.296"), ("promptSource", "queued"),
+        # The provenance fields are the capability, not the release: the same SDK prompt is
+        # Dan's (or a Conductor's) message on 2.1.300 and on a release nobody has seen yet.
+        for version in ("2.1.299", "2.1.300", "2.2.0", "3.0.0-beta.1"):
+            with self.subTest(version=version):
+                page = self.page([{**row, "version": version}])
+                self.assertEqual(page["diagnostics"], [])
+                self.assertEqual(page["events"][0]["text"], "Sanitized user 🌈\n\nTail")
+                self.assertEqual(self.reader.context(page["targetRef"], 1)["text"], "[USER]\nSanitized user 🌈\n\nTail")
+        for key, value in (("promptSource", "queued"),
                            ("turnOrigin", "unknown"), ("entrypoint", "cli"), ("userType", "internal"),
                            ("origin", {"kind": "unknown"}), ("isMeta", True),
                            ("sourceToolAssistantUUID", row["uuid"])):
@@ -87,15 +95,32 @@ class VersionTests(unittest.TestCase):
                 page = self.page([changed])
                 self.assertEqual(self.reader.context(page["targetRef"], 1)["text"], "")
 
-    def test_same_major_unobserved_versions_and_unknown_blocks_still_refused(self):
+    def test_any_release_is_read_by_shape_and_only_the_departing_record_is_refused(self):
         rows = [json.loads(line) for line in (FIXTURES / "native-2.1.296.jsonl").read_text().splitlines()]
-        for version in ("2.1.297", "2.1.300", "3.0.0"):
+        expected = "[USER]\nSanitized user 🌈\n\nTail\n\n---\n\n[ASSISTANT]\nSanitized assistant answer"
+        # An ordinary Claude Code update (2.1.300 is installed) or a future release: the same
+        # history, prose and Refine context, no diagnostic. Never a version allowlist.
+        for version in ("2.1.297", "2.1.300", "2.2.0", "3.0.0", "3.0.0-beta.1"):
             with self.subTest(version=version):
                 page = self.page([{**r, "version": version} for r in rows])
+                self.assertEqual(page["diagnostics"], [])
+                self.assertTrue(all(e["status"] in ("stored", "metadata") for e in page["events"]))
+                self.assertEqual(self.reader.context(page["targetRef"], 1)["text"], expected)
+        # A missing or malformed version string is refused, per record, visibly.
+        for version in ("future", "2.1", "", "2.1.300\nforged"):
+            with self.subTest(malformed=version):
+                page = self.page([{**r, "version": version} for r in rows])
                 self.assertTrue(page["diagnostics"])
+                self.assertTrue(all(d["status"].startswith("unsupported-version:") for d in page["diagnostics"]))
                 self.assertEqual(self.reader.context(page["targetRef"], 1)["text"], "")
-                self.assertTrue(all(d["status"] == "unsupported-version:" + version for d in page["diagnostics"]))
-        changed = {**rows[0], "message": {"role": "user", "content": [{"type": "future-prose", "text": "unknown"}]}}
+        page = self.page([{k: v for k, v in r.items() if k != "version"} for r in rows])
+        self.assertIn("unsupported-version:missing", str(page["diagnostics"]))
+        # A future release's new block kind refuses that record alone; the rest still reads.
+        changed = {**rows[0], "version": "3.0.0",
+                   "message": {"role": "user", "content": [{"type": "future-prose", "text": "unknown"}]}}
         page = self.page([changed])
         self.assertIn("unsupported-block", str(page["diagnostics"]))
         self.assertEqual(self.reader.context(page["targetRef"], 1)["text"], "")
+        page = self.page([changed] + [{**r, "version": "3.0.0"} for r in rows[1:]])
+        self.assertEqual([d["status"] for d in page["diagnostics"]], ["unsupported-block:future-prose"])
+        self.assertIn("[ASSISTANT]\nSanitized assistant answer", self.reader.context(page["targetRef"], 1)["text"])
