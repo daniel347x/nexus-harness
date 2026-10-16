@@ -1,9 +1,11 @@
 """Append-only bytes + FULL-synchronous SQLite index/projections, private to the host."""
 import base64
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import time
 import uuid
 
@@ -40,7 +42,7 @@ def private_file(path, data):
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; batch() makes everything one stdout read produces one transaction, the raw bytes fsynced before it.,
 # ]
 class Store:
     def __init__(self, root):
@@ -50,6 +52,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('PRAGMA synchronous=FULL')
+        indexed = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='events_by_session'").fetchone()
+        started = time.monotonic()
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS sessions(sid TEXT PRIMARY KEY, record TEXT NOT NULL);
@@ -66,13 +70,116 @@ class Store:
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
           sid TEXT, generation INTEGER, time REAL, kind TEXT, detail TEXT,
           stream TEXT, offset INTEGER, length INTEGER);
+        -- One row per native result, written once: its identity (duplicate detection) and, for a background
+        -- result (no input, so no receipt holds it), its summary. Never part of the session record.
+        CREATE TABLE IF NOT EXISTS results(sid TEXT, identity TEXT, seq INTEGER, background INTEGER, body TEXT,
+          PRIMARY KEY(sid,identity));
+        CREATE INDEX IF NOT EXISTS results_by_seq ON results(sid, background, seq);
+        -- One session's events without walking every session's (startup gap checks, replay/incidents by session).
+        CREATE INDEX IF NOT EXISTS events_by_session ON events(sid);
         ''')
+        indexing = None if indexed else round(time.monotonic() - started, 3)
+        if indexing is not None and not self.db.execute('SELECT EXISTS(SELECT 1 FROM events)').fetchone()[0]:
+            indexing = None  # a new, empty store: nothing was migrated
         self.db.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('identity', uuid.uuid4().hex))
         self.db.commit()
         self.identity = self.db.execute("SELECT value FROM meta WHERE key='identity'").fetchone()[0]
+        self.depth = 0          # open batch() levels; writes commit only when the outermost one closes
+        self.dirty = {}         # sid -> session record object written at that commit (once per batch)
+        self.batch_high = 0     # highest event seq handed out in the open transaction
+        self.seq_floor = 0      # after a rolled-back batch: no later event reuses a seq it handed out
+        self.synced = set()     # raw files whose directory entry this process has fsynced
+        self.migrate(indexing)
+
+    # @beacon[
+    #   id=opc@Store.migrate,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One-time store upgrade on open, journaled in meta (migration_unit2) and the service log: the events_by_session index and old records' result copies moved into results rows; a record it cannot read is left as it is, never a failed start.,
+    # ]
+    def migrate(self, indexing):
+        """One-time store upgrades, journaled in ``meta`` and the service log: the events index (built on first open)
+        and the result copies a session record used to carry (``result_identities``, ``synthetic_results``), moved
+        into their own rows. On a copy of the live store (787K events, 72 records): about 0.6 s for the index, 16 ms
+        for the result copies; a second open finds nothing to do."""
+        started, moved = time.monotonic(), 0
+        rows = self.db.execute("SELECT sid, record FROM sessions WHERE record LIKE '%\"result_identities\"%' "
+                               "OR record LIKE '%\"synthetic_results\"%'").fetchall()
+        for sid, text in rows:
+            try:
+                record = json.loads(text)
+                if not isinstance(record, dict) or not {'result_identities', 'synthetic_results'} & set(record):
+                    continue
+                for identity in record.pop('result_identities', None) or []:
+                    self.db.execute('INSERT OR IGNORE INTO results VALUES (?,?,?,?,?)',
+                                    (sid, str(identity), None, 0, None))
+                for summary in record.pop('synthetic_results', None) or []:
+                    cursor = str(summary.get('cursor') or '')
+                    tail = cursor.rsplit(':', 1)[-1]
+                    self.db.execute('INSERT OR IGNORE INTO results VALUES (?,?,?,?,?)',
+                                    (sid, 'legacy-background:' + cursor, int(tail) if tail.isdigit() else None, 1,
+                                     json.dumps(summary, ensure_ascii=False)))
+            except (ValueError, TypeError, AttributeError):
+                continue  # a record this cannot read stays as it is (reconstruction marks it); never a failed start
+            self.db.execute('UPDATE sessions SET record=? WHERE sid=?', (json.dumps(record, ensure_ascii=False), sid))
+            moved += 1
+        if not moved and indexing is None:
+            return
+        done = {'at': time.time(), 'events_index_seconds': indexing, 'result_copies_moved_from_records': moved,
+                'result_copies_seconds': round(time.monotonic() - started, 3)}
+        self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('migration_unit2', json.dumps(done)))
+        self.db.commit()
+        print(f'claude host store: one-time migration {json.dumps(done)}', file=sys.stderr, flush=True)
+
+    # @beacon[
+    #   id=opc@Store.batch,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=One SQLite transaction for everything inside (one stdout/stderr read, one writer step): events, receipts, projections and ONE whole-record write per session, committed at the end; any failure rolls all of it back and no later event reuses a cursor it handed out.,
+    # ]
+    @contextmanager
+    def batch(self):
+        """Everything written inside is one transaction, committed when the outermost batch closes.
+
+        Raw bytes are appended (and fsynced) by the caller before the index rows that point at them, so the
+        ordering guarantee is unchanged; a crash before the commit leaves retained bytes that startup indexes as a
+        ``raw_reconciliation_gap``. Session records are written once each, at the commit (``put('sessions')``
+        inside a batch keeps the latest object). Any exception rolls the whole transaction back and re-raises: the
+        caller declares the durability failure, and the bytes of that read become a gap once storage works again.
+        Cursors handed out inside a rolled-back batch are never reused (``seq_floor``)."""
+        if self.depth:
+            self.depth += 1
+            try:
+                yield
+            finally:
+                self.depth -= 1
+            return
+        self.depth = 1
+        try:
+            yield
+            for sid, record in self.dirty.items():
+                self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)',
+                                (sid, json.dumps(record, ensure_ascii=False)))
+            self.db.commit()
+        except BaseException:
+            self.seq_floor = max(self.seq_floor, self.batch_high)
+            try:
+                self.db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            self.depth, self.batch_high = 0, 0
+            self.dirty.clear()
+
+    def commit(self):
+        if not self.depth:
+            self.db.commit()
 
     def get(self, table, sid, key=None):
         if table == 'sessions':
+            if sid in self.dirty:
+                return json.loads(json.dumps(self.dirty[sid], ensure_ascii=False))
             row = self.db.execute('SELECT record FROM sessions WHERE sid=?', (sid,)).fetchone()
         else:
             column = 'mid' if table == 'receipts' else 'rid'
@@ -81,15 +188,38 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def put(self, table, sid, body, key=None):
+        if table == 'sessions' and self.depth:
+            self.dirty[sid] = body  # written once, at the batch's commit
+            return
         data = json.dumps(body, ensure_ascii=False)
         if table == 'sessions':
             self.db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (sid, data))
         else:
             self.db.execute(f'INSERT OR REPLACE INTO {table} VALUES (?,?,?)', (sid, key, data))
-        self.db.commit()
+        self.commit()
 
     def sessions(self):
-        return [json.loads(row[0]) for row in self.db.execute('SELECT record FROM sessions')]
+        records = {row[0]: row[1] for row in self.db.execute('SELECT sid, record FROM sessions')}
+        records.update({sid: json.dumps(record, ensure_ascii=False) for sid, record in self.dirty.items()})
+        return [json.loads(text) for text in records.values()]
+
+    def result_seen(self, sid, identity):
+        return self.db.execute('SELECT 1 FROM results WHERE sid=? AND identity=?', (sid, identity)).fetchone() is not None
+
+    def put_result(self, sid, identity, cursor, background, summary=None):
+        """Record one native result once: its identity first, then (a second call) the summary of a background
+        result, which no receipt holds; a user-origin result's summary lives on its input's receipt."""
+        body = json.dumps(summary, ensure_ascii=False) if background and summary is not None else None
+        self.db.execute('INSERT INTO results VALUES (?,?,?,?,?) ON CONFLICT(sid, identity) DO UPDATE SET '
+                        'body=excluded.body WHERE excluded.body IS NOT NULL',
+                        (sid, identity, int(cursor.rsplit(':', 1)[1]), 1 if background else 0, body))
+        self.commit()
+
+    def last_background_result(self, sid):
+        """The newest background result's summary (a wake-up turn's last word), or None."""
+        row = self.db.execute('SELECT body FROM results WHERE sid=? AND background=1 AND body IS NOT NULL '
+                              'ORDER BY seq DESC LIMIT 1', (sid,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def receipts(self, sid):
         return [json.loads(row[0]) for row in self.db.execute('SELECT body FROM receipts WHERE sid=?', (sid,))]
@@ -118,7 +248,7 @@ class Store:
         if body is not None:
             self.db.execute('INSERT INTO permissions VALUES (?,?,?,?)',
                             (sid, generation, rid, json.dumps(body, ensure_ascii=False)))
-            self.db.commit()
+            self.commit()
         row = self.db.execute('SELECT body FROM permissions WHERE sid=? AND generation=? AND rid=?',
                               (sid, generation, rid)).fetchone()
         if row is None and body is None:
@@ -140,17 +270,29 @@ class Store:
             offset = f.tell()
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())
-        sync_directory(path.parent)
+            os.fsync(f.fileno())  # the bytes and the file size, before any index row names them
+        if path not in self.synced:
+            # The file's directory entry needs one sync after the file appears; from then on the file's own fsync
+            # makes each append durable.
+            sync_directory(path.parent)
+            self.synced.add(path)
         return offset
 
     def event(self, sid, generation, kind, detail=None, stream=None, offset=None, length=None, arrival_time=None):
-        cursor = self.db.execute('INSERT INTO events(sid,generation,time,kind,detail,stream,offset,length) '
-            'VALUES (?,?,?,?,?,?,?,?)',
-            (sid, generation, time.time() if arrival_time is None else arrival_time,
-             kind, json.dumps(detail or {}, ensure_ascii=False),
-             stream, offset, length))
-        self.db.commit()
+        values = (sid, generation, time.time() if arrival_time is None else arrival_time,
+                  kind, json.dumps(detail or {}, ensure_ascii=False), stream, offset, length)
+        seq = None
+        if self.seq_floor:
+            # A rolled-back batch handed out cursors up to seq_floor: skip past them, so a cursor once handed out
+            # never names a different event.
+            if self.db.execute('SELECT COALESCE(MAX(seq),0) FROM events').fetchone()[0] < self.seq_floor:
+                seq = self.seq_floor + 1
+            self.seq_floor = 0
+        cursor = self.db.execute('INSERT INTO events(seq,sid,generation,time,kind,detail,stream,offset,length) '
+                                 'VALUES (?,?,?,?,?,?,?,?,?)', (seq, *values))
+        if self.depth:
+            self.batch_high = max(self.batch_high, cursor.lastrowid)
+        self.commit()
         return self.cursor(cursor.lastrowid)
 
     def cursor(self, seq):

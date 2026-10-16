@@ -376,7 +376,9 @@ not a fresh persona or a fallback for deleted/lost worked history; any uncertain
 
 ### Automatic collection: three hours of verified settlement, not silence
 
-The host Supervisor considers one process on a slow rotating cadence (default **180 s**). Default
+Every collection pass (default every **180 s**) checks every live process, each in its own task; a
+process still being checked is skipped, so an eligible one closes within one cadence of reaching the
+threshold however many are running. Default
 settled threshold is **10,800 s / 3 h**, configurable before host start/serve with
 `--collection-threshold SECONDS` and `--collection-cadence SECONDS`; health/state expose the
 threshold, observed settled age and whether a check is in progress. The age uses a **monotonic**
@@ -613,8 +615,11 @@ Page incidents using the returned cursor while `has_more` is true; raw logs are 
 `~/.local/state/opencode-companion/claude-headless/<UUID>/gNNNNNN/`. Review result.errors,
 permission denials/tool errors, pending escalations, recovery and background tasks; success/exit0
 is not acceptance. To acknowledge an inspected incident: `resolve_incident` with execution_id,
-incident_id and a nonempty disposition in a private JSON file. To disposition/cancel only a still
-scheduled recovery: `resolve_recovery` with execution_id, recovery_id and disposition. Claimed
+incident_id and a nonempty disposition in a private JSON file. To cancel a still-scheduled recovery,
+or disposition a blocked/completed one after inspection: `resolve_recovery` with execution_id,
+recovery_id and disposition; it holds only on work a live owner may still be doing (a proved-gone
+owner never holds it) and leaves the inputs as they are (`release_input` with `recovery_id` releases
+them and dispositions the recovery with them). Claimed
 uncertain operations are not cancelled/replayed by acknowledgement. Preserve exact original and
 submitted text/UUID; a missing receipt or lost response means **query, never resend**. Browser keys
 `pane_claude_send_v1` / `pane_claude_control_v1` index execution+generation-specific journal keys

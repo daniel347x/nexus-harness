@@ -27,7 +27,8 @@ Defaults:
 
 * IPC: `/tmp/opencode/cc-<unix-uid>/host.sock` (private 0700 parent/0600 socket; same-UID peer check).
 * State: `~/.local/state/opencode-companion/claude-headless/` (0700).
-* Index/projections/receipts: `host.sqlite3`, FULL-synchronous WAL, private 0600.
+* Index/projections/receipts: `host.sqlite3`, FULL-synchronous WAL, private 0600; everything one native
+  read produces is one transaction ([Durability](#durability-feed-and-next-unit-seams)).
 * Native run: `<state>/<native-uuid>/g000001/`, then increasing generations on explicit resume.
   `stdout.bin`, `stderr.bin`, `stdin.bin` are append-only exact bytes; `launch.json` is secret-safe;
   `prompt.md`, `settings.json`, `mcp.json` are private immutable-per-run snapshots.
@@ -75,7 +76,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
-| `state`, `list` | `state`: `execution_id`, any session at any age. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window, `execution_ids` exactly those ids at any age (ask for an older session by id). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, background result copies, tool/MCP lists, effective-settings dumps; the row says `summary: true`); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar and the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
+| `state`, `list` | `state`: `execution_id`, any session at any age; it also answers `last_synthetic_result`, the newest background result (a wake-up turn's last word, which no receipt holds; null when none), read from its own row. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window, `execution_ids` exactly those ids at any age (ask for an older session by id). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, tool/MCP lists, effective-settings dumps; the row says `summary: true`; records carry no result copies); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar and the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
 | `context_status` | Private MCP callback: exact launch `execution_id` + generation capability `binding`, injected by the host, never model-supplied. No other params. Same measurement as `get_context_usage`; invalid/foreign/old-generation capability refuses. |
@@ -343,7 +344,8 @@ explicit operator URL. Only `mcpServers.workflowy.url`'s JSON string token may c
 snapshot byte remains exact. `workflowy_endpoint_reresolved` records prior/current URL and generation.
 Process collection is native idle/empty-level proof, not silence: see the single
 [lifecycle contract](claude-headless-manager.md#conversation-and-process-lifecycle-contract).
-Health/state expose the default 3 h threshold and rotating cadence; unknown evidence stays running.
+Health/state expose the default 3 h threshold and the pass cadence (each pass checks every live process,
+health `collection_scope`); unknown evidence stays running.
 No Claude Code version is pinned: each process must prove the collector's capabilities in its own
 native output (health `collection_gate: native_capabilities` and `collection_native_proof`; state
 `collection_refusal` names what a refused process lacks).
@@ -383,6 +385,22 @@ there is no bounded raw-record eviction. On disk/index failure, state reports `i
 withholds new input/durable-acceptance claims and keeps draining where possible; lost bytes are
 counted, not called silence or retried. Once storage works again, `clear_infrastructure_error`
 releases it with the gap journaled (above). Raw records contain **full private tool inputs**; do not publish them.
+
+**One transaction per read.** Each stdout or stderr read is appended and fsynced first; then everything
+it produces (its frames' events and cursors, receipt/control/permission/incident updates, the session
+record written once) is one SQLite transaction, committed before the next read (`Store.batch`); one
+stdin write's evidence is one transaction too. A host crash before that commit leaves the read's bytes
+retained and unindexed: the next start indexes them as one `raw_reconciliation_gap`. A storage failure
+inside a read rolls all of it back (never half a frame's projection), marks `infrastructure_error`, and
+its bytes become the gap `clear_infrastructure_error` indexes; a cursor handed out inside a rolled-back
+read never names a different event later. Result copies are rows of their own (`results`: each native
+result's identity for duplicate detection, and a background result's summary), written once and never
+part of the session record. An ended session leaves memory once its exit is journaled (owner gone, no
+durability failure): `state`, `list`, `replay`, `raw`, `receipt`, `control_receipt`, `release_input`,
+`resolve_*`, `resume`/`reconnect` and follow-ups read its stored record, as after a host restart. The
+`events_by_session` index lets startup's per-session gap check (and per-session replay/incidents) read
+only that session's events. The first start of this version builds it and moves old records' result
+copies into rows (about 0.5 s on a copy of the live store), journaled in `meta` and `service.log`.
 
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.
@@ -491,8 +509,8 @@ its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn h
 background wait remains and no wake-up turn is due (the host's `native_wake_pending`: a background
 task that ends `completed`/`failed` while the session's own turn is closed makes Claude Code start a
 turn for it, and the gap before that turn's `init` is not idle; the wake turn's `init` or `result`,
-or a proved exit, clears it; an operator close is not held by it), and prints its last word from a background wake-up (a host
-`synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` reaches a
+or a proved exit, clears it; an operator close is not held by it), and prints its last word from a background wake-up (the
+host `state`'s `last_synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` reaches a
 Claude target through the host (`oc_steer.claude_gate`): a steer reaches a busy Claude session at
 its next tool step; one long-running command delays it until that command ends. A Conductor, worker,
 lead seat or helper mid-turn is steered at once through the host `steer` (prints `queued`, then

@@ -168,7 +168,7 @@ def test_orphan_recheck_requires_both_pid_witness_absent_and_lock_free(tmp_path)
         try:
             await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
             await until(lambda: session.record.get('owner') == 'gone')
-            host.sessions.pop(session.sid)
+            assert session.sid not in host.sessions  # released at its journaled exit
             record = host.store.get('sessions', session.sid)
             record.update(state='ownership_unknown', owner='unknown')
             host.store.put('sessions', session.sid, record)

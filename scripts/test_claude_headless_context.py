@@ -238,7 +238,7 @@ def test_missing_native_fields_no_fallback_and_dead_host_record_not_fresh(tmp_pa
             await host.dispatch({'method': 'close_input', 'params': {
                 'execution_id': session.record['execution_id'], 'generation': session.generation}})
             await asyncio.gather(*session.tasks)
-            host.sessions.pop(session.sid)
+            assert session.sid not in host.sessions  # an ended session is released; its stored record answers
             result = await client.context(session.record['execution_id'], 1)
             assert result['state'] == 'unknown' and result['window_tokens'] is None
         finally:

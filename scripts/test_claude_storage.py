@@ -1,0 +1,348 @@
+"""Host unit 2 (audit [ap:GEHGQK] Group B): one store transaction per native read with the raw bytes fsynced first,
+result copies in their own rows, ended sessions released from memory, and every live process checked each collection
+pass. Real Store/NativeSession code; a fake process only where the test must choose the read boundaries."""
+import asyncio
+import json
+import os
+import sqlite3
+import uuid
+
+import pytest
+
+import oc_claude
+from claude_headless.host import Host, NativeSession
+from claude_headless.store import Store, private_dir
+from test_claude_headless_host import auth, builder, until
+from test_claude_headless_supervision import cleanup, setup
+
+
+class _Stdin:
+    def write(self, data):
+        self.data = getattr(self, 'data', b'') + data
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+    async def wait_closed(self):
+        pass
+
+
+class _Process:
+    """A process whose stdout delivers exactly the reads a test feeds it."""
+    def __init__(self):
+        self.stdout, self.stderr = asyncio.StreamReader(limit=2 ** 30), asyncio.StreamReader()
+        self.stdin, self.returncode, self.pid = _Stdin(), None, os.getpid()
+
+
+def _line(event):
+    return (json.dumps(event) + '\n').encode()
+
+
+async def _fed_session(tmp_path):
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid = str(uuid.uuid4())
+    record = {'execution_id': 'cc-' + sid, 'native_uuid': sid, 'generation': 1, 'role': 'worker', 'state': 'ready',
+              'owner': 'host', 'pending_message_uuids': [], 'pending_control_requests': [],
+              'pending_native_requests': {}, 'pending_escalations': [], 'launch': {'argv': ['claude'] * 50}}
+    private_dir(host.store.root / sid / 'g000001')
+    host.store.put('sessions', sid, record)
+    process = _Process()
+    session = NativeSession(host, record, process, -1)
+    host.sessions[sid] = session
+    task = asyncio.create_task(session.stdout())
+    await asyncio.sleep(0)
+    return host, session, process, task
+
+
+async def _read(process, data):
+    """Deliver one stdout read and let the drain take it whole."""
+    process.stdout.feed_data(data)
+    while process.stdout._buffer:  # noqa: SLF001 - the fixture waits until the reader took this read
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
+def _stream_frames(n):
+    return [_line({'type': 'stream_event', 'uuid': str(uuid.uuid4()), 'parent_tool_use_id': None,
+                   'event': {'type': 'content_block_delta', 'index': 0,
+                             'delta': {'type': 'text_delta', 'text': f'word {i} '}}}) for i in range(n)]
+
+
+def test_one_read_is_one_transaction_after_its_raw_bytes_are_fsynced(tmp_path, monkeypatch):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        trace, order = [], []
+        host.store.db.set_trace_callback(trace.append)
+        real_append = host.store.append_bytes
+
+        def append(*args):
+            offset = real_append(*args)
+            order.append(('raw fsynced', len(trace)))
+            return offset
+        monkeypatch.setattr(host.store, 'append_bytes', append)
+        try:
+            frames = _stream_frames(12)
+            await _read(process, b''.join(frames))
+            commits = [i for i, sql in enumerate(trace) if sql == 'COMMIT']
+            record_writes = [sql for sql in trace if sql.startswith('INSERT OR REPLACE INTO sessions')]
+            assert len(commits) == 1 and len(record_writes) == 1  # twelve frames, one transaction, one record write
+            assert order == [('raw fsynced', order[0][1])] and order[0][1] < commits[0]  # bytes before the index
+            rows = host.store.db.execute("SELECT offset, length FROM events WHERE kind='native_frame' ORDER BY seq")
+            assert [tuple(r) for r in rows] == [(sum(map(len, frames[:i])), len(f)) for i, f in enumerate(frames)]
+            assert host.store.get('sessions', session.sid)['last_native_cursor'] == session.record['last_native_cursor']
+            # A frame split across two reads is indexed by the read that completes it, once.
+            trace.clear()
+            tail = _stream_frames(1)[0]
+            await _read(process, tail[:10])
+            await _read(process, tail[10:])
+            assert trace.count('COMMIT') == 2
+            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 13
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_a_failure_inside_a_read_rolls_it_back_whole_and_no_cursor_is_ever_reused(tmp_path, monkeypatch):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        try:
+            await _read(process, b''.join(_stream_frames(2)))
+            committed = host.store.db.execute('SELECT MAX(seq) FROM events').fetchone()[0]
+            real_event, handed = host.store.event, []
+
+            def event(sid, generation, kind, *args, **kwargs):
+                if kind == 'native_frame' and len(handed) == 2:
+                    raise sqlite3.OperationalError('disk I/O error (fixture)')
+                cursor = real_event(sid, generation, kind, *args, **kwargs)
+                if kind == 'native_frame':
+                    handed.append(cursor)
+                return cursor
+            monkeypatch.setattr(host.store, 'event', event)
+            frames = _stream_frames(4)
+            await _read(process, b''.join(frames))
+            monkeypatch.setattr(host.store, 'event', real_event)
+            # Nothing of that read is indexed (only the failure's own incident is journaled), and the session
+            # declares the failure.
+            after = host.store.db.execute('SELECT seq, kind FROM events WHERE seq>?', (committed,)).fetchall()
+            assert [row['kind'] for row in after] == ['incident']
+            assert session.infrastructure_error == 'OperationalError' and session.stdout_broken
+            stdout = host.store.path(session.sid, 1, 'stdout').read_bytes()
+            assert stdout.endswith(b''.join(frames))  # the raw bytes were retained (fsynced first)
+            # Cursors handed out inside the rolled-back read never name another event later.
+            assert len(handed) == 2 and all(int(c.split(':')[1]) > committed for c in handed)
+            assert after[0]['seq'] > max(int(c.split(':')[1]) for c in handed)
+            gap = session.clear_infrastructure_error('storage works again (fixture)')
+            later = host.store.event(session.sid, 1, 'fixture_after_gap')
+            assert int(later.split(':')[1]) > max(int(c.split(':')[1]) for c in handed)
+            assert gap['raw_gaps'] == [{'stream': 'stdout', 'offset': len(stdout) - len(b''.join(frames)),
+                                        'length': len(b''.join(frames))}]
+            await _read(process, _stream_frames(1)[0])  # parses on at the next frame boundary
+            assert host.store.db.execute("SELECT COUNT(*) FROM events WHERE kind='native_frame'").fetchone()[0] == 3
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_after_a_rolled_back_read_memory_matches_the_store_again(tmp_path, monkeypatch):
+    """Nothing a rolled-back read set outlives it: no escalation key without its incident, no input marked answered
+    whose receipt says otherwise (it stays pending for release_input, as the gap contract says)."""
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        try:
+            mid = str(uuid.uuid4())
+            host.store.put('receipts', session.sid, {'message_uuid': mid, 'submitted': 'x', 'original': 'x',
+                                                    'status': 'acknowledged', 'completed': False, 'results': []}, mid)
+            session.pending.add(mid)
+            session.update(pending_message_uuids=[mid])
+            real_event = host.store.event
+
+            def event(sid, generation, kind, *args, **kwargs):
+                if kind == 'unknown_system_subtype':
+                    raise sqlite3.OperationalError('disk I/O error (fixture)')
+                return real_event(sid, generation, kind, *args, **kwargs)
+            monkeypatch.setattr(host.store, 'event', event)
+            await _read(process, b''.join([
+                _line({'type': 'result', 'uuid': 'r', 'subtype': 'success', 'is_error': False,
+                       'user_message_uuid': mid, 'result': 'answered'}),
+                _line({'type': 'system', 'subtype': 'init', 'apiKeySource': 'ANTHROPIC_API_KEY'}),  # an alert
+                _line({'type': 'system', 'subtype': 'fixture_unknown'})]))                            # fails here
+            monkeypatch.setattr(host.store, 'event', real_event)
+            assert session.infrastructure_error == 'OperationalError'
+            assert mid in session.pending and session.record['pending_message_uuids'] == [mid]
+            assert not session.record.get('financial_route_attention') and not session.record.get('last_result_cursor')
+            for key in session.record['pending_escalations']:  # only the failure's own, committed incident
+                assert host.store.get('incidents', session.sid, key)['category'] == 'infrastructure_error'
+            assert not host.store.get('receipts', session.sid, mid)['completed']
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_batch_reads_see_their_own_deferred_record_and_nest(tmp_path):
+    store = Store(tmp_path / 'state')
+    record = {'native_uuid': 's', 'n': 1}
+    store.put('sessions', 's', record)
+    with store.batch():
+        record['n'] = 2
+        store.put('sessions', 's', record)
+        with store.batch():
+            record['n'] = 3
+            store.put('sessions', 's', record)
+            assert store.get('sessions', 's')['n'] == 3 and store.sessions()[0]['n'] == 3
+        # Written once, at the outermost commit: the row itself still holds the value before the batch.
+        assert json.loads(store.db.execute("SELECT record FROM sessions WHERE sid='s'").fetchone()[0])['n'] == 1
+    assert json.loads(store.db.execute("SELECT record FROM sessions WHERE sid='s'").fetchone()[0])['n'] == 3
+    with pytest.raises(RuntimeError):
+        with store.batch():
+            store.put('sessions', 's', {'native_uuid': 's', 'n': 4})
+            store.event('s', 1, 'fixture')
+            raise RuntimeError('fixture')
+    assert store.get('sessions', 's')['n'] == 3 and not store.db.execute("SELECT 1 FROM events").fetchone()
+    store.db.close()
+
+
+def test_result_copies_are_rows_of_their_own_and_duplicates_are_still_caught(tmp_path):
+    async def scenario():
+        host, session, process, task = await _fed_session(tmp_path)
+        try:
+            wake = _line({'type': 'result', 'uuid': 'wake-1', 'subtype': 'success', 'is_error': False,
+                          'origin': {'kind': 'task-notification'}, 'result': 'the worker is done.'})
+            await _read(process, wake)
+            await _read(process, wake)  # the same native result again
+            kinds = [r[0] for r in host.store.db.execute('SELECT kind FROM events ORDER BY seq')]
+            assert kinds.count('result_duplicate') == 1
+            assert 'synthetic_results' not in session.record and 'result_identities' not in session.record
+            assert 'synthetic_results' not in host.store.get('sessions', session.sid)
+            state = await host.dispatch({'method': 'state', 'params': {'execution_id': session.record['execution_id']}})
+            assert state['last_synthetic_result']['result'] == 'the worker is done.'
+            assert state['last_synthetic_result']['category'] == 'turn_receipt'  # classified before it was written
+            assert oc_claude.wake_result(state)['result'] == 'the worker is done.'
+            listed = await host.dispatch({'method': 'list', 'params': {}})
+            assert 'last_synthetic_result' not in listed[0]  # `state` answers it; list rows stay lean
+        finally:
+            process.stdout.feed_eof()
+            await task
+            host.store.db.close()
+    asyncio.run(scenario())
+
+
+def test_old_records_are_migrated_once_on_open(tmp_path, capfd):
+    root = tmp_path / 'state'
+    store = Store(root)
+    sid = str(uuid.uuid4())
+    store.event(sid, 1, 'fixture')
+    legacy = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'last_result_cursor': f'{store.identity}:9',
+              'result_identities': ['a' * 64, 'b' * 64],
+              'synthetic_results': [{'cursor': f'{store.identity}:5', 'result': 'older'},
+                                    {'cursor': f'{store.identity}:9', 'result': 'newest wake-up'}]}
+    store.put('sessions', sid, legacy)
+    store.put('sessions', 'unreadable', {'native_uuid': 'unreadable'})
+    store.db.execute("UPDATE sessions SET record='{not json' || '\"result_identities\"' WHERE sid='unreadable'")
+    store.db.execute('DROP INDEX events_by_session')
+    store.db.commit()
+    store.db.close()
+    capfd.readouterr()
+    reopened = Store(root)
+    log = capfd.readouterr().err
+    assert 'one-time migration' in log and '"result_copies_moved_from_records": 1' in log
+    record = reopened.get('sessions', sid)
+    assert 'result_identities' not in record and 'synthetic_results' not in record
+    assert reopened.result_seen(sid, 'a' * 64) and reopened.result_seen(sid, 'b' * 64)
+    assert reopened.last_background_result(sid)['result'] == 'newest wake-up'
+    assert oc_claude.wake_result({**record, 'last_synthetic_result': reopened.last_background_result(sid)})
+    assert json.loads(reopened.db.execute("SELECT value FROM meta WHERE key='migration_unit2'").fetchone()[0])
+    plan = ' '.join(str(tuple(r)) for r in reopened.db.execute(
+        'EXPLAIN QUERY PLAN SELECT COALESCE(MAX(offset+length),0) FROM events WHERE sid=? AND generation=? '
+        'AND stream=?', (sid, 1, 'stdout')))
+    assert 'events_by_session' in plan  # startup gap checks no longer walk every session's events
+    reopened.db.close()
+    capfd.readouterr()
+    Store(root).db.close()
+    assert 'one-time migration' not in capfd.readouterr().err  # a second open finds nothing to do
+
+
+def test_an_ended_session_is_released_and_everything_reads_its_stored_record(tmp_path):
+    async def scenario():
+        host, session, clock = await setup(tmp_path, role='worker')
+        try:
+            eid, sid = session.record['execution_id'], session.sid
+            mid = str(uuid.uuid4())
+            await session.send(mid, 'hello', 'hello')
+            await until(lambda: host.store.get('receipts', sid, mid)['completed'])
+            await host.dispatch({'method': 'close_input', 'params': {'execution_id': eid, 'generation': 1}})
+            await until(lambda: session.record.get('owner') == 'gone')
+            assert sid not in host.sessions
+            state = await host.dispatch({'method': 'state', 'params': {'execution_id': eid}})
+            assert state['owner'] == 'gone' and state['state'] == 'exited' and state['generation'] == 1
+            assert eid in [r['execution_id'] for r in await host.dispatch({'method': 'list', 'params': {}})]
+            page = await host.dispatch({'method': 'replay', 'params': {'execution_id': eid, 'limit': 500}})
+            frame = next(e for e in page['events'] if e['kind'] == 'native_frame')
+            assert (await host.dispatch({'method': 'raw', 'params': {'cursor': frame['cursor']}}))['total'] > 0
+            assert (await host.dispatch({'method': 'receipt', 'params': {'execution_id': eid,
+                                                                         'message_uuid': mid}}))['completed']
+            released = await host.dispatch({'method': 'release_input', 'params': {'execution_id': eid,
+                                                                                  'disposition': 'fixture'}})
+            assert released['released'] == [] and released['completed'] == []  # nothing unfinished to release
+            # An interrupt receipt of an ended session is settled from its stored records.
+            rid = str(uuid.uuid4())
+            host.store.put('controls', sid, {'request_id': rid, 'operation_class': 'interrupt',
+                                             'pending_message_uuids': [mid], 'settlement': {'settled': False}}, rid)
+            receipt = await host.dispatch({'method': 'control_receipt', 'params': {'execution_id': eid,
+                                                                                   'request_id': rid}})
+            assert receipt['settlement']['settled'] is True
+            # A follow-up on the stopped seat resumes the same conversation from the stored record.
+            row = await host.dispatch({'method': 'resume', 'params': {'execution_id': eid}})
+            assert row['generation'] == 2 and host.sessions[sid].generation == 2
+        finally:
+            await cleanup(host)
+    asyncio.run(scenario())
+
+
+def test_every_live_process_is_checked_each_collection_pass(tmp_path, monkeypatch):
+    async def scenario():
+        now = [0.0]
+        host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth, monotonic=lambda: now[0],
+                    collection_cadence=180)
+        checked, gate = [], asyncio.Event()
+
+        async def collect(host_, session):
+            checked.append(session.sid)
+            if session.sid == 'slow':
+                await gate.wait()  # a readback still being observed
+            return False
+        import claude_headless.collection as collection
+        monkeypatch.setattr(collection, 'collect_session', collect)
+
+        class Live:
+            def __init__(self, sid, returncode=None):
+                self.sid, self.process = sid, type('P', (), {'returncode': returncode})()
+        for sid in ('a', 'b', 'c', 'slow'):
+            host.sessions[sid] = Live(sid)
+        host.sessions['ended'] = Live('ended', returncode=0)
+        try:
+            await host.lifecycle_tick()
+            assert checked == []  # not before the first cadence
+            now[0] += 180
+            await host.lifecycle_tick()
+            await asyncio.sleep(0)
+            assert sorted(checked) == ['a', 'b', 'c', 'slow']  # every live process in one pass
+            now[0] += 180
+            await host.lifecycle_tick()
+            await asyncio.sleep(0)
+            assert sorted(checked) == ['a', 'a', 'b', 'b', 'c', 'c', 'slow']  # one still being checked is skipped
+            gate.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert 'slow' not in host.collection_tasks
+        finally:
+            host.store.db.close()
+    asyncio.run(scenario())

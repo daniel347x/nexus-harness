@@ -208,7 +208,12 @@ def test_background_tasks_synthetic_result_never_settles_input(tmp_path):
             frame(session,{'type':'result','uuid':'main-result','subtype':'success','is_error':False,'user_message_uuid':mid})
             frame(session,{'type':'system','subtype':'task_notification','task_id':'background','run_id':'run-one','status':'completed'})
             assert not session.record['background_unsettled']
-            assert len(session.record['synthetic_results'])==1
+            # Result copies are rows of their own, written once, never part of the session record.
+            assert 'synthetic_results' not in session.record and 'result_identities' not in session.record
+            assert host.store.db.execute('SELECT COUNT(*) FROM results WHERE sid=? AND background=1',
+                                         (session.sid,)).fetchone()[0]==1
+            state=await host.dispatch({'method':'state','params':{'execution_id':session.record['execution_id']}})
+            assert state['last_synthetic_result']['result_index']==1 and state['last_synthetic_result']['cursor']
         finally:
             await cleanup(host)
     asyncio.run(scenario())
@@ -362,7 +367,8 @@ def test_prestart_invalid_flag_no_respawn_storm(tmp_path):
             await until(lambda:session.record.get('owner')=='gone')
             clock[0]+=86400
             for _ in range(3): await host.supervisor.tick()
-            assert len(host.sessions)==1 and session.generation==1 and not host.store.records('recoveries')
+            # No respawn: the ended session was released and nothing launched another generation.
+            assert not host.sessions and host.state(session.sid)['generation']==1 and not host.store.records('recoveries')
             incident=next(x for x in host.store.incidents(limit=500)['incidents'] if x['category']=='startup_failure')
             assert incident['handler']=='alert_no_retry' and incident['source_cursor']
         finally:
@@ -424,7 +430,7 @@ def test_resume_refuses_tampered_stored_configuration_before_spawn(tmp_path):
             host.launch_builder=None  # exercise production snapshot-hash admission, no CLI spawn
             with pytest.raises(ValueError,match='configuration hash differs'):
                 await host.resume_snapshot(session.sid)
-            assert host.sessions[session.sid].generation==1
+            assert session.sid not in host.sessions and host.state(session.sid)['generation']==1
         finally:
             await cleanup(host)
     asyncio.run(scenario())

@@ -187,12 +187,15 @@ def last_result(receipt: dict | None) -> dict | None:
 
 def wake_result(record: dict) -> dict | None:
     """The session's last word when it came from a background-task wake-up (a Conductor's doorbell turn, which has no
-    input of its own, so it is on no receipt): the host keeps such results as `synthetic_results`, and the newest
-    result of all is the one whose cursor is the record's `last_result_cursor`."""
+    input of its own, so it is on no receipt): the host's `state` answers the newest such result as
+    `last_synthetic_result` (an older host kept them all as `synthetic_results`), and the newest result of all is the
+    one whose cursor is the record's `last_result_cursor`."""
     last = record.get("last_result_cursor")
     if not last:
         return None
-    return next((r for r in reversed(record.get("synthetic_results") or []) if r.get("cursor") == last), None)
+    rows = [record["last_synthetic_result"]] if isinstance(record.get("last_synthetic_result"), dict) else []
+    return next((r for r in reversed(rows + list(record.get("synthetic_results") or [])) if r.get("cursor") == last),
+                None)
 
 
 def _recovery(host: HostConnection, eid: str, record: dict) -> dict | None:

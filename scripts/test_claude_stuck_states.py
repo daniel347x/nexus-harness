@@ -143,7 +143,7 @@ def test_a_stored_records_durability_marker_is_cleared_and_journaled(tmp_path):
         try:
             await host.dispatch({'method': 'close_input', 'params': {'execution_id': session.sid, 'generation': 1}})
             await until(lambda: session.record.get('owner') == 'gone')
-            host.sessions.pop(session.sid)
+            assert session.sid not in host.sessions  # released at its journaled exit: a stored record now
             record = host.store.get('sessions', session.sid)
             record.update(infrastructure_error='OSError', incident_unpersisted=True)
             host.store.put('sessions', session.sid, record)
@@ -333,8 +333,10 @@ def test_the_running_host_lists_the_window_and_state_answers_any_age(tmp_path):
             await until(lambda: session.record.get('owner') == 'gone')
             eid = session.record['execution_id']
             assert eid in [r['execution_id'] for r in await host.dispatch({'method': 'list', 'params': {}})]
-            session.record['first_launched_at'] = session.record['last_input_at'] = None
-            session.record['context_generation_started_at'] = None
+            assert session.sid not in host.sessions  # ended and released: list reads its stored record
+            stored = host.store.get('sessions', session.sid)
+            stored['first_launched_at'] = stored['last_input_at'] = stored['context_generation_started_at'] = None
+            host.store.put('sessions', session.sid, stored)
             clock[0] += (LIST_WINDOW_DAYS + 1) * 86400
             assert eid not in [r['execution_id'] for r in await host.dispatch({'method': 'list', 'params': {}})]
             assert eid in [r['execution_id'] for r in await host.dispatch({'method': 'list', 'params': {'all': True}})]

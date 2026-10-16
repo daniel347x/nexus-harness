@@ -173,10 +173,10 @@ def own_turn_busy(record):
 
 LIST_SUMMARY_OMITS = ('launch', 'synthetic_results', 'native_effective_settings', 'tools', 'mcp_servers',
                       'result_identities')
-"""The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, copies of background
-results, the native tool and MCP lists and effective-settings dumps (about two thirds of a Manager's
-record). State, settlement, routing, labels, quota, rate-limit and context fields all stay; `state`
-always answers the full record."""
+"""The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, the native tool and MCP lists
+and effective-settings dumps (result copies no longer live in records: they are rows of their own, Store.results;
+the two names stay for a record an older host wrote). State, settlement, routing, labels, quota, rate-limit and
+context fields all stay; `state` always answers the full record."""
 
 _AP_CORE = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
 
@@ -315,6 +315,19 @@ class NativeSession:
         self.host.changed.set()
         return result
 
+    def restore_committed(self):
+        """After a rolled-back read the live record returns to the last committed one, so memory and the store agree
+        again: nothing that read set (a cursor, an escalation key, a recovery id, an input marked answered) outlives
+        its rollback, and inputs its lost frames may have answered stay pending, as clear_infrastructure_error says."""
+        try:
+            stored = self.store.get('sessions', self.sid)
+        except Exception:
+            return  # the store cannot even be read: the live state stays the only truthful surface
+        if stored is not None:
+            self.record.clear()
+            self.record.update(stored)
+            self.pending = set(stored.get('pending_message_uuids') or [])
+
     def failed_storage(self, error):
         if not self.infrastructure_error:
             self.record['state_before_infrastructure_error'] = self.record.get('state')
@@ -384,6 +397,8 @@ class NativeSession:
         self.host.supervisor.incident(self.record, 'infrastructure_error_cleared', 'retain', cursor,
             sorted(self.pending), {**gap, 'message_replayed': False, 'automatic_recovery':
                 'none; inputs the gap may have answered stay pending: inspect, then release_input or follow up'})
+        if not alive and exit_finished:
+            self.host.release_ended(self)  # its exit is journaled now; the stored record answers from here on
         if alive and self.record.get('initialized') and not self.collection_in_progress:
             task = asyncio.create_task(self.gap_readback())
             self.control_tasks.add(task)
@@ -462,15 +477,16 @@ class NativeSession:
             try:
                 self.process.stdin.write(data)
                 await self.process.stdin.drain()  # no control/send deadline
-                self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
-                if kind == 'user':
-                    receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
-                    receipt['written'] = True
-                    self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
-                elif kind == 'permission':
-                    pending = dict(self.record.get('pending_native_requests') or {})
-                    pending.pop(detail['request_id'], None)
-                    self.update(pending_native_requests=pending)
+                with self.store.batch():  # the write's evidence is one transaction
+                    self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                    if kind == 'user':
+                        receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
+                        receipt['written'] = True
+                        self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
+                    elif kind == 'permission':
+                        pending = dict(self.record.get('pending_native_requests') or {})
+                        pending.pop(detail['request_id'], None)
+                        self.update(pending_native_requests=pending)
             except (BrokenPipeError, ConnectionResetError):
                 self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
                 if kind == 'user':
@@ -478,11 +494,20 @@ class NativeSession:
                     receipt['status'] = 'uncertain'
                     self.store.put('receipts', self.sid, receipt, detail['message_uuid'])
             except Exception as error:
+                self.restore_committed()
                 self.failed_storage(error)
 
+    # @beacon[
+    #   id=opc@NativeSession.stdout,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The stdout drain: each read is appended and fsynced first, then every frame it completes is indexed and projected in ONE store transaction (Store.batch); a failure rolls that read's index back and its retained bytes become a gap once storage works again.,
+    # ]
     async def stdout(self):
         # Bytes are disk-spooled before parsing. No readline/StreamReader limit, no UTF-8
         # decoding until a complete frame. Even >64 MiB frames are retained in full.
+        # Everything one read produces (its frames' events, receipts, projections, the session record once) is
+        # one transaction, committed after the raw append's fsync and before the next read.
         frame_start = 0
         tail = bytearray()
         frame_size = 0
@@ -498,58 +523,62 @@ class NativeSession:
                 self.lost_bytes['stdout'] += len(chunk)
                 continue  # drain even after logging failure; visible data-loss state
             try:
-                offset = self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
-                if self.stdout_resync:
-                    # Storage works again (clear_infrastructure_error): parse from the file's true end; when the
-                    # gap ended mid-frame, the rest of that frame is retained as one unparsed fragment.
-                    skipping, self.stdout_resync = self.stdout_resync == 'fragment', False
-                    frame_start, frame_size, oversize = offset, 0, False
-                    tail.clear()
-                self.host.supervisor.activity(self)
-                parts = chunk.split(b'\n')
-                for index, part in enumerate(parts):
-                    complete = index < len(parts) - 1
-                    segment = part + (b'\n' if complete else b'')
-                    frame_size += len(segment)
-                    if skipping:
+                with self.store.batch():
+                    offset = self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
+                    if self.stdout_resync:
+                        # Storage works again (clear_infrastructure_error): parse from the file's true end; when the
+                        # gap ended mid-frame, the rest of that frame is retained as one unparsed fragment.
+                        skipping, self.stdout_resync = self.stdout_resync == 'fragment', False
+                        frame_start, frame_size, oversize = offset, 0, False
+                        tail.clear()
+                    self.host.supervisor.activity(self)
+                    parts = chunk.split(b'\n')
+                    for index, part in enumerate(parts):
+                        complete = index < len(parts) - 1
+                        segment = part + (b'\n' if complete else b'')
+                        frame_size += len(segment)
+                        if skipping:
+                            if complete:
+                                self.event('raw_resync_fragment', {'reason': 'the rest of a frame a durability gap '
+                                    'broke; retained, never parsed', 'semantic_replay': False},
+                                    stream='stdout', offset=frame_start, length=frame_size)
+                                frame_start += frame_size
+                                frame_size, skipping = 0, False
+                            continue
+                        if not oversize and frame_size <= PARSE_LIMIT:
+                            tail.extend(segment)
+                        else:
+                            oversize = True
+                            tail.clear()
                         if complete:
-                            self.event('raw_resync_fragment', {'reason': 'the rest of a frame a durability gap '
-                                'broke; retained, never parsed', 'semantic_replay': False},
-                                stream='stdout', offset=frame_start, length=frame_size)
+                            self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
+                                       unsupported=oversize, arrival_time=arrival)
                             frame_start += frame_size
-                            frame_size, skipping = 0, False
-                        continue
-                    if not oversize and frame_size <= PARSE_LIMIT:
-                        tail.extend(segment)
-                    else:
-                        oversize = True
-                        tail.clear()
-                    if complete:
-                        self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
-                                   unsupported=oversize, arrival_time=arrival)
-                        frame_start += frame_size
-                        tail.clear()
-                        frame_size = 0
-                        oversize = False
+                            tail.clear()
+                            frame_size = 0
+                            oversize = False
             except Exception as error:
                 self.stdout_broken = True
+                self.restore_committed()
                 self.failed_storage(error)
         if not self.infrastructure_error:
             try:
-                if frame_size and skipping:
-                    self.event('raw_resync_fragment', {'reason': 'the unterminated rest of a frame a durability '
-                        'gap broke; retained, never parsed', 'semantic_replay': False},
-                        stream='stdout', offset=frame_start, length=frame_size)
-                elif frame_size:
-                    self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
-                               unsupported=oversize, unterminated=True)
-                eof_cursor = self.event('stdout_eof')
-                self.update(stdout_eof=True)
-                if self.pending:
-                    self.host.supervisor.incident(self.record, 'stdout_eof_unsettled', source_cursor=eof_cursor,
-                        mids=sorted(self.pending), detail={'process_exit_proved': self.process.returncode is not None,
-                            'execution_action': 'none; await proved exit/drains, never EOF-only respawn'})
+                with self.store.batch():
+                    if frame_size and skipping:
+                        self.event('raw_resync_fragment', {'reason': 'the unterminated rest of a frame a durability '
+                            'gap broke; retained, never parsed', 'semantic_replay': False},
+                            stream='stdout', offset=frame_start, length=frame_size)
+                    elif frame_size:
+                        self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
+                                   unsupported=oversize, unterminated=True)
+                    eof_cursor = self.event('stdout_eof')
+                    self.update(stdout_eof=True)
+                    if self.pending:
+                        self.host.supervisor.incident(self.record, 'stdout_eof_unsettled', source_cursor=eof_cursor,
+                            mids=sorted(self.pending), detail={'process_exit_proved': self.process.returncode is not None,
+                                'execution_action': 'none; await proved exit/drains, never EOF-only respawn'})
             except Exception as error:
+                self.restore_committed()
                 self.failed_storage(error)
 
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
@@ -771,18 +800,20 @@ class NativeSession:
             background = not user_origin(origin)
             identity_key = hashlib.sha256(json.dumps([self.generation, event.get('uuid') or cursor,
                 event.get('result_index'), origin, mids], sort_keys=True).encode()).hexdigest()
-            seen = self.record.setdefault('result_identities', [])
-            if identity_key in seen:
+            # Result copies live in their own rows (Store.results), written once, never in the session record:
+            # the identity for duplicate detection, and a background result's summary (no receipt holds it;
+            # `state` answers the newest as last_synthetic_result).
+            if self.store.result_seen(self.sid, identity_key):
                 self.event('result_duplicate', {'frame_cursor': cursor, 'identity_key': identity_key})
                 return
-            seen.append(identity_key)
             summary = {key: event.get(key) for key in ('subtype', 'is_error', 'terminal_reason',
                 'result', 'errors', 'permission_denials', 'origin', 'result_index',
                 'user_message_uuid', 'user_message_uuids', 'queued_turn_count')}
             summary['cursor'] = cursor
+            self.store.put_result(self.sid, identity_key, cursor, background)
             self.host.supervisor.result(self, event, cursor, [mid for mid in mids if mid], summary)
             if background:
-                self.record.setdefault('synthetic_results', []).append(summary)
+                self.store.put_result(self.sid, identity_key, cursor, True, summary)  # classified by result()
             for mid in mids:
                 receipt = self.store.get('receipts', self.sid, mid)
                 if receipt:
@@ -797,7 +828,7 @@ class NativeSession:
                         self.host.supervisor.recovery_result(self, receipt, summary)
                     self.store.put('receipts', self.sid, receipt, mid)
             self.update(pending_message_uuids=sorted(self.pending), last_result_cursor=cursor,
-                        last_terminal_reason=event.get('terminal_reason'), result_identities=seen)
+                        last_terminal_reason=event.get('terminal_reason'))
         elif typ == 'system' and event.get('subtype') == 'init':
             if event.get('apiKeySource') not in (None, 'none'):
                 self.update(state='launch_blocked', financial_route_attention=True)
@@ -1017,11 +1048,13 @@ class NativeSession:
                 self.lost_bytes['stderr'] += len(data)
                 continue
             try:
-                offset = self.store.append_bytes(self.sid, self.generation, 'stderr', data)
-                self.host.supervisor.activity(self)
-                stderr_cursor = self.event('stderr_bytes', stream='stderr', offset=offset, length=len(data))
-                self.update(last_stderr_cursor=stderr_cursor)
+                with self.store.batch():  # one transaction per read, after the raw append's fsync
+                    offset = self.store.append_bytes(self.sid, self.generation, 'stderr', data)
+                    self.host.supervisor.activity(self)
+                    stderr_cursor = self.event('stderr_bytes', stream='stderr', offset=offset, length=len(data))
+                    self.update(last_stderr_cursor=stderr_cursor)
             except Exception as error:
+                self.restore_committed()
                 self.failed_storage(error)
         if not self.infrastructure_error:
             try:
@@ -1067,6 +1100,7 @@ class NativeSession:
             self.writes.put_nowait(None)
             if not self.infrastructure_error:
                 self.host.supervisor.exited(self, exit_cursor)
+                self.host.release_ended(self)
 
     # @beacon[
     #   id=opc@NativeSession.send,
@@ -1227,8 +1261,7 @@ class Host:
         self.monotonic = monotonic
         self.collection_threshold, self.collection_cadence = collection_threshold, collection_cadence
         self.reconnect_locks = {}
-        self.collection_task = None
-        self.collection_cursor = 0
+        self.collection_tasks = {}  # sid -> its running collection check (at most one per session)
         self.next_collection = monotonic() + collection_cadence
         self.next_orphan_check = monotonic() + 60
         self.root, self.socket_path = Path(root), Path(socket_path)
@@ -1702,34 +1735,68 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Monotonic slow rotation over live processes plus witness/lock orphan rechecks; collection runs independently without blocking the Supervisor.,
+    #   comment=Every collection pass (collection_cadence) checks EVERY live process, each in its own task (one at a time per session), plus the 60 s witness/lock orphan recheck; collection never blocks the Supervisor.,
     # ]
     async def lifecycle_tick(self):
         now = self.monotonic()
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
-        if now < self.next_collection or (self.collection_task and not self.collection_task.done()):
+        if now < self.next_collection:
             return
         self.next_collection = now + self.collection_cadence
-        rows = [session for session in self.sessions.values() if session.process.returncode is None]
-        if rows:
-            from .collection import collect_session
-            session = rows[self.collection_cursor % len(rows)]
-            self.collection_cursor += 1
-            self.collection_task = asyncio.create_task(collect_session(self, session))
-            def finished(task):
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    pass
-                except (OSError, sqlite3.Error) as error:
-                    session.failed_storage(error)  # this session's own evidence could not be written
-                except Exception as error:
-                    self.supervisor.session_failure(session.sid, 'collection', error)
-                else:
-                    self.supervisor.session_passed(session.sid, 'collection')
-            self.collection_task.add_done_callback(finished)
+        from .collection import collect_session
+        # Every live process each pass: an eligible one is closed within one cadence of its settled threshold,
+        # however many processes there are. Most checks return at once (busy, refused, not settled long enough);
+        # a readback runs in its own task, and a session still being checked is skipped, never checked twice.
+        for session in [s for s in self.sessions.values() if s.process.returncode is None]:
+            running = self.collection_tasks.get(session.sid)
+            if running is not None and not running.done():
+                continue
+            task = asyncio.create_task(collect_session(self, session))
+            self.collection_tasks[session.sid] = task
+            task.add_done_callback(lambda done, session=session: self.collection_finished(session, done))
+
+    def collection_finished(self, session, task):
+        if self.collection_tasks.get(session.sid) is task:
+            del self.collection_tasks[session.sid]
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except (OSError, sqlite3.Error) as error:
+            session.failed_storage(error)  # this session's own evidence could not be written
+        except Exception as error:
+            self.supervisor.session_failure(session.sid, 'collection', error)
+        else:
+            self.supervisor.session_passed(session.sid, 'collection')
+
+    # @beacon[
+    #   id=opc@Host.release_ended,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Drops an ended session's in-memory owner once its exit is fully journaled; from then on state, list, replay, raw, resolve, release, resume, reconnect and follow-up read its stored record, exactly as after a host restart.,
+    # ]
+    def release_ended(self, session):
+        """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
+        is journaled (owner gone, no durability failure) is dropped; one with a durability failure stays until
+        clear_infrastructure_error completes its exit. Its live-process supervision phases end with it."""
+        if (self.sessions.get(session.sid) is not session or session.process.returncode is None
+                or session.infrastructure_error or session.record.get('owner') != 'gone'):
+            return
+        del self.sessions[session.sid]
+        for phase in ('silence', 'collection'):
+            self.supervisor.session_passed(session.sid, phase)
+
+    def stored_session(self, sid):
+        """A read-only stand-in for an ended session (record, store, pending) for readers written against a live
+        one, or None for an unknown id."""
+        from types import SimpleNamespace
+        record = self.store.get('sessions', sid)
+        if record is None:
+            return None
+        return SimpleNamespace(sid=sid, store=self.store, record=record,
+                               pending=set(record.get('pending_message_uuids') or []))
 
     def state(self, execution_id):
         sid = native_id(execution_id)
@@ -1958,6 +2025,9 @@ class Host:
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,
+                    'collection_scope': 'every live process each pass',
+                    # Everything one native read produces is one store transaction, after the raw bytes' fsync.
+                    'store_transactions': 'one per native read',
                     'collection_basis': 'fresh native idle and empty registered tasks, qualified execution envelope; never silence',
                     # Any Claude Code version: each process's own native proof, never a version pin.
                     'collection_gate': 'native_capabilities',
@@ -1989,7 +2059,10 @@ class Host:
         if method == 'reconnect':
             return await self.reconnect(**params)
         if method == 'state':
-            return self.state(**params)
+            record = self.state(**params)
+            # The newest background result (a wake-up turn's last word, on no receipt), from its own row.
+            record['last_synthetic_result'] = self.store.last_background_result(record['native_uuid'])
+            return record
         if method == 'list':
             records = {row.get('native_uuid'): {**row, 'reconnect_policy': RECONNECT_POLICY,
                                                 **self.attention_fields(row.get('native_uuid'))}
@@ -2039,9 +2112,12 @@ class Host:
         if method == 'control_receipt':
             sid = native_id(params['execution_id'])
             receipt = self.store.get('controls', sid, params['request_id'])
-            if receipt and receipt.get('operation_class') == 'interrupt' and sid in self.sessions:
+            if receipt and receipt.get('operation_class') == 'interrupt':
                 from .controls import interrupt_settlement
-                receipt['settlement'] = interrupt_settlement(self.sessions[sid], params['request_id'])
+                # An ended session answers from its stored record and receipts, as a live one from memory.
+                session = self.sessions.get(sid) or self.stored_session(sid)
+                if session is not None:
+                    receipt['settlement'] = interrupt_settlement(session, params['request_id'])
             return receipt
         if method == 'permission_receipt':
             return self.store.permission(native_id(params['execution_id']), params['generation'], params['request_id'])
@@ -2161,6 +2237,7 @@ class Host:
         finally:
             self.supervisor_task.cancel()
             await asyncio.gather(self.supervisor_task, return_exceptions=True)
-            if self.collection_task and not self.collection_task.done():
-                self.collection_task.cancel()
-                await asyncio.gather(self.collection_task, return_exceptions=True)
+            running = [task for task in self.collection_tasks.values() if not task.done()]
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)

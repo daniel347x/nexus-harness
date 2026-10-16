@@ -63,7 +63,10 @@ def test_the_gap_before_a_wake_up_turn_never_reads_done(tmp_path):
                             'origin': {'kind': 'task-notification'}, 'result': 'done.'})
             _state(session, 'idle')
             assert _phase(session, mid) == 'done'
-            assert oc_claude.wake_result(session.record)['result'] == 'done.'
+            # The wake-up's result is a row of its own; the host's `state` answer carries the newest one.
+            state = await host.dispatch({'method': 'state', 'params': {'execution_id': session.record['execution_id']}})
+            assert 'synthetic_results' not in state
+            assert oc_claude.wake_result(state)['result'] == 'done.'
         finally:
             await cleanup(host)
     asyncio.run(scenario())
