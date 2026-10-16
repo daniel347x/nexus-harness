@@ -36,6 +36,10 @@ Defaults:
   lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed bytes
   as `raw_reconciliation_gap`. Neither permits a second writer or semantic replay. A proved gone
   initialized owner with a missing result can resume the same UUID after its durable recovery claim.
+  Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
+  `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
+  cancelled, an unfinished input escalated for `release_input`), and a record that cannot be
+  reconstructed is marked `reconstruction_error`. Neither stops the host from starting.
 
 Operator-only test overrides: `--socket-path /short/private/host.sock --state-root /private/state`
 go **before** `start`, `serve` or `call`. Use one canonical state root in normal operation. These
@@ -71,7 +75,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `send` | `execution_id`, integer `generation`, caller-preallocated `mid` (canonical message UUID), exact `submitted` nonempty text, exact `original` text. Persists and reads back both texts/hashes before journaling stdin, then returns `accepted` receipt. Same ID/same texts returns the existing receipt without writing again; different text/original refuses. Wrong generation, uninitialized/unconfirmed Max, logging failure or another unsettled input refuses. No invisible input queue. |
 | `steer` | Same params and idempotency as `send`, accepted **while the session's own turn runs**: the ordinary user line (no `priority`, the native default `"next"`), which Claude Code queues and hands to the model at its next tool step in the same turn (if the turn ends first, it starts the next turn). A steer reaches a busy Claude session at its next tool step; one long-running command delays it until that command ends. Only the open-turn refusal is waived, and with it a native API retry inside that turn (Claude Code holds the queued line through the retry; the turn's `last_retry`/`last_rate_limit_info` evidence is kept): generation, ready, stdout EOF, settings and recovery gates all hold (an open escalation is recorded on the receipt, never a refusal), and an ordinary `send` still waits out a retry; a pending permission request is not a blocker. Receipt `kind:"steer"`, `turn_open_at_send`, and two moments: `queued` (native `command_lifecycle queued`) and `delivered` (its exact replay echo, which arrives only when the model receives it; `acknowledged` too). One result may name it beside the input whose turn it joined (`completed`). An interrupt's `cancel_queued` before delivery makes it `cancelled` and releases it; a process that ends first makes it `uncertain`. Never resent: a lost reply is answered from this receipt. `priority:"now"` is deliberately not used (it ends the turn and cancels a pending permission request). |
 | `receipt` | `execution_id`, `message_uuid` → exact durable receipt or null. `written`, `acknowledged`, `started`, `completed`, status and result records are separate. Native replay must have both matching UUID and **exact submitted content** to acknowledge. |
-| `state`, `list` | `state`: `execution_id`; `list`: `{}`, or `summary: true` (omits the bulky detail fields `LIST_SUMMARY_OMITS`: launch argv/paths, background result copies, tool/MCP lists, effective-settings dumps; the row says `summary: true`), `execution_ids`, `socket` (same AP core) to narrow; unknown parameters are ignored and callers re-filter (an older host answers every full record). Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
+| `state`, `list` | `state`: `execution_id`, any session at any age. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` answers everything, `window_days: N` another window, `execution_ids` exactly those ids at any age (ask for an older session by id). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, background result copies, tool/MCP lists, effective-settings dumps; the row says `summary: true`); `socket` (same AP core) narrows. Unknown parameters and malformed values are ignored and callers re-filter (an older host answers every full record). Whole-inventory checks pass `all` (the guarded restart, prefix resolution, registry/seal/launch checks, `socket` listings); the pane sidebar and the quota/busy lines use the default. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `control_receipt` | `execution_id`, `request_id` → durable correlated native/operation receipt; no reply stays pending, setter reply alone is unverified. Interrupt settlement is refreshed from result/task evidence. |
 | `get_context_usage` | Operator read: exact `execution_id` + current integer `generation`; asks that owned native process for context and applies its role/profile/launch target. Python `await client.context(execution_id,generation)` is the same call. No transcript/catalog/cumulative fallback. |
 | `context_status` | Private MCP callback: exact launch `execution_id` + generation capability `binding`, injected by the host, never model-supplied. No other params. Same measurement as `get_context_usage`; invalid/foreign/old-generation capability refuses. |
@@ -81,6 +85,8 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `raw` | Event `cursor`, optional byte `start:0`, `length:1048576` (max4 MiB). Returns `base64`, `next_start`, `total`, `has_more`. Exact bytes, including malformed UTF-8/newline spelling. Read all slices to reconstruct a large frame. No caller-selected file paths. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
 | `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues EOF behind the single writer; observed new work before actual EOF revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
+| `release_input` | `execution_id`, nonempty `disposition`, optional `message_uuids` (list) or `recovery_id` (its source inputs); default every unfinished, unreleased input. The general way out of an input no process can answer: an owner proved gone, an input an earlier generation accepted, one the writer never wrote (`withheld`), or a live process natively idle with its turn closed (its result was lost). Each is marked `released_by_operator` (status `uncertain`, never completed, **never replayed**) and stops gating Send/close; one a process may still answer is returned under `held` with the reason (ownership unknown, a draining exit, a running turn), never released. The recovery that covered the released inputs is dispositioned (`resolve_recovery`), escalations that exist only because those inputs never got a result (`recovery_failed`, `startup_failure`, `ownership_unknown`, …) are acknowledged with the same disposition; auth, billing and model alerts stay open. A recovery claimed or sending refuses the call. Returns `released`, `held`, `completed`, `already_released`, `recovery`, `acknowledged_escalations`, `pending_escalations`, `message_replayed:false`; journaled as `input_released`. |
+| `clear_infrastructure_error` | `execution_id`, nonempty `disposition`: once storage works again. Journals the clearing first (the probe), counts the bytes drained but not retained and the inputs never written (marked `withheld`), indexes retained-but-unindexed bytes as `raw_reconciliation_gap`, restores the state and resyncs the stdout parser (at a frame boundary it parses on; mid-frame, the rest of that frame is kept as one `raw_resync_fragment`); the record keeps a `retention_gap` and `protocol_attention`, and a live process gets one native readback (fresh session state, redelivered permission requests). Inputs the gap may have answered stay pending for `release_input`; a gap never schedules an automatic `continue` (its exit escalates `reconciliation_uncertain`). A stored record just drops the marker, journaled. Returns the state plus `cleared`. |
 | `settle_for_restart` | `execution_id`, `generation`, optional `allow_stop` (bool, default false); the guarded restart's settle for a session whose only operator hold is "native background task level is unknown", under the Send gate. Runs the collector's native readback (`collection.observe_readback`): idle with a fresh empty level → `settled` (nothing closed; the restart then uses `close_input`). Task, running state, new work or another hold → `held`. No answer/snapshot within 30 s or a malformed answer: without `allow_stop` → `refused`; with it, only if the process-tree proof holds (idle, no recorded task, no other hold, no work since the readback, PID witness alive, no descendant but `claude_context_mcp.py`) → one SIGTERM, `stopped` with the proof (`close_reason: restart_process_stop`, no startup-failure incident). Anything else → `refused` with the reason. |
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
@@ -204,7 +210,15 @@ and appends a disposition event. Pending escalations never block a Send: a seat'
 (full lexical request/reasons), denial, tool error, native retry, terminal error, crash, silence,
 proved-exit marker clearing (`native_markers_cleared`),
 recovery and infrastructure failure joins this feed. If the store itself fails, live
-`incident_unpersisted` says so honestly; new input is withheld.
+`incident_unpersisted` says so honestly; new input is withheld until `clear_infrastructure_error`.
+The one-second supervisor scopes every failure to the session that raised it: a bad record, a
+missing directory or a bug in one session's part of a tick is that session's `supervision_attention`
+(its state/list record, health `supervision_attention`, one `supervision_failure` incident; the type
+only, never the text), cleared by its next clean pass, and never marks any session `failed_storage`.
+Only a failure no session explains (the recovery journal unreadable) sets health `supervision_error`
+(with `supervision_error_detail`), which the next clean tick clears (`last_supervision_error` keeps it);
+the guarded restart reports it, never refuses on it. A collection that fails on storage marks only its
+own session; any other collection failure is its supervision attention.
 
 Registry (`supervision.classify_result`), applied only to terminal result error envelopes:
 
@@ -245,8 +259,11 @@ interrupted-tool/history receipts/postconditions, and contains no original input
 receipts keep `effects:uncertain` and `superseded_by_recovery`, not completed. One automatic action per
 lineage; repeated failure or restart finding an uncertain claimed action escalates, never storms.
 `resolve_recovery(execution_id,recovery_id,disposition:TEXT)` explicitly cancels a still-scheduled
-action or dispositions a blocked/completed one after inspection. Claimed/accepted actions and
-unsettled native work refuse; acknowledgement never blindly cancels/replays an uncertain send.
+action or dispositions a blocked/completed one after inspection. Claimed/accepted actions refuse, and
+so does work a live owner may still be doing (an input its own turn may still answer, unsettled
+background tasks, a native retry); a proved-gone owner, or inputs an earlier generation accepted,
+never do. It does not release the inputs (`release_input` does, and dispositions the recovery with
+them); acknowledgement never blindly cancels/replays an uncertain send.
 
 Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 `claude-{haiku,sonnet,opus,fable}-VERSION` names (Claude Code 2.1.299 offers Fable 5.1 on Max as
@@ -364,7 +381,8 @@ not import an SDK's 1 MiB buffer
 or 60-second control wait. Subscribers pull the committed index; no viewer is a blocking tee and
 there is no bounded raw-record eviction. On disk/index failure, state reports `infrastructure_error`,
 withholds new input/durable-acceptance claims and keeps draining where possible; lost bytes are
-not called silence or retried. Raw records contain **full private tool inputs**; do not publish them.
+counted, not called silence or retried. Once storage works again, `clear_infrastructure_error`
+releases it with the gap journaled (above). Raw records contain **full private tool inputs**; do not publish them.
 
 U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store projections and one
 `Supervisor`; existing raw/result/control evidence and same-UUID locks remain authoritative.
@@ -408,8 +426,15 @@ lives in `oc_client.py`. Two modules:
   with labels → print `cc-…` → wait `ready` with settings read back → `send` → Claude's exact echo),
   `status`, `wait`, `info`, `follow-up` (idle only; context check first; a still-scheduled recovery is
   superseded, one already claimed waits; host `resume` of the same UUID when the process ended),
-  `socket`, `cancel` (cancel a still-scheduled recovery, then
-  `close_input`; a busy seat is refused), `resolve` (an escalation or recovery), `quota`, `route`.
+  `socket`, `cancel` (release the inputs its ended process can never answer, cancel a still-scheduled
+  or blocked recovery, then `close_input`; a busy seat is refused), `resolve` (one selector: an
+  escalation `--incident`/`--all-escalations`, a recovery with the inputs it covered `--recovery`,
+  the unanswerable inputs `--release-input`, a durability failure `--clear-infrastructure`), `quota`,
+  `route`. On a host with `release_input`, `follow-up` and `cancel` release a pending input no
+  process can answer themselves (never replayed; a line says so), as the pane's reconnect does for a
+  Manager, and `follow-up` closes a process blocked at launch before resuming it: an overnight crash
+  whose recovery failed on an expired login takes a follow-up, a cancel or a resolve once the login is
+  fixed, with no forced replacement.
 
 **`oc_seat` and `oc_quick` on top (callers unchanged).** `oc_seat quick --agent quick-opus55-‹level›`
 or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick

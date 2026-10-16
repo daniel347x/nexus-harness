@@ -56,7 +56,8 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
     if controls and automatic:
         reasons.append('native control reply pending')
     if record.get('infrastructure_error'):
-        reasons.append(f"host-reported durability failure: {record['infrastructure_error']}")
+        reasons.append(f"host-reported durability failure: {record['infrastructure_error']} (once storage works "
+                       "again, the host's clear_infrastructure_error releases it)")
     if record.get('owner') in ('unknown', 'draining') or record.get('state') == 'ownership_unknown':
         reasons.append('native ownership uncertainty')
     if record.get('native_session_state') in ('running', 'requires_action'):

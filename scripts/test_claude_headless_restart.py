@@ -319,12 +319,14 @@ def test_an_unreachable_endpoint_refuses_without_starting_a_second_host():
     assert starts == []
 
 
-def test_a_host_with_a_supervision_failure_refuses():
+def test_a_host_supervision_failure_is_reported_never_a_refusal():
+    """Group C: a supervision failure is the host's own marker; refusing on it left only an off-doctrine kill. The
+    restart rebuilds supervision from the durable records, so it reports the marker and goes ahead."""
     h = Harness([rec(9001)])
     h.supervision_error = "sqlite3.OperationalError"
-    with pytest.raises(restart.RestartRefused, match="supervision failure"):
-        h.restart()
-    assert h.kills == [] and h.starts == 0
+    report = h.restart()
+    assert report["phases"]["supervision_error_reported"]["error"] == "sqlite3.OperationalError"
+    assert h.kills == [HOST_PID] and h.starts == 1
 
 
 def test_state_root_override_must_match_the_inspected_host():

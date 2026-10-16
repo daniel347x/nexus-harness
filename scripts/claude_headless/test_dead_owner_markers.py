@@ -297,7 +297,7 @@ def test_a_live_owner_with_markers_still_refuses_before_anything_else():
     endpoint = FakeEndpoint([record(state="ready", owner="host", native_retry_active=True)])
     with pytest.raises(restart.RestartRefused, match="unsettled work"):
         endpoint.restart()
-    assert endpoint.calls == [("list", {})]
+    assert endpoint.calls == [("list", {"all": True})]   # every record, not the two-week default
     assert endpoint.kills == [] and endpoint.starts == 0
 
 

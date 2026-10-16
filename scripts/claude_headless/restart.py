@@ -164,7 +164,7 @@ def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, slee
         wanted = {record.get("execution_id") for record in stopped}
 
         def stops_proved_gone():
-            current = {row.get("execution_id"): row for row in client.call("list") or []}
+            current = {row.get("execution_id"): row for row in client.call("list", all=True) or []}
             return all(execution_id in current and owner_proved_dead(current[execution_id])
                        and not pid_witness_alive(current[execution_id], witness_fn)
                        for execution_id in wanted)
@@ -290,7 +290,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
     report = {"socket_path": socket_path, "close_idle": bool(close_idle), "phases": {}}
 
     try:
-        rows = list(client.call("list") or [])
+        rows = list(client.call("list", all=True) or [])
     except Exception as error:  # transport only; nothing has been read or touched yet
         raise RestartRefused(
             f"no reachable host at {socket_path!r}; refusing to start a second host blindly - "
@@ -311,7 +311,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                 stopped = [row["session"] for row in settled if row["outcome"] == "stopped"]
                 if stopped:
                     report["phases"]["stopped_on_process_tree_proof"] = stopped
-                rows = list(client.call("list") or [])
+                rows = list(client.call("list", all=True) or [])
                 unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
@@ -327,9 +327,10 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 
         initial = client.call("health")
         if initial.get("supervision_error"):
-            raise RestartRefused(
-                "refusing to restart: the live host reports a supervision failure "
-                f"({initial['supervision_error']!r}); inspect it before stopping the host")
+            # Reported, never a hold: a restart rebuilds supervision from the durable records, and the
+            # failure stays in health/the incident feed. Refusing would leave only an off-doctrine kill.
+            report["phases"]["supervision_error_reported"] = {
+                "error": initial["supervision_error"], "detail": initial.get("supervision_error_detail")}
         if state_root is not None:
             observed = initial.get("state_root")
             if observed and str(Path(observed)) != str(Path(state_root)):
@@ -371,7 +372,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
 
         if holds:
             def owners_proved_gone():
-                current = client.call("list") or []
+                current = client.call("list", all=True) or []
                 return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn)
                            for record in current)
 
@@ -383,7 +384,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                          "never kill it)"))
 
         # Final guard: fresh reads immediately before the signal.
-        final_rows = list(client.call("list") or [])
+        final_rows = list(client.call("list", all=True) or [])
         late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:
             detail = ('work became unsettled during restart; nothing was signalled - ' + '; '.join(
@@ -409,9 +410,8 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     for record in (remaining or still_alive)))
         final = client.call("health")
         if final.get("supervision_error"):
-            raise RestartRefused(
-                "refusing to signal the host: it now reports a supervision failure "
-                f"({final['supervision_error']!r}); inspect it")
+            report["phases"]["supervision_error_reported"] = {
+                "error": final["supervision_error"], "detail": final.get("supervision_error_detail")}
         if (final.get("host_pid") != initial.get("host_pid")
                 or final.get("process_witness") != initial.get("process_witness")):
             raise RestartRefused(

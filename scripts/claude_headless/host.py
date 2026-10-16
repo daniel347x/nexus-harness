@@ -67,10 +67,11 @@ def validate_labels(labels):
 
 
 def released_receipt(receipt):
-    """An unfinished input that no longer gates Send: a recovery continue superseded it, or a
-    reconnect proved its process gone (a new process can never answer it). Its effects stay
-    uncertain and it is never replayed."""
-    return bool(receipt.get('superseded_by_recovery') or receipt.get('released_by_reconnect'))
+    """An unfinished input that no longer gates Send: a recovery continue superseded it, a
+    reconnect proved its process gone (a new process can never answer it), or an operator released
+    it with a disposition (release_input). Its effects stay uncertain and it is never replayed."""
+    return bool(receipt.get('superseded_by_recovery') or receipt.get('released_by_reconnect')
+                or receipt.get('released_by_operator'))
 
 
 def witness(pid):
@@ -179,24 +180,53 @@ always answers the full record."""
 
 _AP_CORE = re.compile(r'\[ap:([A-Za-z0-9]+)\]')
 
+LIST_WINDOW_DAYS = 14
+"""Dan's ruling ([ap:WPWZ14]): `list` answers sessions whose most recent turn is within the last two weeks, plus
+anything live or busy regardless of age. `all: true` answers everything, `window_days: N` another window, and
+`execution_ids` (asking by id) every named session; `state` always answers any one session."""
+
+
+def list_recency(record):
+    """The newest moment the record knows of: its last output, input, generation start or first launch (None = no
+    timestamp at all, which is never taken for old)."""
+    stamps = [record.get(key) for key in ('last_activity_at', 'last_input_at', 'context_generation_started_at',
+                                          'first_launched_at')]
+    stamps = [value for value in stamps if type(value) in (int, float) and math.isfinite(value)]
+    return max(stamps) if stamps else None
+
+
+def list_kept_regardless_of_age(record):
+    """Live or busy: an owner not proved gone, an input awaiting its result, or a pending recovery."""
+    from .settlement import owner_proved_gone
+    return bool(not owner_proved_gone(record) or record.get('pending_message_uuids') or record.get('pending_recovery'))
+
 
 # @beacon[
 #   id=opc@list_view,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The host list's summary/filtered modes: summary drops the bulky detail fields (marked on the row), execution_ids and socket narrow it; unknown parameters are ignored, so every caller still filters what it gets.,
+#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; all or window_days widen it, execution_ids asks by id; summary drops the bulky fields, socket narrows. Unknown parameters are ignored, so every caller still filters what it gets.,
 # ]
-def list_view(records, params):
-    """``list``'s optional modes over the records it would return.
+def list_view(records, params, now=None):
+    """``list``'s window and optional modes over the records it would return.
 
-    ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary: True``; ``execution_ids``
-    (list of cc-ids) and ``socket`` (an AP handle; same AP core, else the same text) narrow the answer.
-    Parameters this host does not know are ignored: callers re-filter, and an older host already
-    answered every full record."""
+    By default only records whose most recent turn (:func:`list_recency`) is within ``LIST_WINDOW_DAYS``, plus every
+    live or busy one (:func:`list_kept_regardless_of_age`). ``all: true`` keeps every record; ``window_days`` (a
+    positive number) sets another window; ``execution_ids`` (list of cc-ids) answers exactly those, at any age.
+    ``summary`` (bool) omits LIST_SUMMARY_OMITS and marks the row ``summary: True``; ``socket`` (an AP handle; same
+    AP core, else the same text) narrows the answer. Parameters this host does not know are ignored, and so is a
+    malformed value (the default applies): callers re-filter, and an older host answered every full record."""
     wanted = params.get('execution_ids')
     if isinstance(wanted, list):
         wanted = {w for w in wanted if isinstance(w, str)}
         records = [r for r in records if r.get('execution_id') in wanted]
+    elif params.get('all') is not True:
+        days = params.get('window_days')
+        if not (type(days) in (int, float) and math.isfinite(days) and days > 0):
+            days = LIST_WINDOW_DAYS
+        cutoff = (time.time() if now is None else now) - days * 86400
+        records = [r for r in records if list_kept_regardless_of_age(r)
+                   or (stamp := list_recency(r)) is None or stamp >= cutoff]
     socket_handle = params.get('socket')
     if isinstance(socket_handle, str) and socket_handle.strip():
         core = _AP_CORE.search(socket_handle)
@@ -225,6 +255,13 @@ class NativeSession:
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
         self.infrastructure_error = None
+        # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
+        # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
+        self.lost_bytes = {'stdout': 0, 'stderr': 0}
+        self.withheld = set()
+        self.stdout_broken = False
+        self.stdout_resync = False  # False · 'boundary' (restart at the file end) · 'fragment' (and skip to a newline)
+        self.stdout_at_boundary = True  # the last stdout chunk read, retained or not, ended with a newline
         self.control_tasks = set()
         self.context_revision = 0
         self.context_stream = None
@@ -279,6 +316,9 @@ class NativeSession:
         return result
 
     def failed_storage(self, error):
+        if not self.infrastructure_error:
+            self.record['state_before_infrastructure_error'] = self.record.get('state')
+            self.record['infrastructure_error_at'] = time.time()
         self.infrastructure_error = type(error).__name__
         self.record['infrastructure_error'] = self.infrastructure_error
         self.record['state'] = 'infrastructure_error'
@@ -289,6 +329,93 @@ class NativeSession:
             # When the store itself is down, the live state is the only truthful surface.
             self.record['incident_unpersisted'] = True
         self.host.changed.set()
+
+    # @beacon[
+    #   id=opc@NativeSession.clear_infrastructure_error,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The release of a durability failure once storage works again: the clearing is journaled first (the probe), lost bytes and never-written inputs are counted, retained-but-unindexed bytes become a raw_reconciliation_gap, the stdout parser resyncs at the next frame and a live process gets one native readback. No automatic continue after a gap.,
+    # ]
+    def clear_infrastructure_error(self, disposition):
+        """Resume durable retention after a storage failure, with the gap journaled, never hidden.
+
+        Inputs the gap may have answered stay pending (uncertain): ``release_input`` dispositions them. An input
+        the writer never wrote is marked ``withheld`` (the process never saw it; it is never sent later)."""
+        prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
+                 'since': self.record.get('infrastructure_error_at'),
+                 'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
+                 'lost_bytes': dict(self.lost_bytes), 'withheld_message_uuids': sorted(self.withheld)}
+        # The probe: storage must commit this record before anything is cleared.
+        cursor = self.store.event(self.sid, self.generation, 'infrastructure_error_cleared',
+                                  {**prior, 'disposition': disposition})
+        gaps = self.host.index_raw_gaps(self.record)
+        alive = self.process.returncode is None
+        resync = ((('boundary' if self.stdout_at_boundary else 'fragment')
+                   if self.stdout_broken or self.lost_bytes['stdout'] > 0 else False) if alive else False)
+        for mid in sorted(self.withheld):
+            receipt = self.store.get('receipts', self.sid, mid)
+            if receipt and not receipt.get('written') and not receipt.get('completed'):
+                receipt.update(status='withheld', withheld=True)
+                self.store.put('receipts', self.sid, receipt, mid)
+        gap = {**prior, 'cursor': cursor, 'raw_gaps': gaps, 'disposition': disposition}
+        values = {'infrastructure_error': None, 'incident_unpersisted': None, 'infrastructure_error_at': None,
+                  'state_before_infrastructure_error': None, 'retention_gap': gap}
+        if gaps or resync or any(prior['lost_bytes'].values()):
+            values['protocol_attention'] = True
+        exit_finished = len(self.tasks) > 3 and self.tasks[3].done()  # exited() ran, skipping its completion
+        if alive:
+            values['state'] = self.record.get('state_before_infrastructure_error') or 'ready'
+        elif not exit_finished:
+            values.update(state='exited_draining', owner='draining')  # exited() completes it once drained
+        self.infrastructure_error = None
+        self.stdout_broken, self.stdout_resync = False, resync
+        self.lost_bytes, self.withheld = {'stdout': 0, 'stderr': 0}, set()
+        self.update(**values)
+        if not alive and exit_finished:
+            for mid in self.pending:
+                receipt = self.store.get('receipts', self.sid, mid)
+                if receipt and not receipt.get('completed'):
+                    receipt['status'] = 'uncertain'
+                    self.store.put('receipts', self.sid, receipt, mid)
+            self.update(state='exited', owner='gone', exit_code=self.process.returncode,
+                        pending_message_uuids=sorted(self.pending))
+            self.event('process_drains_settled', {'exit_code': self.process.returncode})
+            self.host.supervisor.exited(self, cursor)
+        self.host.supervisor.incident(self.record, 'infrastructure_error_cleared', 'retain', cursor,
+            sorted(self.pending), {**gap, 'message_replayed': False, 'automatic_recovery':
+                'none; inputs the gap may have answered stay pending: inspect, then release_input or follow up'})
+        if alive and self.record.get('initialized') and not self.collection_in_progress:
+            task = asyncio.create_task(self.gap_readback())
+            self.control_tasks.add(task)
+            task.add_done_callback(self.control_tasks.discard)
+        return gap
+
+    async def gap_readback(self):
+        """One native readback after a durability gap: its answer refreshes the session state the gap may have
+        hidden and redelivers a permission request the process still waits on (the same broker answers it).
+        Observation only, under the Send gate; never a close."""
+        from .collection import READBACK_FRESH_SECONDS, start_readback
+        async with self.command_lock:
+            if self.collection_in_progress or self.process.returncode is not None:
+                return
+            try:
+                probe = start_readback(self.host, self, 'gap_readback_requested')
+                while (self.process.returncode is None and not probe.get('snapshot_cursor')
+                       and self.host.monotonic() - probe['started'] <= READBACK_FRESH_SECONDS
+                       and not (probe.get('response_at') and self.host.monotonic() - probe['response_at'] > 2)):
+                    await asyncio.sleep(.05)  # observer cadence; no deadline on the native process
+                self.event('gap_readback_observed', {'request_id': probe['request_id'],
+                    'answered': bool(probe.get('response_frame')), 'valid': probe.get('valid'),
+                    'session_state': probe.get('session_state'), 'snapshot': bool(probe.get('snapshot_cursor'))})
+            except Exception as error:
+                try:
+                    self.event('gap_readback_failed', {'failure': type(error).__name__})
+                except Exception:
+                    pass
+            finally:
+                self.collection_in_progress = False
+                self.settlement_probe = None
+                self.update()
 
     def start(self):
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
@@ -329,6 +456,8 @@ class NativeSession:
                 continue
             data, cursor, kind, detail = item
             if self.infrastructure_error:
+                if kind == 'user':
+                    self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
                 continue  # no input with false durable acceptance
             try:
                 self.process.stdin.write(data)
@@ -358,21 +487,38 @@ class NativeSession:
         tail = bytearray()
         frame_size = 0
         oversize = False
+        skipping = False  # after a durability gap: the bytes up to the next newline belong to a broken frame
         while True:
             chunk = await self.process.stdout.read(65536)
             arrival = time.time()
             if not chunk:
                 break
+            self.stdout_at_boundary = chunk.endswith(b'\n')
             if self.infrastructure_error:
+                self.lost_bytes['stdout'] += len(chunk)
                 continue  # drain even after logging failure; visible data-loss state
             try:
-                self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
+                offset = self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
+                if self.stdout_resync:
+                    # Storage works again (clear_infrastructure_error): parse from the file's true end; when the
+                    # gap ended mid-frame, the rest of that frame is retained as one unparsed fragment.
+                    skipping, self.stdout_resync = self.stdout_resync == 'fragment', False
+                    frame_start, frame_size, oversize = offset, 0, False
+                    tail.clear()
                 self.host.supervisor.activity(self)
                 parts = chunk.split(b'\n')
                 for index, part in enumerate(parts):
                     complete = index < len(parts) - 1
                     segment = part + (b'\n' if complete else b'')
                     frame_size += len(segment)
+                    if skipping:
+                        if complete:
+                            self.event('raw_resync_fragment', {'reason': 'the rest of a frame a durability gap '
+                                'broke; retained, never parsed', 'semantic_replay': False},
+                                stream='stdout', offset=frame_start, length=frame_size)
+                            frame_start += frame_size
+                            frame_size, skipping = 0, False
+                        continue
                     if not oversize and frame_size <= PARSE_LIMIT:
                         tail.extend(segment)
                     else:
@@ -386,10 +532,15 @@ class NativeSession:
                         frame_size = 0
                         oversize = False
             except Exception as error:
+                self.stdout_broken = True
                 self.failed_storage(error)
         if not self.infrastructure_error:
             try:
-                if frame_size:
+                if frame_size and skipping:
+                    self.event('raw_resync_fragment', {'reason': 'the unterminated rest of a frame a durability '
+                        'gap broke; retained, never parsed', 'semantic_replay': False},
+                        stream='stdout', offset=frame_start, length=frame_size)
+                elif frame_size:
                     self.frame(bytes(tail) if not oversize else None, frame_start, frame_size,
                                unsupported=oversize, unterminated=True)
                 eof_cursor = self.event('stdout_eof')
@@ -850,6 +1001,7 @@ class NativeSession:
             if not data:
                 break
             if self.infrastructure_error:
+                self.lost_bytes['stderr'] += len(data)
                 continue
             try:
                 offset = self.store.append_bytes(self.sid, self.generation, 'stderr', data)
@@ -877,6 +1029,7 @@ class NativeSession:
             await self.process.stdin.wait_closed()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        exit_cursor = None
         try:
             exit_cursor = self.event('process_exit', {'exit_code': code, 'pending_message_uuids': sorted(self.pending)})
             before = self.record['state']
@@ -1076,75 +1229,135 @@ class Host:
         self.server = None
         self.supervisor = Supervisor(self, clock, silence_threshold)
         self.supervisor_task = None
+        # Set by the Supervisor only for a tick failure no single session explains; the next clean tick clears it.
+        self.supervision_error = self.supervision_error_detail = self.last_supervision_error = None
         # A lost writer is NOT permission to spawn another process. Inherited flock
         # plus PID/start witness survives host death. Uncertain claims NEVER replay.
+        # One record that cannot be reconstructed never stops the host (reconstruction_failed).
         for record in self.store.sessions():
-            alive = record.get('process_witness') and witness(record['pid']) == record['process_witness']
-            held = False
             try:
-                fd = owner_lock(self.root / record['native_uuid'] / 'owner.lock')
-                os.close(fd)
+                self.reconstruct(record)
+            except Exception as error:
+                self.reconstruction_failed(record, error)
+
+    # @beacon[
+    #   id=opc@Host.reconstruct,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Startup reconciliation of one stored record: PID/start witness and UUID lock decide ownership, unindexed raw bytes become gaps, uncertain claims never replay; a missing session directory is marked and never resumed, never a startup failure.,
+    # ]
+    def reconstruct(self, record):
+        sid = record['native_uuid']
+        alive = bool(record.get('process_witness') and witness(record['pid']) == record['process_witness'])
+        missing = not (self.root / sid).is_dir()
+        held = False
+        if not missing:
+            try:
+                os.close(owner_lock(self.root / sid / 'owner.lock'))
             except RuntimeError:
                 held = True
-            record.update(owner='unknown' if alive or held else 'gone',
-                          state='ownership_unknown' if alive or held else 'exited')
-            if not alive and not held:
-                # The old owner is proved absent and the UUID lock is free: the retry/background
-                # clearing events can no longer arrive, so those stale markers are dropped here
-                # too (values kept as evidence), never left to withhold Send/recovery/restart.
-                stale = clear_stale_native_markers(record)
-                if stale:
-                    self.supervisor.incident(record, 'native_markers_cleared', 'retain',
-                        detail={'reason': 'host reconstruction observed the recorded PID/start witness '
-                                         'absent and the UUID lock free; the retry/background clearing '
-                                         'events can no longer arrive',
-                                'cleared': stale})
-            # A host crash between raw fsync and index commit leaves recoverable bytes,
-            # not permission to silently drop them or replay an uncertain intent.
-            for stream in ('stdout', 'stderr', 'stdin'):
-                path = self.store.path(record['native_uuid'], record['generation'], stream)
-                end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
-                    'WHERE sid=? AND generation=? AND stream=?',
-                    (record['native_uuid'], record['generation'], stream)).fetchone()[0]
-                if path.exists() and path.stat().st_size > end:
-                    self.store.event(record['native_uuid'], record['generation'], 'raw_reconciliation_gap',
-                        {'reason': 'host stopped before indexing these retained bytes', 'semantic_replay': False},
-                        stream=stream, offset=end, length=path.stat().st_size-end)
-                    record['protocol_attention'] = True
-            self.store.put('sessions', record['native_uuid'], record)
-            for receipt in self.store.receipts(record['native_uuid']):
-                if not receipt.get('completed'):
-                    receipt['status'] = 'uncertain'
-                    self.store.put('receipts', record['native_uuid'], receipt, receipt['message_uuid'])
-            for action in self.store.records('recoveries', record['native_uuid']):
-                if action['status'] in ('claimed', 'accepted'):
-                    receipt = self.store.get('receipts', record['native_uuid'], action['action_uuid'])
-                    if receipt and receipt.get('completed'):
-                        action['status'] = 'completed'
-                    else:
-                        action['status'] = 'blocked'
-                        record['recovery_attempt_failed'] = True
-                        self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
-                            action['incident_cursor'], action['source_message_uuids'],
-                            {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
-                    self.store.put('recoveries', record['native_uuid'], action, action['recovery_id'])
-            incomplete = [r['message_uuid'] for r in self.store.receipts(record['native_uuid'])
-                          if not r.get('completed') and not released_receipt(r)]
-            if incomplete and record.get('execution_id'):
-                if alive or held:
-                    self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
-                        detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
-                elif record.get('protocol_attention'):
-                    self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
-                        detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
-                elif record.get('initialized') and record.get('process_witness'):
-                    incident = self.supervisor.incident(record, 'crash_missing_result', 'resume_same_uuid',
-                        mids=incomplete, detail={'reason': 'restart proved old PID/start witness absent and lock free'})
-                    self.supervisor.schedule(record, incident, 'crash', incomplete,
-                                              self.supervisor.clock(), 'restart_proved_exit')
+        record.update(owner='unknown' if alive or held else 'gone',
+                      state='ownership_unknown' if alive or held else 'exited')
+        if missing:
+            # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
+            record['session_directory_missing'] = True
+        if not alive and not held:
+            # The old owner is proved absent and the UUID lock is free: the retry/background
+            # clearing events can no longer arrive, so those stale markers are dropped here
+            # too (values kept as evidence), never left to withhold Send/recovery/restart.
+            stale = clear_stale_native_markers(record)
+            if stale:
+                self.supervisor.incident(record, 'native_markers_cleared', 'retain',
+                    detail={'reason': 'host reconstruction observed the recorded PID/start witness '
+                                     'absent and the UUID lock free; the retry/background clearing '
+                                     'events can no longer arrive',
+                            'cleared': stale})
+        # A host crash between raw fsync and index commit leaves recoverable bytes,
+        # not permission to silently drop them or replay an uncertain intent.
+        if self.index_raw_gaps(record, reason='host stopped before indexing these retained bytes'):
+            record['protocol_attention'] = True
+        self.store.put('sessions', sid, record)
+        for receipt in self.store.receipts(sid):
+            if not receipt.get('completed'):
+                receipt['status'] = 'uncertain'
+                self.store.put('receipts', sid, receipt, receipt['message_uuid'])
+        for action in self.store.records('recoveries', sid):
+            if action['status'] in ('claimed', 'accepted'):
+                receipt = self.store.get('receipts', sid, action['action_uuid'])
+                if receipt and receipt.get('completed'):
+                    action['status'] = 'completed'
                 else:
-                    self.supervisor.incident(record, 'startup_failure', 'alert_no_retry', mids=incomplete,
-                        detail={'reason': 'no initialized owner with proved missing-result exit'}, attention=True)
+                    action['status'] = 'blocked'
+                    record['recovery_attempt_failed'] = True
+                    self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
+                        action['incident_cursor'], action['source_message_uuids'],
+                        {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
+                self.store.put('recoveries', sid, action, action['recovery_id'])
+            elif missing and action['status'] == 'scheduled':
+                action.update(status='cancelled', operator_disposition='session directory missing; nothing can resume it')
+                self.store.put('recoveries', sid, action, action['recovery_id'])
+                if record.get('pending_recovery') == action['recovery_id']:
+                    record['pending_recovery'] = None
+                    self.store.put('sessions', sid, record)
+        incomplete = [r['message_uuid'] for r in self.store.receipts(sid)
+                      if not r.get('completed') and not released_receipt(r)]
+        if incomplete and record.get('execution_id'):
+            if alive or held:
+                self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
+                    detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
+            elif missing:
+                self.supervisor.incident(record, 'session_directory_missing', 'escalate', mids=incomplete,
+                    detail={'reason': 'its session directory is gone, so nothing can resume it; release the inputs '
+                                      '(release_input) or start a fresh session', 'semantic_replay': False},
+                    attention=True)
+            elif record.get('protocol_attention'):
+                self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
+                    detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
+            elif record.get('initialized') and record.get('process_witness'):
+                incident = self.supervisor.incident(record, 'crash_missing_result', 'resume_same_uuid',
+                    mids=incomplete, detail={'reason': 'restart proved old PID/start witness absent and lock free'})
+                self.supervisor.schedule(record, incident, 'crash', incomplete,
+                                          self.supervisor.clock(), 'restart_proved_exit')
+            else:
+                self.supervisor.incident(record, 'startup_failure', 'alert_no_retry', mids=incomplete,
+                    detail={'reason': 'no initialized owner with proved missing-result exit'}, attention=True)
+        elif missing:
+            self.supervisor.incident(record, 'session_directory_missing', 'retain',
+                detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
+
+    def reconstruction_failed(self, record, error):
+        """A record startup could not reconstruct: marked, never a host that does not start. Its owner stays
+        unknown while the recorded PID/start witness could still be alive (the orphan recheck proves it gone
+        later); a record that never started a process is history."""
+        try:
+            alive = bool(record.get('process_witness') and witness(record.get('pid')) == record['process_witness'])
+        except Exception:
+            alive = True
+        unproved = alive or bool(record.get('process_witness'))
+        record.update(reconstruction_error=type(error).__name__,
+                      owner='unknown' if unproved else 'gone', state='ownership_unknown' if unproved else 'exited')
+        try:
+            self.store.put('sessions', record['native_uuid'], record)
+            self.supervisor.incident(record, 'reconstruction_failed', 'escalate', attention=True,
+                detail={'failure': type(error).__name__, 'execution_action': 'none; the orphan recheck looks again'})
+        except Exception:
+            pass  # a record too malformed to store or journal is skipped; the host still starts
+
+    def index_raw_gaps(self, record, reason='retained bytes the index never recorded'):
+        """Index retained bytes the event log never recorded (a stop or a storage failure between the raw fsync
+        and the index commit) as raw_reconciliation_gap events: kept and visible, never parsed or replayed."""
+        gaps = []
+        sid, generation = record['native_uuid'], record['generation']
+        for stream in ('stdout', 'stderr', 'stdin'):
+            path = self.store.path(sid, generation, stream)
+            end = self.store.db.execute('SELECT COALESCE(MAX(offset+length),0) FROM events '
+                'WHERE sid=? AND generation=? AND stream=?', (sid, generation, stream)).fetchone()[0]
+            size = path.stat().st_size if path.exists() else 0
+            if size > end:
+                self.store.event(sid, generation, 'raw_reconciliation_gap',
+                    {'reason': reason, 'semantic_replay': False}, stream=stream, offset=end, length=size - end)
+                gaps.append({'stream': stream, 'offset': end, 'length': size - end})
+        return gaps
 
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -1304,13 +1517,17 @@ class Host:
                     prior = self.store.get('sessions', sid) or {'native_uuid': sid, 'generation': 0,
                         'execution_id': 'cc-' + sid, 'state': 'launch_failed', 'owner': 'gone', 'initialized': False,
                         'role': role, 'parent': parent, 'owning_conductor': owning_conductor,
-                        'program': program, 'socket': socket_handle, 'labels': labels}
+                        'program': program, 'socket': socket_handle, 'labels': labels,
+                        'last_activity_at': self.supervisor.clock()}  # so the list window can age it out
                     self.supervisor.incident(prior, 'launch_failure', 'alert_no_retry',
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
 
     async def resume_snapshot(self, execution_id):
         old = self.state(execution_id)
+        if not old.get('run_dir') or not (Path(old['run_dir']) / 'prompt.md').is_file():
+            raise ValueError('its stored run directory is gone (pruned?), so this conversation cannot be resumed; '
+                             'start a fresh session')
         return await self.launch(native_uuid=old['native_uuid'], cwd=old['cwd'],
             model=old['requested_model'], effort=old['requested_effort'],
             system_prompt=(Path(old['run_dir']) / 'prompt.md').read_bytes().decode('utf-8'),
@@ -1426,31 +1643,46 @@ class Host:
     #   id=opc@Host.recheck_orphans,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks; only proved absence frees reconnect and prior evidence is retained.,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
     # ]
     def recheck_orphans(self):
         for record in self.store.sessions():
-            if record.get('state') != 'ownership_unknown' or record['native_uuid'] in self.sessions:
-                continue
-            if not record.get('process_witness') or not record.get('pid'):
-                continue  # missing identity is not a proved-gone PID/start witness
-            if witness(record['pid']) == record['process_witness']:
+            sid = record.get('native_uuid')
+            if record.get('state') != 'ownership_unknown' or sid in self.sessions:
                 continue
             try:
-                fd = owner_lock(self.root / record['native_uuid'] / 'owner.lock')
+                self.recheck_orphan(record)
+            except Exception as error:
+                self.supervisor.session_failure(sid, 'orphan_recheck', error)
+            else:
+                self.supervisor.session_passed(sid, 'orphan_recheck')
+
+    def recheck_orphan(self, record):
+        if not record.get('process_witness') or not record.get('pid'):
+            return  # missing identity is not a proved-gone PID/start witness
+        if witness(record['pid']) == record['process_witness']:
+            return
+        directory = self.root / record['native_uuid']
+        fd = None
+        if directory.is_dir():
+            try:
+                fd = owner_lock(directory / 'owner.lock')
             except RuntimeError:
-                continue
-            try:
-                before = {'owner': record.get('owner'), 'state': record.get('state'),
-                    'process_witness': record.get('process_witness')}
-                record.update(owner='gone', state='exited', orphan_exit_rechecked=True)
-                stale = clear_stale_native_markers(record)
-                self.store.event(record['native_uuid'], record['generation'], 'orphan_owner_proved_gone',
-                    {'prior': before, 'lock_free': True, 'stale_native_markers': stale,
-                        'effects': 'unchanged; no message replay'})
-                self.store.put('sessions', record['native_uuid'], record)
-                self.changed.set()
-            finally:
+                return
+        try:
+            before = {'owner': record.get('owner'), 'state': record.get('state'),
+                'process_witness': record.get('process_witness')}
+            record.update(owner='gone', state='exited', orphan_exit_rechecked=True)
+            if fd is None:
+                record['session_directory_missing'] = True  # no lock file left to hold; never resumable
+            stale = clear_stale_native_markers(record)
+            self.store.event(record['native_uuid'], record['generation'], 'orphan_owner_proved_gone',
+                {'prior': before, 'lock_free': fd is not None, 'session_directory_missing': fd is None,
+                    'stale_native_markers': stale, 'effects': 'unchanged; no message replay'})
+            self.store.put('sessions', record['native_uuid'], record)
+            self.changed.set()
+        finally:
+            if fd is not None:
                 os.close(fd)
 
     # @beacon[
@@ -1478,8 +1710,12 @@ class Host:
                     task.result()
                 except asyncio.CancelledError:
                     pass
+                except (OSError, sqlite3.Error) as error:
+                    session.failed_storage(error)  # this session's own evidence could not be written
                 except Exception as error:
-                    session.failed_storage(error)
+                    self.supervisor.session_failure(session.sid, 'collection', error)
+                else:
+                    self.supervisor.session_passed(session.sid, 'collection')
             self.collection_task.add_done_callback(finished)
 
     def state(self, execution_id):
@@ -1493,12 +1729,97 @@ class Host:
                 'collection_threshold_seconds': self.collection_threshold,
                 'collection_eligible': refusal is None, 'collection_refusal': refusal,
                 'collection_check_in_progress': session.collection_in_progress,
-                'reconnect_policy': RECONNECT_POLICY}
+                'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
         record = self.store.get('sessions', sid)
         if record is None:
             raise ValueError('unknown exact execution ID')
         # Readers (the pane) apply exactly this host's reconnect rule, never a guessed one.
-        return {**record, 'reconnect_policy': RECONNECT_POLICY}
+        return {**record, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(sid)}
+
+    def attention_fields(self, sid):
+        """A failing part of this session's supervision (Supervisor.session_failure), shown on its record. Always
+        set, so a copy of an older answer stored back by a projection never shows a stale value."""
+        return {'supervision_attention': self.supervisor.attention_for(sid) or None}
+
+    # @beacon[
+    #   id=opc@Host.input_hold,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=The one rule for whether an unfinished input may be released: only while a process of this conversation could still answer it (ownership unknown, a draining exit, or a live process's own turn still running) is it held, with plain words naming the way out.,
+    # ]
+    def input_hold(self, sid, receipt):
+        """Why a process of this conversation could still answer this unfinished input, or None (releasable)."""
+        session = self.sessions.get(sid)
+        record = session.record if session is not None else (self.store.get('sessions', sid) or {})
+        owner = record.get('owner')
+        if owner == 'gone':
+            return None  # proved gone: no process can answer it
+        if session is None or owner == 'unknown' or record.get('state') == 'ownership_unknown':
+            return ('ownership unknown: its old process may still answer it; wait for the orphan recheck (every '
+                    '60 s) to prove that process gone')
+        if owner == 'draining' or session.process.returncode is not None:
+            return 'its process exited and its output is still draining (a buffered result may arrive); wait a moment'
+        if receipt.get('withheld') or (receipt.get('generation') or 0) < session.generation:
+            return None  # never written, or accepted by an earlier process this one cannot answer for
+        turn_over = (record.get('native_session_state') == 'idle' and record.get('primary_turn_open') is not True
+                     and not record.get('native_queued_turns') and not record.get('pending_native_requests'))
+        if turn_over:
+            return None  # its process is idle with its turn closed: no result is coming (it was lost)
+        return (f"its process is still working on it (native state {record.get('native_session_state')!r}); wait "
+                "for the turn to end, or interrupt it")
+
+    def live_work(self, sid):
+        """What a still-running owner of this conversation may still be doing; empty once it is proved gone.
+        resolve_recovery holds only on this."""
+        session = self.sessions.get(sid)
+        if session is None or session.record.get('owner') == 'gone':
+            return []
+        reasons = []
+        for mid in sorted(session.pending):
+            reason = self.input_hold(sid, self.store.get('receipts', sid, mid) or {})
+            if reason:
+                reasons.append(f'input {mid}: {reason}')
+        if session.process.returncode is None:
+            if session.record.get('background_unsettled'):
+                reasons.append('background tasks unsettled')
+            if session.record.get('native_retry_active'):
+                reasons.append('native retry active')
+        return reasons
+
+    # @beacon[
+    #   id=opc@Host.clear_infrastructure_error,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Host verb clear_infrastructure_error: the operator's release of a durability failure once storage works again; a live session resyncs (NativeSession.clear_infrastructure_error), a stored record drops the marker; both journaled.,
+    # ]
+    def clear_infrastructure_error(self, execution_id, disposition):
+        """The operator's release of a durability failure once storage works again (NativeSession.
+        clear_infrastructure_error for a live session; a stored record just drops the marker, journaled)."""
+        if not isinstance(disposition, str) or not disposition.strip():
+            raise ValueError('explicit nonempty operator disposition required')
+        sid = native_id(execution_id)
+        session = self.sessions.get(sid)
+        record = session.record if session is not None else self.store.get('sessions', sid)
+        if record is None:
+            raise ValueError('unknown exact execution ID')
+        if not (record.get('infrastructure_error') or record.get('incident_unpersisted')
+                or (session is not None and session.infrastructure_error)):
+            return {**self.state(sid), 'cleared': False}
+        if session is not None:
+            session.clear_infrastructure_error(disposition)
+        else:
+            prior = {key: record.get(key) for key in ('infrastructure_error', 'infrastructure_error_at',
+                                                       'incident_unpersisted')}
+            cursor = self.store.event(sid, record['generation'], 'infrastructure_error_cleared',
+                                      {**prior, 'disposition': disposition, 'owner': record.get('owner')})
+            record.update(infrastructure_error=None, incident_unpersisted=None, infrastructure_error_at=None,
+                          state_before_infrastructure_error=None,
+                          retention_gap={**prior, 'cursor': cursor, 'disposition': disposition})
+            self.store.put('sessions', sid, record)
+            self.supervisor.incident(record, 'infrastructure_error_cleared', 'retain', cursor,
+                                     detail={**prior, 'disposition': disposition, 'message_replayed': False})
+        self.changed.set()
+        return {**self.state(sid), 'cleared': True}
 
     def session(self, execution_id, generation):
         sid = native_id(execution_id)
@@ -1614,7 +1935,10 @@ class Host:
                         'raw', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'settle_for_restart',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
                          'get_context_usage', 'context_status',
-                        'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery'],
+                        'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
+                        'release_input', 'clear_infrastructure_error'],
+                    # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
+                    'list_window_days': LIST_WINDOW_DAYS,
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
                     # read this to tell a host started before that change from one after it).
                     'escalations_at_send': 'recorded',
@@ -1625,7 +1949,13 @@ class Host:
                     # Any Claude Code version: each process's own native proof, never a version pin.
                     'collection_gate': 'native_capabilities',
                     'collection_native_proof': list(NATIVE_PROOF),
-                    'supervision_error': getattr(self, 'supervision_error', None),
+                    # Current only: an unattributable tick failure, cleared by the next clean tick (the last one
+                    # stays as history). One session's failing part is its own supervision_attention.
+                    'supervision_error': self.supervision_error,
+                    'supervision_error_detail': self.supervision_error_detail,
+                    'last_supervision_error': self.last_supervision_error,
+                    'supervision_attention': {'cc-' + sid: self.supervisor.attention_for(sid)
+                                              for sid in sorted({key for key, _ in self.supervisor.attention})},
                     'pane_activation': 'operator-only; host health is not whole-result or ergonomic proof',
                     # Dan's ruling D2 ([ap:0OP1FK]): every role measures context as the Manager does
                     # (the previous completed model call, OpenCode's own context_status basis). Exact
@@ -1648,9 +1978,11 @@ class Host:
         if method == 'state':
             return self.state(**params)
         if method == 'list':
-            records = {row['native_uuid']: {**row, 'reconnect_policy': RECONNECT_POLICY} for row in self.store.sessions()}
+            records = {row.get('native_uuid'): {**row, 'reconnect_policy': RECONNECT_POLICY,
+                                                **self.attention_fields(row.get('native_uuid'))}
+                       for row in self.store.sessions()}
             records.update({sid: self.state(sid) for sid in self.sessions})
-            return list_view(list(records.values()), params)
+            return list_view(list(records.values()), params, now=self.supervisor.clock())
         if method in ('send', 'steer'):
             session = self.session(params.pop('execution_id'), params.pop('generation'))
             if 'steer' in params:
@@ -1743,6 +2075,10 @@ class Host:
             return self.store.records('recoveries', native_id(params['execution_id']) if params.get('execution_id') else None)
         if method == 'resolve_recovery':
             return self.supervisor.resolve_recovery(native_id(params.pop('execution_id')), **params)
+        if method == 'release_input':
+            return self.supervisor.release_input(native_id(params.pop('execution_id')), **params)
+        if method == 'clear_infrastructure_error':
+            return self.clear_infrastructure_error(**params)
         raise ValueError('unknown method')
 
     async def connection(self, reader, writer):

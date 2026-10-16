@@ -19,8 +19,9 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
   socket     every Claude session ever started on one socket, newest first
   cancel     the fallback switch: cancel a scheduled recovery (it would wake the seat hours later and race the fallback)
              and close the seat's input; a busy seat is refused (interrupting seats is not wired yet)
-  resolve    disposition an escalation (--incident) or a recovery (--recovery): a seat's Send stays blocked until its
-             escalations are dispositioned
+  resolve    the way out of a stuck seat, one selector: an escalation (--incident, --all-escalations), a recovery with the
+             inputs it covered (--recovery), the inputs no process can answer any more (--release-input, never
+             replayed), or a durability failure once storage works again (--clear-infrastructure)
   quota      the Max quota line and the busy seats · route AGENT|MODEL → which backend runs it
 
 From WSL: bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh claude ‹verb› …
@@ -90,7 +91,8 @@ def busy_reasons(record: dict) -> list[str]:
 
 
 def released(receipt: dict) -> bool:
-    return bool(receipt.get("superseded_by_recovery") or receipt.get("released_by_reconnect"))
+    return bool(receipt.get("superseded_by_recovery") or receipt.get("released_by_reconnect")
+                or receipt.get("released_by_operator"))
 
 
 # @beacon[
@@ -108,7 +110,8 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
     owner, state = record.get("owner"), record.get("state")
     if record.get("infrastructure_error") or record.get("incident_unpersisted"):
         return "unknown", [f"host durability failure ({record.get('infrastructure_error') or 'incident unpersisted'}); "
-                           "inspect the host's private state"]
+                           "inspect the host's private state. Once storage works again: "
+                           f"`{HINT} resolve {record.get('execution_id')} --clear-infrastructure --note \"…\"`"]
     if owner == "unknown" or state == "ownership_unknown":
         return "unknown", ["ownership unknown: the host lost sight of this Claude process (a host restart or crash); "
                            "its work may still land in Workflowy"]
@@ -333,6 +336,29 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
 def host_steers(host: HostConnection) -> bool:
     """The host accepts a steer mid-turn (its `steer` method); a host started before it refuses one."""
     return "steer" in ((getattr(host, "health", None) or {}).get("implemented") or [])
+
+
+def host_releases_inputs(host: HostConnection | None) -> bool:
+    """The host has `release_input` (a pending input no process can answer is released with a disposition); a host
+    started before it keeps the older refusals until Dan's next guarded host restart."""
+    return "release_input" in ((getattr(host, "health", None) or {}).get("implemented") or [])
+
+
+def release_unanswerable(host: HostConnection, eid: str, disposition: str, out: Callable,
+                         recovery_id: str | None = None) -> dict:
+    """Release every pending input no process of this seat can still answer (its process ended, or an earlier one
+    accepted it), never replayed; inputs a live turn may still answer are held. Also dispositions the recovery that
+    covered them. → the host's answer ({} on an older host)."""
+    if not host_releases_inputs(host):
+        return {}
+    answer = host.call("release_input", execution_id=eid, disposition=disposition,
+                       **({"recovery_id": recovery_id} if recovery_id else {})) or {}
+    if answer.get("released"):
+        out(f"⚠️  {eid}: {len(answer['released'])} uncertain input(s) no process can answer any more are released "
+            "(never replayed; their effects are uncertain, so the next message should ask it to inspect)")
+    for row in answer.get("held") or []:
+        out(f"   held: input {row.get('message_uuid')}: {row.get('reason')}")
+    return answer
 
 
 def host_records_escalations(host: HostConnection | None) -> bool:
@@ -643,7 +669,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; a still-scheduled recovery is superseded (cancelled with a note), open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn, host resume (same UUID) when the process is gone, then send + acknowledged.,
+#   comment=A follow-up to an IDLE Claude seat: refuses busy/unknown and a recovery already sending; inputs its ended process can never answer are released (release_input, never replayed), a still-scheduled or blocked recovery is superseded, open escalations go on the receipt; context check (exit 3 at/past target), quota lines only warn; a process blocked at launch is closed, a gone one resumed (same UUID), then send + acknowledged.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -667,6 +693,15 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     if rid and (recovery or {}).get("status") in ("claimed", "accepted"):
         raise SeatError(f"❌ {eid}: automatic recovery {rid} is sending its `continue` right now; `{HINT} wait {eid}`, "
                         "then follow up", EXIT_RUNNING)
+    if record.get("pending_message_uuids"):
+        # An input its ended (or replaced) process can never answer is released by the follow-up itself, as the pane's
+        # reconnect does for a Manager (never replayed, effects uncertain); one a live turn may still answer stays, so
+        # the seat is busy below. The recovery that covered a released input is dispositioned with it.
+        if release_unanswerable(host, eid, "superseded by an oc_claude follow-up (it carries the next instruction)",
+                                out).get("released"):
+            record = host.call("state", execution_id=eid)
+            rid = record.get("pending_recovery")
+            recovery = _recovery(host, eid, record) if rid else None
     # A scheduled (or blocked) recovery is superseded below, so it is not "busy" here.
     busy_view = {**record, "pending_recovery": None} if rid else record
     if seat_busy(busy_view):
@@ -705,6 +740,12 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             out(f"⏭️  {eid}: automatic recovery {rid} ({(recovery or {}).get('status') or '?'}) superseded by this "
                 "follow-up")
             record = host.call("state", execution_id=eid)
+        if record.get("state") == "launch_blocked" and record.get("owner") == "host":
+            # Blocked at launch (its native initialize did not confirm Max, e.g. an expired login): closing it is the
+            # safe direction, and the resume below checks the login again.
+            out(f"↻ {eid}: its process is blocked at launch; closing it to resume the same conversation")
+            host.call("close_input", execution_id=eid, generation=record.get("generation"))
+            record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("state") == "input_closing" or record.get("owner") == "draining":
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("owner") == "gone":
@@ -744,7 +785,8 @@ def session_row(record: dict) -> dict:
 # ]
 def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> list[dict]:
     host = host or connect(require_seats=False)
-    rows = [session_row(r) for r in host.call("list") if same_socket(r.get("socket"), socket)]
+    # "Ever started": every record on the socket, at any age (the default list is two weeks plus live/busy).
+    rows = [session_row(r) for r in host.call("list", socket=socket, all=True) if same_socket(r.get("socket"), socket)]
     return sorted(rows, key=lambda r: r.get("created") or 0, reverse=True)
 
 
@@ -778,7 +820,7 @@ def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The fallback switch: cancel a still-scheduled recovery (it would wake the seat later and race the fallback) and close the seat's input; refuses a busy seat or a recovery already sending.,
+#   comment=The fallback switch: release the inputs its ended process can never answer, cancel a still-scheduled or blocked recovery (it would wake the seat later and race the fallback) and close the seat's input; refuses a busy seat or a recovery already sending.,
 # ]
 def cancel(execution_id: str, note: str, *, host: HostConnection | None = None, out: Callable = print) -> dict:
     if not isinstance(note, str) or not note.strip():
@@ -789,11 +831,22 @@ def cancel(execution_id: str, note: str, *, host: HostConnection | None = None, 
         raise SeatError(f"❌ {eid} is a Manager conversation; scripts never close it")
     actions = []
     rid = record.get("pending_recovery")
+    recovery = (_recovery(host, eid, record) or {}) if rid else {}
+    if recovery.get("status") in ("claimed", "accepted"):
+        raise SeatError(f"❌ {eid}: recovery {rid} is sending its continue right now; `{HINT} wait {eid}`, then "
+                        "cancel again", EXIT_RUNNING)
+    if record.get("pending_message_uuids") or rid:
+        # Inputs its ended process can never answer are abandoned with the cancel (released, never replayed), and the
+        # recovery that would have continued them is cancelled with them.
+        answer = release_unanswerable(host, eid, f"cancelled by oc_claude: {note}", lambda _: None)
+        if answer.get("released"):
+            actions.append(f"{len(answer['released'])} uncertain input(s) released (never replayed)")
+        if answer.get("recovery"):
+            actions.append(f"recovery {rid} ({recovery.get('status') or '?'}) cancelled")
+            rid = None
+        if answer:
+            record = host.call("state", execution_id=eid)
     if rid:
-        recovery = _recovery(host, eid, record) or {}
-        if recovery.get("status") in ("claimed", "accepted"):
-            raise SeatError(f"❌ {eid}: recovery {rid} is sending its continue right now; `{HINT} wait {eid}`, then "
-                            "cancel again", EXIT_RUNNING)
         host.call("resolve_recovery", execution_id=eid, recovery_id=rid, disposition=f"cancelled by oc_claude: {note}")
         actions.append(f"recovery {rid} ({recovery.get('status') or '?'}) cancelled")
         record = host.call("state", execution_id=eid)
@@ -821,19 +874,50 @@ def cancel(execution_id: str, note: str, *, host: HostConnection | None = None, 
 #   id=oc-claude@resolve,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Dispositions one escalation (incident id or unique ≥8-char prefix), every pending one, or one recovery through the host's resolve_incident / resolve_recovery; a seat's Send waits on this.,
+#   comment=The operator's way out of a stuck seat, one selector: an escalation (incident id or unique ≥8-char prefix), every pending one, a recovery (with the inputs it covered, through release_input), the seat's unanswerable pending inputs (--release-input), or a cleared durability failure (--clear-infrastructure).,
 # ]
 def resolve(execution_id: str, *, note: str, incident: str | None = None, recovery: str | None = None,
-            all_escalations: bool = False, host: HostConnection | None = None, out: Callable = print) -> list[dict]:
-    if sum(bool(x) for x in (incident, recovery, all_escalations)) != 1:
-        raise SeatError("❌ resolve exactly one of --incident ID, --recovery ID or --all-escalations")
+            all_escalations: bool = False, release_inputs: bool = False, clear_infrastructure: bool = False,
+            host: HostConnection | None = None, out: Callable = print) -> list[dict]:
+    if sum(bool(x) for x in (incident, recovery, all_escalations, release_inputs, clear_infrastructure)) != 1:
+        raise SeatError("❌ resolve exactly one of --incident ID, --recovery ID, --all-escalations, --release-input "
+                        "or --clear-infrastructure")
     if not isinstance(note, str) or not note.strip():
         raise SeatError("❌ resolve needs a disposition note (what you inspected and decided)")
     host, eid = _resolve(execution_id, host)
     record = host.call("state", execution_id=eid)
     done = []
+    if (release_inputs or clear_infrastructure) and not host_releases_inputs(host):
+        raise SeatError(f"❌ {eid}: this Claude host predates release_input / clear_infrastructure_error; they arrive "
+                        "with Dan's next guarded host restart (scripts/claude_restart.sh)", EXIT_ATTENTION)
+    if clear_infrastructure:
+        answer = host.call("clear_infrastructure_error", execution_id=eid, disposition=note) or {}
+        line = (f"✔️  {eid}: durability failure " + ("cleared, the gap journaled" if answer.get("cleared")
+                                                       else "was not set") + f" (state {answer.get('state')})")
+        if answer.get("pending_message_uuids"):
+            line += f"; inputs the gap may have answered: `{HINT} resolve {eid} --release-input --note \"…\"`"
+        out(line)
+        return [answer]
+    if release_inputs:
+        answer = release_unanswerable(host, eid, note, out)
+        if answer.get("held") and not answer.get("released"):
+            raise SeatError(f"❌ {eid}: nothing released: its pending input(s) may still be answered (held, above)",
+                            EXIT_RUNNING)
+        out(f"✔️  {eid}: {len(answer.get('released') or [])} input(s) released"
+            + (f" · recovery {answer['recovery'].get('recovery_id')} {answer['recovery'].get('status')}"
+               if answer.get("recovery") else "")
+            + (f" · {len(answer['acknowledged_escalations'])} escalation(s) about them answered"
+               if answer.get("acknowledged_escalations") else ""))
+        return [answer]
     if recovery:
-        done.append(host.call("resolve_recovery", execution_id=eid, recovery_id=recovery, disposition=note))
+        if host_releases_inputs(host):
+            answer = release_unanswerable(host, eid, note, out, recovery_id=recovery)
+            if answer.get("recovery") is None and answer.get("held"):
+                raise SeatError(f"❌ {eid}: recovery {recovery} stays: its input(s) may still be answered (held, "
+                                "above)", EXIT_RUNNING)
+            done.append(answer.get("recovery") or {"recovery_id": recovery, "status": "already dispositioned"})
+        else:
+            done.append(host.call("resolve_recovery", execution_id=eid, recovery_id=recovery, disposition=note))
         out(f"✔️  {eid}: recovery {recovery} dispositioned ({done[-1].get('status')})")
         return done
     pending = record.get("pending_escalations") or []
@@ -903,6 +987,10 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("cancel"); c.add_argument("id"); c.add_argument("--note", required=True)
     r = sub.add_parser("resolve"); r.add_argument("id"); r.add_argument("--note", required=True)
     r.add_argument("--incident"); r.add_argument("--recovery"); r.add_argument("--all-escalations", action="store_true")
+    r.add_argument("--release-input", action="store_true",
+                   help="release the pending input(s) no process can answer any more (never replayed)")
+    r.add_argument("--clear-infrastructure", action="store_true",
+                   help="clear a host durability failure once storage works again (the gap is journaled)")
     sub.add_parser("quota")
     ro = sub.add_parser("route"); ro.add_argument("agent_or_model")
     a = ap.parse_args(argv)
@@ -949,7 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
             cancel(a.id, a.note)
             return EXIT_DONE
         if a.cmd == "resolve":
-            resolve(a.id, note=a.note, incident=a.incident, recovery=a.recovery, all_escalations=a.all_escalations)
+            resolve(a.id, note=a.note, incident=a.incident, recovery=a.recovery, all_escalations=a.all_escalations,
+                    release_inputs=a.release_input, clear_infrastructure=a.clear_infrastructure)
             return EXIT_DONE
         if a.cmd == "quota":
             host = connect(require_seats=False)

@@ -122,6 +122,11 @@ def retry_due(event, now):
     return max(candidates) if candidates else (now + DEFAULT_RETRY_DELAY, 'conservative_one_hour')
 
 
+INPUT_ESCALATIONS = ('recovery_failed', 'recovery_uncertain', 'startup_failure', 'ownership_unknown',
+                     'reconciliation_uncertain', 'interrupted_missing_result', 'session_directory_missing')
+"""Escalations that exist only because their inputs never got a result: releasing those inputs with a disposition
+answers them. Auth, billing, model-mismatch and every other alert stay open for their own disposition."""
+
 RECOVERY_BLOCKING_CATEGORIES = ('auth', 'financial_entitlement', 'recovery_failed', 'execution_model_mismatch')
 """Escalations that stop every automatic continue of their session, whatever input they name: no login, a billing or
 entitlement problem (no API/overage spend), a recovery that already failed (no resend storm), a native model that
@@ -165,6 +170,7 @@ class Supervisor:
         self.host, self.store, self.clock = host, host.store, clock
         self.silence_threshold = silence_threshold
         self.actions = {}
+        self.attention = {}  # (sid, phase) -> one session's failing part of the tick, cleared by its next clean pass
 
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
                  detail=None, attention=False, key=None):
@@ -267,6 +273,13 @@ class Supervisor:
                 detail={'reason': 'proved process exit; the retry/background clearing events can no '
                                  'longer arrive, so the stale markers are dropped, not blocking',
                         'cleared': stale})
+        if session.pending and session.record.get('retention_gap'):
+            # Output was lost while storage failed: a result may have answered these inputs unseen, so a
+            # generic `continue` is not judged here. Inspect, then release or follow up.
+            self.incident(session.record, 'reconciliation_uncertain', 'escalate', cursor, sorted(session.pending),
+                {'reason': 'proved exit after a durability gap; a result may have been lost, no automatic continue',
+                 'retention_gap': session.record['retention_gap']}, True)
+            return
         if session.pending:
             if session.record.get('interrupt_authorized'):
                 self.incident(session.record, 'interrupted_missing_result', 'escalate', cursor,
@@ -292,46 +305,112 @@ class Supervisor:
             self.incident(session.record, 'startup_failure', 'alert_no_retry', session.record.get('last_stderr_cursor') or cursor,
                           detail={'exit_code': session.process.returncode}, attention=True)
 
+    # @beacon[
+    #   id=opc@Supervisor.run,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=The one-second observation loop. A failure inside one session's part of a tick stays that session's (Supervisor.session_failure); only an unattributable one sets the host's supervision_error, which the next clean tick clears. No session is ever marked failed_storage from here.,
+    # ]
     async def run(self):
         while True:
             try:
                 await self.tick()
             except Exception as error:
-                self.host.supervision_error = type(error).__name__
-                for session in self.host.sessions.values():
-                    session.failed_storage(error)
+                self.host_failure(error)
+            else:
+                self.host_passed()
             await asyncio.sleep(1)  # observation cadence, NEVER an execution deadline
+
+    def host_failure(self, error):
+        """A tick failure no single session explains (the recovery journal itself unreadable). It is a host-level
+        observation in health, cleared by the next clean tick; it never marks a session: each session's own writes
+        declare its own durability."""
+        now, name = self.clock(), type(error).__name__
+        detail = self.host.supervision_error_detail
+        if not detail or detail.get('error') != name:
+            detail = {'error': name, 'first_at': now, 'count': 0}
+        detail.update(last_at=now, count=detail['count'] + 1)
+        self.host.supervision_error, self.host.supervision_error_detail = name, detail
+
+    def host_passed(self):
+        if self.host.supervision_error is not None:
+            self.host.last_supervision_error = {**(self.host.supervision_error_detail or {}), 'cleared_at': self.clock()}
+            self.host.supervision_error = self.host.supervision_error_detail = None
+
+    def session_failure(self, sid, phase, error):
+        """One session's part of a tick failed (a malformed record, a missing directory, a bug): recorded for that
+        session alone, in health, its state and one incident. Never a durability verdict on it or on any other
+        session; its next clean pass clears it. Only the exception's type is kept, never its text."""
+        now, name = self.clock(), type(error).__name__
+        entry = self.attention.get((sid, phase))
+        if entry and entry['error'] == name:
+            entry.update(last_at=now, count=entry['count'] + 1)
+            return
+        self.attention[(sid, phase)] = {'phase': phase, 'error': name, 'first_at': now, 'last_at': now, 'count': 1}
+        try:
+            record = self.store.get('sessions', sid)
+            if record:
+                self.incident(record, 'supervision_failure', 'retain',
+                    detail={'phase': phase, 'failure': name, 'execution_action': 'none; other sessions unaffected'},
+                    key=f"{sid}:supervision:{phase}:{name}:{record.get('generation')}")
+        except Exception:
+            pass  # the in-memory entry (health, state) is the truthful surface then
+        self.host.changed.set()
+
+    def session_passed(self, sid, phase):
+        if self.attention.pop((sid, phase), None) is not None:
+            self.host.changed.set()
+
+    def attention_for(self, sid):
+        return [dict(entry) for (key, _), entry in self.attention.items() if key == sid]
 
     async def tick(self):
         await self.host.lifecycle_tick()
         now = self.clock()
         for session in list(self.host.sessions.values()):
-            record = session.record
-            observable = (session.pending or not record.get('initialized') or record.get('native_retry_active')
-                          or record.get('background_unsettled') or record.get('setting_control_pending'))
-            if (session.process.returncode is None and observable and not session.infrastructure_error
-                    and record.get('silence_onset') is None):
-                last = record.get('last_activity_at', now)
-                if now-last >= self.silence_threshold:
-                    incident = self.incident(record, 'long_silence', source_cursor=record.get('last_native_cursor'),
-                        detail={'onset': last, 'duration_seconds': now-last, 'execution_action': 'none'})
-                    session.update(silence_onset=last, silence_cursor=incident['cursor'])
+            try:
+                self.observe_silence(session, now)
+            except Exception as error:
+                self.session_failure(session.sid, 'silence', error)
+            else:
+                self.session_passed(session.sid, 'silence')
         for recovery in self.store.records('recoveries'):
-            key = (recovery['execution_id'], recovery['recovery_id'])
-            if recovery['status'] != 'scheduled' or recovery['due_at'] > now or key in self.actions:
-                continue
-            sid = recovery['execution_id'][3:]
-            record = self.host.state(sid)
-            if (record.get('native_retry_active') or record.get('background_unsettled')
-                    or recovery_escalations(self.store, record, recovery) or record.get('infrastructure_error')):
-                continue
-            session = self.host.sessions.get(sid)
-            if recovery['reason'] == 'crash' or record.get('owner') == 'gone':
-                if record.get('owner') != 'gone':
-                    continue  # EOF/draining/live/unknown never proves a safe resume
-            elif not session or session.pending or record.get('setting_control_pending'):
-                continue
-            self.actions[key] = asyncio.create_task(self.execute(recovery))
+            sid = str(recovery.get('execution_id') or '')[3:] or '?'
+            try:
+                self.consider_recovery(recovery, now)
+            except Exception as error:
+                self.session_failure(sid, 'recovery', error)
+            else:
+                self.session_passed(sid, 'recovery')
+
+    def observe_silence(self, session, now):
+        record = session.record
+        observable = (session.pending or not record.get('initialized') or record.get('native_retry_active')
+                      or record.get('background_unsettled') or record.get('setting_control_pending'))
+        if (session.process.returncode is None and observable and not session.infrastructure_error
+                and record.get('silence_onset') is None):
+            last = record.get('last_activity_at', now)
+            if now-last >= self.silence_threshold:
+                incident = self.incident(record, 'long_silence', source_cursor=record.get('last_native_cursor'),
+                    detail={'onset': last, 'duration_seconds': now-last, 'execution_action': 'none'})
+                session.update(silence_onset=last, silence_cursor=incident['cursor'])
+
+    def consider_recovery(self, recovery, now):
+        key = (recovery['execution_id'], recovery['recovery_id'])
+        if recovery['status'] != 'scheduled' or recovery['due_at'] > now or key in self.actions:
+            return
+        sid = recovery['execution_id'][3:]
+        record = self.host.state(sid)
+        if (record.get('native_retry_active') or record.get('background_unsettled')
+                or recovery_escalations(self.store, record, recovery) or record.get('infrastructure_error')):
+            return
+        session = self.host.sessions.get(sid)
+        if recovery['reason'] == 'crash' or record.get('owner') == 'gone':
+            if record.get('owner') != 'gone':
+                return  # EOF/draining/live/unknown never proves a safe resume
+        elif not session or session.pending or record.get('setting_control_pending'):
+            return
+        self.actions[key] = asyncio.create_task(self.execute(recovery))
 
     async def execute(self, recovery):
         sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
@@ -369,11 +448,16 @@ class Supervisor:
         except Exception as error:
             recovery.update(status='blocked', failure=type(error).__name__)
             self.store.put('recoveries', sid, recovery, rid)
-            record = self.host.state(sid)
-            record['recovery_attempt_failed'] = True
+            session = self.host.sessions.get(sid)
+            if session is not None:
+                session.update(recovery_attempt_failed=True)  # the live record, never a copy of it
+                record = session.record
+            else:
+                record = self.store.get('sessions', sid)
+                record['recovery_attempt_failed'] = True
+                self.store.put('sessions', sid, record)
             self.incident(record, 'recovery_failed', 'escalate', recovery['incident_cursor'],
                           recovery['source_message_uuids'], {'failure': type(error).__name__}, True)
-            self.store.put('sessions', sid, record)
 
     def recovery_result(self, session, receipt, classification):
         rid = receipt.get('recovery_id')
@@ -412,9 +496,13 @@ class Supervisor:
         recovery = self.store.get('recoveries', sid, recovery_id)
         if recovery is None or recovery['status'] not in ('scheduled', 'blocked', 'completed'):
             raise RuntimeError('claimed/accepted recovery is uncertain or active; never cancel/replay blindly')
+        # Only work a live owner may still be doing holds it; a proved-gone owner, or inputs an earlier
+        # generation accepted, never do (no process can still answer them).
+        holds = self.host.live_work(sid)
+        if holds:
+            raise RuntimeError('native work still unsettled (' + '; '.join(holds) + '); inspect/wait or explicitly '
+                               'interrupt first')
         session = self.host.sessions.get(sid)
-        if session and (session.pending or session.record.get('background_unsettled') or session.record.get('native_retry_active')):
-            raise RuntimeError('native work still unsettled; inspect/wait or explicitly interrupt first')
         recovery['operator_disposition'] = disposition
         if recovery['status'] == 'scheduled':
             recovery['status'] = 'cancelled'
@@ -428,3 +516,84 @@ class Supervisor:
         self.incident(record, 'recovery_disposition', source_cursor=recovery['incident_cursor'],
                       detail={'recovery_id': recovery_id, 'disposition': disposition})
         return recovery
+
+    # @beacon[
+    #   id=opc@Supervisor.release_input,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=The operator's general way out of a pending input no process can answer (owner proved gone, an earlier generation's input, a never-written one, or a live idle process whose result was lost): released with a disposition, never replayed, effects uncertain; the recovery covering it and the escalations only about it are dispositioned too. One a process may still answer is held, with the reason.,
+    # ]
+    def release_input(self, sid, disposition, message_uuids=None, recovery_id=None):
+        """Release unfinished inputs: every unreleased one (default), the named ``message_uuids``, or the source
+        inputs of ``recovery_id``. Returns what was released, what is held (and why), and what it dispositioned."""
+        from .host import native_id, released_receipt
+        if not isinstance(disposition, str) or not disposition.strip():
+            raise ValueError('explicit nonempty operator disposition required')
+        if message_uuids is not None and (not isinstance(message_uuids, list) or
+                                          not all(isinstance(mid, str) for mid in message_uuids)):
+            raise ValueError('message_uuids must be a list of message UUIDs')
+        record = self.host.state(sid)
+        rid = recovery_id or record.get('pending_recovery')
+        recovery = self.store.get('recoveries', sid, rid) if rid else None
+        if recovery_id and recovery is None:
+            raise ValueError('unknown recovery')
+        action = self.actions.get(('cc-' + sid, rid))
+        if recovery and (recovery['status'] in ('claimed', 'accepted') or (action is not None and not action.done())):
+            raise RuntimeError('an automatic recovery is sending its continue right now; wait a moment, then release')
+        receipts = {r['message_uuid']: r for r in self.store.receipts(sid)}
+        if message_uuids is not None:
+            targets = [native_id(mid) for mid in message_uuids]
+        elif recovery_id:
+            targets = list(recovery.get('source_message_uuids') or [])
+        else:
+            targets = sorted(mid for mid, r in receipts.items() if not r.get('completed') and not released_receipt(r))
+        answer = {'execution_id': 'cc-' + sid, 'released': [], 'held': [], 'completed': [], 'already_released': [],
+                  'recovery': None, 'acknowledged_escalations': [], 'message_replayed': False}
+        for mid in targets:
+            receipt = receipts.get(mid)
+            if receipt is None:
+                raise ValueError(f'unknown message UUID {mid}')
+            if receipt.get('completed'):
+                answer['completed'].append(mid)
+            elif released_receipt(receipt):
+                answer['already_released'].append(mid)
+            elif (reason := self.host.input_hold(sid, receipt)):
+                answer['held'].append({'message_uuid': mid, 'reason': reason})
+            else:
+                receipt['released_by_operator'] = {'disposition': disposition, 'at': time.time(),
+                    'from_generation': receipt.get('generation'), 'released_at_generation': record.get('generation'),
+                    'effects': 'uncertain; inspect the transcript and postconditions before relying on or repeating it'}
+                if receipt.get('status') != 'withheld':
+                    receipt['status'] = 'uncertain'
+                self.store.put('receipts', sid, receipt, mid)
+                answer['released'].append(mid)
+        released = set(answer['released'])
+        session = self.host.sessions.get(sid)
+        if released:
+            if session is not None:
+                session.pending -= released
+                session.update(pending_message_uuids=sorted(session.pending))
+            else:
+                stored = self.store.get('sessions', sid)
+                stored['pending_message_uuids'] = [m for m in stored.get('pending_message_uuids') or [] if m not in released]
+                self.store.put('sessions', sid, stored)
+            self.incident(self.host.state(sid), 'input_released', 'retain', mids=sorted(released),
+                detail={'disposition': disposition, 'message_replayed': False,
+                        'effects': 'uncertain; never replayed, never called completed'})
+        # The recovery covering these inputs has nothing left to continue once none of its inputs is held.
+        if recovery and recovery['status'] in ('scheduled', 'blocked', 'completed'):
+            sources = set(recovery.get('source_message_uuids') or [])
+            held = {row['message_uuid'] for row in answer['held']}
+            settled = {mid for mid, r in receipts.items() if r.get('completed') or released_receipt(r)} | released
+            if not (sources & held) and (recovery_id or sources <= settled):
+                answer['recovery'] = self.resolve_recovery(sid, recovery['recovery_id'], 'inputs released: ' + disposition)
+        # Escalations that exist only because these inputs never got a result are answered by this disposition.
+        settled = {mid for mid, r in receipts.items() if r.get('completed') or released_receipt(r)} | released
+        for iid in list(self.host.state(sid).get('pending_escalations') or []):
+            body = self.store.get('incidents', sid, iid) or {}
+            mids = set(body.get('message_uuids') or [])
+            if body.get('category') in INPUT_ESCALATIONS and mids & released and mids <= settled:
+                self.resolve_incident(sid, iid, disposition)
+                answer['acknowledged_escalations'].append(iid)
+        answer['pending_escalations'] = list(self.host.state(sid).get('pending_escalations') or [])
+        return answer

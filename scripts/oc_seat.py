@@ -1700,13 +1700,14 @@ def cmd_cancel(a) -> int:
 #   id=oc-seat@cmd_resolve,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resolve cc-… --note (--incident ID | --recovery ID | --all-escalations)`: disposition a Claude seat's escalation or recovery after inspecting it; its next message waits on this.,
+#   comment=`oc_seat resolve cc-… --note (--incident ID | --recovery ID | --all-escalations | --release-input | --clear-infrastructure)`: the way out of a stuck Claude seat after inspecting it: an escalation, a recovery with the inputs it covered, the inputs no process can answer (host release_input), or a cleared durability failure.,
 # ]
 def cmd_resolve(a) -> int:
     claude_only(a.sid, "resolve")
     with claude_hints():
         oc_claude.resolve(a.sid, note=a.note, incident=a.incident, recovery=a.recovery,
-                          all_escalations=a.all_escalations)
+                          all_escalations=a.all_escalations, release_inputs=a.release_input,
+                          clear_infrastructure=a.clear_infrastructure)
     return 0
 
 
@@ -1832,6 +1833,10 @@ def main() -> int:
                         "inspecting it (oc_seat info)")
     rs.add_argument("sid"); rs.add_argument("--note", required=True, help="what you inspected and decided")
     rs.add_argument("--incident"); rs.add_argument("--recovery"); rs.add_argument("--all-escalations", action="store_true")
+    rs.add_argument("--release-input", action="store_true",
+                    help="release the pending input(s) no process can answer any more (never replayed; host release_input)")
+    rs.add_argument("--clear-infrastructure", action="store_true",
+                    help="clear a host durability failure once storage works again (the gap is journaled)")
     rs.set_defaults(fn=cmd_resolve)
     a = ap.parse_args()
     if a.session:
