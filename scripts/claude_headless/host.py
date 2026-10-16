@@ -1398,6 +1398,9 @@ class Host:
         count = self.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0]
         result.update(rows=values, incidents=incidents, incident_count=count, has_more=len(found) > limit,
                       next_from_seq=(values[-1]['seq'] + 1 if values and len(found) > limit and agent_window is None else None))
+        state = SqliteRows(self.store, sid).state()
+        result['agent_info'] = [{'generation': key[0], 'call': key[1], **info}
+                                for key, info in (state['agent_info'] if state else [])]
         if agent_window is not None and result['has_more']:
             result['next_after_ordinal'] = values[-1]['ordinal']
         return result

@@ -81,7 +81,8 @@ def canonical_uuid(value):
 # ]
 class PaneHostClient:
     """Bounded *reader* IPC; deadlines disconnect only this reader, never the CLI."""
-    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt', 'incident'))
+    METHODS = frozenset(('list', 'state', 'replay', 'raw', 'receipt', 'control_receipt', 'incident',
+                         'health', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
     def call(self, method, **params):
         if method not in self.METHODS:
@@ -182,6 +183,55 @@ class PaneReplaySource:
         return self.facade._call('raw', **params)
 
 
+class RowsUnavailable(Exception):
+    """A row-family failure retries this read through the unchanged replay path."""
+
+
+@dataclass
+class RowsIndex:
+    execution: str
+    epoch: str
+    revision: int
+    counts: dict
+    head: dict
+    status: str = 'complete'
+    summary_bytes: int = 0
+    activity: dict = field(default_factory=dict)
+    permission_requests: dict = field(default_factory=dict)
+    facts_pending: OrderedDict = field(default_factory=OrderedDict)
+
+
+class StoredScope:
+    """Request-local positional view; only addressed pages are read, never retained across reads."""
+    def __init__(self, facade, idx, scope, count=None):
+        self.facade, self.idx, self.scope = facade, idx, scope
+        self.count = idx.counts.get(scope, 0) if count is None else count
+        self.known = {r['seq']: r for r in idx.head['rows'] if r['scope'] == scope}
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, end, step = key.indices(self.count)
+            if start == 0 and step == 1:
+                view = StoredScope(self.facade, self.idx, self.scope, end)
+                view.known = self.known
+                return view
+            return [self[n] for n in range(start, end, step)]
+        number = key + self.count if key < 0 else key
+        if not 0 <= number < self.count:
+            raise IndexError(number)
+        if number not in self.known:
+            start = number // PAGE_EVENTS * PAGE_EVENTS
+            page = self.facade._row_reply(self.idx, 'rows', scope=self.scope,
+                from_seq=start, limit=min(PAGE_EVENTS, self.count - start))
+            self.known.update((r['seq'], r) for r in page['rows'])
+        if number not in self.known:
+            raise RowsUnavailable('missing stored row position')
+        return self.known[number]
+
+
 def reader_operation(fn):
     """One observer budget across all read slices; nested facade reads share it."""
     @wraps(fn)
@@ -190,8 +240,16 @@ def reader_operation(fn):
             previous = getattr(self, '_deadline', None)
             if previous is None:
                 self._deadline = time.monotonic() + 12
+                self._row_reads, self._rows_failed = {}, False
             try:
-                value = fn(self, *args, **kwargs)
+                try:
+                    value = fn(self, *args, **kwargs)
+                except RowsUnavailable:
+                    if previous is not None:
+                        raise
+                    self._rows_failed = True
+                    self._row_reads.clear()
+                    value = fn(self, *args, **kwargs)
                 if time.monotonic() > self._deadline:
                     raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 return value
@@ -788,7 +846,7 @@ class ClaudeFacade:
 
     def _index_live(self, execution, epoch=None):
         idx = self.indexes.get(execution)
-        if idx is None:
+        if idx is None or isinstance(idx, RowsIndex):
             if epoch:
                 raise ReaderError(409, 'stale-epoch', 'host index evicted; reselect')
             idx = LiveIndex(execution)
@@ -799,6 +857,92 @@ class ClaudeFacade:
         while len(self.indexes) > INDEX_FILES:
             self.indexes.popitem(last=False)
         return idx
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._rows_available,
+    #   slice_labels=opc-pane,opc-rows,
+    #   kind=ast,
+    #   comment=Per-read capability and complete-row-set gate; every unavailable or failed row read retries the shared renderer over today's replay, never a TTL decision.,
+    # ]
+    def _rows_available(self, execution):
+        return self._row_set(execution) is not None
+
+    def _row_set(self, execution):
+        if getattr(self, '_rows_failed', False):
+            return None
+        reads = self._row_reads
+        if execution not in reads:
+            reads[execution] = None
+            try:
+                health = self._call('health')
+                methods = ('rows', 'rows_changed', 'row_witnesses', 'row_diagnostics')
+                if not all(m in health.get('implemented', []) for m in methods):
+                    return None
+                head = self._call('rows', execution_id=execution, limit=PAGE_EVENTS)
+                if head.get('status') != 'complete' or not head.get('epoch') or 'agent_info' not in head:
+                    return None
+                self._row_maps(head)
+                idx = RowsIndex(execution, head['epoch'], head['as_of'], dict(head['counts']), head)
+                old = self.indexes.get(execution)
+                if isinstance(old, RowsIndex) and old.epoch == idx.epoch:
+                    idx.facts_pending, idx.activity, idx.permission_requests = old.facts_pending, old.activity, old.permission_requests
+                self.indexes[execution] = idx
+                self.indexes.move_to_end(execution)
+                while len(self.indexes) > INDEX_FILES:
+                    self.indexes.popitem(last=False)
+                reads[execution] = idx
+            except ReaderError:
+                return None
+        return reads[execution]
+
+    def _row_reply(self, idx, method, **params):
+        try:
+            page = self._call(method, execution_id=idx.execution, **params)
+        except ReaderError as error:
+            raise RowsUnavailable(str(error)) from error
+        if (page.get('status') != 'complete' or page.get('epoch') != idx.epoch or
+                (method == 'rows' and 'agent_info' not in page)):
+            raise RowsUnavailable('stored rows changed availability')
+        idx.revision = min(idx.revision, page['as_of'])
+        self._row_maps(page)
+        return page
+
+    @staticmethod
+    def _row_maps(page):
+        # JSON transports integer block keys as strings (not a stream interpretation).
+        for row in page.get('rows', []):
+            for key in ('stream_types', 'final_blocks', 'thinking', 'text_bytes'):
+                row[key] = {int(n): value for n, value in row[key].items()}
+
+    def _row_origin(self, idx, origin):
+        page = self._row_reply(idx, 'rows', by_origin=origin, limit=1)
+        return page['rows'][0] if page['rows'] else None
+
+    def _rows_changes(self, idx, scope, revision):
+        changed, after = revision, -1
+        while True:
+            page = self._row_reply(idx, 'rows_changed', scope=scope,
+                since_changed=changed, after_seq=after, limit=500)
+            yield from (r for r in page['rows'] if r['changed'] > revision)
+            if not page['has_more']:
+                break
+            point = tuple(page['next'])
+            if point <= (changed, after):
+                raise RowsUnavailable('stored changes made no progress')
+            changed, after = point
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._rows_page,
+    #   slice_labels=opc-pane,opc-rows,
+    #   kind=ast,
+    #   comment=Selects a lazy stored scope and one diagnostic/incident page for the ONE events renderer; positional new rows and fully paged changed rows share its budgets and minimum as_of watermark.,
+    # ]
+    def _rows_page(self, idx, scope, diagnostic_start, incident_start):
+        rows = StoredScope(self, idx, scope)
+        diagnostics = self._row_reply(idx, 'row_diagnostics', offset=diagnostic_start, limit=100)
+        incidents = idx.head if incident_start == 0 else self._row_reply(idx, 'rows',
+            scope=scope, from_seq=idx.counts.get(scope, 0), limit=1, incident_offset=incident_start)
+        return rows, diagnostics, incidents
 
     def _state(self, execution, generation):
         state = self._call('state', execution_id=execution)
@@ -1520,10 +1664,13 @@ class ClaudeFacade:
                 archived = kind == 'archive'
                 scope = 'main'
                 state = self._authority_state(execution, generation, archived)
-                idx = self._index_live(execution)
+                stored = self._rows_available(execution)
+                idx = self._row_set(execution) if stored else self._index_live(execution)
                 # Drain within the normal refresh budget; a still-cold or saturated
                 # index is honest metadata, never a loss of session Send authority.
-                if leafRef:
+                if stored:
+                    pass
+                elif leafRef:
                     # A context pin is different: unprocessed final replacements can
                     # change its old prefix. Catch up before claiming it unchanged.
                     self._settle(idx)
@@ -1548,12 +1695,18 @@ class ClaudeFacade:
                     raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
                 epoch, boundary, revision = fileEpoch, None, None
                 state = self._state(execution, generation)
-                idx = self._index_live(execution, epoch)
-                self._refresh(idx)
-            rows = [r for r in idx.rows if r['scope'] == scope]
+                stored = self._rows_available(execution)
+                idx = self._row_set(execution) if stored else self._index_live(execution, epoch)
+                if stored:
+                    if epoch is not None and epoch != idx.epoch:
+                        raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
+                else:
+                    self._refresh(idx)
+            rows = StoredScope(self, idx, scope) if stored else [r for r in idx.rows if r['scope'] == scope]
             # fromSeq: a first page that starts at that row position (seq) with fresh cursors; the
             # viewer resyncs the rows already on screen after a pane-server restart voided its handles.
-            start, mode, old_revision = min(fromSeq or 0, len(rows)), 'forward', idx.revision
+            start = max(0, len(rows) - PAGE_EVENTS) if stored and fromSeq is None and not cursor else min(fromSeq or 0, len(rows))
+            mode, old_revision = 'forward', idx.revision
             diagnostic_start, incident_start = 0, 0
             if cursor:
                 value = self._get_live(cursor, 'events')
@@ -1569,8 +1722,13 @@ class ClaudeFacade:
                     rows = rows[:count]
             if boundary is not None and mode != 'delta':
                 rows = rows[:boundary]
-                if any(r['body_changed'] > revision for r in rows):
+                changed = self._rows_changes(idx, scope, revision) if stored else rows
+                if any(r['body_changed'] > revision and (not stored or r['seq'] < boundary) for r in changed):
                     raise ReaderError(409, 'changed-context', 'frozen host path changed; reselect')
+            if stored:
+                selected_count = len(rows)
+                rows, diagnostic_page, incident_page = self._rows_page(idx, scope, diagnostic_start, incident_start)
+                rows = rows[:selected_count]
             cache, events, used, end = {}, [], 0, start
             # Thinking levels come from the session's own native transcript records; an
             # unreadable or missing transcript only leaves the levels out (display only).
@@ -1578,7 +1736,9 @@ class ClaudeFacade:
                 turns = self.history.host_turn_ledger(state.get('native_uuid'), state.get('cwd')) if scope == 'main' else None
             except (ReaderError, OSError):
                 turns = None
-            for number in range(start, len(rows)):
+            tail_open = stored and fromSeq is None and not cursor and not leafRef
+            numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
+            for number in numbers:
                 row = self._event(idx, rows[number], cache, turns)
                 size = len(json.dumps(row, ensure_ascii=False).encode())
                 if size > PAGE_LIMIT - 64 * 1024:
@@ -1592,13 +1752,18 @@ class ClaudeFacade:
                 events.append(row)
                 used += size
                 end = number + 1
+            if tail_open:
+                events.reverse()
+                start, end = (events[0]['seq'] if events else len(rows)), len(rows)
             updates, summaries = [], []
             # A forward continuation also refreshes the durable index. Its earlier
             # rows may still be streaming (even when opening completed history).
             # Advancing the cursor revision without their replacements permanently
             # strands the browser on that first partial body.
             if cursor:
-                for number, row in enumerate(rows[:start]):
+                changed = ((r['seq'], r) for r in self._rows_changes(idx, scope, old_revision)
+                           if r['seq'] < min(start, len(rows))) if stored else enumerate(rows[:start])
+                for number, row in sorted(changed, key=lambda pair: pair[0]) if stored else changed:
                     if row['changed'] <= old_revision:
                         continue
                     value = self._event(idx, row, cache, turns) if row['body_changed'] > old_revision else None
@@ -1621,9 +1786,16 @@ class ClaudeFacade:
                 max(0, min(1024 * 1024, PAGE_LIMIT - 128 * 1024 - used))) if scope == 'main' else ([], [])
             pinned_revision = revision if (targetRef and boundary is not None and mode != 'delta') else idx.revision
             identity = (execution, idx.epoch, scope, len(rows), pinned_revision)
-            diagnostic_end = min(diagnostic_start + 100, len(idx.diagnostics))
-            incident_end = min(incident_start + 100, len(idx.incidents))
-            more = end < len(rows) or idx.status == 'indexing' or diagnostic_end < len(idx.diagnostics) or incident_end < len(idx.incidents)
+            if stored:
+                diagnostics, incidents = diagnostic_page['diagnostics'], incident_page['incidents']
+                diagnostic_end, incident_end = diagnostic_start + len(diagnostics), incident_start + len(incidents)
+                metadata_more = diagnostic_page['has_more'] or incident_end < incident_page['incident_count']
+            else:
+                diagnostic_end = min(diagnostic_start + 100, len(idx.diagnostics))
+                incident_end = min(incident_start + 100, len(idx.incidents))
+                diagnostics, incidents = idx.diagnostics[diagnostic_start:diagnostic_end], idx.incidents[incident_start:incident_end]
+                metadata_more = diagnostic_end < len(idx.diagnostics) or incident_end < len(idx.incidents)
+            more = end < len(rows) or idx.status == 'indexing' or metadata_more
             leaf = self._ref('leaf', identity)
             # A requested target is echoed: its authority is the live session (or the ended
             # session's archived read-only authority), never this page's completion. A fresh
@@ -1640,12 +1812,12 @@ class ClaudeFacade:
             result = envelope(sessionRef=self._ref('session', (execution, generation)),
                 scopeRef=self._ref('scope', (execution, generation, scope)), leafRef=leaf,
                 fileEpoch=idx.epoch, targetRef=target, events=events, branches=[],
-                traces=sorted({r['scope'] for r in idx.rows if r['scope'] != 'main'}),
-                diagnostics=[{k: v for k, v in d.items() if k != 'revision'} for d in idx.diagnostics[diagnostic_start:diagnostic_end]],
-                incidents=idx.incidents[incident_start:incident_end], liveState=self._live_state(state),
+                traces=sorted(s for s in idx.counts if s != 'main') if stored else sorted({r['scope'] for r in idx.rows if r['scope'] != 'main'}),
+                diagnostics=[{k: v for k, v in d.items() if k != 'revision'} for d in diagnostics],
+                incidents=incidents, liveState=self._live_state(state),
                 source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
                 indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
-                indexLimit=self._index_limit(idx), hasMore=more,
+                indexLimit=None if stored else self._index_limit(idx), hasMore=more, rowSource='host' if stored else 'fallback',
                 nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
                 deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
                 change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries,
@@ -1657,7 +1829,8 @@ class ClaudeFacade:
             result['subagentActivity'] = activity
             result['subagents'] = agents
             result['contextReadout'] = self._host_context_readout(state, generation)
-            result['sourceProgress'] = {'indexedBytes': idx.indexed_bytes, 'indexedRecords': len(idx.rows),
+            result['sourceProgress'] = {'indexedBytes': self._host_raw_bytes(state) if stored else idx.indexed_bytes,
+                'indexedRecords': sum(idx.counts.values()) if stored else len(idx.rows),
                 'sourceBytes': self._host_raw_bytes(state), 'status': idx.status, 'kind': 'host-raw'}
             if target:
                 result['targetInfo'] = self.target_info(result, state)
@@ -1671,14 +1844,17 @@ class ClaudeFacade:
             return used
         sent, positions = {u['recordRef'] for u in updates}, None
         for origin in list(idx.facts_pending):
-            row = idx.by_origin.get(origin)
+            row = self._row_origin(idx, origin) if isinstance(idx, RowsIndex) else idx.by_origin.get(origin)
             if row is None or row['scope'] != scope or row['uuid'] not in turns.entries:
                 if row is None or row['scope'] != scope:
                     idx.facts_pending.pop(origin, None)
                 continue
-            if positions is None:
+            if isinstance(idx, RowsIndex):
+                number = row['seq'] if row['seq'] < len(rows) else None
+            elif positions is None:
                 positions = {id(r): n for n, r in enumerate(rows)}
-            number = positions.get(id(row))
+            if not isinstance(idx, RowsIndex):
+                number = positions.get(id(row))
             if number is None or number >= start or self._record_ref(idx, row) in sent:
                 idx.facts_pending.pop(origin, None)
                 continue
@@ -1720,10 +1896,12 @@ class ClaudeFacade:
         high = rows[end]['ordinal'] if end < len(rows) else None
         # Index only the supplied response path, not the full index's anchors.
         # The stored after_origin, not the child's arrival, remains the witness.
-        anchors = [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
+        stored = isinstance(idx, RowsIndex)
+        anchors = [] if stored else [r for r in rows if r['kind'] == 'assistant' or (r['kind'] == 'user' and r.get('genuine'))]
         anchor_ordinals = [r['ordinal'] for r in anchors]
         entries = []
-        for row in idx.rows:
+        children = self._rows_activity(idx, low, high, mode, old_revision, continued) if stored else idx.rows
+        for row in children:
             if not row['scope'].startswith('agent:'):
                 continue
             ordinal = row['ordinal']
@@ -1734,9 +1912,20 @@ class ClaudeFacade:
                     continue
             elif ordinal <= low:
                 continue
-            stored_anchor = idx.by_origin.get(row.get('after_origin'))
-            at = bisect_right(anchor_ordinals, stored_anchor['ordinal']) - 1 if stored_anchor else -1
-            after_origin = anchors[at]['origin'] if at >= 0 else None
+            if stored:
+                stored_anchor = self._row_origin(idx, row['after_origin']) if row.get('after_origin') else None
+                after_origin = None
+                # The same Q1 clamp as the bisect below, including a frozen prefix.
+                if stored_anchor:
+                    for number in range(min(stored_anchor['seq'], len(rows) - 1), -1, -1):
+                        anchor = rows[number]
+                        if anchor['kind'] == 'assistant' or (anchor['kind'] == 'user' and anchor.get('genuine')):
+                            after_origin = anchor['origin']
+                            break
+            else:
+                stored_anchor = idx.by_origin.get(row.get('after_origin'))
+                at = bisect_right(anchor_ordinals, stored_anchor['ordinal']) - 1 if stored_anchor else -1
+                after_origin = anchors[at]['origin'] if at >= 0 else None
             for entry in self._activity_entries(idx, row, cache):
                 entry['after'] = self._ref('record', (idx.execution, idx.epoch, after_origin)) if after_origin else None
                 entries.append(entry)
@@ -1750,10 +1939,32 @@ class ClaudeFacade:
             used += size
         entries = list(reversed(kept))
         agents = []
-        for (gen, call), info in idx.agent_info.items():
+        registry = [((a['generation'], a['call']), a) for a in idx.head['agent_info']] if stored else idx.agent_info.items()
+        for (gen, call), info in registry:
             agents.append({'agent': call, 'generation': gen, **{k: info.get(k) for k in (
                 'index', 'agentId', 'description', 'subagentType', 'state', 'started', 'finished')}})
         return entries, agents
+
+    def _rows_activity(self, idx, low, high, mode, revision, continued):
+        found = {}
+        if mode != 'delta':
+            after = low
+            while True:
+                page = self._row_reply(idx, 'rows', agent_window=[after, high], limit=500)
+                found.update((r['origin'], r) for r in page['rows'])
+                if not page['has_more']:
+                    break
+                next_after = page['next_after_ordinal']
+                if next_after <= after:
+                    raise RowsUnavailable('stored agent window made no progress')
+                after = next_after
+        if mode == 'delta' or continued:
+            for scope in idx.counts:
+                if scope.startswith('agent:'):
+                    for row in self._rows_changes(idx, scope, revision):
+                        if (high is None or row['ordinal'] < high) and (mode == 'delta' or row['ordinal'] <= low):
+                            found[row['origin']] = row
+        return sorted(found.values(), key=lambda r: r['ordinal'])
 
     def _activity_entries(self, idx, row, cache):
         agent = row['scope'][6:]
@@ -1813,8 +2024,11 @@ class ClaudeFacade:
         kind, (execution, generation) = self._get_target(ref)
         archived = kind == 'archive'
         state = state if state is not None else self._authority_state(execution, generation, archived)
-        idx = self._index_live(execution)
-        rows = [r for r in idx.rows if r['scope'] == 'main']
+        stored = result.get('rowSource') == 'host' and self._rows_available(execution)
+        idx = self._row_set(execution) if stored else self._index_live(execution)
+        if result.get('fileEpoch') != idx.epoch:
+            raise ReaderError(409, 'stale-epoch', 'host target epoch changed; reselect')
+        rows = StoredScope(self, idx, 'main') if stored else [r for r in idx.rows if r['scope'] == 'main']
         leaf = self.handles.get(result.get('leafRef'))
         boundary, revision = len(rows), idx.revision
         if leaf and leaf[0] == 'leaf' and leaf[1][:3] == (execution, idx.epoch, 'main') and leaf[1][3] <= len(rows):

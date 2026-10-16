@@ -100,6 +100,26 @@ def test_backfill_rederives_writer_sessions_and_interruption_resumes_exactly(tmp
         close(host)
 
 
+def test_rows_serves_exact_stored_agent_registry_in_every_selector(tmp_path):
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    try:
+        append(host, sid, assistant('main'))
+        append(host, sid, assistant('child', scope='agent-call'))
+        backend = SqliteRows(host.store, sid)
+        info = {'index': 4, 'description': 'exact label', 'state': 'running', 'future': {'kept': True}}
+        with host.store.batch():
+            backend.agent_info[(2, 'agent-call')] = info
+            backend.save()
+        expected = [{'generation': 2, 'call': 'agent-call', **info}]
+        origin = host.rows('cc-' + sid)['rows'][0]['origin']
+        for selector in ({}, {'from_seq': 0}, {'by_origin': origin}, {'agent_window': [-1, None]}):
+            assert host.rows('cc-' + sid, **selector)['agent_info'] == expected
+        assert host.rows('cc-' + str(uuid.uuid4()))['agent_info'] == []
+    finally:
+        close(host)
+
+
 def test_stream_parts_append_once_without_growing_row_body_and_survive_reload(tmp_path):
     host = host_at(tmp_path)
     sid = str(uuid.uuid4())

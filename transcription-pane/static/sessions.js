@@ -1857,7 +1857,7 @@
         if(!cursor && mode!=='delta') {
           // The session's very first record (or none at all yet): atStart() compares against it.
           const first=data.events.length?resident(data.events[0]):null;
-          state.startKey=first?first.key:data.events.length?state.startKey:'';
+          state.startKey=first && data.events[0].seq===0?first.key:undefined;
         }
         if(data.eventUpdates!==undefined) {
           // This field carries replacement bodies, not cosmetic metadata. Never
@@ -1993,7 +1993,7 @@
       const session=state.session,scope=state.scope,leaf=state.leaf;
       state.follow=false;state.followPaused=true;state.selectionPause=false;
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
-      state.leaf=leaf;const added=await pageWhenIdle(null,'initial');
+      state.leaf=leaf;const added=await pageWhenIdle(state.session.source==='host'?{fromSeq:0}:null,'initial');
       $('history-viewport').scrollTop=0;return added;
     }
     // @beacon[

@@ -62,10 +62,12 @@ class InertHost:
 
     def call(self, method, **params):
         self.calls.append((method, params))
-        if method not in ('list', 'state', 'replay', 'raw', 'receipt'):
+        if method not in ('list', 'state', 'replay', 'raw', 'receipt', 'health'):
             raise AssertionError('MUTATION/BODY STORM: ' + method)
         if self.offline:
             raise OSError('offline fixture')
+        if method == 'health':
+            return {'implemented': ['list', 'state', 'replay', 'raw', 'receipt']}
         if method == 'list':
             return [copy.deepcopy(self.record)]
         if method == 'state':
