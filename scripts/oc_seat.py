@@ -1059,7 +1059,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     if model:
         set_model(sid, parse_model_ref(model))
         print(f"⚠️  --model {model}: a model other than the source's rewrites the whole inherited context into its cache "
-              "on the first call (and a GPT context above 272K tokens is billed at the double rate from that call)")
+              "on the first call")
     send(sid, fork_prompt(sid=sid, socket=socket, program=program, map_handle=map_handle))
     return sid
 

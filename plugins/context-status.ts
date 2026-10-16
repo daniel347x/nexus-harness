@@ -7,12 +7,10 @@
  *   - conductor / primary session → the model's `handoff` fraction (normally HANDOFF verdict)
  *   - worker (a child session, or a session whose metadata.kind is seat | helper — oc_seat.py)
  *                                 → the model's `land_by` fraction (normally LAND verdict)
- * GPT default cost targets below 50% instead prompt judgment: save cost after useful work, or
- * choose ~50% to get useful work done after heavy initialization (even a FIRST/new dispatch).
  * Target precedence: the `threshold` argument (an override, normally never passed) › the session's
  * metadata.context_target (stamped at launch: `oc_seat fork --target`, `oc_launch --target`) › the profile.
  * The per-model profiles live in the JSON block below, the ONE machine-readable home of them
- * (Dan's rulings, Manager-Sessions 036 and 150, [ap:8U53VS] · [ap:0AXZZ8]); `oc_seat resume` reads the
+ * (Dan's rulings, [ap:8U53VS] · [ap:0AXZZ8]); `oc_seat resume` and the Claude host read the
  * same block from this file. The cast page [ap:DDXU5A] mirrors it; edit here first.
  *
  * Data sources (server-side, on demand, no cache impact):
@@ -33,33 +31,29 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  * Per-model context profiles: fractions of the TRUE window. One row per model family in the cast.
  *   handoff: where a conductor / primary session aims to stop dispatching and hand off (a fraction).
  *   land_by: where a worker aims to stop taking on new work and land (output or PARTIAL; a fraction).
- *   handoff_tokens / land_by_tokens: the same targets as ABSOLUTE token counts, for a model whose line is
- *            a token count rather than a share of the window (GPT's price line). The fraction is then
- *            worked out at run time against the window, so it adjusts whenever the window does.
- *   price_line: the token count above which the provider bills the whole call at a higher rate (shown).
+ *   handoff_tokens / land_by_tokens: optional ABSOLUTE token targets instead of fractions (no row uses them
+ *            now); the fraction is then worked out at run time against the window.
  *   window:  the real ceiling in tokens, when the catalog's is wrong (optional; prefer the config limit).
  *   note:    shown to the agent in the output, to explain an unusual target (optional).
- * Why they differ: 0.55 / 0.65 is a DEGRADATION line for ~1M models. xAI caps Grok 4.x at 500K where
- * it is still reliable, so Grok runs close to its window. GPT's target is a PRICE line: above 272K of
- * context OpenAI bills the whole call double (Dan, Manager-Session-148), whatever the window is, so its
- * targets are tokens: just under the line to hand off, a little over it to land. First match wins (regex on
- * the model id, case-insensitive); the last row is the fallback for a model with no row of its own.
+ * Why they differ: 0.60 / 0.65 is a DEGRADATION line, a share of each model's REAL window (quality slips a
+ * little near 60%; be out by 65%). xAI caps Grok 4.x at 500K where it is still reliable, so Grok runs close
+ * to its window. First match wins (regex on the model id, case-insensitive); the last row is the fallback
+ * for a model with no row of its own.
  * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
-  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna): the 272K price line", "match": "gpt-(6|5\\.6)", "price_line": 272000, "handoff_tokens": 270000, "land_by_tokens": 305000,
-    "note": "GPT's default 270K handoff / 305K landing targets save cost around the 272K full-call price step: above it, OpenAI doubles the whole call's rate (cache reads included), and the ChatGPT plan allowance drains twice as fast. These are cost-saving goals, not hard stops." },
+  { "name": "GPT-6 / GPT-6.1 (Astra, Sol, Luna)", "match": "gpt-(6|5\\.6)", "handoff": 0.60, "land_by": 0.65 },
   { "name": "grok-4.x (window already cut at the reliable point)", "match": "grok-4", "window": 500000, "handoff": 0.9, "land_by": 0.9 },
-  { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "Gemini 3.8", "match": "gemini-3\\.8", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "GLM-5.3", "match": "glm-5\\.3", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "Kimi K3", "match": "kimi-k3", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "handoff": 0.55, "land_by": 0.65 },
-  { "name": "fallback (a model with no row of its own)", "match": ".*", "handoff": 0.55, "land_by": 0.65, "fallback": true }
+  { "name": "Claude Opus 5.5", "match": "claude-opus-5[-.]5", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Opus 5", "match": "claude-opus-5(?![-.]5)", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Claude Fable 5.1", "match": "claude-fable-5[-.]1", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "DeepSeek V4.1", "match": "deepseek-v4\\.1", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Gemini 3.8", "match": "gemini-3\\.8", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "GLM-5.3", "match": "glm-5\\.3", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Kimi K3", "match": "kimi-k3", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "Qwen 3.8 Max", "match": "qwen3\\.8", "handoff": 0.60, "land_by": 0.65 },
+  { "name": "fallback (a model with no row of its own)", "match": ".*", "handoff": 0.60, "land_by": 0.65, "fallback": true }
 ]
 // </context-profiles>
 
@@ -70,7 +64,6 @@ interface ContextProfile {
   land_by?: number
   handoff_tokens?: number
   land_by_tokens?: number
-  price_line?: number
   window?: number
   note?: string
   fallback?: boolean
@@ -80,7 +73,7 @@ interface ContextProfile {
 function targetFractions(p: ContextProfile, window: number): { handoff: number; land_by: number } {
   const w = Math.max(1, window)
   return {
-    handoff: p.handoff_tokens ? p.handoff_tokens / w : (p.handoff ?? 0.55),
+    handoff: p.handoff_tokens ? p.handoff_tokens / w : (p.handoff ?? 0.60),
     land_by: p.land_by_tokens ? p.land_by_tokens / w : (p.land_by ?? 0.65),
   }
 }
@@ -120,7 +113,7 @@ const n = (value: number) => value.toLocaleString("en-US")
 //   role=ContextStatusPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Reports measured occupancy and role targets; default GPT cost crossings below 50% ask for judgment.,
+//   comment=Reports measured occupancy and the role's target (handoff 60% / land by 65% of the real window; Grok 90%).,
 // ]
 const ContextStatusPlugin = {
   id: "opencode-companion.context-status",
@@ -130,14 +123,14 @@ const ContextStatusPlugin = {
         name: "context_status",
         options: { codemode: false },
         description:
-          "Call it with NO arguments: it knows your session, model and role and reports measured context occupancy, true window, headroom, cost and a verdict against your handoff/landing target (or launch override). Targets, not walls: finish the thing in hand before landing or handing off. For default GPT cost targets below 50%, use judgment: consider savings after useful work; if initialization used most of the budget with little/no useful work, you may choose roughly 50% and proceed, including a FIRST/new dispatch. Keep a chosen extension by passing threshold:0.50 on subsequent calls; this does not change session metadata. Explicit/stamped targets retain ordinary advice. Call before large loads, at handoff decisions and whenever instructed. A human-directed full load under the target is pre-authorized; do not refuse it.",
+          "Call it with NO arguments: it knows your session, model and role and reports measured context occupancy, true window, headroom, cost and a verdict against your handoff/landing target (or launch override). Targets, not walls: finish the thing in hand before landing or handing off. Call before large loads, at handoff decisions and whenever instructed. A human-directed full load under the target is pre-authorized; do not refuse it.",
         input: {
           type: "object",
           properties: {
             threshold: {
               type: "number",
               description:
-                "Override only; normally never passed. A target as a fraction of the true window, replacing the default or stamped target. Pass 0.50 on subsequent calls to retain a chosen GPT cost-target extension; no metadata is changed.",
+                "Override only; normally never passed. A target as a fraction of the true window, replacing the default or stamped target; no metadata is changed.",
             },
             window_override: {
               type: "number",
@@ -188,7 +181,7 @@ const ContextStatusPlugin = {
           const isWorker = Boolean(session?.parentID) || seatKind === "seat" || seatKind === "helper"
           const role = isWorker ? "worker" : "conductor/primary"
           const profile = resolveProfile(modelID)
-          if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback 55% / 65%`)
+          if (profile.fallback) warnings.push(`no profile for model '${modelID}': using the fallback 60% / 65%`)
 
           // 3. Window: override > profile window > catalog (input budget, else context window) > regime default
           let window = 0
@@ -257,15 +250,10 @@ const ContextStatusPlugin = {
           const headroomToThreshold = Math.max(0, thresholdTokens - usedTokens)
           const overThreshold = pct >= threshold
           const overBy = `${(pct * 100).toFixed(1)}% ≥ ${(threshold * 100).toFixed(0)}% target (${n(thresholdTokens)} tokens), over by ${n(usedTokens - thresholdTokens)} tokens`
-          // Only GPT's default price-line profile is discretionary, never explicit/stamped targets.
-          // This is advice, not a progress detector or an automatic target/metadata change.
-          const gptCostReview = Boolean(profile.price_line) && !explicit && !hasStamp && pct < 0.50
           const verdict = overThreshold
-            ? gptCostReview
-              ? `REVIEW/JUDGMENT: at ${overBy}, a GPT cost-saving goal, not a hard stop. If reasonable useful work is already done, consider ${isWorker ? "landing" : "handoff"} for savings. If initialization used most of the budget with little/no useful work done, you may choose roughly 50% of the true window and proceed, including a FIRST/new dispatch. Retain that choice with context_status(threshold:0.50) on subsequent calls; no session metadata is changed.`
-              : isWorker
-                ? `LAND: at ${overBy}. Take on no new work (no new file, finding, section or search). Finish the thing you are on (going over to do that is fine), then write your output, or a PARTIAL (what is done · what remains · where you stopped) where your dispatch says.`
-                : `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
+            ? isWorker
+              ? `LAND: at ${overBy}. Take on no new work (no new file, finding, section or search). Finish the thing you are on (going over to do that is fine), then write your output, or a PARTIAL (what is done · what remains · where you stopped) where your dispatch says.`
+              : `HANDOFF: at ${overBy}. Finish the current step (going over to do that is fine), then write state/baton (ConductorState + Anchor Points) and continue in a fresh session.`
             : `OK: ${(pct * 100).toFixed(1)}% of the true window, ${n(headroomToThreshold)} tokens of headroom to your ${(threshold * 100).toFixed(0)}% target (${n(thresholdTokens)} tokens); ${n(remaining)} to window end (${n(effectiveWindow)}).`
 
           const cum: TokenUsage | undefined = session?.tokens
@@ -279,7 +267,6 @@ const ContextStatusPlugin = {
               (outputLimit ? ` (model output ceiling ${n(outputLimit)}, informational only)` : ""),
             `role: ${role} · model profile: ${profile.name} (handoff ${(fractions.handoff * 100).toFixed(0)}% · land_by ${(fractions.land_by * 100).toFixed(0)}%` +
               (profile.handoff_tokens ? ` = ${n(profile.handoff_tokens)} · ${n(profile.land_by_tokens ?? 0)} tokens` : "") +
-              (profile.price_line ? ` · price line ${n(profile.price_line)} tokens` : "") +
               ")",
             `occupancy: ${(pct * 100).toFixed(1)}% · your target: ${(threshold * 100).toFixed(0)}% (${n(thresholdTokens)} tokens) · source: ${thresholdSource}`,
             `verdict: ${verdict}`,
@@ -305,7 +292,7 @@ const ContextStatusPlugin = {
               usedTokens,
               percentUsed: Number(pct.toFixed(4)),
               role,
-              profile: { name: profile.name, handoff: fractions.handoff, land_by: fractions.land_by, handoff_tokens: profile.handoff_tokens ?? null, land_by_tokens: profile.land_by_tokens ?? null, price_line: profile.price_line ?? null },
+              profile: { name: profile.name, handoff: fractions.handoff, land_by: fractions.land_by, handoff_tokens: profile.handoff_tokens ?? null, land_by_tokens: profile.land_by_tokens ?? null },
               threshold,
               thresholdSource,
               thresholdTokens,

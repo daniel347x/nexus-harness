@@ -106,7 +106,7 @@ To start one:
 
 ## 7 · Context: land, don't run dry
 
-`context_status` (no arguments) gives your own window and target, measured. Call it early, after each major step, and before any large read. First apply any cost-target discretion the tool explicitly offers: if you choose its extended working target, measure against it on subsequent checks as the tool directs and continue the assigned work; this does not override an explicit human/program target. At the applicable target, take on nothing new: write what you have into your socket as a **PARTIAL** (what is done, what is left, exactly where you stopped, what the next worker should read first), then stop. Reads your prompt names are pre-authorized: don't economize on them or narrate their cost.
+`context_status` (no arguments) gives your own window and target, measured. Call it early, after each major step, and before any large read. At the applicable target, take on nothing new: write what you have into your socket as a **PARTIAL** (what is done, what is left, exactly where you stopped, what the next worker should read first), then stop. Reads your prompt names are pre-authorized: don't economize on them or narrate their cost.
 
 ## 8 · Your result
 

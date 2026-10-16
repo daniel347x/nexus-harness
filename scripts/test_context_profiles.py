@@ -1,8 +1,9 @@
 """test_context_profiles.py — the context_status profile table (plugins/context-status.ts, Manager-Session-150).
 
-Every model the cast uses gets its own row (never the fallback); the GPT rows carry the 272K price line as ABSOLUTE token
-targets, turned into fractions against whatever window the catalog gives (the plan's 872K is a config limit, not a
-number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same table.
+Every model the cast uses gets its own row (never the fallback); every model hands off at 60% and lands by 65% of its
+REAL window, Grok (window already cut at the reliable point) excepted; no row carries a token price line (the plan's
+872K is a config limit, not a number in the table); Opus 5 and Opus 5.5 are told apart; oc_seat resume reads the same
+table.
 """
 from __future__ import annotations
 
@@ -56,21 +57,26 @@ class ContextProfiles(unittest.TestCase):
             with self.subTest(model=mid):
                 self.assertFalse(context_profile(mid).get("fallback"), f"{mid} falls into the fallback row")
 
-    def test_gpt_is_the_price_line(self):
-        for mid in ("gpt-6-astra", "gpt-6.1-sol", "openai/gpt-6.1-sol", "gpt-6-luna"):
-            p = context_profile(mid)
-            self.assertNotIn("window", p, "the plan's 872K is a config limit, never a number in the table")
-            self.assertEqual(p["price_line"], 272000, mid)
-            self.assertLess(p["handoff_tokens"], p["price_line"])
-            self.assertGreater(p["land_by_tokens"], p["price_line"])
-            self.assertIn("272K", p["note"])
+    def test_every_row_hands_off_at_60_and_lands_by_65_grok_excepted(self):
+        for r in context_profiles():
+            with self.subTest(row=r["name"]):
+                for key in ("price_line", "handoff_tokens", "land_by_tokens"):
+                    self.assertNotIn(key, r, "no model-specific token line: targets are shares of the real window")
+                if r["match"] == "grok-4":
+                    self.assertEqual((r["handoff"], r["land_by"], r["window"]), (0.9, 0.9, 500000))
+                else:
+                    self.assertEqual((r["handoff"], r["land_by"]), (0.60, 0.65))
 
-    def test_gpt_fractions_follow_the_window(self):
-        p = context_profile("gpt-6.1-sol")
-        self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.31, delta=0.005)
-        self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.35, delta=0.005)
-        self.assertAlmostEqual(profile_target(p, 922000, worker=False) * 922000, 270000, delta=1)
+    def test_gpt_uses_the_real_window(self):
+        for mid in ("gpt-6-astra", "gpt-6.1-sol", "openai/gpt-6.1-sol", "gpt-6.1-sol-fast", "gpt-6-luna"):
+            p = context_profile(mid)
+            self.assertFalse(p.get("fallback"), mid)
+            self.assertNotIn("window", p, "the plan's 872K is a config limit, never a number in the table")
+            self.assertNotIn("note", p)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=False), 0.60)
+            self.assertAlmostEqual(profile_target(p, 872000, worker=True), 0.65)
         self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 872000), 0.65)
+        self.assertAlmostEqual(profile_target(context_profile("claude-opus-5-5"), 1_000_000, worker=False), 0.60)
 
     def test_opus_versions_are_told_apart(self):
         self.assertEqual(context_profile("claude-opus-5-5")["name"], "Claude Opus 5.5")
@@ -87,7 +93,7 @@ class ContextProfiles(unittest.TestCase):
             oc_seat.catalog_window = lambda provider, model: 872000 if "gpt" in model else 0   # no live server in tests
             _, win, lb = oc_seat.seat_context([], "gpt-6.1-sol", provider_id="openai")
             self.assertEqual(win, 872000)
-            self.assertAlmostEqual(lb, 305000 / 872000)
+            self.assertAlmostEqual(lb, 0.65)
             _, win, lb = oc_seat.seat_context([], "claude-opus-5-5", target=0.40)
             self.assertEqual((win, lb), (1_000_000, 0.40))
             _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)

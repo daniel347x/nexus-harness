@@ -33,7 +33,7 @@ def measured_row(role='worker', model='claude-haiku-5-5', target=None):
     return record
 
 
-@pytest.mark.parametrize('role,expected,crossed', [('Manager', .55, True), ('conductor', .55, True),
+@pytest.mark.parametrize('role,expected,crossed', [('Manager', .60, True), ('conductor', .60, True),
     ('worker', .65, False), ('helper', .65, False), ('base', .65, False)])
 def test_shared_profile_role_targets_no_catalog_or_cumulative(role, expected, crossed):
     result = normalize(measured_row(role), BODY, {})
@@ -309,7 +309,7 @@ def test_measured_previous_call_live_order_of_magnitude_timestamp_age_and_no_out
         1000000, now=1792005120)
     assert result['occupancy_tokens'] == 282612
     assert result['fraction_used'] == .282612
-    assert result['target']['tokens'] == 550000
+    assert result['target']['tokens'] == 600000
     assert result['age_seconds'] == 60
     assert result['label'] == 'measured: as of the previous model call (2026-10-14T19:11:00Z, 60s old)'
     # Dan's ruling D2 (overnight build plan [ap:0OP1FK]): seats land on this same reading.

@@ -715,10 +715,10 @@ def catalog_window(provider_id: str | None, model_id: str | None) -> int:
 
 
 def profile_target(prof: dict, window: int, worker: bool = True) -> float:
-    """A profile's target as a fraction of THIS window: an absolute token target (GPT's price line) is divided by it,
-    exactly as in plugins/context-status.ts."""
+    """A profile's target as a fraction of THIS window (an absolute token target, if a row ever sets one, is divided
+    by it), exactly as in plugins/context-status.ts."""
     key = "land_by" if worker else "handoff"
     tokens = prof.get(f"{key}_tokens")
     if tokens:
         return float(tokens) / max(1, window)
-    return float(prof.get(key) or (0.65 if worker else 0.55))
+    return float(prof.get(key) or (0.65 if worker else 0.60))
