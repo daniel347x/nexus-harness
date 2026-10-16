@@ -81,6 +81,10 @@ def busy_reasons(record: dict) -> list[str]:
         tasks = record.get("background_tasks") or {}
         if tasks or record.get("background_unsettled"):
             reasons.append(f"{len(tasks) or 'unsettled'} background task(s)")
+        elif record.get("native_wake_pending"):
+            # The host's marker: a background task ended while the turn was closed, so Claude Code is about to
+            # start a wake-up turn for it. Without it the gap before that turn reads as done (the false doorbell).
+            reasons.append("a background task ended; its wake-up turn is due")
         if record.get("native_retry_active"):
             retry = record.get("last_retry") or {}
             reasons.append(f"native API retry {retry.get('attempt', '?')}/{retry.get('max_retries', '?')} "

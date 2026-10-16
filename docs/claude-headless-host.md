@@ -487,8 +487,11 @@ labels too. The runtime tells the Conductor to dispatch every worker by script (
 for ordinary workers and fresh lead seats, `quick`, OpenCode seat bases; no `subagent`), to wait with
 background `oc_seat.sh wait … --max
 3000` (Bash `run_in_background`, timeout one hour), confirm a waiter for every in-flight worker and end
-its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended and no
-background wait remains, and prints its last word from a background wake-up (a host
+its turn. `oc_seat.sh wait cc-…` on a Conductor says done only once its turn has ended, no
+background wait remains and no wake-up turn is due (the host's `native_wake_pending`: a background
+task that ends `completed`/`failed` while the session's own turn is closed makes Claude Code start a
+turn for it, and the gap before that turn's `init` is not idle; the wake turn's `init` or `result`,
+or a proved exit, clears it; an operator close is not held by it), and prints its last word from a background wake-up (a host
 `synthetic_result`, which belongs to no input) after the ignition's result. `oc_steer` reaches a
 Claude target through the host (`oc_steer.claude_gate`): a steer reaches a busy Claude session at
 its next tool step; one long-running command delays it until that command ends. A Conductor, worker,

@@ -42,6 +42,7 @@ def settlement_blockers(record, *, require_native=None, ignore_control=None, aut
         ('native_retry_active', 'native retry active', False),
         ('background_unsettled', 'background tasks unsettled', False),
         ('background_tasks', 'registered background task(s) present', False),
+        ('native_wake_pending', 'a background task ended; its wake-up turn is due', True),
         ('pending_recovery', 'a scheduled recovery is pending', False),
         ('pending_escalations', 'pending escalation(s) awaiting operator disposition', True),
         ('protocol_attention', 'protocol attention; work evidence is incomplete', True),

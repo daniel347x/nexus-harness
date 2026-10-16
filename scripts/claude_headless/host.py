@@ -610,9 +610,9 @@ class NativeSession:
         # session_state stays 'running' while background agents/tasks work after that
         # result, so the Send gate needs this witness to tell the two apart.
         if typ == 'system' and event.get('subtype') == 'init':
-            self.update(primary_turn_open=True, primary_turn_cursor=cursor)
+            self.update(primary_turn_open=True, primary_turn_cursor=cursor, native_wake_pending=False)
         elif typ == 'result':
-            self.update(primary_turn_open=False, primary_turn_cursor=cursor)
+            self.update(primary_turn_open=False, primary_turn_cursor=cursor, native_wake_pending=False)
         if typ == 'system' and event.get('subtype') == 'session_state_changed':
             state = event.get('state')
             if state not in ('idle', 'running', 'requires_action'):
@@ -890,6 +890,19 @@ class NativeSession:
             if tasks:
                 self.reset_settlement()
             self.update(background_tasks=tasks, background_unsettled=bool(tasks))
+            # A background task that ends while the session's own turn is closed WAKES the session: Claude Code
+            # queues its notification and starts a turn for it (observed order: task_updated completed ->
+            # task_notification -> background_tasks_changed -> session_state_changed running -> init). Between
+            # those frames the level is empty and the state idle, so without this marker a reader sees "done"
+            # for a few milliseconds while a wake-up is due. The wake turn's own init (or result) clears it; a
+            # deliberate stop (killed/stopped) queues no notification and never sets it.
+            ended = ((event.get('patch') or {}).get('status') if sub in ('task_updated', 'task_progress')
+                     else event.get('status') if sub == 'task_notification' else None)
+            if (ended in ('completed', 'failed') and event.get('parent_tool_use_id') is None
+                    and event.get('isSidechain') is not True
+                    and (self.record.get('native_session_state') == 'idle'
+                         or self.record.get('primary_turn_open') is False)):
+                self.update(native_wake_pending=True, native_wake_cursor=cursor)
         if typ == 'system' and event.get('subtype') not in (
                 'init', 'status', 'session_state_changed', 'api_retry', 'task_started', 'task_updated',
                 'task_progress', 'task_notification', 'background_tasks_changed', 'permission_denied',
@@ -1474,7 +1487,7 @@ class Host:
                     'last_activity_at': self.supervisor.clock(), 'setting_control_pending': True,
                     # A resume starts a fresh native generation; the old generation's retry and
                     # background markers are dead evidence and are never copied into it.
-                    'background_tasks': {}, 'background_unsettled': False,
+                    'background_tasks': {}, 'background_unsettled': False, 'native_wake_pending': False,
                     'background_level_known': False, 'native_session_state': 'unknown',
                     'native_state_required': (not bool(self.launch_builder) or
                         bool(spec['safe'].get('collector_envelope'))),

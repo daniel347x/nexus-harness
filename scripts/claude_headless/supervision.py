@@ -42,11 +42,14 @@ def clear_stale_native_markers(record: dict) -> dict:
     if record.get('background_unsettled') or record.get('background_tasks'):
         stale['background_unsettled'] = record.get('background_unsettled') or False
         stale['background_tasks'] = record.get('background_tasks') or {}
+    if record.get('native_wake_pending'):
+        stale['native_wake_pending'] = True  # a queued wake-up turn a dead process can never start
     if not stale:
         return {}
     record['native_retry_active'] = False
     record['background_tasks'] = {}
     record['background_unsettled'] = False
+    record['native_wake_pending'] = False
     return stale
 
 
@@ -268,7 +271,8 @@ class Supervisor:
         # Called only AFTER both drains; a buffered matching result may follow PID exit.
         stale = clear_stale_native_markers(session.record)
         if stale:
-            session.update(native_retry_active=False, background_tasks={}, background_unsettled=False)
+            session.update(native_retry_active=False, background_tasks={}, background_unsettled=False,
+                           native_wake_pending=False)
             self.incident(session.record, 'native_markers_cleared', 'retain', cursor,
                 detail={'reason': 'proved process exit; the retry/background clearing events can no '
                                  'longer arrive, so the stale markers are dropped, not blocking',
