@@ -2081,7 +2081,10 @@
     }
     function renderChildren() {
       const list=$('subagents-list');if(!list)return;
-      const running=runningAgents(),signature=JSON.stringify(state.children.map(row=>[row.sessionRef,row.title,running.has(row.agentId)]));
+      // The model/thinking label is part of the signature: a child is first listed before its
+      // transcript records a turn, so without it a running child kept its label-less first render.
+      const running=runningAgents(),signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
+        return [row.sessionRef,row.title,running.has(row.agentId),f?f.models:null,f?f.levels:null];}));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(isSelected(state.children[i])));
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
