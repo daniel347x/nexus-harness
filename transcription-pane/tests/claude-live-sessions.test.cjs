@@ -44,10 +44,10 @@ const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-i
 // Heading labels/counts are independent of the new section controls (also works on archived bases).
 const headingText=heading=>heading.children.filter(n=>!['section-toggle','section-active'].includes(n.className)).map(n=>n.textContent).join('');
 const headingLabel=heading=>heading.children.find(n=>!n.className)?.textContent;
-test('the whole list is grouped (true Managers first, then by folder) with a real-role badge; filters cover the whole list and browsing never grants input',async()=>{
+test('the whole list is grouped (true Managers first, then Other) with a real-role badge; filters cover the whole list and browsing never grants input',async()=>{
   const rows=[host,{...host,sessionRef:'conductor',uuid:'c-uuid',role:'Conductor'},{...host,sessionRef:'worker',uuid:'w-uuid',role:'worker'},{...host,sessionRef:'history',uuid:'h-uuid',source:'linux-history',role:'manager'},{...host,sessionRef:'other',uuid:'o-uuid',role:'mystery'}];
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
-  await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager Sessions · 1.*Manager.*fixture · 4.*Conductor.*Worker.*History.*Unknown host role/s);
+  await f.api.list();assert.match(f.el('sessions-list').textContent,/Manager Sessions · 1.*Manager.*Other · 4.*Conductor.*Worker.*History.*Unknown host role/s);
   assert.equal(f.el('sessions-list').children[0].children.length,2); // heading + the one Manager
   for(const [role,count] of [['manager',1],['conductor',1],['worker',1],['history',1],['unknown',1],['all',5]]){f.el('sessions-role').value=role;f.el('sessions-role').onchange();assert.equal(sidebarItems(f).length,count);}
   const reads=f.requests.length;f.el('sessions-role').value='history';f.el('sessions-role').onchange();assert.equal(f.requests.length,reads);assert.match(f.el('sessions-filter-status').textContent,/1 shown · 1 match the filter · 5 in the whole inventory/);
@@ -458,11 +458,11 @@ test('real roles: a worker or Conductor named after a Manager Session never join
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[probe,twin,quick,older,conductor,manager],status:'complete',hasMore:false}):undefined);
   await f.api.list();
   const groups=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
-  assert.deepEqual(groups,['Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','Home folder · dan · 1','manager-sessions folder · not Managers · 1']);
+  assert.deepEqual(groups,['Manager Sessions · 2','Quick workers and helpers · quick-worker · 1','manager-sessions folder · not Managers · 1','Other · 1']);
   const managers=f.el('sessions-list').children[0].textContent;assert.match(managers,/Manager-Session-184.*its native transcript.*Manager-Session-170/s);assert.doesNotMatch(managers,/quick worker|Native history boundary/);
   // Round 7: the role word leads line 1 (no second-line badge); the role's source stays on hover.
   const words=[];const walk=n=>{if(n.className==='role-word')words.push([n.textContent,n.dataset.role,n.parentNode.parentNode.title]);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
-  assert.deepEqual(words.map(b=>b[0]),['Manager:','Manager:','Quick worker:','Conductor:','History:']);
+  assert.deepEqual(words.map(b=>b[0]),['Manager:','Manager:','Quick worker:','History:','Conductor:']);
   assert.match(words[2][2],/host registry/);assert.match(words[1][2],/working folder/);
   assert.match(sidebarItems(f)[2].textContent,/^Quick worker:task/); // the script prefix "[ap:X] ▸ ⚡ quick worker ·" is gone
   assert.match(f.el('sessions-list').children[1].textContent,/for Manager-Session-183/);
@@ -650,18 +650,18 @@ test('Open in CodeNomad is disabled when OpenCode gave no folder, and a refused 
   await f.api.openInCodeNomad(oc.id,{directory:'/r/x'});
   assert.match(find(f.el('sessions-list'),'focus-status')[0].textContent,/✗ the pane server refused/);
 });
-test('live programs first: a group holding a running program leads, newest running first; with none running, Full then Quick',async()=>{
+test('home program sections stay Full then Quick; within a group, running programs still lead',async()=>{
   const live={lifecycle:'live',state:'ready'};
   const fullOld=cond(1,'HHHHHH',1,{lineage:{quickProgram:false}}),quickLive=cond(2,'IIIIII',1,live);
   const f=fixture(sessionsOf(fullOld,quickLive));await f.api.list();
   const heads=()=>f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));
-  assert.deepEqual(heads(),['Quick programs','Full programs'],'the Quick group with the live program comes first');
+  assert.deepEqual(heads(),['Full programs','Quick programs'],'home kinds keep their structural order even with a live Quick program');
   const g=fixture(sessionsOf(fullOld,cond(2,'IIIIII',1)));await g.api.list();
   assert.deepEqual(g.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Full programs','Quick programs']);
   const fullLive=cond(3,'JJJJJJ',1,{lineage:{quickProgram:false},...live,createdAt:900}),quickNewer=cond(4,'KKKKKK',1,{...live,createdAt:2000});
   const h=fixture(sessionsOf(fullLive,quickNewer,fullOld));await h.api.list();
-  assert.deepEqual(h.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Quick programs','Full programs'],'both running: the newest running program first');
-  const fullPrograms=find(h.el('sessions-list').children[1],'program-head').map(n=>n.textContent);
+  assert.deepEqual(h.el('sessions-list').children.map(x=>headingLabel(x.children[0])),['Full programs','Quick programs'],'both live: home kinds still keep their structural order');
+  const fullPrograms=find(h.el('sessions-list').children[0],'program-head').map(n=>n.textContent);
   assert.match(fullPrograms[0],/JJJJJJ/,'within a group, the running program leads');
 });
 
@@ -684,11 +684,12 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
   assert.equal(flags.length,2,'the waiting Manager and the waiting Conductor; the busy worker spins instead');
   assert.match(flags[0].title,/Waiting \(waiting, not blocked\): its turn is closed; it is woken when one of its 1 background task completes\./);
   const busyRow=sidebarItems(f).find(n=>/busy/.test(n.textContent));assert.ok(busyRow.classList.contains('active'));assert.equal(find(busyRow,'waiting-flag').length,0);
-  // Collapse all: every program closes, the outlines stay; Expand all opens them again.
+  // Collapse all: every program and home section closes, Running now and outlines stay.
   f.el('sessions-collapse').onclick();
   assert.equal(find(f.el('sessions-list'),'tree-children').length,0);assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.classList.contains('active-program')).length,2);
   f.el('sessions-expand').onclick();
-  assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.children.length>1).length,3);
+  assert.equal(find(f.el('sessions-list'),'program').filter(p=>p.children.length>1).length,2,'only Running now is open; home sections remain collapsed');
+  assert.equal(f.api.state.lineageOpen.get('p:AAAAAA'),true,'expand still opens the idle program behind its collapsed home section');
   // The role filter flattens: rows of an active program keep the outline.
   f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
   assert.ok(sidebarItems(f).every(n=>n.classList.contains('in-active-program')));
@@ -1249,7 +1250,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   assert.equal(find(programOf(f,core),'conductor-fold').length,1);
   assert.equal(f.api.state.activity.get('s:'+cs[9].executionId).own,'waiting','waiting splits runs just like busy');
 });
-test('T3.3: program minimal closes folds; program and global expand open them; global collapse only closes programs',async()=>{
+test('T3.3: program minimal closes folds; program and global expand open them; global collapse preserves child and fold choices',async()=>{
   const core='U3ALLS',cs=[1,2,3].map(n=>cond(450+n,core,n,quietLive));cs[2].liveState={primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();const key='fold:s:'+cs[0].executionId;
   assert.ok(find(programOf(f,core),'conductor-fold')[0]);find(programOf(f,core),'conductor-fold')[0].onclick();
@@ -1330,7 +1331,7 @@ test('U3 reveal and global controls route active-only trees through the overlay,
   programFold(f,core).onclick();const saved=JSON.stringify([...f.api.state.lineageOpen]),writes=storage.writes.length;
   await f.api.browse(leads[1]);assert.equal(f.api.state.blocked,false);assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.equal(storage.writes.length,writes);
   assert.equal(f.api.state.activeOnly.get('programs:quick').open.get('p:'+core),true);assert.ok(sidebarItems(f).some(n=>n.classList.contains('selected')));
-  f.el('sessions-expand').onclick();f.el('sessions-collapse').onclick();assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.equal(storage.writes.length,writes);
+  f.el('sessions-expand').onclick();f.el('sessions-collapse').onclick();assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved);assert.deepEqual(storage.writes.slice(writes).map(([key])=>key),['pane_sidebar_sections'],'only the new section collapse persists; overlay expanders never write the saved store');
   assert.equal(f.api.state.activeOnly.get('programs:quick').open.get('p:'+core),false);assert.equal(f.api.state.expanded.size,0,'no automatic native-list opens');
 });
 test('U3 active-only works on flattened Claude/OC members and root stubs without auto-opening native lists; unnumbered Conductors never fold',async()=>{
@@ -1350,4 +1351,81 @@ test('U3 active-only works on flattened Claude/OC members and root stubs without
   assert.equal(find(sidebarItems(g)[0],'session-toggle')[0].getAttribute('aria-expanded'),'false');assert.equal(g.api.state.expanded.size,0);
   const numbered=[1,2].map(n=>cond(615+n,'U3UNKN',n,quietLive)),unknown=cond(618,'U3UNKN',null,quietLive),h=fixture(sessionsOf(...numbered,unknown));await h.api.list();
   assert.equal(find(programOf(h,'U3UNKN'),'conductor-fold').length,1);assert.ok(treeOf(h,unknown));
+});
+
+// ---------------------------------------------------------------- U7: reachable folds, structural home sections, compact all, whole headers
+// Capture the bubbling path before handlers replace the DOM, as a browser does.
+const clickNode=node=>{const path=[];for(let n=node;n;n=n.parentNode)path.push(n);let stopped=false;
+  const event={target:node,stopPropagation(){stopped=true;}};for(const n of path){n.onclick?.(event);if(stopped)break;}};
+test('U7.1: an open quiet-Conductor ribbon survives hovered rebuilds and expands/collapses immediately under the pointer',async()=>{
+  for(const overlay of [false,true]){
+    const core='U7FOLD',cs=[1,2,3,4].map(n=>cond(700+n,core,n,quietLive)),storage=memoryStorage(),f=fixture(sessionsOf(...cs),{storage});
+    await f.api.list();
+    if(overlay){sectionControl(f,'Quick programs','section-active').onclick();ownState(f,cs[0],true);f.api.inventory();ownState(f,cs[0]);f.api.inventory();}
+    f.api.setSidebarHover(true);
+    const ribbons=()=>find(programOf(f,core),'conductor-fold');assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');
+    ribbons()[0].onclick();assert.equal(ribbons()[0]?.textContent,'▾');assert.equal(sidebarItems(f).length,4);
+    for(let i=0;i<3;i++){f.el('sessions-scroll').scrollTop=i*50;f.api.inventory();assert.equal(ribbons()[0]?.textContent,'▾','background rebuild must not dissolve the open ribbon');assert.equal(sidebarItems(f).length,4);}
+    const saved=JSON.stringify([...f.api.state.lineageOpen]);ribbons()[0].onclick();
+    assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');assert.equal(sidebarItems(f).length,0,'click closes now, not on pointer leave');
+    f.api.inventory();assert.equal(ribbons()[0]?.textContent,'▸ Conductors -001 – -004');
+    ribbons()[0].onkeydown({key:'Enter',preventDefault(){},stopPropagation(){}});assert.equal(ribbons()[0]?.textContent,'▾');assert.equal(sidebarItems(f).length,4);
+    if(overlay)assert.equal(JSON.stringify([...f.api.state.lineageOpen]),saved,'the fix still routes fold choices into the overlay');
+    f.api.setSidebarHover(false);assert.equal(ribbons()[0]?.textContent,'▾');
+  }
+});
+test('U7.1 hold: activity splitting an open ribbon never hides already shown Conductors under the pointer',async()=>{
+  const core='U7SPLT',cs=[1,2,3,4,5].map(n=>cond(710+n,core,n,quietLive)),f=fixture(sessionsOf(...cs));await f.api.list();
+  find(programOf(f,core),'conductor-fold')[0].onclick();f.api.setSidebarHover(true);f.api.inventory();
+  assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾');
+  ownState(f,cs[1],true);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)),'a new fold key must not hide the old ribbon\'s shown members');
+  ownState(f,cs[1]);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)));assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾');
+  // The reverse boundary change: a shown predecessor goes quiet before an open
+  // ribbon. It must not swallow that ribbon into a different, closed fold key.
+  const g=fixture(sessionsOf({...cs[0],liveState:{primary_turn_open:true}},...cs.slice(1)));await g.api.list();find(programOf(g,core),'conductor-fold')[0].onclick();
+  g.api.setSidebarHover(true);ownState(g,cs[0]);g.api.inventory();
+  assert.ok(cs.every(c=>treeOf(g,c)));assert.equal(find(programOf(g,core),'conductor-fold')[0]?.textContent,'▾');
+  find(programOf(g,core),'conductor-fold')[0].onclick();assert.ok(treeOf(g,cs[0]),'the ribbon click releases only its own members, not the held predecessor');assert.equal(sidebarItems(g).length,1);
+});
+test('U7.2: only structural home sections remain in fixed order, with arbitrary folders pooled into one paged Other',async()=>{
+  const full=cond(721,'U7FULL',1,{...quietLive,lineage:{quickProgram:false}}),quick=cond(722,'U7QUIC',1,quietLive);
+  const manager={...host,sessionRef:'u7-manager',uuid:U(723),executionId:cc(723),displayRole:'manager',cwd:'/random/manager-sessions',createdAt:1};
+  const root=(n,cwd,over={})=>seat(n,{}, {...quietLive,lineage:undefined,cwd,title:'arbitrary '+n,...over});
+  const worker=root(724,'C:\\anywhere\\quick-worker'),old=root(725,'C:\\anywhere\\manager-sessions',{title:'early real conversation',displayRole:'history'});
+  const others=Array.from({length:32},(_,i)=>root(730+i,i===0?'/home/dan':i===1?'unknown':'/work/new-folder-'+i,{createdAt:100+i}));
+  const active=root(770,'/mixed/brand-new',{liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(...others,active,quick,old,worker,manager,full));await f.api.list();
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingLabel(g.children[0])),['Running now','Manager Sessions','Full programs','Quick programs','Quick workers and helpers · quick-worker','manager-sessions folder · not Managers','Other']);
+  const other=()=>sidebarGroup(f,'Other');assert.equal(headingText(other().children[0]),'Other · 33');assert.equal(find(other(),'session-group').length,1,'no per-folder subsections');
+  assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,30);
+  find(other(),'group-foot')[0].children[0].onclick();assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,33);
+  assert.equal(find(other(),'session-stub').length,1);assert.ok(find(other(),'session-open').some(n=>n.title.includes('/work/new-folder-31')),'row hovers retain exact folders');
+  assert.equal(find(sidebarGroup(f,'manager-sessions folder · not Managers'),'session-item').length,1);
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();assert.ok(sidebarGroup(f,'Other'));assert.equal(sidebarItems(f).length,34,'role filtering still covers every standalone quick worker');
+});
+test('U7.3: collapse-all persists every home section closed, leaves Running now and the pin visible, and expand-all keeps its program-only meaning',async()=>{
+  const c=cond(780,'U7COMP',1,{...quietLive,liveState:{primary_turn_open:true},lineage:{quickProgram:false}}),q=cond(781,'U7CQUT',1,quietLive);
+  const manager={...host,sessionRef:'u7-pin',uuid:U(782),executionId:cc(782),displayRole:'manager',liveState:{primary_turn_open:true}};
+  const worker=seat(783,{}, {...quietLive,lineage:undefined}),old={...worker,sessionRef:'u7-old',uuid:U(784),executionId:cc(784),cwd:'/x/manager-sessions'},other={...worker,sessionRef:'u7-other',uuid:U(785),executionId:cc(785),cwd:'/anything/new'};
+  const rows=[c,q,manager,worker,old,other],storage=memoryStorage(),f=fixture(sessionsOf(...rows),{storage});await f.api.list();f.api.state.session=manager;f.api.inventory();
+  sectionControl(f,'Full programs','section-active').onclick();sectionControl(f,'Running now','section-toggle').onclick();
+  assert.equal(sidebarGroup(f,'Running now').children.length,1);f.el('sessions-collapse').onclick();
+  const homes=()=>f.el('sessions-list').children.filter(g=>headingLabel(g.children[0])!=='Running now');assert.equal(homes().length,6);
+  assert.ok(homes().every(g=>g.children.length===1),'every home section is now just its heading');
+  assert.equal(sidebarGroup(f,'Running now').children.length,2,'collapse-all reopens Running now even if it was manually closed');
+  assert.equal(programOf(f,'U7COMP').children.length,1,'the old program collapse is preserved');assert.equal(find(f.el('sessions-pinned'),'session-item').length,1);
+  const saved=JSON.parse(storage.data.get('pane_sidebar_sections'));assert.deepEqual([...saved.collapsed].sort(),[...f.api.state.sections.collapsed].sort());assert.ok(!saved.collapsed.includes('programs:running'));assert.deepEqual(saved.activeOnly,['programs:full']);
+  f.el('sessions-expand').onclick();assert.ok(homes().every(g=>g.children.length===1));assert.equal(programOf(f,'U7COMP').children.length,2);
+  assert.equal(JSON.stringify(JSON.parse(storage.data.get('pane_sidebar_sections'))),JSON.stringify(saved),'expand-all does not reopen sections or change active-only');
+  const cold=fixture(sessionsOf(...rows),{storage});await cold.api.list();assert.ok(cold.el('sessions-list').children.filter(g=>headingLabel(g.children[0])!=='Running now').every(g=>g.children.length===1));assert.ok(sidebarGroup(cold,'Running now').children.length>1);
+  clickNode(sidebarGroup(f,'Full programs').children[0].children.find(n=>!n.className));assert.equal(find(sidebarGroup(f,'Full programs'),'session-stub').length,1,'a header reopens its existing home stub; active-only semantics unchanged');
+});
+test('U7.4: header text and empty header space toggle once; active-only stays independent and chevron Enter/Space still work',async()=>{
+  const c=cond(790,'U7HEAD',1,{...quietLive,lineage:{quickProgram:false}}),storage=memoryStorage(),f=fixture(sessionsOf(c),{storage});await f.api.list();
+  const heading=()=>sidebarGroup(f,'Full programs').children[0],label=()=>heading().children.find(n=>!n.className),collapsed=()=>f.api.state.sections.collapsed.has('programs:full');
+  clickNode(label());assert.equal(collapsed(),true,'a click on the text bubbles to the h3');assert.equal(sidebarGroup(f,'Full programs').children.length,1);
+  clickNode(heading());assert.equal(collapsed(),false,'the rest of the header works too');
+  clickNode(sectionControl(f,'Full programs','section-active'));assert.equal(collapsed(),false);assert.equal(f.api.state.sections.activeOnly.has('programs:full'),true);
+  clickNode(label());assert.equal(collapsed(),true);clickNode(sectionControl(f,'Full programs','section-active'));assert.equal(collapsed(),true);assert.equal(f.api.state.sections.activeOnly.has('programs:full'),false);
+  for(const key of ['Enter',' ']){let stopped=false;sectionControl(f,'Full programs','section-toggle').onkeydown({key,preventDefault(){},stopPropagation(){stopped=true;}});assert.equal(stopped,true);}
+  assert.equal(collapsed(),true);clickNode(sectionControl(f,'Full programs','section-toggle'));assert.equal(collapsed(),false,'a chevron click must not toggle twice through its parent');
 });

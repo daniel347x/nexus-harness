@@ -335,14 +335,15 @@
       return turnTimes(f?.firstAt,f?.lastAt,f?.status==='scanning'?'unknown (transcript still being read)':'unknown');
     }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
-    // Sidebar groups: every true Manager in one group; everything else by working folder.
+    // Structural home groups: true Managers, the two already recognised workspace kinds,
+    // then one catch-all. Arbitrary folder names never create sections or need an allowlist.
     function groupOf(row) {
       if(realRole(row)==='manager')return {key:'managers',label:'Manager Sessions',
         title:'Every Manager conversation, newest first: the host registry says Manager (or, for an older transcript with no host record, it sits in manager-sessions and opens with a Manager-Session label). A name alone never makes a session a Manager.'};
       const cwd=String(row.cwd || 'unknown'),leaf=cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
-      const home=/^(\/home\/[^/]+|\/root|[A-Za-z]:\\Users\\[^\\]+)$/.test(cwd.replace(/[\\/]+$/,''));
-      const label=leaf==='quick-worker'?'Quick workers and helpers · quick-worker':leaf==='manager-sessions'?'manager-sessions folder · not Managers':home?'Home folder · '+leaf:leaf;
-      return {key:'folder:'+leaf.toLowerCase(),label,title:'Sessions whose working folder is '+cwd};
+      if(leaf==='quick-worker')return {key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',title:'Sessions whose working folder is '+cwd};
+      if(leaf==='manager-sessions')return {key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'};
+      return {key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'};
     }
     // @beacon[
     //   id=opc-pane@liveOf,
@@ -637,26 +638,40 @@
       if(!overlay){setLineageOpen(key,open);return;}
       for(const k of typeof key==='string'?[key]:key)overlay.open.set(k,!!(typeof open==='function'?open(k):open));
     }
-    // Fresh runs, never retained: active/selected Conductors and rows held under the pointer split them.
+    // Fresh runs, never retained: activity/selection split them. Under the pointer,
+    // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
+    // because its own members were drawn. An explicit fold click releases just its own held rows.
     function conductorRuns(p) {
       const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) || it.children.some(selected);
-      const runs=[];let run=[];
-      const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run});run=[];};
+      const runs=[];let run=[],expanded=false;
+      const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run});run=[];expanded=false;};
       for(const it of p.top) {
-        if(it.lin.kind==='conductor' && Number.isSafeInteger(it.lin.conductorN) && it.lin.conductorN>0 && !activityOf(it.key).any && !selected(it) && !(state.sidebarHover && state.unfolded.has(it.key)))run.push(it);
-        else flush();
+        if(it.lin.kind!=='conductor' || !Number.isSafeInteger(it.lin.conductorN) || it.lin.conductorN<=0 || activityOf(it.key).any || selected(it)){flush();continue;}
+        const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,p);
+        // A newly quiet predecessor must not swallow an already open ribbon into a
+        // different (closed) key while hovered. No prior-run cache is needed.
+        if(state.sidebarHover && opensRibbon && !expanded && run.length)flush();
+        if(!run.length)expanded=opensRibbon;
+        if(state.sidebarHover && state.unfolded.has(it.key) && !expanded)flush();
+        else run.push(it);
       }
       flush();return runs;
     }
     function programKeys(p,runs) { return [p.key,...p.members.filter(it=>it.children.length).map(it=>it.key),...runs.map(run=>run.key)]; }
-    // The list's ⊟ / ⊞: close every program (leave its children/folds alone), or open every
-    // program, tree node and current Conductor fold. Active-only entries keep writes in their overlay.
+    // The list's ⊟ closes programs and every known home section, but keeps Running now
+    // open. ⊞ still opens programs/tree nodes/current folds only, never sections.
+    // Active-only entries keep expander writes in their overlay; its filter is untouched.
     function setAllPrograms(open) {
       const tree=state.tree;if(!tree)return;
       const stored=[];
       for(const p of tree.programs){const keys=open?programKeys(p,conductorRuns(p)):[p.key];
         if(activeOverlay(p))setViewOpen(keys,open,p);else stored.push(...keys);}
       if(stored.length)setLineageOpen(stored,open);
+      if(!open){
+        for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
+        for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
+        state.sections.collapsed.delete('programs:running');storeSections();
+      }
       inventory();
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click).
@@ -827,7 +842,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement and quiet-Conductor runs; renders routed folds/section controls and command-only Waiting titles/flags from fresh host tasks; only complete rebuilds replace pointer-held placements and unfolded rows, with home counts/paging and saved expanders intact.,
+    //   comment=Rebuilds activity, placement and quiet-Conductor runs with reachable open ribbons; renders structural home sections, whole-header toggles and command-only Waiting flags; complete rebuilds replace pointer-held placements/rows, explicit folds release only their own rows, and home counts/paging and saved expanders stay intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -860,14 +875,13 @@
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
-      const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[],newest:0};groups.set(g.key,group);}return group;};
+      const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[]};groups.set(g.key,group);}return group;};
       if(filter==='all') {
         for(const p of tree.programs){const group=groupFor(programGroup(p.kind)),place=placeOf(p);placements.set(p.key,place);
-          group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
-          if(p.live)group.liveNewest=Math.max(group.liveNewest || 0,p.newest);
+          group.programs.push(p);matching+=p.count;
           if(place==='running')groupFor(programGroup('running')).programs.push(p);}
       } else {
-        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(activityOf(it.home.key).any?'running':it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
+        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(activityOf(it.home.key).any?'running':it.home.kind));group.flat.push(it);matching++;}
       }
       for(const row of rows) {
         if(inTree.has(row))continue; // listed in its program
@@ -875,19 +889,17 @@
         if(filter==='all' && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
         if(twins.get(row.uuid)===row)continue; // shown under its host row
         const group=groupFor(groupOf(row));
-        group.rows.push(row);group.newest=Math.max(group.newest,created(row));matching++;
+        group.rows.push(row);matching++;
         if(filter==='all') {
           const entry={key:'r:'+identityOf(row),row},place=placeOf(entry);placements.set(entry.key,place);
           if(place==='pinned')pinned.append(item(row));
           else if(place==='running')groupFor(programGroup('running')).rows.push(row);
         }
       }
-      // Live programs first: a program group holding a running program comes before one that holds none (the
-      // newest running program first), so today's live work never sits below a page of ended programs. Within a
-      // group, live programs lead too (programBlock order below). Without a live one: Full, then Quick.
-      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.programs?(g.liveNewest?1:2):3;
-      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || (rank(a)===1?b.liveNewest-a.liveNewest:0) ||
-        (rank(a)===2?Number(a.key==='programs:quick')-Number(b.key==='programs:quick'):0) || b.newest-a.newest);
+      // Active work leads in Running now; home sections have the fixed structural order.
+      // Inside each program group, live programs still lead (programBlock order below).
+      const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;
+      const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
       function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
@@ -988,7 +1000,7 @@
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         const minimal=keys.every(key=>viewOpen(key,key===p.key?p.live || p.active:!key.startsWith('fold:'),entry)===minimalOpen(key));
         const fold=element('span',minimal?'⊞':'⊟','program-fold');fold.title=minimal?'Open everything in this program':'Fold to what is active: everything busy or waiting stays visible';
-        pressable(fold,()=>{setViewOpen(keys,minimal?true:minimalOpen,entry);inventory();});title.append(fold);
+        pressable(fold,()=>{if(!minimal)for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(keys,minimal?true:minimalOpen,entry);inventory();});title.append(fold);
         head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
         head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
@@ -1000,7 +1012,7 @@
             const expanded=viewOpen(run.key,false,entry),first=run.members[0],last=run.members.at(-1);
             const label=expanded?'▾':'▸ Conductors -'+String(first.lin.conductorN).padStart(3,'0')+' – -'+String(last.lin.conductorN).padStart(3,'0');
             const ribbon=element('div',label,'conductor-fold');ribbon.title=expanded?'Fold these quiet Conductors':'Show these quiet Conductors';ribbon.setAttribute('aria-expanded',String(expanded));
-            pressable(ribbon,()=>{setViewOpen(run.key,!expanded,entry);inventory();});kids.append(ribbon);
+            pressable(ribbon,()=>{if(expanded)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(run.key,!expanded,entry);inventory();});kids.append(ribbon);
             if(expanded)for(const member of run.members)kids.append(treeNode(member,entry));i+=run.members.length-1;
           }
           box.append(kids);
@@ -1026,7 +1038,8 @@
           group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.flat.length) : String(group.rows.length);
         const collapsed=state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
         sectionToggle.title=collapsed?'Show this section':'Collapse this section';sectionToggle.setAttribute('aria-expanded',String(!collapsed));
-        pressable(sectionToggle,()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();});
+        const toggleSection=()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();};
+        pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;
         heading.append(sectionToggle,element('span',group.label),element('span',' · '+count,'group-count'));heading.title=group.title;
         if(group.key!=='programs:running'){
           const on=state.sections.activeOnly.has(group.key),active=element('span','active only','section-active');active.setAttribute('aria-pressed',String(on));

@@ -274,8 +274,9 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOLE inventory
 (the server's bounded pages back to back; a refresh swaps the finished list at once, a refused
 one keeps the last list) and groups it: **Manager Sessions** first among the home groups (true Managers only), then
-**Full programs** and **Quick programs** (round 7, below), then one group per working folder
-(quick-worker, the home folder, …) for everything that belongs to no program, each listing every
+**Full programs** and **Quick programs** (round 7, below), then **Quick workers and helpers · quick-worker**,
+**manager-sessions folder · not Managers**, and one **Other** for all remaining non-program sessions,
+without per-folder subsections; these home sections stay in that order, each listing every
 session of the group, live writable Managers first, then newest created first (`createdAt`: the
 transcript's first record, else the generation start; never the name), 30 at a time behind a
 **Show N more** at the bottom of that group. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
@@ -325,9 +326,7 @@ wrong parent.** Expanders per program, Conductor and seat are remembered in this
 once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
 filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
-first** (round 8): a program group holding a running program comes before one that holds none (if
-both do, the one with the newest running program first; with none running, Full then Quick), and
-within a group running programs lead, then newest. **Running now** (round 9b) leads the whole list:
+first** (round 8): within a group running programs lead, then newest. **Running now** (round 9b) leads the whole list:
 every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
@@ -340,8 +339,7 @@ eight characters and observed start time). Mixed waits keep **waiting**; missing
 say not recorded / not listed. Commands begin with tasks started after the host's guarded activation restart.
 OpenCode
 rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
-flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟ / ⊞** beside the Show filter collapse or
-expand every program (remembered like the expanders; global ⊞ also opens quiet-Conductor folds). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows. Section chevrons collapse whole groups, and **active only** (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
+flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter collapses every program and every home section, keeping **Running now** open; **⊞** still opens programs, tree nodes and quiet-Conductor folds without reopening sections (choices remembered like the expanders). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group; its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
 outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,

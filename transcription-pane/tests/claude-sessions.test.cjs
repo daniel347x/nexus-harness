@@ -65,6 +65,23 @@ test('T2.7: sidebar markup pins above its own scroll container and program heads
   assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerenter',\(\)=>setSidebarHover\(true\)\)/);
   assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerleave',\(\)=>setSidebarHover\(false\)\)/);
 });
+test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons and descendants have no inner scroll region',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  const sidebar=css.slice(css.indexOf('/* ------------------------------------------------------------------ sidebar */'),css.indexOf('/* ------------------------------------------------------------------ conversation column */')).replace(/\/\*[^]*?\*\//g,'');
+  const scrollers=[...sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
+  assert.deepEqual(scrollers.map(m=>m[1].trim()),['#sessions-scroll'],'no program/child/ribbon style creates a wheel-scrollable box');
+  const allScrollers=[...css.replace(/\/\*[^]*?\*\//g,'').matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
+  assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','#history-more-info[open]','#history-live','#history-viewport','.event-prose pre','.event-prose table'],'no broad rule elsewhere makes program descendants scrollable');
+  for(const m of sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g))if(/^(?:\.program|\.tree-children|\.tree-node|\.conductor-fold)$/.test(m[1].trim()))assert.doesNotMatch(m[2],/(?:^|;)\s*(?:max-)?height\s*:/,'program content containers grow with their contents, not an inner viewport');
+  assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/,'the requested sticky header is not sacrificed');
+  assert.doesNotMatch(html,/<(?:iframe|textarea)|style=["'][^"']*overflow/);
+  assert.doesNotMatch(source.slice(source.indexOf('function treeNode('),source.indexOf('const selectedIn=')),/\.style|scrollTop|addEventListener[^\n]*wheel/,'program rendering creates no inline scroller or wheel handler');
+});
+test('U7.3 markup: collapse-all describes home sections and the Running now exception without changing either glyph',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
+  assert.match(html,/<button id="sessions-collapse" class="icon" title="Collapse every program and home section; keep Running now visible" aria-label="Collapse programs and home sections">⊟<\/button>/);
+  assert.match(html,/<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞<\/button>/);
+});
 test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
   const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);
   assert.ok(f.el('history-events').textContent.endsWith('🌈'.repeat(100001)));assert.match(f.el('history-events').textContent,/Out stored: —/);
@@ -241,7 +258,7 @@ test('one list read gathers the whole inventory (>100 rows over 17 server pages)
   const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:n<16?'discovering':'complete',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
   await f.api.browse(session);const generation=f.api.state.generation,target=f.api.state.target;
   await f.api.list();assert.equal(f.api.state.inventory.length,136);assert.equal(f.requests.filter(([u])=>u.startsWith('/api/claude/sessions')).length,17);
-  const group=f.el('sessions-list').children[0];assert.match(group.children[0].textContent,/unknown · 136/);
+  const group=f.el('sessions-list').children[0];assert.match(group.children[0].textContent,/Other · 136/);
   assert.equal(group.children.length,1+30+1); // heading, the newest 30, the group's own foot
   const foot=group.children.at(-1);assert.match(foot.textContent,/Show 30 more of 106 older in this group/);foot.children[0].onclick();
   assert.equal(f.el('sessions-list').children[0].children.length,1+60+1);assert.match(f.el('sessions-list').children[0].children.at(-1).textContent,/Show only the newest 30/);
