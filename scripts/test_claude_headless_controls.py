@@ -488,6 +488,28 @@ def test_setters_manager_only_and_idle_only():
     asyncio.run(scenario())
 
 
+def test_seat_switch_authority_opens_setters_for_seats_only():
+    async def scenario():
+        worker = FakeSession(role='worker')
+        with pytest.raises(RuntimeError, match='Manager-only'):
+            await controls.dispatch_control(worker, 'set_model', {'model': 'claude-opus-5-5',
+                                                                  'authority': 'operator'})
+        base = FakeSession(role='base')
+        with pytest.raises(RuntimeError, match='Manager-only'):
+            await controls.dispatch_control(base, 'set_model', {'model': 'claude-opus-5-5',
+                                                                'authority': 'seat-switch:test'})
+        assert worker.requests == [] and base.requests == []
+        worker.script('set_model', lambda rid, request: reply(rid))
+        worker.script('get_settings', lambda rid, request: reply(
+            rid, response=readback(model='claude-opus-5-5', effort='low')))
+        result = await controls.dispatch_control(worker, 'set_model', {'model': 'claude-opus-5-5',
+                                                                       'authority': 'seat-switch:test'})
+        assert result['state'] == 'applied'
+        assert worker.record['requested_model'] == 'claude-opus-5-5'
+        assert not controls.settings_gate(worker)['blocked']
+    asyncio.run(scenario())
+
+
 def test_interrupt_and_readback_allowed_busy_and_do_not_take_the_lock():
     async def scenario():
         session = FakeSession(role='conductor')

@@ -11,8 +11,10 @@ Policy this module implements:
 
 * **No execution deadline.** :func:`await_control` polls the durable record and the host's
   ``changed`` event at a cadence; a missing reply stays pending and visible forever.
-* **Setters are Manager-only and idle-only.** Worker/conductor/helper/base model and effort are
-  fixed at launch (``launch.py`` argv); a setter also refuses while a turn is unsettled.
+* **Setters are idle-only, and Manager-only unless a seat switch.** A conductor/worker/helper's
+  model and effort are its launch argv (``launch.py``) until a script asks for an explicit switch
+  with a ``seat-switch:…`` authority (``oc_seat resume`` / ``oc_steer`` ``--model``/``--variant``,
+  :data:`SEAT_SWITCH_AUTHORITY`); a base never switches. A setter refuses while a turn is unsettled.
 * **Interrupt and readback are allowed busy** and take no ``session.command_lock``; the lock is
   held only around issuing a setter, so issuing serializes with Send.
 * **A receipt is not settlement.** An interrupt receipt names the native result/task evidence
@@ -60,13 +62,20 @@ __all__ = [
     'settings_gate', 'restore_setting_gate', 'reconcile_setting_state', 'resolve_readback',
     'receipt', 'interrupt_settlement', 'model_matches', 'effort_matches', 'parse_readback',
     'escalate_control_incident', 'await_control', 'compare_model', 'compare_effort', 'open_unverified',
+    'SEAT_SWITCH_AUTHORITY', 'SEAT_SWITCH_ROLES', 'setting_allowed',
 ]
 
 CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings')
 """The method names ``Host.dispatch`` routes here; anything else stays a loud error."""
 
 SETTING_METHODS = ('set_model', 'apply_flag_settings', 'apply_effort')
-"""The setters: Manager-only, idle-only, gated until a native readback verifies them."""
+"""The setters: Manager (or an explicit seat switch), idle-only, gated until a native readback verifies them."""
+
+SEAT_SWITCH_AUTHORITY = 'seat-switch:'
+"""Authority prefix with which a script switches a seat's model/effort (``oc_claude.switch_settings``)."""
+
+SEAT_SWITCH_ROLES = ('conductor', 'worker', 'helper')
+"""Roles a seat switch may change; a parked ``base`` (and an unknown role) never switches."""
 
 POLL_SECONDS = 0.25
 """Cadence of the reply poll, never an operation deadline (a missing reply stays pending)."""
@@ -903,10 +912,24 @@ def _verify_setting(session, request_id, readback, failure):
     return _settle_applied(session, request_id, readback, source='setter-readback')
 
 
+def setting_allowed(role, authority):
+    """A setter may run for the Manager, or for a conductor/worker/helper when its caller names an explicit
+    seat switch (an authority starting ``seat-switch:``, recorded before the control is queued)."""
+    return role == 'Manager' or (role in SEAT_SWITCH_ROLES and isinstance(authority, str)
+                                 and authority.startswith(SEAT_SWITCH_AUTHORITY))
+
+
+# @beacon[
+#   id=opc@_setting_operation,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=One model/effort setter: Manager, or a conductor/worker/helper with a seat-switch: authority (oc_seat resume / oc_steer --model/--variant); idle-only, gate persisted first, native reply then get_settings readback decides applied/mismatch/unverified.,
+# ]
 async def _setting_operation(session, method, requested, *, generation, authority, caller_request=None):
     role = session.record.get('role')
-    if role != 'Manager':
-        raise RuntimeError(f'{method} is Manager-only; {role!r} model/effort stay fixed at launch')
+    if not setting_allowed(role, authority):
+        raise RuntimeError(f'{method} is Manager-only unless a seat switch ({SEAT_SWITCH_AUTHORITY}… authority, roles '
+                           f'{"/".join(SEAT_SWITCH_ROLES)}); {role!r} model/effort stay as launched')
     _check_generation(session, generation)
     async with session.command_lock:
         _require_ready_idle(session)

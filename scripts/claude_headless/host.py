@@ -2193,6 +2193,9 @@ class Host:
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
                     # read this to tell a host started before that change from one after it).
                     'escalations_at_send': 'recorded',
+                    # set_model/apply_effort accept a conductor/worker/helper with a `seat-switch:` authority
+                    # (oc_seat resume / oc_steer --model/--variant); scripts refuse the flags on a host without it.
+                    'seat_settings_switch': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,
