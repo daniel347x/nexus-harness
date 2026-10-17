@@ -17,6 +17,7 @@ held_mid = None
 queued_steers = []  # steers Claude Code holds for the held turn's next tool step
 permission_count = 0
 pending_context = None
+wake_input = None  # a test-controlled task-notification turn; get_settings lets its held tool step finish
 model, effort = os.environ.get('FIXTURE_MODEL', 'claude-haiku-5-5'), 'low'
 if os.environ.get('FIXTURE_STARTUP_FAILURE'):
     os.write(2, b"error: unknown option '--fixture-invalid-flag'\n")
@@ -33,6 +34,13 @@ for line in sys.stdin.buffer:
             emit({'type': 'control_response', 'response': {'subtype': 'success',
                 'request_id': event['request_id'], 'response': {'applied': {'model': model, 'effort': effort},
                 'effective': {'effortLevel': effort}}}})
+            if wake_input:
+                emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
+                      'terminal_reason': 'completed', 'result': 'absorbed in wake turn',
+                      'origin': {'kind': 'task-notification', 'producer': 'session-task', 'task_id': 'wake'},
+                      'user_message_uuids': [wake_input], 'result_index': 1, 'queued_turn_count': 0})
+                emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+                wake_input = None
         elif event['request']['subtype'] == 'get_context_usage':
             body = json.loads(os.environ.get('FIXTURE_CONTEXT_BODY', '{}'))
             response = {'type': 'control_response', 'response': {'subtype': 'success',
@@ -75,6 +83,17 @@ for line in sys.stdin.buffer:
     elif event['type'] == 'user':
         mid = event['uuid']
         text = event['message']['content']
+        if text in ('absorbed-send', 'steer-absorbed'):
+            # An ordinary Send can land in the wake/start gap; a steer joins an already-open wake.
+            if text == 'absorbed-send':
+                emit({'type': 'system', 'subtype': 'init', 'model': model})
+                emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})
+            else:
+                emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'queued'})
+            emit({'type': 'user', 'uuid': mid, 'isReplay': True, 'message': {'role': 'user', 'content': text}})
+            emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'started'})
+            wake_input = mid
+            continue
         if text.startswith('steer'):
             # The native queue: accepted at once, handed to the model at the next tool step.
             emit({'type': 'command_lifecycle', 'command_uuid': mid, 'state': 'queued'})
@@ -163,3 +182,8 @@ for line in sys.stdin.buffer:
         emit({'type': 'result', 'uuid': str(uuid.uuid4()), 'subtype': 'success', 'is_error': False,
               'terminal_reason': 'completed', 'result': text, 'user_message_uuid': mid,
               'user_message_uuids': [mid], 'result_index': 0})
+        if text in ('wake-turn', 'wake-turn-steer'):
+            emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'idle'})
+            if text == 'wake-turn-steer':
+                emit({'type': 'system', 'subtype': 'init', 'model': model})
+                emit({'type': 'system', 'subtype': 'session_state_changed', 'state': 'running'})

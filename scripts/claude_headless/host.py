@@ -17,7 +17,7 @@ import uuid
 from .store import Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
 from .supervision import Supervisor, clear_stale_native_markers, user_origin
-from .settlement import RECONNECT_POLICY
+from .settlement import RECONNECT_POLICY, native_turn_over
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
@@ -70,9 +70,10 @@ def validate_labels(labels):
 def released_receipt(receipt):
     """An unfinished input that no longer gates Send: a recovery continue superseded it, a
     reconnect proved its process gone (a new process can never answer it), or an operator released
-    it with a disposition (release_input). Its effects stay uncertain and it is never replayed."""
+    it with a disposition (release_input), or closed-turn evidence proved it stale. Its effects
+    stay uncertain and it is never replayed."""
     return bool(receipt.get('superseded_by_recovery') or receipt.get('released_by_reconnect')
-                or receipt.get('released_by_operator'))
+                or receipt.get('released_by_operator') or receipt.get('released_as_stale'))
 
 
 def witness(pid):
@@ -657,6 +658,8 @@ class NativeSession:
                 # requires it once a turn ran); initialize readbacks never set it.
                 self.update(native_session_state=state, native_state_cursor=cursor,
                             native_state_push_cursor=cursor)
+                if state == 'idle':
+                    self.host.reconcile_pending_inputs(self.record)
         if (typ in ('user', 'assistant')
                 or (typ == 'system' and event.get('subtype') == 'compact_boundary')
                 or (typ == 'stream_event' and (event.get('event') or {}).get('type') in
@@ -805,7 +808,7 @@ class NativeSession:
             identity_key = hashlib.sha256(json.dumps([self.generation, event.get('uuid') or cursor,
                 event.get('result_index'), origin, mids], sort_keys=True).encode()).hexdigest()
             # Result copies live in their own rows (Store.results), written once, never in the session record:
-            # the identity for duplicate detection, and a background result's summary (no receipt holds it;
+            # the identity for duplicate detection, and a background result's summary (it may also name an input;
             # `state` answers the newest as last_synthetic_result).
             if self.store.result_seen(self.sid, identity_key):
                 self.event('result_duplicate', {'frame_cursor': cursor, 'identity_key': identity_key})
@@ -826,13 +829,16 @@ class NativeSession:
                     identity = (event.get('uuid'), event.get('result_index'), origin, self.generation)
                     if not any(tuple(row['identity']) == identity for row in existing):
                         existing.append({'identity': identity, **summary})
-                    if not background:
-                        receipt.update(status='completed', completed=True)
-                        self.pending.discard(mid)
-                        self.host.supervisor.recovery_result(self, receipt, summary)
                     self.store.put('receipts', self.sid, receipt, mid)
             self.update(pending_message_uuids=sorted(self.pending), last_result_cursor=cursor,
                         last_terminal_reason=event.get('terminal_reason'))
+            # Origin classifies supervision, not which explicitly named user inputs this turn answered.
+            self.host.reconcile_pending_inputs(self.record, message_uuids=mids)
+            if not background:
+                for mid in mids:
+                    receipt = self.store.get('receipts', self.sid, mid)
+                    if receipt:
+                        self.host.supervisor.recovery_result(self, receipt, summary)
         elif typ == 'system' and event.get('subtype') == 'init':
             if event.get('apiKeySource') not in (None, 'none'):
                 self.update(state='launch_blocked', financial_route_attention=True)
@@ -1135,7 +1141,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer (steer=True) is accepted mid-turn, a native API retry in that turn included, and Claude Code queues it for the next tool step. Every other gate holds for both.,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming the input settles it regardless of origin; every other gate holds for both.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -1193,7 +1199,7 @@ class NativeSession:
             if steer:
                 # Two moments of its own: `queued` (native command_lifecycle queued: Claude Code
                 # holds it) and `delivered` (its replay echo, which arrives only when the model
-                # receives it). One result may name it beside the input whose turn it joined.
+                # receives it). One result of any origin may name it beside the input whose turn it joined.
                 receipt.update(kind='steer', turn_open_at_send=turn_open, queued=False, delivered=False)
             if recovery_id:
                 receipt['recovery_id'] = recovery_id
@@ -1497,7 +1503,7 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation of one stored record: PID/start witness and UUID lock decide ownership, unindexed raw bytes become gaps, uncertain claims never replay; a missing session directory is marked and never resumed, never a startup failure.,
+    #   comment=Startup reconciliation of one stored record: PID/start witness and UUID lock decide ownership, unindexed bytes become gaps, durable named results settle absorbed inputs and closed-turn delivery evidence reports stale holds; uncertain claims never replay and a missing directory never resumes.,
     # ]
     def reconstruct(self, record):
         sid = record['native_uuid']
@@ -1530,8 +1536,9 @@ class Host:
         if self.index_raw_gaps(record, reason='host stopped before indexing these retained bytes'):
             record['protocol_attention'] = True
         self.store.put('sessions', sid, record)
+        self.reconcile_pending_inputs(record)
         for receipt in self.store.receipts(sid):
-            if not receipt.get('completed'):
+            if not receipt.get('completed') and not released_receipt(receipt):
                 receipt['status'] = 'uncertain'
                 self.store.put('receipts', sid, receipt, receipt['message_uuid'])
         for action in self.store.records('recoveries', sid):
@@ -2034,7 +2041,7 @@ class Host:
     #   id=opc@Host.input_hold,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=The one rule for whether an unfinished input may be released: only while a process of this conversation could still answer it (ownership unknown, a draining exit, or a live process's own turn still running) is it held, with plain words naming the way out.,
+    #   comment=The one operator-release rule: hold only while a process could still answer the input (unknown ownership, draining exit or own turn running). Uses the same native idle/closed predicate as evidence-gated stale-input reconciliation; names the way out.,
     # ]
     def input_hold(self, sid, receipt):
         """Why a process of this conversation could still answer this unfinished input, or None (releasable)."""
@@ -2050,12 +2057,96 @@ class Host:
             return 'its process exited and its output is still draining (a buffered result may arrive); wait a moment'
         if receipt.get('withheld') or (receipt.get('generation') or 0) < session.generation:
             return None  # never written, or accepted by an earlier process this one cannot answer for
-        turn_over = (record.get('native_session_state') == 'idle' and record.get('primary_turn_open') is not True
-                     and not record.get('native_queued_turns') and not record.get('pending_native_requests'))
-        if turn_over:
+        if native_turn_over(record):
             return None  # its process is idle with its turn closed: no result is coming (it was lost)
         return (f"its process is still working on it (native state {record.get('native_session_state')!r}); wait "
                 "for the turn to end, or interrupt it")
+
+    # @beacon[
+    #   id=opc@Host.reconcile_pending_inputs,
+    #   slice_labels=opc-basic,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Settles inputs from same-session named primary results of any origin; same-generation started or delivered-steer evidence before an idle closed result releases unmatched holds as stale uncertain (never a mere Send acknowledgement). Journals each in one batch, also on reconstruct; never replays or uses time.,
+    # ]
+    def reconcile_pending_inputs(self, record, *, message_uuids=()):
+        """Reconcile only evidence-backed input holds, live or reconstructed, without reclassifying results.
+
+        A named result is completion, not task acceptance. An unnamed started input or model-delivered
+        steer followed by a closed result on a now-idle turn is only stale/uncertain. An ordinary Send's
+        echo acknowledges the line, not necessarily a model delivery; mere idle, acknowledgement or
+        elapsed time proves neither: a just-sent input may not have started its native turn yet.
+        Receipt/result/event/pending changes share the stdout batch, or one local batch at startup.
+        """
+        sid = record['native_uuid']
+        pending = set(record.get('pending_message_uuids') or [])
+        named_now = {mid for mid in message_uuids if mid}
+        candidates = pending | named_now
+        if not candidates:
+            return
+
+        def native_seq(cursor, generation, typ):
+            # Validate the evidence's store, session, generation and primary native-frame kind.
+            try:
+                seq = self.store.parse_cursor(cursor)
+            except (ValueError, TypeError, AttributeError):
+                return None
+            row = self.store.db.execute('SELECT detail FROM events WHERE seq=? AND sid=? AND generation=? '
+                                        "AND kind='native_frame'", (seq, sid, generation)).fetchone()
+            detail = json.loads(row[0]) if row else {}
+            return seq if detail.get('type') == typ and detail.get('parent_tool_use_id') is None else None
+
+        with self.store.batch():
+            for mid in sorted(candidates):
+                receipt = self.store.get('receipts', sid, mid)
+                if not receipt or (released_receipt(receipt) and mid not in named_now):
+                    continue
+                if receipt.get('completed') and mid not in pending:
+                    continue
+                generation = receipt.get('generation')
+                named = next((r for r in receipt.get('results', [])
+                    if isinstance(r, dict) and mid in (r.get('user_message_uuids') or [r.get('user_message_uuid')])
+                    and isinstance(r.get('identity'), (list, tuple)) and len(r['identity']) == 4
+                    and native_seq(r.get('cursor'), r['identity'][3], 'result') is not None), None)
+                evidence = None
+                if named is not None:
+                    evidence = {'reason': 'named_primary_result', 'result_cursor': named['cursor'],
+                                'origin': named.get('origin')}
+                elif (not receipt.get('completed') and generation == record.get('generation')
+                      and record.get('primary_turn_open') is False and native_turn_over(record)
+                      and not record.get('native_wake_pending')
+                      and record.get('primary_turn_cursor') == record.get('last_result_cursor')):
+                    result_cursor = record.get('last_result_cursor')
+                    end = native_seq(result_cursor, generation, 'result')
+                    delivered = ([(receipt.get('delivered_cursor'), 'user')]
+                                 if receipt.get('kind') == 'steer' and receipt.get('delivered') else [])
+                    delivered += [(step.get('cursor'), 'command_lifecycle')
+                                  for step in receipt.get('lifecycle', []) if step.get('state') == 'started']
+                    for cursor, typ in delivered:
+                        start = native_seq(cursor, generation, typ)
+                        if start is not None and end is not None and start < end:
+                            evidence = {'reason': 'idle_closed_turn_after_delivery', 'delivery_cursor': cursor,
+                                        'result_cursor': result_cursor,
+                                        'native_state_cursor': record.get('native_state_cursor')}
+                            break
+                if evidence is None:
+                    continue  # unknown is not stale proof, and a queued/not-yet-started input still matters
+                kind = 'input_settled' if named is not None else 'input_stale'
+                cursor = self.store.event(sid, record['generation'], kind,
+                    {'message_uuid': mid, 'input_generation': generation, **evidence, 'semantic_replay': False})
+                receipt.update(settlement_cursor=cursor, settlement_evidence=evidence)
+                if named is not None:
+                    receipt.update(status='completed', completed=True)
+                else:
+                    receipt.update(status='stale', released_as_stale=True, effects='uncertain')
+                self.store.put('receipts', sid, receipt, mid)
+                pending.discard(mid)
+            session = self.sessions.get(sid)
+            if session is not None:
+                session.pending = pending
+                session.update(pending_message_uuids=sorted(pending))
+            else:
+                record['pending_message_uuids'] = sorted(pending)
+                self.store.put('sessions', sid, record)
 
     def live_work(self, sid):
         """What a still-running owner of this conversation may still be doing; empty once it is proved gone.

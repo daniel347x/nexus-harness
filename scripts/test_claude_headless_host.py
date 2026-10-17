@@ -508,9 +508,9 @@ def test_mismatched_echo_background_results_and_exact_large_original(tmp_path):
             frame(background)
             frame(background)
             receipt = host.store.get('receipts', session.sid, mid)
-            assert not receipt['completed'] and len(receipt['results']) == 1
+            assert receipt['completed'] and len(receipt['results']) == 1
             assert receipt['results'][0]['is_error'] and receipt['results'][0]['errors'] == ['fixture']
-            assert receipt['original'] == original and mid in session.pending
+            assert receipt['original'] == original and mid not in session.pending
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

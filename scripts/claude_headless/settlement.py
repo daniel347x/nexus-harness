@@ -16,6 +16,15 @@ A reconnect starts a new generation without them (settings are re-verified nativ
 stream is parsed afresh) and logs their old values; resume has always ignored them."""
 
 
+def native_turn_over(record):
+    """Native idle with no open primary turn, queued turn or permission/dialog request.
+
+    This is turn-state evidence, never an age or a substitute for an input's delivery/result evidence.
+    """
+    return (record.get('native_session_state') == 'idle' and record.get('primary_turn_open') is not True
+            and not record.get('native_queued_turns') and not record.get('pending_native_requests'))
+
+
 # @beacon[
 #   id=opc@process_settlement_blockers,
 #   slice_labels=opc-basic,
