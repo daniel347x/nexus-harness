@@ -245,7 +245,10 @@ settlement. Every result has `task_acceptance:unjudged`.
 Native Agent child frames (`parent_tool_use_id` non-null or `isSidechain:true`) remain in the
 lossless raw feed, but never update the primary's context/model witness, Send receipts, retry
 state or parent tool snapshots. Child permission requests still receive the same logged broker
-decision. `task_started/task_progress/task_notification` retain background task observations.
+decision. `task_started/task_progress/task_notification` retain background task observations;
+a backgrounded task also keeps its tool's name, command (up to 1024 characters) and description
+(up to 256), joined by tool-use id, plus the host-observed start time. Same-run level snapshots
+preserve these fields; task membership and settlement rules are unchanged.
 Background tasks do not block ordinary Manager Send after its primary turn completes, but native-only
 completion/peer turns in running/requires_action state do. Tasks do
 block intentional `close_input` and guarded restart while the owner is live or unproved:

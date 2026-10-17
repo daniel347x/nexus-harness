@@ -265,11 +265,11 @@
       return (Number.isSafeInteger(n)?'-'+String(n).padStart(3,'0'):'number unknown')+(own && own!==programTitle?' · '+own:'')+(entry==='resume'?' · resumed':'');
     }
     // Line 1 of every row: the role word first, then the name (one line, ellipsis; the full text is on hover).
-    function nameLine(roleName,name,waiting=null) {
+    function nameLine(roleName,name,waiting=null,waitingText='waiting') {
       const line=element('span',undefined,'session-name'),word=element('span',(ROLE_BADGE[roleName] || 'Unknown')+':','role-word');
       word.dataset.role=roleName;line.append(word,element('span',name,'name-text'));
       // Waiting: its turn is closed but something it started is still running; distinct from the busy spinner.
-      if(waiting){const flag=element('span','waiting','waiting-flag');flag.title=waiting;line.append(flag);}
+      if(waiting){const flag=element('span',waitingText,'waiting-flag');flag.title=waiting;line.append(flag);}
       return line;
     }
     function backendChip(backend) {
@@ -387,6 +387,27 @@
     //   comment=Claude waiting primitive for sidebarActivity: not ended, own turn closed, at least one background task still open; host fields from liveOf only, never streamed activity.,
     // ]
     function waitingNow(row) { return row?.source==='host' && !ended(row) && !activeNow(row) && backgroundCount(row)>0; }
+
+    // @beacon[
+    //   id=opc-pane@WAIT_RECOGNISERS,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Recorded-command wait recognisers: one line per script; waitsOf reads the same fresh host registry as the background count, never descriptions.,
+    // ]
+    const WAIT_RECOGNISERS=Object.freeze([
+      {kind:'doorbell', flag:'🔔 Doorbell', pattern:/\boc(?:_seat\.sh\s+wait|\.sh\s+seat\s+wait)\s+((?:cc-|ses_)[A-Za-z0-9_-]+)/, note:'not blocking: wakes when that session stops'},
+      {kind:'map-refresh', flag:'🗺️ Map refresh', pattern:/\boc_map_refresh\.sh\s+["']?([0-9A-Fa-f-]{8,36})/, note:'the governed source-map refresh'},
+    ]);
+    function waitsOf(row) {
+      if(row?.source!=='host')return [];
+      const tasks=liveOf(row).background_tasks;
+      if(!tasks || typeof tasks!=='object' || Array.isArray(tasks) || tasks.status)return [];
+      return Object.values(tasks).map(task=>{
+        const command=typeof task?.tool_input?.command==='string'?task.tool_input.command:'';
+        const recogniser=WAIT_RECOGNISERS.find(r=>r.pattern.test(command)) || null;
+        return {task,recogniser,match:recogniser?command.match(recogniser.pattern):null};
+      });
+    }
     // OpenCode knows only busy/idle (/api/session/active): a parent reads idle while its subagents
     // run, so its "waiting" is a best guess from a busy session under it.
     function ocBusy(it) { return it.row.busy===true && !state.oc.stale; }
@@ -806,7 +827,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement and quiet-Conductor runs; renders routed program toggles and persisted section collapse/active-only controls without changing saved expanders; only complete rebuilds replace pointer-held placements and unfolded rows, with home counts/paging intact.,
+    //   comment=Rebuilds activity, placement and quiet-Conductor runs; renders routed folds/section controls and command-only Waiting titles/flags from fresh host tasks; only complete rebuilds replace pointer-held placements and unfolded rows, with home counts/paging and saved expanders intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -876,7 +897,28 @@
         item.classList.toggle('in-active-program',inActive);
         const open=element('button',undefined,'session-open');open.type='button';
         const name=node?nodeName(node):displayName(row),background=backgroundCount(row);
-        const line=nameLine(realRole(row),name,entry.own==='waiting'?'Waiting: its turn is closed, but '+background+' background task'+(background===1?' is':'s are')+' still open; it is woken when one completes (host evidence).':null);
+        const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
+        const waitingText=recogniser && waits.every(w=>w.recogniser===recogniser)?recogniser.flag:'waiting';
+        const waitLines=waits.map(({task,recogniser,match})=>{
+          if(recogniser?.kind==='doorbell') {
+            const oc=state.oc.rows.find(r=>r.id===match[1]),target=state.inventory.find(r=>r.executionId===match[1]) || oc;
+            const name=target?(oc?shortTitle(target.title) || target.title || target.id:displayName(target)):'not listed';
+            const word=target?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row:target})]:roleLabel(target)):'not listed';
+            const core=target?.lineage?.program || target?.program;
+            return '🔔 waits on '+name+' · '+word+' · '+(core?'[ap:'+core+']':'program not recorded')+' · '+
+              (target?.socket?'socket '+target.socket:'socket not recorded')+' — '+recogniser.note;
+          }
+          if(recogniser?.kind==='map-refresh')return '🗺️ map refresh of folder '+match[1].slice(0,8)+' · since '+(clock(task.started_at) || 'not recorded');
+          if(task?.tool_input && typeof task.tool_input==='object') {
+            const {command,description,name}=task.tool_input;
+            return globalThis.opcToolPreview.preview({command,description},name);
+          }
+          return (task?.subagent_type || task?.task_type || 'unknown')+': '+(task?.description || 'description not recorded')+
+            (task?.task_type==='local_bash'?' (command not recorded)':'');
+        });
+        const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its '+background+' background task'+(background===1?'':'s')+' completes.'+
+          (waitLines.length?'\n'+waitLines.join('\n'):''):null;
+        const line=nameLine(realRole(row),name,waiting,waitingText);
         const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');

@@ -1,15 +1,17 @@
 """Private inert wire / real host proof of conversation restoration and fail-closed EOF."""
 import asyncio
+import copy
 import json
 import os
 from pathlib import Path
 import sys
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
 from claude_headless.collection import collect_session
-from claude_headless.host import Host, owner_lock, witness
+from claude_headless.host import Host, NativeSession, owner_lock, witness
 from claude_headless.restart import settlement_blockers as restart_blockers
 from claude_headless.settlement import settlement_advisories, settlement_blockers
 from claude_headless.store import private_file
@@ -160,6 +162,124 @@ def test_native_only_turn_resets_age_and_old_task_run_cannot_remove_new(tmp_path
         finally:
             await teardown(host, serving)
     asyncio.run(run())
+
+
+@pytest.fixture
+def wait_projection(monkeypatch):
+    """Real Session projector/update, inert in-memory record sink; no Host, process or live store."""
+    writes = []
+    store = SimpleNamespace(put=lambda category, sid, record: writes.append(copy.deepcopy(record)))
+    monkeypatch.setattr('claude_headless.host.SqliteRows', lambda store, sid: None)
+    record = {'native_uuid': 'u4-synthetic', 'generation': 1, 'state': 'ready', 'owner': 'owned',
+              'primary_turn_open': False, 'background_tasks': {}, 'background_level_known': True}
+    session = NativeSession(SimpleNamespace(store=store, monotonic=Clock()), record, None, None)
+    return session, writes
+
+
+def background_call(tool_id='tool1', command='bash /x/oc_seat.sh wait cc-abc --max 540', **fields):
+    return {'type': 'assistant', 'message': {'content': [
+        {'type': 'text', 'text': 'unrelated prose'},
+        {'type': 'tool_use', 'id': tool_id, 'name': 'Bash', 'input': {
+            'command': command, 'description': 'Wait for the worker', 'run_in_background': True, **fields}}]}}
+
+
+def background_start(task_id='task1', tool_id='tool1', run_id='run1'):
+    return {'type': 'system', 'subtype': 'task_started', 'task_id': task_id, 'tool_use_id': tool_id,
+            'run_id': run_id, 'task_type': 'local_bash', 'description': 'Native task description',
+            'is_backgrounded': True}
+
+
+def test_u4_t41_background_tool_before_start_keeps_command_start_time_and_progress(wait_projection, monkeypatch):
+    session, writes = wait_projection
+    monkeypatch.setattr('claude_headless.host.time.time', lambda: 1700000000.25)
+    call = background_call()
+    session.project(call, json.dumps(call), 'call')
+    assert session.record['background_tasks'] == {}, 'an input alone never creates a task'
+    start = background_start()
+    session.project(start, json.dumps(start), 'start')
+    task = session.record['background_tasks']['task1']
+    assert task['tool_input'] == {'name': 'Bash', 'command': call['message']['content'][1]['input']['command'],
+                                 'description': 'Wait for the worker'}
+    assert task['started_at'] == 1700000000.25
+    for subtype in ('task_progress', 'task_updated'):
+        event = {'type': 'system', 'subtype': subtype, 'task_id': 'task1', 'run_id': 'run1',
+                 'patch': {'status': 'running', 'last_tool_name': 'fixture'}}
+        session.project(event, json.dumps(event), subtype)
+        assert session.record['background_tasks']['task1']['tool_input'] == task['tool_input']
+        assert session.record['background_tasks']['task1']['started_at'] == task['started_at']
+    assert writes[-1]['background_tasks'] == session.record['background_tasks']
+    event['patch']['status'] = 'completed'
+    session.project(event, json.dumps(event), 'end')
+    assert session.record['background_tasks'] == {}
+    assert session.record['background_unsettled'] is False
+
+
+def test_u4_t42_start_before_tool_attaches_even_after_a_trimmed_same_run_level(wait_projection, monkeypatch):
+    session, writes = wait_projection
+    monkeypatch.setattr('claude_headless.host.time.time', lambda: 1700000001.5)
+    start = background_start()
+    session.project(start, json.dumps(start), 'start')
+    level = {'type': 'system', 'subtype': 'background_tasks_changed',
+             'tasks': [{'task_id': 'task1', 'run_id': 'run1', 'task_type': 'local_bash'}]}
+    session.project(level, json.dumps(level), 'level')
+    revision = session.work_revision
+    call = background_call()
+    session.project(call, json.dumps(call), 'late-call')
+    task = session.record['background_tasks']['task1']
+    assert task['tool_input']['command'] == call['message']['content'][1]['input']['command']
+    assert task['tool_use_id'] == 'tool1' and task['started_at'] == 1700000001.5
+    assert task['cursor'] == 'level', 'attaching input is not a new task lifecycle event'
+    assert set(session.record['background_tasks']) == {'task1'}
+    assert session.record['background_unsettled'] is True
+    assert session.record['background_level_known'] is True
+    assert session.work_revision == revision + 1, 'only the existing assistant reset_settlement call'
+    assert writes[-1]['background_tasks'] == session.record['background_tasks'], 'late attach is persisted'
+
+
+def test_u4_t43_level_preserves_only_same_run_details_and_exact_level_membership(wait_projection):
+    session, _ = wait_projection
+    for task_id in ('keep', 'replace', 'gone'):
+        call = background_call(task_id)
+        start = background_start(task_id, task_id)
+        session.project(call, json.dumps(call), 'call-' + task_id)
+        session.project(start, json.dumps(start), 'start-' + task_id)
+    previous = copy.deepcopy(session.record['background_tasks']['keep'])
+    level = {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': [
+        {'task_id': 'keep', 'run_id': 'run1', 'description': 'level description'},
+        {'task_id': 'replace', 'run_id': 'run2'}, {'task_id': 'new', 'run_id': 'new-run'}]}
+    session.project(level, json.dumps(level), 'level')
+    tasks = session.record['background_tasks']
+    assert set(tasks) == {'keep', 'replace', 'new'}
+    assert tasks['keep'] == {**previous, **level['tasks'][0], 'cursor': 'level'}
+    assert tasks['replace'] == {**level['tasks'][1], 'cursor': 'level'}
+    assert tasks['new'] == {**level['tasks'][2], 'cursor': 'level'}
+    assert session.record['background_level_known'] is True and session.record['background_unsettled'] is True
+
+
+def test_u4_t44_only_primary_explicit_background_inputs_are_captured_cropped_and_bounded(wait_projection):
+    session, _ = wait_projection
+    for value in (False, None, 1, 'true'):
+        call = background_call('foreground', run_in_background=value)
+        session.project(call, json.dumps(call), 'foreground')
+    for fields in ({'parent_tool_use_id': 'parent'}, {'isSidechain': True}):
+        call = {**background_call('child'), **fields}
+        session.project(call, json.dumps(call), 'child')
+    assert not getattr(session, 'background_inputs', {}), 'foreground and child calls are not captured'
+    call = background_call(command='🌈' * 2000, description='d' * 300)
+    session.project(call, json.dumps(call), 'long-call')
+    start = background_start()
+    session.project(start, json.dumps(start), 'start')
+    task = session.record['background_tasks']['task1']
+    assert task['tool_input'] == {'name': 'Bash', 'command': '🌈' * 1024, 'description': 'd' * 256}
+    assert len(call['message']['content'][1]['input']['command']) == 2000, 'native input is not rewritten'
+    for n in range(65):
+        call = background_call('extra-' + str(n), command=42, description=None)
+        session.project(call, json.dumps(call), 'extra-' + str(n))
+    assert len(session.background_inputs) == 64
+    assert 'tool1' not in session.background_inputs and 'extra-0' not in session.background_inputs
+    assert session.background_inputs['extra-64'] == {'name': 'Bash', 'command': '', 'description': ''}
+    assert set(session.record['background_tasks']) == {'task1'}, 'eviction never changes task membership'
+    assert session.record['background_tasks']['task1'] == task, 'eviction never discards attached metadata'
 
 
 def test_orphan_recheck_requires_both_pid_witness_absent_and_lock_free(tmp_path):

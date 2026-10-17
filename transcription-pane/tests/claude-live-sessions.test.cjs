@@ -682,7 +682,7 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
   assert.ok(!find(f.el('sessions-list').children[2],'program')[0].classList.contains('active-program'),'an idle program has no outline');
   const flags=find(f.el('sessions-list'),'waiting-flag');
   assert.equal(flags.length,2,'the waiting Manager and the waiting Conductor; the busy worker spins instead');
-  assert.match(flags[0].title,/turn is closed, but 1 background task is still open/);
+  assert.match(flags[0].title,/Waiting \(waiting, not blocked\): its turn is closed; it is woken when one of its 1 background task completes\./);
   const busyRow=sidebarItems(f).find(n=>/busy/.test(n.textContent));assert.ok(busyRow.classList.contains('active'));assert.equal(find(busyRow,'waiting-flag').length,0);
   // Collapse all: every program closes, the outlines stay; Expand all opens them again.
   f.el('sessions-collapse').onclick();
@@ -703,6 +703,82 @@ test('OpenCode waiting is best effort: an idle parent with a busy session under 
   const flag=find(f.el('sessions-list'),'waiting-flag');assert.equal(flag.length,1);
   assert.match(flag[0].title,/best effort.*\/api\/session\/active.*best guess/s);
 });
+// ---------------------------------------------------------------- U4: recorded-command waits, native title only
+const u4Task=(command,over={})=>({task_type:'local_bash',description:'native task description',
+  tool_input:{name:'Bash',command,description:'tool input description'},...over});
+const u4Waiting=(tasks,over={})=>cond(401,'CORE04',1,{lifecycle:'live',state:'ready',
+  liveState:{primary_turn_open:false,background_tasks:tasks},...over});
+test('T4.6: a recorded doorbell names the listed target, role, program and socket without a hover read',async()=>{
+  const target=seat(402,{program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,title:'Build the interface'},
+    {executionId:'cc-abc',sessionLabel:'Build the interface',displayRole:'lead-seat',socket:'[ap:SOCK04]'});
+  const c=u4Waiting({wait:u4Task('bash /x/scripts/oc_seat.sh wait cc-abc --max 540 2>&1 | tail -30')});
+  const f=fixture(sessionsOf(c,target));await f.api.list();
+  const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
+  assert.equal(flag().textContent,'🔔 Doorbell');
+  assert.equal(flag().title,'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its 1 background task completes.\n🔔 waits on Build the interface · Lead seat · [ap:CORE04] · socket [ap:SOCK04] — not blocking: wakes when that session stops');
+  assert.match(sidebarItems(f).find(r=>find(r,'waiting-flag').length).textContent,/◌ 1 in background/);
+  const before=f.requests.length;
+  f.api.state.inventory.find(r=>r.executionId===c.executionId).liveState.background_tasks.second=u4Task('bash /x/scripts/oc.sh seat wait cc-abc --max 540');f.api.inventory();
+  assert.equal(flag().textContent,'🔔 Doorbell','all waits share the same recogniser');
+  assert.equal(flag().title.split('\n').length,3);assert.match(flag().title,/2 background tasks completes/);
+  assert.equal(f.requests.length,before,'rendering/hover needs no extra fetch');
+});
+test('T4.7: a recorded map refresh names only the folder prefix and its observed start time',async()=>{
+  const started=1700000000.5,task=u4Task('bash /x/oc_map_refresh.sh "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976" --mode folder',{started_at:started});
+  const c=u4Waiting({map:task}),f=fixture(sessionsOf(c));f.setNow(started*1000);await f.api.list();
+  const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
+  assert.equal(flag().textContent,'🗺️ Map refresh');
+  assert.equal(flag().title.split('\n')[1],'🗺️ map refresh of folder 25a49a99 · since '+new Date(started*1000).toTimeString().slice(0,8));
+  delete f.api.state.inventory[0].liveState.background_tasks.map.started_at;f.api.inventory();assert.match(flag().title,/since not recorded$/);
+});
+test('T4.8: mixed recorded doorbell and map refresh tasks keep waiting and list both lines',async()=>{
+  const c=u4Waiting({bell:u4Task('oc_seat.sh wait cc-absent'),map:u4Task("oc_map_refresh.sh '25a49a99' --mode folder")});
+  const f=fixture(sessionsOf(c));await f.api.list();const flag=find(f.el('sessions-list'),'waiting-flag')[0];
+  assert.equal(flag.textContent,'waiting');assert.equal(flag.title.split('\n').length,3);
+  assert.match(flag.title,/2 background tasks completes/);
+  assert.equal(flag.title.split('\n')[1],'🔔 waits on not listed · not listed · program not recorded · socket not recorded — not blocking: wakes when that session stops');
+  assert.equal(flag.title.split('\n')[2],'🗺️ map refresh of folder 25a49a99 · since not recorded');
+});
+test('T4.9: unrecorded commands stay generic even when the description names a script; other inputs use the shared preview',async()=>{
+  const task={task_type:'local_bash',description:'oc_seat.sh wait cc-abc: legacy waiter'},c=u4Waiting({legacy:task});
+  const f=fixture(sessionsOf(c));await f.api.list();const flag=()=>find(f.el('sessions-list'),'waiting-flag')[0];
+  assert.equal(flag().textContent,'waiting');
+  assert.equal(flag().title.split('\n')[1],'local_bash: oc_seat.sh wait cc-abc: legacy waiter (command not recorded)');
+  f.api.state.inventory[0].liveState.background_tasks={other:u4Task('printf "hello"',{tool_input:{name:'Bash',command:'printf "hello"',description:'oc_map_refresh.sh 25a49a99'}}),
+    agent:{task_type:'local_agent',subagent_type:'manager-quick',description:'check the interface'}};
+  f.api.inventory();assert.equal(flag().textContent,'waiting','description never feeds a recogniser');
+  assert.equal(flag().title.split('\n')[1],JSON.stringify({command:'printf "hello"',description:'oc_map_refresh.sh 25a49a99'}));
+  assert.equal(flag().title.split('\n')[2],'manager-quick: check the interface');
+});
+test('T4.10: the same mixed tree gives Claude its recorded Doorbell while OpenCode keeps only best-effort waiting',async()=>{
+  const c=u4Waiting({bell:u4Task('oc_seat.sh wait ses_target123')}),lead=ocRow('target123',{id:'ses_target123',program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,
+    title:'[ap:CORE04]-001 ▸ seat · OC target',busy:false,background_tasks:{fake:u4Task('oc_map_refresh.sh 25a49a99')}});
+  const child=ocRow('u4child',{program:'CORE04',kind:'subagent',parentId:lead.id,busy:true});
+  const f=fixture(sessionsOf(c),{opencode:()=>ocEnv([lead,child])});await f.api.list();await f.api.ocList();
+  const claude=find(sidebarItems(f)[0],'waiting-flag')[0];
+  assert.equal(claude.textContent,'🔔 Doorbell');assert.match(claude.title,/waits on OC target · Lead seat · \[ap:CORE04\] · socket not recorded/);
+  const oc=find(f.el('sessions-list'),'oc-item').flatMap(r=>find(r,'waiting-flag'));
+  assert.equal(oc.length,1);assert.equal(oc[0].textContent,'waiting');
+  assert.equal(oc[0].title,'Waiting (best effort): idle, while a session started under it is busy. OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.');
+  assert.doesNotMatch(oc[0].title,/Doorbell|Map refresh|oc_map_refresh\.sh|25a49a99/);
+});
+
+test('U4 waiting details use liveOf on every render, while the shared activity entry alone decides whether to flag',async()=>{
+  const c=u4Waiting({bell:u4Task('oc_seat.sh wait cc-absent')}),f=fixture(sessionsOf(c));await f.api.list();
+  const row=f.api.state.inventory[0];f.api.state.session=row;
+  f.api.state.liveState={primary_turn_open:false,background_tasks:{map:u4Task('oc_map_refresh.sh 25a49a99')}};
+  f.api.state.liveStateAt=f.api.state.inventoryAt+1;const before=f.requests.length;f.api.inventory();
+  const flag=()=>find(f.el('sessions-pinned'),'waiting-flag')[0];
+  // This is a Conductor, not a pinnable Manager: it remains in its program's Running now tree.
+  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🗺️ Map refresh');
+  assert.equal(flag(),undefined);assert.match(sidebarItems(f)[0].textContent,/◌ 1 in background/);
+  f.api.state.liveState.primary_turn_open=true;f.api.inventory();
+  assert.equal(find(f.el('sessions-list'),'waiting-flag').length,0);assert.ok(sidebarItems(f)[0].classList.contains('active'));
+  f.api.state.liveStateAt=f.api.state.inventoryAt-1;f.api.inventory();
+  assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🔔 Doorbell','a stale poll never leaves a cached command label');
+  assert.equal(f.requests.length,before);
+});
+
 test('Reconnect: with nothing selected it opens the newest live Manager; with a selection it finds the same conversation again by identity after a restart',async()=>{
   let gen=1;
   const mk=(n,over)=>({...host,sessionRef:'s'+n+'g'+gen,uuid:U(n),executionId:'cc-'+U(n),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-'+(180+n),
@@ -920,7 +996,7 @@ test('T1.5: a newer listed host record wins over an older selected poll for both
   assert.ok(f.api.state.liveStateAt<f.api.state.inventoryAt);
   const row=sidebarItems(f)[0];
   assert.equal(find(row,'waiting-flag').length,1);assert.match(row.textContent,/◌ 1 in background/);
-  assert.equal(find(row,'waiting-flag')[0].title,'Waiting: its turn is closed, but 1 background task is still open; it is woken when one completes (host evidence).');
+  assert.equal(find(row,'waiting-flag')[0].title,'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its 1 background task completes.\nlocal_bash: description not recorded (command not recorded)');
   assert.equal(row.classList.contains('active'),false);
 });
 test('U1 map entries have the stable keys and shape, count native agents once, and rebuild without touching conversation events',async()=>{

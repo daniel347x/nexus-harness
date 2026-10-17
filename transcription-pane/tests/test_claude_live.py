@@ -212,6 +212,33 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(live['last_retry'], expected)
                 self.assertEqual(live['owner'], 'owned')
 
+    def test_u4_t45_background_command_start_time_and_socket_reach_the_session_row(self):
+        task = {'task_id': 'bash', 'run_id': 'run1', 'task_type': 'local_bash', 'tool_use_id': 'tool1',
+                'tool_input': {'name': 'Bash', 'command': '🌈' * 2000, 'description': 'd' * 300,
+                               'unrelated': 'private'}, 'started_at': 1700000000.5, 'prompt': 'private prompt'}
+        self.host.record.update(background_tasks={'bash': task}, socket='[ap:SOCK04]')
+        before = copy.deepcopy(self.host.record)
+        code, _, inventory = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200)
+        row = inventory['sessions'][0]
+        self.assertEqual(row['socket'], '[ap:SOCK04]', 'non-program sessions carry their socket too')
+        self.assertNotIn('lineage', row)
+        expected = {key: value for key, value in task.items() if key != 'prompt'} | {
+            'tool_input': {'name': 'Bash', 'command': '🌈' * 1024, 'description': 'd' * 256}}
+        self.assertEqual(row['liveState']['background_tasks']['bash'], expected)
+        self.assertEqual(self.host.record, before, 'projection never rewrites the host record')
+        for socket in (None, 42, 's' * 129):
+            with self.subTest(socket=socket):
+                self.assertNotIn('socket', self.reader._inventory_record({**before, 'socket': socket}))
+        self.assertEqual(self.reader._inventory_record({**before, 'socket': 's' * 128})['socket'], 's' * 128)
+        for started_at in ('yesterday', None, True):
+            with self.subTest(started_at=started_at):
+                live = self.reader._live_state({**before, 'background_tasks': {'bad': {
+                    'tool_input': {'name': None, 'command': 42, 'description': []}, 'started_at': started_at}}})
+                self.assertEqual(live['background_tasks']['bad'], {
+                    'tool_input': {'name': '', 'command': '', 'description': ''}})
+        self.assertNotIn('tool_snapshot', [method for method, _ in self.host.calls])
+
     def test_dense_forty_calls_exact_unicode_lexical_raw_no_snapshot_storm(self):
         self.host.user('genuine 🌈')
         huge = '🌈\n\t' * 50000 + 'TAIL'

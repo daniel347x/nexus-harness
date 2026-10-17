@@ -256,6 +256,7 @@ class NativeSession:
         self.control_start_lock = asyncio.Lock()
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
+        self.background_inputs = {}  # bounded tool-use correlation only; background_tasks owns task membership
         self.infrastructure_error = None
         # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
         # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
@@ -843,6 +844,27 @@ class NativeSession:
         elif typ == 'assistant':
             from .context import input_tokens
             message = event.get('message') or {}
+            # Remember only explicit background tool inputs; attach in either native frame order.
+            for block in message.get('content') or []:
+                if not isinstance(block, dict) or block.get('type') != 'tool_use':
+                    continue
+                tool_input = block.get('input')
+                if not isinstance(tool_input, dict) or tool_input.get('run_in_background') is not True:
+                    continue
+                tool_id = block.get('id')
+                if not isinstance(tool_id, str):
+                    continue
+                tool_input = {'name': block.get('name') if isinstance(block.get('name'), str) else '',
+                    'command': tool_input['command'][:1024] if isinstance(tool_input.get('command'), str) else '',
+                    'description': tool_input['description'][:256] if isinstance(tool_input.get('description'), str) else ''}
+                self.background_inputs[tool_id] = tool_input
+                if len(self.background_inputs) > 64:
+                    self.background_inputs.pop(next(iter(self.background_inputs)))
+                tasks = self.record.get('background_tasks') or {}
+                if any(t.get('tool_use_id') == tool_id and 'tool_input' not in t for t in tasks.values()):
+                    self.update(background_tasks={task_id: {**task, 'tool_input': tool_input}
+                        if task.get('tool_use_id') == tool_id and 'tool_input' not in task else task
+                        for task_id, task in tasks.items()})
             if (message.get('stop_reason') and not event.get('parent_tool_use_id') and not event.get('isSidechain')
                     and input_tokens(message.get('usage')) is not None):
                 prior = self.record.get('last_completed_model_call') or {}
@@ -882,7 +904,8 @@ class NativeSession:
                 if not valid_level:
                     self.update(background_level_known=False, protocol_attention=True)
                     return
-                tasks = {t['task_id']: {**t, 'cursor': cursor} for t in level}
+                tasks = {t['task_id']: {**(tasks[t['task_id']] if t['task_id'] in tasks and
+                    tasks[t['task_id']].get('run_id') == t['run_id'] else {}), **t, 'cursor': cursor} for t in level}
                 self.update(background_level_known=True, background_level_cursor=cursor)
                 probe = self.settlement_probe
                 if probe and probe.get('response_frame') and self.frame_number > probe['response_frame']:
@@ -896,6 +919,9 @@ class NativeSession:
                     self.update(background_level_known=False)
                 else:
                     tasks[task_id] = {**event, 'cursor': cursor}
+                    tasks[task_id]['started_at'] = time.time()
+                    if event.get('tool_use_id') in self.background_inputs:
+                        tasks[task_id]['tool_input'] = self.background_inputs[event['tool_use_id']]
             elif sub in ('task_progress', 'task_updated') and task_id:
                 previous = tasks.get(task_id)
                 patch = event.get('patch') or {}

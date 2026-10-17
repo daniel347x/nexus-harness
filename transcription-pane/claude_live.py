@@ -358,7 +358,8 @@ class ClaudeFacade:
 
     def _live_state(self, record):
         # Observations, not guessed busy/idle. Reserve the activity evidence first; task
-        # summaries never expose prompts or turn a dict registry into a detail-limit stub.
+        # summaries keep bounded background tool inputs/start times, never expose prompts or
+        # turn a dict registry into a detail-limit stub.
         # Never requested settings as applied; unknown value shapes keep their handling.
         keys = ('state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
                 'owner', 'initialized', 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
@@ -378,10 +379,24 @@ class ClaudeFacade:
             value = record[key]
             projected = key == 'background_tasks' and isinstance(value, dict)
             if projected:
-                fields = ('task_id', 'run_id', 'task_type', 'status', 'description', 'tool_use_id', 'subagent_type')
+                fields = ('task_id', 'run_id', 'task_type', 'status', 'description', 'tool_use_id', 'subagent_type',
+                          'tool_input', 'started_at')
                 value = {task_id: {field: (detail[:200] if field == 'description' and isinstance(detail, str) else detail)
                                   for field, detail in task.items() if field in fields} if isinstance(task, dict) else task
                          for task_id, task in value.items()}
+                for task in value.values():
+                    if not isinstance(task, dict):
+                        continue
+                    if 'tool_input' in task:
+                        tool_input = task['tool_input']
+                        if isinstance(tool_input, dict):
+                            task['tool_input'] = {field: tool_input[field][:limit]
+                                if isinstance(tool_input.get(field), str) else ''
+                                for field, limit in (('name', None), ('command', 1024), ('description', 256))}
+                        else:
+                            del task['tool_input']
+                    if 'started_at' in task and type(task['started_at']) not in (int, float):
+                        del task['started_at']
                 if len(json.dumps(value, ensure_ascii=False).encode()) > 16 * 1024:
                     value = {task_id: {field: detail for field, detail in task.items()
                                       if field in ('task_id', 'run_id', 'task_type')} if isinstance(task, dict) else task
@@ -674,6 +689,8 @@ class ClaudeFacade:
         lineage = self._lineage(record)
         if lineage:
             summary['lineage'] = lineage  # the program tree's edges (display only)
+        if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
+            summary['socket'] = record['socket']  # launch provenance, including non-program sessions
         if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):
             summary['managerSession'] = labels['manager_session']  # the Manager Session it was started under
         if isinstance(record.get('label'), str) and record['label'].strip():
@@ -771,6 +788,8 @@ class ClaudeFacade:
                         row['managerSession'] = record['managerSession']
                     if record.get('lineage'):
                         row['lineage'] = record['lineage']
+                    if 'socket' in record:
+                        row['socket'] = record['socket']
                     if 'successor' in record:
                         row['successor'] = record['successor']
                     if record.get('reconnectBlocked'):

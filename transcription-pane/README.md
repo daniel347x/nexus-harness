@@ -327,7 +327,13 @@ every *active* root entry — full or quick program, Manager Session or other se
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
 so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. Every active program carries an outline (also on its rows when the
-Show filter flattens the tree). Waiting rows, Managers included, show a small **waiting** flag. OpenCode
+Show filter flattens the tree). Waiting Claude rows, Managers included, show a small **waiting** flag:
+hover for each background task's shared compact command preview and “waiting, not blocked”. Recorded
+`oc_seat.sh wait` / `oc.sh seat wait` commands show **🔔 Doorbell** (target name, role, program and socket;
+“not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first
+eight characters and observed start time). Mixed waits keep **waiting**; missing commands or provenance
+say not recorded / not listed. Commands begin with tasks started after the host's guarded activation restart.
+OpenCode
 rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
 flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟ / ⊞** beside the Show filter collapse or
 expand every program (remembered like the expanders; global ⊞ also opens quiet-Conductor folds). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows. Section chevrons collapse whole groups, and **active only** (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
