@@ -97,8 +97,9 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 ### U04 controls (exact `execution_id` + current integer `generation` required)
 
 `set_model(model)` and `apply_flag_settings(settings:{effortLevel:LEVEL})` / `apply_effort(effort)`
-are Manager-only, settled-turn-boundary operations serialized with Send. Native workers' choices
-stay fixed. Unique native request IDs, authority/intents/replies/readback are durable. A success
+are settled-turn-boundary operations serialized with Send, for the Manager or for a conductor/worker/helper
+whose caller passes a `seat-switch:…` authority (health `seat_settings_switch`; `oc_seat resume` / `oc_steer`
+`--model`/`--variant`); a base never switches. Unique native request IDs, authority/intents/replies/readback are durable. A success
 response is only `replied`, not applied; subsequent `get_settings.applied` must match both model
 and effort. Same-value requests are verified `no_op_applied`. Missing reply stays pending forever;
 refused/unsupported/mismatched/uncertain settings keep Send blocked. Initial launch also requires
@@ -527,8 +528,8 @@ worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mi
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. `--parent-seat`
 takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `wait`, `info`, `socket`,
-`resume` (`--variant`/`--window`/`--land-by` refuse: effort is fixed at launch, the target is the
-host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
+`resume` (`--model anthropic/M`/`--variant V` switch the same conversation first, verified by readback;
+`--window`/`--land-by` refuse: the target is the host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
 `oc_quick --worker quick-opus55-‹level›` (or `quick-fable51-‹level›`) admits the worker against the host and the quota guard
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
