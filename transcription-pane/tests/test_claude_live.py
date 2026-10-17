@@ -168,6 +168,76 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         return ack, result
 
+    def test_u10_inventory_carries_current_host_window_without_guessing_or_stale_fallback(self):
+        original = self.host.call
+        window = 14
+
+        def call(method, **params):
+            if method == 'health':
+                return {'list_window_days': window}
+            return original(method, **params)
+
+        with patch.object(self.host, 'call', side_effect=call):
+            for value, expected in [(14, 14), (28, 28), (7.5, 7.5), (None, None),
+                                    ('14', None), (True, None), (0, None), (-1, None),
+                                    (float('nan'), None), (float('inf'), None)]:
+                window = value
+                code, _, inventory = self.request('/api/claude/sessions')
+                self.assertEqual(code, 200, inventory)
+                self.assertIn('listWindowDays', inventory)
+                self.assertEqual(inventory['listWindowDays'], expected)
+                self.assertEqual(inventory['sessions'][0]['executionId'], EX)
+        # An older host can answer health without this optional field.
+        with patch.object(self.host, 'call', side_effect=lambda method, **params:
+                          {} if method == 'health' else original(method, **params)):
+            code, _, inventory = self.request('/api/claude/sessions')
+            self.assertEqual(code, 200)
+            self.assertIsNone(inventory['listWindowDays'])
+
+    def test_u10_health_outage_is_cosmetic_and_does_not_refuse_the_inventory(self):
+        original = self.host.call
+
+        def call(method, **params):
+            if method == 'health':
+                raise OSError('health unavailable fixture')
+            return original(method, **params)
+
+        with patch.object(self.host, 'call', side_effect=call):
+            code, _, inventory = self.request('/api/claude/sessions')
+            self.assertEqual(code, 200, inventory)
+            self.assertIn('listWindowDays', inventory)
+            self.assertIsNone(inventory['listWindowDays'])
+            self.assertEqual(inventory['sessions'][0]['executionId'], EX)
+        self.host.offline = True
+        code, _, inventory = self.request('/api/claude/sessions')
+        self.assertEqual(code, 200, inventory)
+        self.assertIsNone(inventory['listWindowDays'])
+        self.assertTrue(any(d.get('source') == 'host' for d in inventory['diagnostics']))
+
+    def test_u10_window_is_read_once_per_fresh_inventory_never_per_member_or_page(self):
+        original = self.host.call
+        health_calls = []
+        records = [{**self.host.record, 'execution_id': 'cc-' + str(n), 'native_uuid': str(n)}
+                   for n in range(65)]
+
+        def call(method, **params):
+            if method == 'health':
+                health_calls.append(method)
+                return {'list_window_days': 14}
+            return records if method == 'list' else original(method, **params)
+
+        with patch.object(self.host, 'call', side_effect=call):
+            first = self.reader.sessions()
+            self.assertEqual(first.get('listWindowDays'), 14)
+            self.assertEqual(len(first['sessions']), 64)
+            self.assertEqual(len(health_calls), 1)
+            second = self.reader.sessions(cursor=first['nextCursor'])
+            self.assertEqual(len(second['sessions']), 1)
+            self.reader.sessions(cursor=second['nextCursor'])
+            self.assertEqual(len(health_calls), 1)
+            self.reader.sessions()
+            self.assertEqual(len(health_calls), 2, 'no retained setting cache between inventories')
+
     def test_u1_t16_live_state_projects_background_tasks_before_metadata_budget(self):
         task = {'task_id': 'a1', 'run_id': 'run1', 'task_type': 'local_agent', 'status': 'running',
                 'description': '🌈' * 250, 'tool_use_id': 'tool1', 'subagent_type': 'manager-quick',

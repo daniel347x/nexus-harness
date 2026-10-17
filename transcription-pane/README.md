@@ -325,16 +325,22 @@ wrong parent.**
 
 Every full/quick program root, in Running now or its home section, also has three fixed-width,
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
-count, a yellow duration bar (<10m / <1h / <3h / <8h / <24h / 1d+) with a short label (`40m`, `9.3h`,
-`1.6d`), and age from the start (`today`, `1d`–`6d`, then whole weeks; Eastern calendar days). Only
-the new age label dims with age; the name and dim second line are unchanged. The root hover starts
+count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
+for a known duration) with a short label (`40m`, `9.3h`, `1.6d`), and age from the start (`today`,
+`1d`–`6d`, then whole weeks; Eastern calendar days). The root name also fades linearly with this
+first-turn age, from today's title colour to the dim second line's colour at the host's list window
+(`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
+that readable floor beyond the window. A missing/invalid window or unknown start leaves the name's
+original colour. The age label and dim second line are unchanged. The root hover starts
 with the program's first/latest times on two lines, keeping its old text below. These are recomputed
 once per inventory from listed members: Claude's own `turnFacts.firstAt`/`lastAt` (creation stamp
 estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt,idleAt)` as a turn-time
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
 and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
 as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
-not reset age. No extra request or timer is added.
+not reset age or brighten the name. The pane reads health once per fresh host inventory, never per
+program or continuation; an older/unavailable health reply disables fading without blocking rows.
+No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
 Expanders per program, Conductor and seat are remembered in this browser
 (`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed

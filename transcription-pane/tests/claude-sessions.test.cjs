@@ -82,14 +82,14 @@ test('U7.3 markup: collapse-all describes home sections and the Running now exce
   assert.match(html,/<button id="sessions-collapse" class="icon" title="Collapse every program and home section; keep Running now visible" aria-label="Collapse programs and home sections">⊟<\/button>/);
   assert.match(html,/<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞<\/button>/);
 });
-test('U9.CSS: new root meters alone own fixed right-aligned cells, log fills and age colours; the original program styles remain exact',()=>{
+test('U9.CSS: root meters keep fixed right-aligned cells, continuous fill and age colours; the original program styles remain exact',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(css,/\.program-meters \{ flex:none; display:inline-grid; grid-template-columns:var\(--program-meter-count-width\) var\(--program-meter-duration-width\) var\(--program-meter-age-width\);[^}]*font:400 var\(--program-meter-fs\)\/1\.45 var\(--mono\);[^}]*text-align:right;/);
   assert.match(css,/--program-meter-count-width:7ch; --program-meter-duration-width:9ch; --program-meter-age-width:5ch/);
   assert.match(css,/\.program-meter-count,\.program-meter-duration \{ display:flex; justify-content:flex-end;/);
   assert.match(css,/\.program-count-block \{[^}]*background:var\(--program-meter-block\)/);
-  assert.match(css,/\.program-duration-bar \{[^}]*width:calc\(100% \* var\(--program-duration-step,0\) \/ 6\); background:var\(--program-meter-yellow\)/);
-  for(let n=1;n<=6;n++)assert.ok(css.includes('.program-duration-bar[data-bucket="'+n+'"] { --program-duration-step:'+n+'; }'));
+  assert.match(css,/\.program-duration-bar \{[^}]*width:calc\(100% \* var\(--program-duration-fraction,0\)\); background:var\(--program-meter-yellow\)/);
+  assert.doesNotMatch(css,/--program-duration-step|\.program-duration-bar\[data-bucket=/);
   for(const age of ['today','yesterday','recent','old'])assert.ok(css.includes('.program-meter-age[data-age='+age+'] { color:var(--program-age-'+age+'); }'));
   assert.match(css,/--program-meter-live-space:13px/);assert.match(css,/\.program-meter-tail \{ flex:none; width:var\(--program-meter-live-space\); \}/);
   for(const rule of [
@@ -103,6 +103,21 @@ test('U9.CSS: new root meters alone own fixed right-aligned cells, log fills and
   ])assert.ok(css.includes(rule),'existing rule unchanged: '+rule);
   const newRules=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/program-meter|program-count-block|program-duration/.test(m[1]));
   assert.ok(newRules.every(m=>!/(?:^|,)\s*\.program(?:-head|-title|-meta|-fold)?(?:\s|$|[:>])/.test(m[1].trim())),'no new rule restyles an old element');
+});
+test('U10.CSS fade: the new root-name rule changes colour only, mixing the unchanged title and meta endpoints',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/\.program-name-age \{ color:color-mix\(in srgb, var\(--program-title\), var\(--program-meta\) var\(--program-name-fade\)\); \}/);
+  assert.equal((css.match(/\.program-name-age\s*\{/g)||[]).length,1);
+  const users=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('--program-name-fade'));
+  assert.equal(users.length,1);assert.equal(users[0][1].trim().split('\n').at(-1),'.program-name-age');
+  assert.match(css,/--program-title:#e6eaf0; --program-meta:#7d8594;/,'original endpoints remain exact; 100% meta is never dimmer than meta');
+  assert.doesNotMatch(users[0][2],/opacity|filter|font|padding|margin|transition|animation/);
+});
+test('U10.CSS bar: only the duration fill changes; its 18px track, height and yellow remain exact',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.ok(css.includes('.program-duration-bar { display:block; height:3px; width:calc(100% * var(--program-duration-fraction,0)); background:var(--program-meter-yellow); }'));
+  assert.ok(css.includes('.program-duration-track { display:flex; justify-content:flex-end; align-items:center; width:18px; flex:none; }'));
+  assert.doesNotMatch(css,/--program-duration-step|\.program-duration-bar\[data-bucket=/);
 });
 test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
   const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);

@@ -49,7 +49,7 @@
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null,
-      inventory:[], liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      inventory:[], listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
@@ -530,9 +530,9 @@
     //   id=opc-pane@programFacts,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One fresh program aggregate from listed members only: Claude turn ledger with creation fallback for starts, OpenCode session-stamp estimates; any unknown member endpoint keeps that program endpoint and duration unknown, never a short scanned prefix. No reads or carried state.,
+    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints, first-turn age fading over the host-reported list window, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
     // ]
-    function programFacts(members,now) {
+    function programFacts(members,now,listWindowDays) {
       const stamp=v=>typeof v==='number' && Number.isFinite(v) && v>0 && Number.isFinite(new Date(v*1000).getTime())?v:null;
       let first=Infinity,last=-Infinity,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
       for(const {backend,row} of members) {
@@ -554,12 +554,14 @@
       }
       const firstAt=missingStarts?null:first,lastAt=missingEnds?null:last;
       const duration=firstAt!==null && lastAt!==null?lastAt-firstAt:null;
-      const durationBucket=duration===null?0:1+[600,3600,10800,28800,86400].filter(edge=>duration>=edge).length;
+      // The existing 18px track: at least 2px when known, square-root growth through four days.
+      const durationFraction=duration===null?0:Math.max(1/9,Math.sqrt(Math.min(duration,4*86400)/(4*86400)));
       const short=n=>n.toFixed(1).replace(/\.0$/,'');
       const durationLabel=duration===null?'—':duration<60?'<1m':duration<3600?Math.floor(duration/60)+'m':duration<86400?short(duration/3600)+'h':short(duration/86400)+'d';
       // Eastern calendar days, not 24-hour spans: yesterday stays yesterday over a DST change.
       const day=seconds=>{const parts={};for(const p of new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'numeric',day:'numeric'}).formatToParts(new Date(seconds*1000)))parts[p.type]=p.value;return Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day))/86400000;};
       const ageDays=firstAt===null || firstAt>now?null:day(now)-day(firstAt);
+      const nameFade=ageDays===null || typeof listWindowDays!=='number' || !Number.isFinite(listWindowDays) || listWindowDays<=0?null:Math.min(1,ageDays/listWindowDays);
       const ageLabel=ageDays===null?'—':ageDays===0?'today':ageDays<7?ageDays+'d':Math.floor(ageDays/7)+'w';
       const ageBucket=ageDays===null?'unknown':ageDays===0?'today':ageDays===1?'yesterday':ageDays<7?'recent':'old';
       const why='unknown'+(scanning?' ('+scanning+' transcript'+(scanning===1?'':'s')+' still being read)':'');
@@ -567,16 +569,16 @@
         opencode?'OpenCode: session creation to max(updated, idle) stamps — estimates of turns, not exact message times.':null,
         missingStarts?missingStarts+' member start(s) unknown.':null,missingEnds?missingEnds+' member end(s) '+why+'.':null,
         'Listed sessions only; duration ends at latest turn, never the seal or the current time.'].filter(Boolean).join('\n');
-      return {firstAt,lastAt,duration,durationBucket,durationLabel,ageDays,ageLabel,ageBucket,why,basis};
+      return {firstAt,lastAt,duration,durationFraction,durationLabel,ageDays,ageLabel,ageBucket,nameFade,why,basis};
     }
 
     // @beacon[
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Program structure across Claude Code and OpenCode: Conductors by number → seats → helpers; unlisted parents never hide a row. Builds one fresh inventory-only time aggregate per program beside its member count; inventory derives live/active from the activity map.,
+    //   comment=Program structure across Claude Code and OpenCode: Conductors → seats → helpers; unlisted parents never hide a row. Builds fresh program facts including first-turn fade over the inventory's host list window and the duration scale; inventory derives live/active from the activity map.,
     // ]
-    function lineageTree(claudeRows,ocRows=[]) {
+    function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
       const programs=new Map(),byId=new Map(),items=[];
       const program=core=>{if(!programs.has(core))programs.set(core,{core,key:'p:'+core,slots:new Map(),top:[],members:[]});return programs.get(core);};
       for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' && /^[A-Z0-9]{6}$/.test(row.lineage?.program || ''))
@@ -621,7 +623,7 @@
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
         p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
-        p.facts=programFacts(p.members,now);
+        p.facts=programFacts(p.members,now,listWindowDays);
       }
       const ancestors=new Map();
       for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
@@ -887,7 +889,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program time aggregates; adds aligned count/duration/start-age cells and first-two-line hovers without changing existing program details, styles or controls. Reachable ribbons, command-only Waiting flags, pointer holds, structural sections, home stubs/counts/paging and saved expanders stay intact.,
+    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program facts once; aligned meters use the square-root duration scale and only root-name colour fades from first turn over the host list window. Existing details, controls, age labels, ribbons, Waiting flags, pointer holds, stubs and paging stay intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -907,7 +909,7 @@
         primaries.find(p=>p.sessionRef===watched.sessionRef) || primaries.find(p=>p.uuid && p.uuid===watched.uuid) || null;
       const block=$('subagents-block');let placed=false;
       // Program sessions (host rows with launch labels, and OpenCode's program rows) form one tree per program.
-      const tree=lineageTree(primaries,state.oc.rows),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
+      const tree=lineageTree(primaries,state.oc.rows,state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
       state.activity=sidebarActivity(tree,roots);
@@ -1041,20 +1043,22 @@
         const open=viewOpen(p.key,p.live || p.active,entry),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
         box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // the outline: visible even when collapsed or scrolled
         const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
-        title.append(element('span',p.title,'name-text'));
+        const facts=p.facts,name=element('span',p.title,'name-text');
+        if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}
+        title.append(name);
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         const minimal=keys.every(key=>viewOpen(key,key===p.key?p.live || p.active:!key.startsWith('fold:'),entry)===minimalOpen(key));
         const fold=element('span',minimal?'⊞':'⊟','program-fold');fold.title=minimal?'Open everything in this program':'Fold to what is active: everything busy or waiting stays visible';
         pressable(fold,()=>{if(!minimal)for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(keys,minimal?true:minimalOpen,entry);inventory();});title.append(fold);
-        const facts=p.facts,meters=element('span',undefined,'program-meters');
+        const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
         const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
         blocks.setAttribute('aria-hidden','true');for(let i=0;i<countBucket;i++)blocks.append(element('span',undefined,'program-count-block'));
         count.append(blocks,element('span',String(p.count),'program-meter-value'));count.title=p.count+' listed sessions · count blocks: 1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+.';
         const duration=element('span',undefined,'program-meter-duration'),track=element('span',undefined,'program-duration-track'),bar=element('span',undefined,'program-duration-bar');
-        bar.dataset.bucket=String(facts.durationBucket);track.setAttribute('aria-hidden','true');track.append(bar);duration.append(track,element('span',facts.durationLabel,'program-duration-label'));
+        bar.setAttribute('style','--program-duration-fraction:'+facts.durationFraction);track.setAttribute('aria-hidden','true');track.append(bar);duration.append(track,element('span',facts.durationLabel,'program-duration-label'));
         const basis=facts.basis+(state.oc.stale && p.members.some(m=>m.backend==='opencode')?'\nOpenCode unavailable: its stamps are last known.':'');
-        duration.title='Duration: '+(facts.duration===null?facts.why:facts.durationLabel)+' · first to latest turn. Bar: <10m / <1h / <3h / <8h / <24h / 1d+.\n'+basis;
+        duration.title='Duration: '+(facts.duration===null?facts.why:facts.durationLabel)+' · first to latest turn. Bar: square-root scale, capped at 4 days; known durations fill at least 2 of 18 px.\n'+basis;
         const age=element('span',facts.ageLabel,'program-meter-age');age.dataset.age=facts.ageBucket;
         age.title='Age from program start: '+(facts.ageDays===null?'unknown':facts.ageDays+' Eastern calendar day(s)')+'; later follow-ups do not reset it.\n'+basis;
         meters.append(count,duration,age);title.append(meters);
@@ -1241,12 +1245,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reads the WHOLE session inventory (the server's bounded pages, back to back) so every group in the sidebar is complete; the first scan fills in as it arrives, a refresh swaps the finished list at once and a failed one keeps the last complete list.,
+    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting, failure retains the last complete inventory. Missing settings disable root-name fading, never invent a window.,
     // ]
     async function list() {
       state.inventoryBusy=true;
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
-      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length;let cursor=null,pages=0,status='';
+      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length;let cursor=null,pages=0,status='',listWindowDays=null;
       try {
         do {
           const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
@@ -1256,17 +1260,18 @@
           for(const row of data.sessions) {
             if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           }
+          if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           if(++pages>=INVENTORY_PAGES && cursor)throw new Error('inventory longer than '+INVENTORY_PAGES+' server pages; showing what was read');
           // The first scan fills the list as it arrives; a refresh replaces it only when complete.
-          if(first && cursor){state.inventory=rows.slice();state.listPartial=true;inventory();}
+          if(first && cursor){state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();}
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
-        state.inventory=rows;state.listPartial=false;state.listRetry=0;state.inventoryAt=Date.now();inventory();
+        state.inventory=rows;state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=Date.now();inventory();
         message('sessions-status',`${status} · ${rows.length} sessions · the whole inventory (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration){
-        if(first && rows.length){state.inventory=rows;inventory();}
+        if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         // Another pane tab restarting the server's scan answers 409: try again shortly, not in ten seconds.
         if(e.code===409)state.listRetry=(state.listRetry || 0)+1;
         message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}

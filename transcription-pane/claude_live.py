@@ -736,6 +736,12 @@ class ClaudeFacade:
 
     @reader_operation
     def sessions(self, cursor=None, storeRef=None, workspace=None):
+        """Page the inventory; its first page carries the host's current list-window setting.
+
+        Read health once per fresh host inventory, not per member or continuation. An older
+        host, malformed setting or health outage leaves name fading off, never blocks rows.
+        """
+        list_window_days = None
         with self.lock:
             if cursor in self.handles:
                 stage, native_cursor, position, snapshot, filters = self._get_live(cursor, 'inventory')
@@ -753,6 +759,13 @@ class ClaudeFacade:
                     # _inventory_cursor bounds the retained host state.
                     try:
                         records = self._host_list()
+                        try:
+                            health = self._call('health')
+                            window = health.get('list_window_days') if isinstance(health, dict) else None
+                            if type(window) in (int, float) and math.isfinite(window) and window > 0:
+                                list_window_days = window
+                        except ReaderError:
+                            pass  # Cosmetic metadata must not refuse an otherwise readable list.
                         # Live ready writable Managers lead the inventory (newest first), and an
                         # ended Manager names its newest ready same-cwd replacement as metadata.
                         # No record-count cap: the host's own transport bound is the limit.
@@ -767,6 +780,7 @@ class ClaudeFacade:
                                        state='unmanaged-history')
                         native['diagnostics'].append({'source': 'host', 'status': error.status,
                                                       'message': str(error)})
+                        native['listWindowDays'] = None
                         return native
             if stage == 'host' and position < len(records):
                 rows = []
@@ -815,9 +829,10 @@ class ClaudeFacade:
                 return envelope(sessions=rows, diagnostics=[], hasMore=more,
                     nextCursor=self._inventory_cursor((next_stage, None, end), snapshot, records,
                                                       (storeRef, workspace)) if more else None,
-                    status='discovering' if more else 'complete')
+                    status='discovering' if more else 'complete', listWindowDays=list_window_days)
             if storeRef == self.store_ref:
-                return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete')
+                return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete',
+                                listWindowDays=list_window_days)
             native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
             visible = []
             owners = {r.get('native_uuid'): r for r in records}
@@ -881,6 +896,8 @@ class ClaudeFacade:
                         'message': 'Separate native history of this host UUID; not the live target.'}
                 visible.append(row)
             native['sessions'] = visible
+            if not cursor:
+                native['listWindowDays'] = list_window_days
             if native['hasMore']:
                 native['nextCursor'] = self._inventory_cursor(('native', native['nextCursor'], 0), snapshot,
                                                               records, (storeRef, workspace))

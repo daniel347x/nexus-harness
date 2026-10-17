@@ -155,6 +155,8 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .program-head > .tree-toggle { left:0; top:3px; }
 .program-title { display:flex; min-width:0; color:var(--program-title); font-weight:650; }
 .program-title > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+/* First-turn age changes the root name's colour only; the existing meta colour is its floor. */
+.program-name-age { color:color-mix(in srgb, var(--program-title), var(--program-meta) var(--program-name-fade)); }
 /* an active program (a session's turn open, or waiting): one rectangle around the whole program, collapsed or not */
 .program.active-program { outline:1.5px solid var(--active-outline); outline-offset:-1px; border-radius:5px; }
 .session-item.in-active-program { box-shadow:inset 0 0 0 1px var(--active-outline); }
@@ -170,13 +172,7 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .program-count-blocks { display:inline-flex; justify-content:flex-end; align-items:center; gap:1px; width:17px; flex:none; }
 .program-count-block { display:block; width:2px; height:7px; background:var(--program-meter-block); }
 .program-duration-track { display:flex; justify-content:flex-end; align-items:center; width:18px; flex:none; }
-.program-duration-bar { display:block; height:3px; width:calc(100% * var(--program-duration-step,0) / 6); background:var(--program-meter-yellow); }
-.program-duration-bar[data-bucket="1"] { --program-duration-step:1; }
-.program-duration-bar[data-bucket="2"] { --program-duration-step:2; }
-.program-duration-bar[data-bucket="3"] { --program-duration-step:3; }
-.program-duration-bar[data-bucket="4"] { --program-duration-step:4; }
-.program-duration-bar[data-bucket="5"] { --program-duration-step:5; }
-.program-duration-bar[data-bucket="6"] { --program-duration-step:6; }
+.program-duration-bar { display:block; height:3px; width:calc(100% * var(--program-duration-fraction,0)); background:var(--program-meter-yellow); }
 .program-duration-label { min-width:4ch; }
 .program-meter-age[data-age=today] { color:var(--program-age-today); }
 .program-meter-age[data-age=yesterday] { color:var(--program-age-yesterday); }

@@ -963,11 +963,11 @@ test('U9.B1: every count edge uses the same listed count as program-meta and one
     assert.match(meter.title,new RegExp('^'+count+' listed sessions'));
   }
 });
-test('U9.B2: duration bucket boundaries and short labels distinguish minutes, hours and days without counting idle age',()=>{
+test('U9.B2: duration and short labels survive the continuous scale without counting idle age',()=>{
   const f=fixture();f.setNow(2000000000000);
-  for(const [seconds,bucket,label] of [[0,1,'<1m'],[59,1,'<1m'],[60,1,'1m'],[120,1,'2m'],[599,1,'9m'],[600,2,'10m'],[2400,2,'40m'],[3599,2,'59m'],[3600,3,'1h'],[10799,3,'3h'],[10800,4,'3h'],[28799,4,'8h'],[28800,5,'8h'],[33480,5,'9.3h'],[86399,5,'24h'],[86400,6,'1d'],[138240,6,'1.6d'],[172800,6,'2d']]) {
+  for(const [seconds,label] of [[0,'<1m'],[59,'<1m'],[60,'1m'],[120,'2m'],[599,'9m'],[600,'10m'],[2400,'40m'],[3599,'59m'],[3600,'1h'],[10799,'3h'],[10800,'3h'],[28799,'8h'],[28800,'8h'],[33480,'9.3h'],[86399,'24h'],[86400,'1d'],[138240,'1.6d'],[172800,'2d']]) {
     const p=f.api.lineageTree([cond(300,'U9DURA',1,{turnFacts:u9Facts(1000000,1000000+seconds)})]).programs[0];
-    assert.ok(p.facts,'one aggregate exists at '+seconds);assert.equal(p.facts.duration,seconds);assert.equal(p.facts.durationBucket,bucket,'bar edge at '+seconds);assert.equal(p.facts.durationLabel,label,'label at '+seconds);
+    assert.ok(p.facts,'one aggregate exists at '+seconds);assert.equal(p.facts.duration,seconds);assert.ok(p.facts.durationFraction>0 && p.facts.durationFraction<=1,'known duration has a visible bounded fill at '+seconds);assert.equal(p.facts.durationLabel,label,'label at '+seconds);
   }
 });
 test('U9.B3: age comes from the first turn in Eastern calendar days, with midnight, week and DST edges',()=>{
@@ -1031,7 +1031,7 @@ test('U9.unknown: a scanning Claude member never creates a falsely short duratio
   const first=at('2026-10-15T23:02:00Z'),c=cond(300,'U9SCAN',1,{createdAt:first,turnFacts:u9Facts(first,first+120)});
   const scanning=seat(301,{program:'U9SCAN',kind:'seat',conductorN:1},{createdAt:first+10,turnFacts:u9Facts(first+10,null,'scanning'),liveState:{last_activity_at:first+20}});
   const f=fixture(sessionsOf(c,scanning));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
-  let p=f.api.state.tree.programs[0];assert.ok(p.facts);assert.equal(p.facts.firstAt,first);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);assert.equal(p.facts.durationBucket,0);
+  let p=f.api.state.tree.programs[0];assert.ok(p.facts);assert.equal(p.facts.firstAt,first);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);assert.equal(p.facts.durationFraction,0);
   const head=()=>find(f.el('sessions-list'),'program-head')[0];assert.equal(find(head(),'program-meter-duration')[0].textContent,'—');assert.match(head().title,/^First: .*\nlast turn: unknown \(1 transcript still being read\)\n/);assert.match(find(head(),'program-meter-duration')[0].title,/still being read/);
   scanning.turnFacts=u9Facts(first+10,first+172800);f.api.state.inventory=[c,scanning];const reads=f.requests.length;f.api.inventory();p=f.api.state.tree.programs[0];
   assert.equal(p.facts.duration,172800);assert.equal(find(head(),'program-meter-duration')[0].textContent,'2d');assert.equal(f.requests.length,reads);
@@ -1063,6 +1063,80 @@ test('U9.placement: Running now and reopened home roots keep aligned cells after
   running().onclick({stopPropagation(){}});assert.equal(running().getAttribute('aria-expanded'),'false');assert.equal(find(running(),'rollup-badge')[0].textContent,'1 busy');
   f.api.setSidebarHover(true);quick.liveState={primary_turn_open:false};f.api.state.inventory=[quick,full];f.api.inventory();assert.ok(group('Running now'));assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
   f.api.setSidebarHover(false);assert.equal(group('Running now'),undefined);assert.equal(find(group('Quick programs'),'program-head').length,1);assert.equal(find(group('Quick programs'),'session-stub').length,0);
+});
+
+test('U10.fade monotonic: first-turn age fades linearly to the meta-colour floor at the window and never beyond it',async()=>{
+  const now=at('2026-10-17T16:00:00Z');let previous=-1;
+  for(const [days,expected] of [[0,0],[1,1/14],[3,3/14],[7,.5],[13,13/14],[14,1],[28,1],[100,1]]) {
+    const start=now-days*86400,row=cond(400,'U10AGE',1,{createdAt:start,turnFacts:u9Facts(start,start+60)});
+    const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],status:'complete',hasMore:false,listWindowDays:14}):undefined);
+    f.setNow(now*1000);await f.api.list();const facts=f.api.state.tree.programs[0].facts;
+    assert.equal(facts.nameFade,expected,'fade at '+days+' days');assert.ok(facts.nameFade>=previous);previous=facts.nameFade;
+    const name=find(f.el('sessions-list'),'program-title')[0].children[0];
+    assert.equal(name.classList.contains('program-name-age'),true);assert.equal(name.getAttribute('style'),'--program-name-fade:'+expected*100+'%');
+    assert.equal(find(f.el('sessions-list'),'program-meter-age')[0].textContent,facts.ageLabel,'the existing age label stays');
+  }
+});
+test('U10.fade setting: two host windows change the same first-complete inventory and an absent or invalid setting restores today colour',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,row=cond(400,'U10SET',1,{createdAt:start,turnFacts:u9Facts(start,start+60)});let window=14;
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],status:'complete',hasMore:false,...(window===undefined?{}:{listWindowDays:window})}):undefined);f.setNow(now*1000);
+  for(const [setting,expected] of [[14,.5],[28,.25],[7,1],[undefined,null],[null,null],[0,null],[-1,null],['14',null],[true,null]]) {
+    window=setting;await f.api.list();assert.equal(f.api.state.tree.programs[0].facts.nameFade,expected,'setting '+setting);
+    const name=find(f.el('sessions-list'),'program-title')[0].children[0];
+    assert.equal(name.classList.contains('program-name-age'),expected!==null);
+    assert.equal(name.getAttribute('style'),expected===null?undefined:'--program-name-fade:'+expected*100+'%');
+  }
+  assert.ok(f.requests.every(([url])=>url==='/api/claude/sessions'),'no per-program or separate browser setting read');
+});
+test('U10.fade first turn: a rare follow-up changes latest and duration but never brightens the program name',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),start=now-10*86400,row=cond(400,'U10OLD',1,{createdAt:start,turnFacts:u9Facts(start,start+300)});
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[row],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
+  const first=f.api.state.tree.programs[0].facts;assert.equal(first.nameFade,10/14);
+  row.turnFacts=u9Facts(start,now);await f.api.list();const next=f.api.state.tree.programs[0].facts;
+  assert.notEqual(first,next,'fresh aggregate, not a cached fade');assert.equal(next.firstAt,start);assert.equal(next.lastAt,now);assert.equal(next.nameFade,first.nameFade);assert.notEqual(next.duration,first.duration);
+});
+test('U10.fade unknown: any unknown or future first turn leaves exactly the inherited name colour, even with a window',async()=>{
+  const now=at('2026-10-17T16:00:00Z');
+  for(const [createdAt,facts] of [[null,undefined],['bad',u9Facts(null,now)],[now+86400,u9Facts(now+86400,now+86460)]]) {
+    const rows=[cond(400,'U10UNK',1,{createdAt:now-86400,turnFacts:u9Facts(now-86400,now)}),seat(401,{program:'U10UNK',kind:'seat',conductorN:1},{createdAt,turnFacts:facts})];
+    // The future-start case is isolated: a known older member would honestly supply the minimum.
+    if(typeof createdAt==='number')rows.shift();
+    const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
+    assert.equal(f.api.state.tree.programs[0].facts.nameFade,null);const name=find(f.el('sessions-list'),'program-title')[0].children[0];
+    assert.equal(name.classList.contains('program-name-age'),false);assert.equal(name.getAttribute('style'),undefined);assert.equal(find(f.el('sessions-list'),'program-meter-age')[0].textContent,'—');
+  }
+});
+test('U10.fade scope: only Running-now and home root names fade on both backends, never member rows or stubs',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,quick=cond(400,'U10RUN',1,{createdAt:start,turnFacts:u9Facts(start,start+300),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const oc=ocRow('u10home',{program:'U10HOM',kind:'conductor',conductorN:1,quickProgram:false,createdAt:start,updatedAt:start+14.1*3600,idleAt:start+14.1*3600});
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quick,host],status:'complete',hasMore:false,listWindowDays:14}):undefined,{opencode:()=>({...ocEnv([oc]),windowDays:45})});f.setNow(now*1000);await f.api.list();await f.api.ocList();
+  assert.equal(f.api.state.tree.programs.find(p=>p.core==='U10HOM').facts.nameFade,.5,'OpenCode roots share the host setting, not their separate 45-day filter');
+  for(const title of find(f.el('sessions-list'),'program-title'))assert.equal(title.children[0].getAttribute('style'),'--program-name-fade:50%');
+  assert.equal(find(f.el('sessions-list'),'program-title').length,2);assert.equal(find(f.el('sessions-list'),'session-stub').length,1);
+  for(const root of [...sidebarItems(f),...find(f.el('sessions-list'),'oc-item'),...find(f.el('sessions-list'),'session-stub')]) {
+    const walk=n=>{assert.equal(n.classList.contains('program-name-age'),false);assert.equal(n.getAttribute('style'),undefined);for(const child of n.children)walk(child);};walk(root);
+  }
+  const reads=[f.requests.length,f.ocRequests.length];f.api.inventory();assert.deepEqual([f.requests.length,f.ocRequests.length],reads,'ordinary rebuild never reads settings');
+});
+test('U10.fade inventory: first-page setting survives paging; refresh swaps rows and span together and a failed refresh retains both',async()=>{
+  const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,row=cond(400,'U10PAG',1,{createdAt:start,turnFacts:u9Facts(start,start+60)});let window=14,fail=false;
+  const f=fixture(url=>{if(!url.startsWith('/api/claude/sessions'))return;if(url.includes('cursor=')){if(fail)throw new Error('offline page');return env({sessions:[host],status:'complete',hasMore:false});}return env({sessions:[row],status:'discovering',hasMore:true,nextCursor:'next',listWindowDays:window});});f.setNow(now*1000);await f.api.list();
+  assert.equal(f.api.state.tree.programs[0].facts.nameFade,.5,'cold complete inventory uses first-page setting');
+  window=28;fail=true;await f.api.list();assert.equal(f.api.state.tree.programs[0].facts.nameFade,.5,'failed refresh cannot mix new span into old inventory');
+  fail=false;await f.api.list();assert.equal(f.api.state.tree.programs[0].facts.nameFade,.25);
+});
+test('U10.bar: 5 minutes is visible, 14.1 hours and 2.5 days have clear gaps, four days caps, labels and tooltip stay honest',async()=>{
+  const lengths=[];
+  for(const [seconds,label,px] of [[0,'<1m',2],[300,'5m',2],[50760,'14.1h',6.898369372921191],[216000,'2.5d',14.230249470757707],[345600,'4d',18],[864000,'10d',18]]) {
+    const row=cond(400,'U10BAR',1,{createdAt:1000000,turnFacts:u9Facts(1000000,1000000+seconds)}),f=fixture(sessionsOf(row));f.setNow(2000000000000);await f.api.list();
+    const facts=f.api.state.tree.programs[0].facts;assert.equal(typeof facts.durationFraction,'number','continuous fraction exists');assert.ok(Math.abs(facts.durationFraction*18-px)<.001,'length at '+seconds);lengths.push(facts.durationFraction*18);
+    const meter=find(f.el('sessions-list'),'program-meter-duration')[0],bar=find(meter,'program-duration-bar')[0];
+    assert.equal(bar.getAttribute('style'),'--program-duration-fraction:'+facts.durationFraction);assert.equal(bar.dataset.bucket,undefined);assert.equal(meter.textContent,label);
+    assert.match(meter.title,/Bar: square-root scale, capped at 4 days; known durations fill at least 2 of 18 px\./);assert.doesNotMatch(meter.title,/<10m \/ <1h/);
+  }
+  assert.ok(lengths[1]>0 && lengths[1]<3);assert.ok(lengths[2]-lengths[1]>4);assert.ok(lengths[3]-lengths[2]>7,'long runs differ by over seven pixels on the unchanged track');
+  const row=cond(400,'U10BAR',1,{createdAt:1000000,turnFacts:u9Facts(1000000,null,'scanning')}),f=fixture(sessionsOf(row));await f.api.list();
+  assert.equal(f.api.state.tree.programs[0].facts.durationFraction,0);assert.equal(find(f.el('sessions-list'),'program-duration-bar')[0].getAttribute('style'),'--program-duration-fraction:0');assert.equal(find(f.el('sessions-list'),'program-duration-label')[0].textContent,'—');
 });
 
 test('T1.1: a busy helper rolls up through its lead and Conductor only when their tree is hidden',async()=>{
