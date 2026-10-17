@@ -267,6 +267,8 @@ test('default prompt separates chat history from the draft, requests document fo
   assert.match(system, /a handful at most/);
   const fence = read('REFINE_DEFAULT_FINAL_FENCE');
   assert.match(fence, /a final line of a few emojis, only when the speaker directly asked\nyou for it/);
+  assert.match(system, /may also be STANDING/);
+  assert.match(fence, /a standing request counts/);
 });
 
 test('all four saved prompt overrides stay intact; the fixed draft fences cannot be lost by an older override', async () => {
