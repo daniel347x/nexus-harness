@@ -329,7 +329,7 @@ open in `background_tasks`: it is woken when one completes); a program is active
 so the whole program moves there, and every active program carries an outline (also on its rows when the
 Show filter flattens the tree). Waiting rows, Managers included, show a small **waiting** flag. OpenCode
 rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
-flagged waiting as a best guess, and its tooltip says so. **⊟ / ⊞** beside the Show filter collapse or
+flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟ / ⊞** beside the Show filter collapse or
 expand every program (remembered like the expanders). **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,

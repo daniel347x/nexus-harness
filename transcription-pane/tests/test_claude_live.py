@@ -168,6 +168,50 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(code, 200, result)
         return ack, result
 
+    def test_u1_t16_live_state_projects_background_tasks_before_metadata_budget(self):
+        task = {'task_id': 'a1', 'run_id': 'run1', 'task_type': 'local_agent', 'status': 'running',
+                'description': '🌈' * 250, 'tool_use_id': 'tool1', 'subagent_type': 'manager-quick',
+                'prompt': 'private prompt ' + 'x' * 40000}
+        record = {'execution_id': EX, 'state': 'ready', 'primary_turn_open': True,
+                  'pending_message_uuids': ['pending'], 'background_tasks': {'a1': task},
+                  'last_retry': 'x' * (16 * 1024 - 2), 'silence_observation': 'z' * 15000}
+        # Spend the old projection's entire 32 KiB before its last key (primary_turn_open).
+        used = sum(len(json.dumps(record[key], ensure_ascii=False).encode())
+                   for key in ('state', 'pending_message_uuids', 'last_retry'))
+        record['pending_recovery'] = 'y' * (32 * 1024 - used - 2)
+        before = copy.deepcopy(record)
+        live = self.reader._live_state(record)
+        self.assertIs(live['primary_turn_open'], True)
+        self.assertEqual(live['pending_message_uuids'], ['pending'])
+        self.assertIsInstance(live['background_tasks'], dict)
+        self.assertNotEqual(live['background_tasks'].get('status'), 'detail-limit')
+        self.assertEqual(live['background_tasks']['a1'], {key: value for key, value in task.items()
+                         if key != 'prompt'} | {'description': '🌈' * 200})
+        self.assertNotIn('prompt', live['background_tasks']['a1'])
+        self.assertEqual(live['pending_recovery']['status'], 'detail-limit')
+        self.assertEqual(live['silence_observation'], record['silence_observation'])
+        self.assertEqual(record, before, 'the projection never mutates host observations')
+
+    def test_u1_live_state_large_task_projection_falls_back_to_identity_fields_without_a_stub(self):
+        tasks = {('agent-' + str(n) + 'x' * 150): {'task_id': 'task-' + str(n), 'run_id': 'run1',
+                 'task_type': 'local_agent', 'status': 'running', 'description': 'd' * 200,
+                 'prompt': 'p' * 40000} for n in range(150)}
+        live = self.reader._live_state({**self.host.record, 'background_tasks': tasks, 'primary_turn_open': False})
+        self.assertIs(live['primary_turn_open'], False)
+        self.assertEqual(live['background_tasks'], {key: {field: task[field] for field in
+                         ('task_id', 'run_id', 'task_type')} for key, task in tasks.items()})
+        self.assertGreater(len(json.dumps(live['background_tasks']).encode()), 16 * 1024)
+
+    def test_u1_live_state_unknown_shapes_and_other_key_bounds_keep_the_existing_handling(self):
+        for value in (None, ['unknown'], 'future', 'x' * (16 * 1024 + 1)):
+            with self.subTest(value_type=type(value).__name__, size=len(str(value))):
+                live = self.reader._live_state({**self.host.record, 'background_tasks': value,
+                                               'last_retry': 'x' * (16 * 1024 + 1), 'owner': 'owned'})
+                expected = {'status': 'detail-limit', 'message': 'Host observation exceeds viewer metadata bound; not inferred.'}
+                self.assertEqual(live['background_tasks'], expected if isinstance(value, str) and len(value) > 16 * 1024 else value)
+                self.assertEqual(live['last_retry'], expected)
+                self.assertEqual(live['owner'], 'owned')
+
     def test_dense_forty_calls_exact_unicode_lexical_raw_no_snapshot_storm(self):
         self.host.user('genuine 🌈')
         huge = '🌈\n\t' * 50000 + 'TAIL'

@@ -36,7 +36,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-   //   comment=Live-first Manager discovery and automatic parent-only targeting beside archived history and native subagents; child browsing never targets Send or context and Inspect remains file/scope isolated.,
+    //   comment=Live-first Manager discovery with a fresh sidebar activity model separate from conversation subagent events; automatic parent-only targeting, view-only children and file/scope-isolated Inspect remain unchanged.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -52,7 +52,7 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
-      activity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null,
+      activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map() };
@@ -333,10 +333,24 @@
       return {key:'folder:'+leaf.toLowerCase(),label,title:'Sessions whose working folder is '+cwd};
     }
     // @beacon[
+    //   id=opc-pane@liveOf,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The one listed/polled host-record merge: a newer selected poll wins, else a newer watched-parent poll; other rows keep their listed evidence.,
+    // ]
+    function liveOf(row) {
+      if(!row)return {};
+      const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
+      if(state.session?.sessionRef===row.sessionRef && state.liveState && (state.liveStateAt||0)>=(state.inventoryAt||0))return {...listed,...state.liveState};
+      if(state.childParent && role(state.childParent)!=='subagent' && role(row)!=='subagent' && identityOf(state.childParent)===identityOf(row) &&
+          state.parentLive && (state.parentLiveAt||0)>=(state.inventoryAt||0))return {...listed,...state.parentLive};
+      return listed;
+    }
+    // @beacon[
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar spinner = the Manager's OWN turn is running (host primary_turn_open, or a Send still unanswered), from the newer of the listed and polled host records; streamed activity and background subagents never light it, so selected and listed rows always agree.,
+    //   comment=Claude busy primitive for sidebarActivity: the Manager's OWN turn is running (host primary_turn_open, or a Send still unanswered), from liveOf's newest host record; streamed activity and background subagents never light it.,
     // ]
     // One rule: the Manager's own turn is running, however it started (Dan's Send or a
     // background-task notification), or a Send is still unanswered. The host's
@@ -346,34 +360,71 @@
     // 'writing' still showing while a subagent ran), so selected and listed rows disagreed.
     function activeNow(row) {
       if(row?.source!=='host' || ended(row))return false;
-      // Two copies of a session's host record: the inventory row's nested liveState (listed every
-      // ~10 s) and, for the selected session, its own poll's liveState. The NEWER one decides.
-      const selected=state.session?.sessionRef===row.sessionRef && !!state.liveState;
-      const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
-      const polledNewer=selected && (state.liveStateAt||0)>=(state.inventoryAt||0);
-      const live=polledNewer ? {...listed,...state.liveState} : listed;
+      const live=liveOf(row);
       return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0);
     }
-    // Background tasks still open: the selected session's polled record, else the listed one's nested live state.
+    // Background tasks still open, from the same newest host evidence as the busy primitive.
     function backgroundCount(row) {
-      const live=state.session?.sessionRef===row?.sessionRef && state.liveState ? state.liveState :
-        row?.liveState && typeof row.liveState==='object' ? {...row,...row.liveState} : row,tasks=live?.background_tasks;
+      const tasks=liveOf(row).background_tasks;
       return tasks && typeof tasks==='object' && !Array.isArray(tasks) && !tasks.status ? Object.keys(tasks).length : 0;
     }
     // @beacon[
     //   id=opc-pane@waitingNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ONE definition of active, used by the waiting flags, Running now and the program outlines: a session's turn is open (activeNow), or it is waiting (turn closed, a background task still open: it is woken when one completes). Host fields only.,
+    //   comment=Claude waiting primitive for sidebarActivity: not ended, own turn closed, at least one background task still open; host fields from liveOf only, never streamed activity.,
     // ]
     function waitingNow(row) { return row?.source==='host' && !ended(row) && !activeNow(row) && backgroundCount(row)>0; }
-    function sessionActive(row) { return activeNow(row) || waitingNow(row); }
     // OpenCode knows only busy/idle (/api/session/active): a parent reads idle while its subagents
     // run, so its "waiting" is a best guess from a busy session under it.
     function ocBusy(it) { return it.row.busy===true && !state.oc.stale; }
-    function ocWaiting(it) { return !ocBusy(it) && it.children.some(kid=>kid.backend==='opencode' && (ocBusy(kid) || ocWaiting(kid))); }
-    function memberActive(it) { return it.backend==='opencode' ? ocBusy(it) || ocWaiting(it) : sessionActive(it.row); }
     const OC_WAITING_NOTE='OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.';
+    // @beacon[
+    //   id=opc-pane@sidebarActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Fresh per-render activity for every program, member, root and native child; visits children before parents and is the sole model for sidebar busy/waiting marks and hidden-descendant counts.,
+    // ]
+    function sidebarActivity(tree,roots) {
+      const map=new Map(),parents=new Set();
+      const entry=(own='quiet',kids={busy:0,waiting:0},agents=0)=>({own,kids,agents,any:own!=='quiet' || kids.busy+kids.waiting+agents>0});
+      const nativeAgents=parent=>{
+        const identity=identityOf(parent),running=runningAgents(parent);parents.add(identity);
+        const rows=[...state.inventory.filter(r=>role(r)==='subagent' && r.parentUuid===parent.uuid),
+          ...(state.childCache.get(parent.sessionRef)?.rows || []),...(identityOf(state.childParent)===identity?state.children:[])];
+        const ids=new Set([...running,...rows.map(r=>r.agentId).filter(id=>typeof id==='string')]);
+        for(const id of ids)map.set('a:'+identity+':'+id,entry(running.has(id)?'busy':'quiet'));
+        return running.size;
+      };
+      const sumKids=children=>{
+        const kids={busy:0,waiting:0};
+        for(const child of children){const e=map.get(child.key);kids.busy+=Number(e.own==='busy')+e.kids.busy+e.agents;kids.waiting+=Number(e.own==='waiting')+e.kids.waiting;}
+        return kids;
+      };
+      const visit=it=>{
+        for(const child of it.children)visit(child);
+        const own=it.backend==='opencode' ? (ocBusy(it)?'busy':it.children.some(c=>c.backend==='opencode' && map.get(c.key).own!=='quiet')?'waiting':'quiet') :
+          activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
+        map.set(it.key,entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0));
+      };
+      for(const p of tree.programs){for(const it of p.top)visit(it);map.set(p.key,entry('quiet',sumKids(p.top)));}
+      for(const row of roots)map.set('r:'+identityOf(row),entry(activeNow(row)?'busy':waitingNow(row)?'waiting':'quiet',undefined,nativeAgents(row)));
+      // The watched native list may be detached (its parent is not in this inventory).
+      if(state.childParent && !parents.has(identityOf(state.childParent)))nativeAgents(state.childParent);
+      return map;
+    }
+    function activityOf(key) { return state.activity.get(key) || {own:'quiet',kids:{busy:0,waiting:0},agents:0,any:false}; }
+    function rollupBadge(entry,{treeHidden,agentsHidden}) {
+      const busy=(treeHidden?entry.kids.busy:0)+(agentsHidden?entry.agents:0),waiting=treeHidden?entry.kids.waiting:0;
+      if(!busy && !waiting)return null;
+      const text=[busy?busy+' busy':null,waiting?waiting+' waiting':null].filter(Boolean).join(' · '),badge=element('span',text,'rollup-badge');
+      badge.dataset.state=waiting?'waiting':'busy';
+      badge.title='Under this row: '+text+'. Busy = the yellow spinner (a turn is open). Waiting = its turn is closed while a background task runs (not blocked).';
+      // Backend provenance only: counts/states still come exclusively from the activity entries.
+      if(treeHidden && [...(state.tree?.byId.values() || [])].some(it=>it.backend==='opencode' && activityOf(it.key).own!=='quiet' &&
+          (state.tree.ancestors.get(it.key) || []).some(key=>activityOf(key)===entry)))badge.title+=' OpenCode waiting is a best guess.';
+      return badge;
+    }
     // A session's identity that survives a pane-server restart (its handles do not): the host
     // execution, else the transcript (source + UUID), a subagent by its parent and agent.
     function identityOf(row) {
@@ -383,7 +434,7 @@
     }
     // The row whose conversation is on screen, also after a restart re-issued every handle.
     function isSelected(row) { return !!state.session && !!row && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
-    function childButton(row) {
+    function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
       // What the subagent is doing leads (bright); dim below, its agent name and the model and thinking
@@ -396,7 +447,7 @@
       if(sub)button.append(element('span',sub,'child-sub'));
       button.title=(row.title || type)+'\n'+claudeTurnTimes(row)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
-      if(typeof row.agentId==='string' && runningAgents().has(row.agentId)){button.classList.add('active');button.title+=' · running now';}
+      if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
     }
     function pressable(node,action) {
@@ -425,7 +476,7 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One tree per program across Claude Code and OpenCode: program → its Conductors by number → the seats each started (keyed on program core + Conductor number) → their helpers (the only direct-id edge); a row whose parent is not listed sits one level higher with a dim "started by …, not listed" note, never hidden, never under the wrong parent.,
+    //   comment=Program structure across Claude Code and OpenCode: Conductors by number → their seats → helpers by direct-id edge; unlisted parents leave a dim note, never hide a row. Inventory derives live/active after building the activity map.,
     // ]
     function lineageTree(claudeRows,ocRows=[]) {
       const programs=new Map(),byId=new Map(),items=[];
@@ -471,14 +522,14 @@
         const flag=p.members.map(m=>m.lin.quickProgram).find(v=>typeof v==='boolean');
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
-        p.live=p.members.some(memberLive);p.active=p.members.some(memberActive);p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
+        p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
       }
       const ancestors=new Map();
       for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
       return {programs:[...programs.values()],byId,ancestors};
     }
-    // A program member still running: a Claude Code session the host has not ended, an OpenCode session it lists as busy.
-    function memberLive(it) { return it.backend==='opencode' ? it.row.busy===true && !state.oc.stale : !ended(it.row); }
+    // Program liveness stays distinct from activity: Claude not ended, OpenCode busy in this render's map.
+    function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row); }
     function nodeRole(it) {
       if(it.backend==='claude')return realRole(it.row);
       const r=it.row;
@@ -655,14 +706,15 @@
       state.ocTurns.set(r.id,{...t,loading});
       return loading;
     }
-    function ocItem(it,crumb=null) {
-      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale;
-      const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',r.busy===true && !stale);item.classList.toggle('glancing',open);
+    function ocItem(it,crumb=null,treeHidden=false) {
+      const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
+      const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';
-      button.append(nameLine(roleName,nodeName(it),!stale && ocWaiting(it)?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null));
+      const line=nameLine(roleName,nodeName(it),entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null);
+      const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
-      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':r.busy?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost)].filter(Boolean).join(' · ')));
+      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost)].filter(Boolean).join(' · ')));
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
@@ -680,11 +732,9 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar inventory over the WHOLE list: Manager Sessions (true Managers only), Full programs and Quick programs (one tree each: Conductors → seats → helpers, Claude Code and OpenCode together, persisted expanders, a role filter that flattens with breadcrumbs), then one group per working folder; each group newest first with its own show-more.,
+    //   comment=Rebuilds the single sidebar activity map before rendering the whole inventory: Manager Sessions, Full/Quick program trees across both backends and folder groups; existing expanders, role filter, order and show-more stay unchanged, hidden activity gets a dim badge.,
     // ]
     function inventory() {
-      if(state.renaming){state.inventoryDirty=true;return;} // never rebuild under a rename in progress
-      state.inventoryDirty=false;
       const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
@@ -704,6 +754,12 @@
       // Program sessions (host rows with launch labels, and OpenCode's program rows) form one tree per program.
       const tree=lineageTree(primaries,state.oc.rows),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
+      const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
+      state.activity=sidebarActivity(tree,roots);
+      for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
+      renderChildren();
+      if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
+      state.inventoryDirty=false;
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Every active program, full or quick: a session in it has its turn open, or is waiting (turn closed, a background task still open). The whole program moves here, with its Conductors, seats and helpers.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
@@ -729,13 +785,17 @@
       const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.programs?(g.liveNewest?1:2):3;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b) || (rank(a)===1?b.liveNewest-a.liveNewest:0) ||
         (rank(a)===2?Number(a.key==='programs:quick')-Number(b.key==='programs:quick'):0) || b.newest-a.newest);
-      function item(row,{node=null,crumb=null,inActive=false}={}) {
+      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
-        item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',activeNow(row));
+        const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
+        const canExpand=role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched);
+        const expanded=!!canExpand && (isWatched?!state.collapsed.has(key):state.expanded.has(key));
+        item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
         const open=element('button',undefined,'session-open');open.type='button';
         const name=node?nodeName(node):displayName(row),background=backgroundCount(row);
-        open.append(nameLine(realRole(row),name,waitingNow(row)?'Waiting: its turn is closed, but '+background+' background task'+(background===1?' is':'s are')+' still open; it is woken when one completes (host evidence).':null));
+        const line=nameLine(realRole(row),name,entry.own==='waiting'?'Waiting: its turn is closed, but '+background+' background task'+(background===1?' is':'s are')+' still open; it is woken when one completes (host evidence).':null);
+        const badge=rollupBadge(entry,{treeHidden,agentsHidden:!expanded});if(badge)line.append(badge);open.append(line);
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         if(node || crumb)meta.append(backendChip('claude'));
@@ -759,9 +819,7 @@
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));pressable(link,()=>void browse(twin));item.append(link);
         }
-        const kids=nested.get(key) || [],cached=state.childCache.get(key);
-        if(role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched)) {
-          const expanded=isWatched?!state.collapsed.has(key):state.expanded.has(key);
+        if(canExpand) {
           const known=isWatched?state.children.length:cached?.rows ? new Set([...cached.rows,...kids].map(r=>r.sessionRef)).size:kids.length;
           const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
           toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
@@ -774,7 +832,7 @@
           if(expanded && isWatched && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
             const box=element('div',undefined,'session-children'),list=element('div',undefined,'child-list'),seen=new Set();
-            for(const child of [...(cached?.rows || []),...kids])if(!seen.has(child.sessionRef)){seen.add(child.sessionRef);list.append(childButton(child));}
+            for(const child of [...(cached?.rows || []),...kids])if(!seen.has(child.sessionRef)){seen.add(child.sessionRef);list.append(childButton(child,row));}
             const foot=element('div',cached?.loading?'loading…':cached?.error?'unavailable: '+cached.error:seen.size?(cached?.more?'more on the parent page':''):'(no subagents)','children-foot');
             box.append(list,foot);item.append(box);
           }
@@ -790,7 +848,7 @@
           const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
           toggle.setAttribute('aria-expanded',String(open));pressable(toggle,()=>{setLineageOpen(it.key,!open);inventory();});box.append(toggle);
         }
-        box.append(it.backend==='claude'?item(it.row,{node:it}):(shown++,ocItem(it)));
+        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open}):(shown++,ocItem(it,null,!!kids.length && !open)));
         if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid));box.append(sub);}
         return box;
       }
@@ -801,6 +859,7 @@
         box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // the outline: visible even when collapsed or scrolled
         const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
         title.append(element('span',p.title,'name-text'));
+        const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
         head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setLineageOpen(p.key,!open);inventory();});
@@ -832,7 +891,7 @@
           const list=group.programs?group.flat.sort((a,b)=>b.created-a.created):group.rows,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.
           list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if(i<limit || isSelected(row))
-            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
+            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true,activityKey:entry.key}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
         fragment.append(box);
@@ -896,9 +955,9 @@
           Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
       if(Object.hasOwn(data,'targetInfo'))state.targetInfo=data.targetInfo;
       if(Object.hasOwn(data,'liveState')){state.liveState=data.liveState;state.liveStateAt=Date.now();}
-      if(Object.hasOwn(data,'liveState') && state.session?.source==='host' && role(state.session)==='manager')state.parentLive=data.liveState;
+      if(Object.hasOwn(data,'liveState') && state.session?.source==='host' && role(state.session)==='manager'){state.parentLive=data.liveState;state.parentLiveAt=Date.now();}
       if(state.session) {
-        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);
+        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       }
       if(Object.hasOwn(data,'contextReadout')){state.contextReadout=readoutField(data.contextReadout);contextGauge();}
@@ -984,15 +1043,17 @@
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
       state.resync=null;state.resyncWarn=null;
-      state.activity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
+      state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
     async function browse(session, scope=null, leaf=null) {
       if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
         state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        state.parentLive=null;state.parentLiveAt=0;
         renderChildren();
       } else if(role(session)==='subagent' && state.childParent?.uuid!==session.parentUuid) {
         state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+        state.parentLive=null;state.parentLiveAt=0;
         renderChildren();
       }
       // Opening a different conversation lands on its newest turn, following, whatever the
@@ -1151,7 +1212,7 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Resync in place after void handles (pane-server restart, evicted index, newer generation): fresh list, the same conversation by identity, then the window is read again from its oldest row by position (fromSeq), each row checked against the one on screen; a cut-off reply completes, nothing is lost or doubled, a mismatch falls back to the full reload and only real failure shows the orange line.,
+    //   comment=Resync after void handles: fresh list, same conversation by identity, then checked fromSeq rows from its oldest resident position; conversation-only subagent events re-deliver under fresh handles, a mismatch falls back to reload and only real failure shows orange.,
     // ]
     async function resync() {
       const job=state.resync;
@@ -1174,7 +1235,7 @@
           state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;state.blockedReason=null;
           state.session=row;state.scope=scope;
           state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;
-          state.activity.clear(); // re-delivered under the fresh handles with the rows they follow
+          state.subagentActivity.clear(); // re-delivered under the fresh handles with the rows they follow
           if(state.childParent){const fresh=identityOf(state.childParent)===identityOf(was)?row:
             state.inventory.find(r=>role(r)!=='subagent' && identityOf(r)===identityOf(state.childParent));
             if(fresh){state.childParent=fresh;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;}}
@@ -1498,13 +1559,13 @@
     //   id=opc-pane@ingestSubagentActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Keeps the server's display-only subagent activity entries and per-agent labels (description, color index, running state) keyed for in-place updates; bounded, reset with the selection.,
+    //   comment=Keeps conversation-only subagentActivity entries and per-agent labels (description, color index, running state) keyed for in-place updates; bounded and reset with selection, separate from the sidebar activity map.,
     // ]
     function ingestActivity(data) {
       for(const a of listField(data.subagents,'subagents'))if(a && typeof a.agent==='string')state.agents.set(a.agent,a);
       if(!Array.isArray(data.subagentActivity))return;
-      for(const e of data.subagentActivity)if(e && typeof e.key==='string' && typeof e.agent==='string' && Number.isSafeInteger(e.ordinal))state.activity.set(e.key,e);
-      if(state.activity.size>4000)for(const e of [...state.activity.values()].sort((a,b)=>a.ordinal-b.ordinal).slice(0,state.activity.size-4000))state.activity.delete(e.key);
+      for(const e of data.subagentActivity)if(e && typeof e.key==='string' && typeof e.agent==='string' && Number.isSafeInteger(e.ordinal))state.subagentActivity.set(e.key,e);
+      if(state.subagentActivity.size>4000)for(const e of [...state.subagentActivity.values()].sort((a,b)=>a.ordinal-b.ordinal).slice(0,state.subagentActivity.size-4000))state.subagentActivity.delete(e.key);
     }
     function fillEntry(item,e,info) {
       const [time,name,preview]=item.node.children;text(time,clock(e.time));
@@ -1565,12 +1626,12 @@
     //   id=opc-pane@renderSubagentActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Between two primary turns, one tiny colored group per subagent (expanded by default, hidden mode = header only), placed after the turn and its folded records; entries open their call in the inspector. Nodes move only when misplaced.,
+    //   comment=Renders the conversation-only subagentActivity store between primary turns: tiny colored groups, expanded by default or header-only when hidden, after the turn and folded records; entries Inspect their call and nodes move only when misplaced.,
     // ]
     function renderActivity() {
       const host=$('history-events');if(!host)return;
       const runs=new Map();
-      for(const e of state.activity.values()){const k=e.after ?? '';if(!runs.has(k))runs.set(k,[]);runs.get(k).push(e);}
+      for(const e of state.subagentActivity.values()){const k=e.after ?? '';if(!runs.has(k))runs.set(k,[]);runs.get(k).push(e);}
       const keep=new Set();
       for(const [after,entries] of runs) {
         let refNode=null;
@@ -1603,11 +1664,10 @@
       for(const run of state.runs.values())for(const [agent,g] of run.groups)g.node.open=!state.activityHidden && !state.groupClosed.has(groupKey(run.after,agent));
       if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();
     }
-    // Agent IDs of the selected Manager's (or the watched parent's) running subagents,
-    // from the host's native background-task registry only.
-    function runningAgents() {
-      const ids=new Set(),live=state.parentLive || (state.childParent && state.inventory.find(r=>r.sessionRef===state.childParent.sessionRef));
-      const tasks=live?.background_tasks;
+    // Agent IDs running under this explicit parent, from liveOf's newest native
+    // background-task registry only (local_agent or the older untyped task shape).
+    function runningAgents(parentRow) {
+      const ids=new Set(),tasks=liveOf(parentRow).background_tasks;
       if(tasks && typeof tasks==='object' && !tasks.status)for(const [id,t] of Object.entries(tasks))if(!t || t.task_type==='local_agent' || t.task_type===undefined)ids.add(id);
       return ids;
     }
@@ -1650,12 +1710,12 @@
     //   id=opc-pane@markRunningCalls,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Yellow for the call running right now, from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while the host's task registry says that subagent runs.,
+    //   comment=Yellow conversation call from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while its watched parent's host task registry says it runs.,
     // ]
     function markRunning(child) {
       const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
       const busy=host && state.liveState?.activity?.state!=='idle';
-      const childRunning=child && typeof session.agentId==='string' && runningAgents().has(session.agentId);
+      const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
       let open=true;
       for(let i=state.order.length-1;i>=0;i--) {
         const row=state.rows.get(state.order[i]);if(!row?.facts)continue;
@@ -2083,8 +2143,8 @@
       const list=$('subagents-list');if(!list)return;
       // The model/thinking label is part of the signature: a child is first listed before its
       // transcript records a turn, so without it a running child kept its label-less first render.
-      const running=runningAgents(),signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
-        return [row.sessionRef,row.title,running.has(row.agentId),f?f.models:null,f?f.levels:null];}));
+      const parent=state.childParent,signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
+        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null];}));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(isSelected(state.children[i])));
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
@@ -2092,7 +2152,7 @@
       }
       state.childSignature=signature;
       const fragment=doc.createDocumentFragment();
-      for(const row of state.children)fragment.append(childButton(row));
+      for(const row of state.children)fragment.append(childButton(row,parent));
       list.replaceChildren(fragment);if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
     }
     // @beacon[
@@ -2256,17 +2316,17 @@
       controls();activity();
       // Clock-only; polling remains independently throttled and pauses when hidden.
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]')){activity();enforceFollow();}},1000);
-      // Sidebar marks age out on their own: a freshness window that lapses (paused view,
-      // backed-off poll) must clear a spinner without waiting for the next poll reply.
+      // Observe selected/watched-parent mark inputs between list reads; every rebuild derives
+      // all sidebar marks from a fresh activity map, never from streamed activity or an age guess.
       setInterval(()=>{
         if(doc.hidden || !state.session)return;
-        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents()]]);
+        const marks=JSON.stringify([activeNow(state.session),backgroundCount(state.session),[...runningAgents(state.childParent || state.session)]]);
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,sessionActive,waitingNow,setAllPrograms};
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

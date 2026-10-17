@@ -357,9 +357,11 @@ class ClaudeFacade:
                 'reconnect': bool(record and (manager or cls._reconnectable(record)))}
 
     def _live_state(self, record):
-        # Observations, not a guessed busy/idle flag. Never requested settings as applied.
-        keys = ('state', 'owner', 'initialized', 'pending_message_uuids', 'native_retry_active',
-                'last_retry', 'background_tasks', 'background_unsettled', 'pending_recovery',
+        # Observations, not guessed busy/idle. Reserve the activity evidence first; task
+        # summaries never expose prompts or turn a dict registry into a detail-limit stub.
+        # Never requested settings as applied; unknown value shapes keep their handling.
+        keys = ('state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
+                'owner', 'initialized', 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
                 'protocol_attention', 'infrastructure_error', 'incident_unpersisted',
                 'setting_control_pending', 'settings_mismatch', 'controls_effective',
@@ -368,15 +370,24 @@ class ClaudeFacade:
                 'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
                 'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
-                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds',
-                'primary_turn_open')
+                'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds')
         result, used = {}, 0
         for key in keys:
             if key not in record:
                 continue
             value = record[key]
+            projected = key == 'background_tasks' and isinstance(value, dict)
+            if projected:
+                fields = ('task_id', 'run_id', 'task_type', 'status', 'description', 'tool_use_id', 'subagent_type')
+                value = {task_id: {field: (detail[:200] if field == 'description' and isinstance(detail, str) else detail)
+                                  for field, detail in task.items() if field in fields} if isinstance(task, dict) else task
+                         for task_id, task in value.items()}
+                if len(json.dumps(value, ensure_ascii=False).encode()) > 16 * 1024:
+                    value = {task_id: {field: detail for field, detail in task.items()
+                                      if field in ('task_id', 'run_id', 'task_type')} if isinstance(task, dict) else task
+                             for task_id, task in value.items()}
             size = len(json.dumps(value, ensure_ascii=False).encode())
-            if size > 16 * 1024 or used + size > 32 * 1024:
+            if not projected and (size > 16 * 1024 or used + size > 32 * 1024):
                 result[key] = {'status': 'detail-limit', 'message': 'Host observation exceeds viewer metadata bound; not inferred.'}
             else:
                 result[key] = value

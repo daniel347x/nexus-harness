@@ -390,8 +390,9 @@ test("183: the Manager's spinner is its own turn only, the same selected or not,
   const bg={a1:{task_id:'a1',task_type:'local_agent',subagent_type:'manager-quick-xhigh'}};
   let turn=false;
   const hostState=()=>({state:'ready',native_session_state:'running',primary_turn_open:turn,pending_message_uuids:[],background_tasks:bg});
-  const manager=()=>({...host,sessionRef:'m183',uuid:'uuid-183',sessionLabel:'Manager-Session-183',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:2,liveState:hostState()});
-  const other={...host,sessionRef:'m182',uuid:'uuid-182',sessionLabel:'Manager-Session-182',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:1,
+  // Separate host executions, as in the real inventory: activity keys use execution identity.
+  const manager=()=>({...host,sessionRef:'m183',uuid:'uuid-183',executionId:'cc-uuid-183',sessionLabel:'Manager-Session-183',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:2,liveState:hostState()});
+  const other={...host,sessionRef:'m182',uuid:'uuid-182',executionId:'cc-uuid-182',sessionLabel:'Manager-Session-182',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:1,
     liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[]}};
   const f=fixture(url=>{
     if(url.startsWith('/api/claude/sessions'))return env({sessions:[manager(),other],status:'complete',hasMore:false});
@@ -833,4 +834,141 @@ test('Dan: an OpenCode row reads its turn times on hover, once, cached while its
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',id:oc.id,error:'OpenCode unreachable'};
   f.api.state.oc.rows[0]={...oc,idleAt:300};f.api.inventory();button().onfocus();await f.flush();await f.flush();
   assert.match(button().title,/\nfirst turn: unknown \(OpenCode did not answer\) · last turn: unknown \(OpenCode did not answer\)\n/);
+});
+
+// ---------------------------------------------------------------- U1: one per-render activity model, hidden descendants
+test('T1.1: a busy helper rolls up through its lead and Conductor only when their tree is hidden',async()=>{
+  const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{}}};
+  const c=cond(101,'U1TEST',1,live),lead=seat(102,{program:'U1TEST',kind:'seat',seatRole:'lead',conductorN:1,title:'lead'},live);
+  const helper=seat(103,{program:'U1TEST',kind:'helper',parentSeat:lead.executionId,title:'busy helper'},
+    {...live,displayRole:'helper',liveState:{primary_turn_open:true}});
+  const f=fixture(sessionsOf(c,lead,helper));await f.api.list();
+  const program=()=>find(f.el('sessions-list'),'program')[0],head=()=>program().children[0];
+  assert.equal(find(head(),'rollup-badge').length,0,'expanded program: nothing hidden there');
+  assert.equal(sidebarItems(f).find(n=>n.textContent.includes('busy helper')).classList.contains('active'),true);
+  head().onclick({stopPropagation(){}});
+  assert.equal(find(head(),'rollup-badge')[0]?.textContent,'1 busy');
+  assert.equal(find(head(),'rollup-badge')[0]?.dataset.state,'busy');
+  assert.equal(sidebarItems(f).length,0);
+  head().onclick({stopPropagation(){}});
+  const conductorNode=program().children[1].children[0];
+  conductorNode.children[0].onclick({stopPropagation(){}});
+  assert.equal(find(head(),'rollup-badge').length,0);
+  const row=sidebarItems(f)[0],badge=find(row,'rollup-badge')[0];
+  assert.equal(badge?.textContent,'1 busy');assert.equal(badge.parentNode.className,'session-name');
+  assert.equal(row.classList.contains('active'),false,'a descendant never spins its parent');
+  assert.equal(sidebarItems(f).length,1);
+});
+test('T1.2: a collapsed node counts busy and waiting descendants separately, with waiting winning and self excluded',async()=>{
+  const live={lifecycle:'live',state:'ready'},c=cond(111,'U1BOTH',1,{...live,liveState:{primary_turn_open:true}});
+  const busy=seat(112,{program:'U1BOTH',kind:'seat',conductorN:1,title:'busy'}, {...live,liveState:{primary_turn_open:true}});
+  const waiting=seat(113,{program:'U1BOTH',kind:'seat',conductorN:1,title:'waiting'},
+    {...live,liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}});
+  const f=fixture(sessionsOf(c,busy,waiting));await f.api.list();
+  f.api.state.lineageOpen.set('s:'+c.executionId,false);f.api.inventory();
+  const row=sidebarItems(f)[0],badge=find(row,'rollup-badge')[0];
+  assert.equal(badge?.textContent,'1 busy · 1 waiting');assert.equal(badge.dataset.state,'waiting');
+  assert.equal(badge.title,'Under this row: 1 busy · 1 waiting. Busy = the yellow spinner (a turn is open). Waiting = its turn is closed while a background task runs (not blocked).');
+  assert.equal(row.classList.contains('active'),true,'its own spinner is independent of the hidden counts');
+});
+test('T1.3: OpenCode waiting uses the same rollup as its flag; stale OpenCode rows count quiet',async()=>{
+  const c=cond(121,'U1OPEN',1,{lifecycle:'live',state:'ready'});
+  const lead=ocRow('u1lead',{program:'U1OPEN',kind:'seat',seatRole:'lead',conductorN:1,title:'OC lead'});
+  const child=ocRow('u1child',{program:'U1OPEN',kind:'subagent',parentId:lead.id,busy:true,title:'OC child'});
+  const f=fixture(sessionsOf(c),{opencode:()=>ocEnv([lead,child])});await f.api.list();await f.api.ocList();
+  const flag=find(f.el('sessions-list'),'waiting-flag')[0];
+  assert.equal(flag.title,'Waiting (best effort): idle, while a session started under it is busy. OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.');
+  assert.equal(find(f.el('sessions-list'),'oc-item')[1].classList.contains('active'),true);
+  f.api.state.lineageOpen.set('s:'+c.executionId,false);f.api.inventory();
+  const badge=find(sidebarItems(f)[0],'rollup-badge')[0];
+  assert.equal(badge?.textContent,'1 busy · 1 waiting');assert.equal(badge.dataset.state,'waiting');
+  assert.match(badge.title,/ OpenCode waiting is a best guess\.$/);
+  f.api.state.oc.stale=true;f.api.inventory();
+  assert.equal(find(f.el('sessions-list'),'rollup-badge').length,0);
+  f.api.state.lineageOpen.set('s:'+c.executionId,true);f.api.inventory();
+  assert.equal(find(f.el('sessions-list'),'waiting-flag').length,0);
+  assert.ok(find(f.el('sessions-list'),'oc-item').every(n=>!n.classList.contains('active')));
+  assert.equal(f.el('sessions-list').children[0].children[0].children[0].textContent,'Quick programs');
+});
+test('T1.4: a non-watched Manager counts and spins its own native subagents from its listed host record',async()=>{
+  const manager={...host,sessionRef:'u1-manager',uuid:U(131),executionId:cc(131),sessionLabel:'Manager-Session-131',
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}};
+  const other={...host,sessionRef:'u1-other',uuid:U(132),executionId:cc(132),sessionLabel:'Manager-Session-132',lifecycle:'live',state:'ready'};
+  const child={...host,source:'native',role:'subagent',sessionRef:'u1-child',parentUuid:manager.uuid,agentId:'a1',
+    title:'Manager-Session-131 ▸ manager-quick-high · native job',scopes:[{scopeRef:'u1-child-scope',label:'agent:a1'}]};
+  const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[child],status:'complete',hasMore:false}):sessionsOf(manager,other)(url));
+  await f.api.list();await f.api.browse(other);
+  const row=()=>sidebarItems(f).find(n=>n.textContent.includes('Manager-Session-131'));
+  assert.equal(find(row(),'rollup-badge')[0]?.textContent,'1 busy');
+  assert.equal(row().classList.contains('active'),false);
+  find(row(),'session-toggle')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
+  const button=find(row(),'child-list')[0].children[0];
+  assert.equal(button.classList.contains('active'),true);assert.match(button.title,/ · running now$/);
+  assert.equal(find(row(),'rollup-badge').length,0,'expanded native list is no longer hidden');
+  assert.equal(f.api.state.session.sessionRef,other.sessionRef);assert.equal(f.api.state.childParent.sessionRef,other.sessionRef);
+});
+test('T1.5: a newer listed host record wins over an older selected poll for both waiting and background count',async()=>{
+  const manager={...host,sessionRef:'u1-newest',uuid:U(141),executionId:cc(141),sessionLabel:'Manager-Session-141',
+    lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
+  const f=fixture(url=>url.startsWith('/api/claude/events')?page([event(1)],{sessionRef:manager.sessionRef,
+    liveState:{primary_turn_open:false,background_tasks:{}}}):sessionsOf(manager)(url));
+  f.setNow(1000);await f.api.list();await f.api.browse(manager);
+  f.setNow(2000);await f.api.list();
+  assert.ok(f.api.state.liveStateAt<f.api.state.inventoryAt);
+  const row=sidebarItems(f)[0];
+  assert.equal(find(row,'waiting-flag').length,1);assert.match(row.textContent,/◌ 1 in background/);
+  assert.equal(find(row,'waiting-flag')[0].title,'Waiting: its turn is closed, but 1 background task is still open; it is woken when one completes (host evidence).');
+  assert.equal(row.classList.contains('active'),false);
+});
+test('U1 map entries have the stable keys and shape, count native agents once, and rebuild without touching conversation events',async()=>{
+  const live={lifecycle:'live',state:'ready'},c=cond(151,'U1SHAP',1,live);
+  const lead=seat(152,{program:'U1SHAP',kind:'seat',conductorN:1,title:'native lead'},
+    {...live,capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'},a2:{},bash:{task_type:'local_bash'}}}});
+  const helper=seat(153,{program:'U1SHAP',kind:'helper',parentSeat:lead.executionId,title:'tree helper'}, {...live,liveState:{primary_turn_open:true}});
+  const manager={...host,sessionRef:'u1-root',uuid:U(154),executionId:cc(154),sessionLabel:'Manager-Session-154',...live,
+    liveState:{primary_turn_open:false,background_tasks:{r1:{task_type:'local_agent'}}}};
+  const history={...host,sessionRef:'u1-history',uuid:U(155),source:'native',role:'history',primary_turn_open:true};
+  const child=id=>({...host,sessionRef:'u1-agent-'+id,source:'native',role:'subagent',parentUuid:lead.uuid,agentId:id,title:'agent '+id});
+  const f=fixture(sessionsOf(c,lead,helper,manager,history,child('a1'),child('quiet')));await f.api.list();
+  const plain=value=>JSON.parse(JSON.stringify(value)),entry=(own,busy=0,waiting=0,agents=0)=>({own,kids:{busy,waiting},agents,any:own!=='quiet'||busy+waiting+agents>0});
+  const map=f.api.state.activity,key='a:'+f.api.identityOf(lead)+':';
+  assert.deepEqual(plain(map.get('p:U1SHAP')),entry('quiet',3,1));
+  assert.deepEqual(plain(map.get('s:'+c.executionId)),entry('quiet',3,1));
+  assert.deepEqual(plain(map.get('s:'+lead.executionId)),entry('waiting',1,0,2));
+  assert.deepEqual(plain(map.get('s:'+helper.executionId)),entry('busy'));
+  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(manager))),entry('waiting',0,0,1));
+  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(history))),entry('quiet'),'no host record: quiet despite a native row field');
+  assert.deepEqual(plain(map.get(key+'a1')),entry('busy'));assert.deepEqual(plain(map.get(key+'a2')),entry('busy'));
+  assert.deepEqual(plain(map.get(key+'quiet')),entry('quiet'));assert.equal(map.has(key+'bash'),false);
+  const leadRow=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='native lead');
+  assert.equal(find(leadRow(),'rollup-badge')[0].textContent,'2 busy','expanded tree still badges a hidden native list');
+  f.api.state.lineageOpen.set('s:'+lead.executionId,false);f.api.inventory();
+  assert.equal(find(leadRow(),'rollup-badge')[0].textContent,'3 busy','combines disjoint tree and native hidden parts, never self');
+  for(const row of f.api.state.inventory)row.liveState={primary_turn_open:false,background_tasks:{}};
+  const conversation=f.api.state.subagentActivity,marker={key:'conversation-only',agent:'a1',ordinal:1};conversation.set(marker.key,marker);
+  f.api.inventory();
+  assert.notEqual(f.api.state.activity,map);assert.equal(map.get('p:U1SHAP').any,true,'the prior render is not mutated');
+  assert.deepEqual(plain(f.api.state.activity.get('p:U1SHAP')),entry('quiet'));
+  assert.equal(find(f.el('sessions-list'),'rollup-badge').length,0);
+  assert.equal(f.api.state.subagentActivity,conversation);assert.equal(conversation.get(marker.key),marker);
+});
+test('U1 watched-parent evidence is timestamped, separate from the selected child, and never leaks to another Manager',async()=>{
+  const parent={...host,sessionRef:'u1-parent',uuid:U(161),executionId:cc(161),sessionLabel:'Manager-Session-161',
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{}}};
+  const child={...host,source:'native',role:'subagent',sessionRef:'u1-watched-child',parentUuid:parent.uuid,agentId:'a1',title:'native child'};
+  const other={...parent,sessionRef:'u1-next',uuid:U(162),executionId:cc(162),sessionLabel:'Manager-Session-162'};
+  const f=fixture(sessionsOf(parent,other));await f.api.list();
+  Object.assign(f.api.state,{session:child,childParent:parent,children:[child],inventoryAt:2000,
+    parentLiveAt:3000,parentLive:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}},
+    liveStateAt:4000,liveState:{primary_turn_open:true,background_tasks:{different:{task_type:'local_agent'}}}});
+  f.api.inventory();
+  const parentRow=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='Manager-Session-161');
+  assert.equal(find(parentRow(),'waiting-flag').length,1);assert.match(parentRow().textContent,/◌ 1 in background/);
+  assert.equal(f.el('subagents-list').children[0].classList.contains('active'),true);
+  assert.equal(f.api.state.activity.get('a:'+f.api.identityOf(parent)+':different'),undefined,'child poll cannot become parent evidence');
+  f.api.state.parentLiveAt=1000;f.api.inventory();
+  assert.equal(find(parentRow(),'waiting-flag').length,0);assert.equal(f.el('subagents-list').children[0].classList.contains('active'),false);
+  f.api.state.parentLiveAt=5000;f.setNow(5000);await f.api.browse(other);
+  assert.equal(f.api.state.parentLive,null);assert.equal(f.api.state.parentLiveAt,0);
+  assert.equal(sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='Manager-Session-162').classList.contains('active'),false);
 });
