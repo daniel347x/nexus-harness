@@ -71,7 +71,7 @@ function fixture(srv) {
   const context={Date:class extends Date{static now(){return clock;}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{
       if(url.startsWith('/api/opencode/'))return new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline',sessions:[]}));
-      const d=srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
+      const d=await srv.handle(url);return d.__status?new Response(JSON.stringify(d.body),{status:d.__status}):new Response(JSON.stringify(d));}};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
   const tick=async(n=1)=>{for(let i=0;i<n;i++){clock+=700;await api.poll();await new Promise(r=>setImmediate(r));}};
@@ -157,15 +157,15 @@ test('FMPZO7 (d) · the conversation is gone after the restart: the orange line 
   await f.tick(5);assert.equal(assertContiguous(f,'after the conversation came back').at(-1),124);assert.ok(pressed(f));
 });
 
-test('FMPZO7 (e) · a cold index after the restart: a quiet wait under "Loading newer messages", then the view continues',async()=>{
+test('T5.4 · FMPZO7 (e) · a cold index after the restart: a quiet reconnecting wait, then the view continues',async()=>{
   const srv=server({drain:25});srv.add(300);
   const f=fixture(srv);await f.api.list();await f.api.browse(srv.row());await f.tick(40);
   assert.equal(resident(f).at(-1),299);
   // What the line under the newest message says while each read of the cold index is in flight.
-  const shown=[],handle=srv.handle;srv.handle=url=>{if(url.includes('fromSeq='))shown.push([f.el('history-edge').dataset.kind,f.el('history-follow-label').textContent]);return handle(url);};
+  const shown=[],handle=srv.handle;srv.handle=url=>{if(url.includes('fromSeq='))shown.push([f.el('history-edge').dataset.kind,f.el('history-follow-label').textContent,f.el('history-edge').textContent]);return handle(url);};
   srv.restart();await f.tick(1);
   for(let i=0;i<60 && f.api.state.resync;i++){await f.tick();assert.equal(f.api.state.resyncWarn,null);assert.equal(f.api.state.blocked,false);}
-  assert.ok(shown.length>1 && shown.every(([kind,label])=>kind==='loading' && label==='Following · loading newer'),'the wait reads as loading, never as a failure: '+JSON.stringify(shown));
+  assert.ok(shown.length>1 && shown.every(([kind,label,line])=>kind==='loading' && label==='Following · reconnecting' && line==='Reconnecting … the rows on screen stay.'),'the wait reads as reconnecting, never as newer or a failure: '+JSON.stringify(shown));
   assert.equal(f.api.state.resync,null);assert.equal(assertContiguous(f,'after the cold index').at(-1),299);
   assert.ok(srv.reads.filter(r=>r.startsWith('from:')).length>1,'it read again while the index was still cold');
 });
@@ -256,4 +256,145 @@ test('retired host bounds need no action: fallback continuations reach the newes
   await f.tick(6);
   assert.equal(resident(f).at(-1),129);assertContiguous(f,'unbounded fallback');
   assert.equal(edge.hidden,true);assert.ok(pressed(f));
+});
+
+// U5 uses real held transports, not a timer or a fabricated loading flag. The ordinary server above
+// intentionally omits rowsAhead so the old-server compatibility/island assertions stay unchanged.
+function u5Server(count,{tail=false}={}) {
+  const srv=server();srv.add(count);const handle=srv.handle;srv.pages=[];
+  srv.handle=url=>{
+    if(!url.startsWith('/api/claude/events'))return handle(url);
+    const q=new URLSearchParams(url.split('?')[1]);
+    if(tail && !q.has('cursor') && !q.has('fromSeq'))url+='&fromSeq='+Math.max(0,srv.rows.length-100);
+    const data=handle(url);
+    if(!data.__status){data.rowsAhead=data.hasMore;srv.pages.push(data);}
+    return data;
+  };
+  return srv;
+}
+function deferred() {let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}
+const settle=()=>new Promise(r=>setImmediate(r));
+const loadingLine=f=>[f.el('history-edge').hidden,f.el('history-edge').dataset.kind,f.el('history-edge').textContent,f.el('history-follow-label').textContent];
+
+test('T5.1 · metadata-only tail and held empty continuation stay quiet while Following and still page through',async()=>{
+  const srv=u5Server(2),handle=srv.handle,held=deferred();let reads=0;
+  srv.handle=url=>{
+    if(!url.startsWith('/api/claude/events'))return handle(url);
+    reads++;const data=handle(url.replace('cursor=metadata','cursor=c_1_2_forward_2'));
+    if(reads===1)return {...data,hasMore:true,nextCursor:'metadata',rowsAhead:false};
+    return held.promise.then(()=>({...data,events:[],hasMore:false,nextCursor:null,rowsAhead:false}));
+  };
+  const f=fixture(srv);await f.api.browse(srv.row());
+  const quiet=()=>{assert.equal(f.el('history-edge').hidden,true);assert.equal(f.el('history-follow-label').textContent,'Following');assert.doesNotMatch(f.el('history-status').textContent,/Later pages available/);};
+  quiet();assert.equal(f.api.state.next,'metadata');
+  const loading=f.api.latest();await settle();quiet();assert.equal(reads,2,'incident continuation is not skipped');
+  held.resolve();await loading;quiet();assert.equal(f.api.state.next,null);assert.equal(f.api.state.rowsAhead,false);
+  assert.equal(resident(f).at(-1),1);assert.equal(reads,2);
+});
+
+test('T5.2 · real rows ahead still say Loading newer messages while Following',async()=>{
+  const srv=u5Server(150),handle=srv.handle,held=deferred();let wait=false;
+  srv.handle=url=>wait && url.startsWith('/api/claude/events')?held.promise.then(()=>handle(url)):handle(url);
+  const f=fixture(srv);await f.api.browse(srv.row());
+  assert.deepEqual(loadingLine(f),[false,'loading','Loading newer messages …','Following · loading newer']);
+  assert.match(f.el('history-status').textContent,/Later pages available/);
+  wait=true;const loading=f.api.page(f.api.state.next,'forward');await settle();
+  assert.deepEqual(loadingLine(f),[false,'loading','Loading newer messages …','Following · loading newer']);
+  held.resolve();await loading;assert.equal(f.el('history-edge').hidden,true);assert.equal(f.el('history-follow-label').textContent,'Following');
+});
+
+test('T5.3 · a held older read says older above, not newer, and clears after the page lands without eviction',async()=>{
+  const srv=u5Server(150,{tail:true}),handle=srv.handle,held=deferred();let wait=false;
+  srv.handle=url=>wait && url.startsWith('/api/claude/events')?held.promise.then(()=>handle(url)):handle(url);
+  const f=fixture(srv);await f.api.browse(srv.row());assert.equal(resident(f)[0],50);assert.equal(f.api.state.rowsAhead,false);
+  wait=true;const loading=f.api.loadOlder();await settle();
+  assert.equal(f.api.state.loadingMode,'older');
+  assert.deepEqual(loadingLine(f),[false,'loading','Loading older messages above …','Following · loading older']);
+  held.resolve();await loading;
+  assert.equal(resident(f)[0],0);assert.equal(resident(f).at(-1),149);assert.equal(f.api.state.loadingMode,null);
+  assert.equal(f.api.state.rowsAhead,false,'ordinary older pages preserve the live forward witness');
+  assert.equal(f.el('history-edge').hidden,true);assert.equal(f.el('history-follow-label').textContent,'Following');
+});
+
+test('T5.5 · first-page waits invite Send only for a writable Manager; indexing progress reuses sourceText in MB',async()=>{
+  for(const writable of [true,false]) {
+    const srv=u5Server(1),handle=srv.handle,held=deferred();
+    srv.handle=url=>url.startsWith('/api/claude/events')?held.promise.then(()=>handle(url)):handle(url);
+    const row=writable?srv.row():{...srv.row(),source:'native-transcript',role:'history',displayRole:'history',capabilities:{}};
+    const f=fixture(srv),loading=f.api.browse(row);await settle();
+    assert.deepEqual(loadingLine(f),[false,'loading',writable?'Still loading. Feel free to send messages while the load completes.':'Still loading …','Following · still loading']);
+    assert.equal(f.api.state.loadingMode,'initial');held.resolve();await loading;
+    assert.equal(f.el('history-edge').hidden,true);assert.equal(f.api.state.loadingMode,null);
+  }
+  const srv=u5Server(2),handle=srv.handle,held=deferred();let reads=0;
+  srv.handle=url=>{
+    if(!url.startsWith('/api/claude/events'))return handle(url);
+    const data=handle(url);reads++;
+    return reads===1?{...data,status:'indexing',hasMore:true,nextCursor:'c_1_2_forward_2',indexingContinuation:'c_1_2_forward_2',rowsAhead:true,
+      sourceProgress:{kind:'host-raw',indexedBytes:1200000,sourceBytes:3600000}}:held.promise.then(()=>data);
+  };
+  const f=fixture(srv);await f.api.browse(srv.row());
+  const expected='Still loading. Feel free to send messages while the load completes. · 1.2 MB / 3.6 MB indexed (raw stream)';
+  assert.deepEqual(loadingLine(f),[false,'loading',expected,'Following · still loading']);
+  const loading=f.api.page(f.api.state.next,'forward');await settle();
+  assert.deepEqual(loadingLine(f),[false,'loading',expected,'Following · still loading']);
+  held.resolve();await loading;assert.equal(f.el('history-edge').hidden,true);
+});
+
+test('T5.6 · native first-page timeouts are calm with the unchanged actual backoff; host cap, refusals and later failures stay unchanged',async()=>{
+  const srv=u5Server(1),handle=srv.handle;let fail=true;
+  srv.handle=url=>{if(fail && url.startsWith('/api/claude/events'))throw new Error('observer timeout');return handle(url);};
+  const f=fixture(srv),history={...srv.row(),source:'native-transcript',role:'history',displayRole:'history',capabilities:{}};
+  await f.api.browse(history);
+  for(const seconds of [3,6,9,12,15,15]) {
+    if(seconds!==3)await f.api.page(null,'initial');
+    assert.equal(f.el('history-status').dataset.error,'false');assert.equal(f.api.state.blocked,false);
+    assert.equal(f.el('history-status').textContent,`Loading history … 0 events · Retry in ${seconds} s: observer timeout`);
+    assert.equal(f.api.state.nextPoll-f.now(),seconds*1000);assert.equal(f.api.state.loadingMode,null);
+    assert.equal(f.el('history-edge').textContent,'Still loading …');
+  }
+  await f.api.browse(srv.row());await f.api.page(null,'initial');
+  assert.equal(f.api.state.nextPoll-f.now(),3000,'host first-page retries retain the existing 3 s cap');
+  assert.match(f.el('history-status').textContent,/Retry in 3 s/);assert.equal(f.el('history-status').dataset.error,'false');
+  fail=false;await f.api.page(null,'initial');fail=true;await f.api.page(f.api.state.delta,'delta');
+  assert.equal(f.el('history-status').dataset.error,'true','after a first page, a failure is still a problem');
+  srv.handle=url=>url.startsWith('/api/claude/events')?{__status:403,body:env({status:'refused',error:'access refused'})}:handle(url);
+  await f.api.browse(history);assert.equal(f.api.state.blocked,true);assert.equal(f.el('history-status').dataset.error,'true','refusals are never softened');
+});
+
+test('U5 ruling SUDXWG · dropped delta keeps known newer resident rows visible despite rowsAhead false on the page',async()=>{
+  const srv=u5Server(120),f=fixture(srv);await f.api.browse(srv.row());await f.tick(5);
+  assert.equal(f.api.state.rowsAhead,false);f.api.setFollow(false,{byScroll:true});f.el('history-viewport').scrollTop=2000;
+  for(let i=0;i<40;i++){srv.add(10);await f.tick();}
+  assert.equal(srv.pages.at(-1).rowsAhead,false);assert.equal(f.api.state.dropped,true);assert.ok(f.api.state.next);
+  assert.equal(f.api.state.rowsAhead,true,'known rows beyond the resident end override the page-boundary flag');
+  const rows=assertContiguous(f,'explicit rowsAhead under a delta flood');assert.ok(rows.includes(20));assert.equal(rows.length,200);assert.notEqual(rows.at(-1),519);
+  assert.equal(f.el('history-edge').dataset.kind,'behind');assert.match(f.el('history-follow-label').textContent,/Paused.*newer below/);
+  assert.ok(f.el('history-edge').children.some(n=>n.textContent==='Jump to latest'));
+  f.api.setFollow(true);await f.tick(10);assert.equal(resident(f).at(-1),519);assert.equal(f.api.state.rowsAhead,false);assert.equal(f.el('history-edge').hidden,true);
+});
+
+test('U5 ruling SUDXWG · ordinary older preserves rowsAhead false; older eviction marks the resident window behind',async()=>{
+  const tail=u5Server(330,{tail:true}),ordinary=fixture(tail);await ordinary.api.browse(tail.row());
+  assert.deepEqual([resident(ordinary)[0],resident(ordinary).at(-1)],[230,329]);assert.equal(ordinary.api.state.rowsAhead,false);
+  ordinary.api.setFollow(false,{byScroll:true});await ordinary.api.loadOlder();
+  assert.equal(resident(ordinary).length,200);assert.equal(resident(ordinary).at(-1),329);assert.equal(tail.pages.at(-1).rowsAhead,true);
+  assert.equal(ordinary.api.state.rowsAhead,false,'non-evicting older response cannot replace the forward witness');assert.equal(ordinary.el('history-edge').hidden,true);
+  // Use the existing earlier-pages fixture's real forward checkpoint for the eviction case.
+  const srv=u5Server(330),f=fixture(srv);await f.api.browse(srv.row());await f.api.latest();assert.equal(f.api.state.rowsAhead,false);
+  f.api.setFollow(false,{byScroll:true});await f.api.loadOlder();
+  assert.equal(f.api.state.dropped,true);assert.equal(f.api.state.rowsAhead,true);assert.ok(f.api.state.next);
+  assert.equal(f.el('history-edge').dataset.kind,'behind');assert.match(f.el('history-follow-label').textContent,/Paused.*newer below/);
+  assert.ok(resident(f).at(-1)<329);assertContiguous(f,'older eviction');
+});
+
+test('U5 · missing rowsAhead stays compatible; a switched generation owns both loading fields',async()=>{
+  const srv=server();srv.add(150);const f=fixture(srv);await f.api.browse(srv.row());
+  assert.equal(f.api.state.rowsAhead,null);assert.equal(f.el('history-edge').textContent,'Loading newer messages …');
+  const held=deferred(),handle=srv.handle;let wait=true;
+  srv.handle=url=>wait && url.startsWith('/api/claude/events')?held.promise.then(()=>handle(url)):handle(url);
+  const old=f.api.page(f.api.state.next,'older');await settle();assert.equal(f.api.state.loadingMode,'older');
+  wait=false;const fresh=f.api.browse({...srv.row(),source:'native-transcript'});await fresh;
+  assert.equal(f.api.state.rowsAhead,null);assert.equal(f.api.state.loadingMode,null);
+  held.resolve();await old;assert.equal(f.api.state.loadingMode,null);assert.equal(f.api.state.rowsAhead,null);
 });

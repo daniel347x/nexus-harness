@@ -44,8 +44,8 @@
     const view = doc.defaultView, parentEditor = view?.frameElement?.id === 'claude-sessions-frame' && view.parent !== view ? view.parent : null;
     const origin = view?.origin || view?.location?.origin;
     const state = { session:null, scope:null, leaf:null, epoch:null, target:null, generation:0, listGeneration:0,
-      listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false,
-      pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, indexingContinuation:null, firstCursor:null,
+      listAbort:null, groupShown:new Map(), renaming:null, navQueue:Promise.resolve(), navPending:0, edgeBusy:false, startKey:undefined, abort:null, loading:false, loadingMode:null,
+      pages:[], pageAt:-1, rows:new Map(), identities:new Map(), order:[], used:0, delta:null, next:null, rowsAhead:null, indexingContinuation:null, firstCursor:null,
       accepted:null, pending:null, failed:null, clickSequence:0, queued:null, posting:false, mailbox:null,
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null,
@@ -1203,8 +1203,8 @@
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
-      state.abort?.abort();state.generation++;state.loading=false;state.blocked=false;
-      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.indexingContinuation=null;state.startKey=undefined;
+      state.abort?.abort();state.generation++;state.loading=false;state.loadingMode=null;state.blocked=false;
+      state.epoch=null;state.leaf=null;state.target=null;state.pages=[];state.pageAt=-1;state.delta=null;state.next=null;state.rowsAhead=null;state.indexingContinuation=null;state.startKey=undefined;
       state.rows.clear();state.identities.clear();state.warnings.clear();state.order=[];state.used=0;state.newCount=0;state.accepted=null;state.pending=null;state.failed=null;state.queued=null;
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
@@ -1243,28 +1243,49 @@
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
     }
     // @beacon[
+    //   id=opc-pane@loadState,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The sole loading-word predicate for the edge and Follow toggle: stale then resync then first-page/indexing wait then older read then real newer rows or behind then native index limit; metadata-only paging stays quiet.,
+    // ]
+    function loadState() {
+      if(!state.session)return null;
+      if(state.blocked || state.resyncWarn)return 'stale';
+      if(state.resync)return 'reconnecting';
+      if(!state.epoch || state.indexingContinuation)return 'still-loading';
+      if(state.loadingMode==='older')return 'older';
+      if(state.next && state.rowsAhead!==false)return state.follow?'newer':'behind';
+      if(state.indexLimit)return 'limit';
+      return null;
+    }
+    // @beacon[
     //   id=opc-pane@historyEdge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The line under the newest resident message whenever it is not the conversation's live head: stopped updating (with the reason and Reconnect), newer messages not loaded yet (Load them / Jump to latest), loading newer, or later history not indexed. Never a silent end.,
+    //   comment=The edge line reads loadState only: stopped updating with Reconnect, reconnecting in place, calm first-page/indexing progress, older above, real newer loading or behind with its actions, or native history not indexed; metadata-only paging stays hidden.,
     // ]
     function edge() {
       const node=$('history-edge');if(!node)return;
       const last=state.rows.get(state.order.at(-1)),since=last?.time?fullTime(last.time):'';
       let kind='',line='',actions=[];
-      if(!state.session){/* nothing on screen */}
-      else if(state.blocked || state.resyncWarn){kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+
+      switch(loadState()) {
+      case 'stale':kind='stale';line='⚠ Not updating'+(since?' since '+since:'')+': '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+
         (state.resyncWarn?' · still retrying by itself':'')+'. Newer messages may exist below this point.';
-        actions=[['⟳ Reconnect',()=>void reconnect()]];}
-      // A resync in progress (void handles re-acquired, the window re-read in place) looks like any wait.
-      else if(state.resync){kind='loading';line='Loading newer messages …';}
-      else if(state.next || state.indexingContinuation) {
-        if(state.follow || state.indexingContinuation){kind='loading';line='Loading newer messages …';}
-        else {kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];}
-      } else if(state.indexLimit){kind='limit';
+        actions=[['⟳ Reconnect',()=>void reconnect()]];break;
+      case 'reconnecting':kind='loading';line='Reconnecting … the rows on screen stay.';break;
+      case 'still-loading': {
+        kind='loading';line=writable(state.session)?'Still loading. Feel free to send messages while the load completes.':'Still loading …';
+        const source=sourceText();if(source)line+=' · '+source;
+        break;
+      }
+      case 'older':kind='loading';line='Loading older messages above …';break;
+      case 'newer':kind='loading';line='Loading newer messages …';break;
+      case 'behind':kind='behind';line='Newer messages are not loaded below this point.';actions=[['↓ Load them',()=>void navigate(loadNewer)],['Jump to latest',()=>setFollow(true)]];break;
+      case 'limit':kind='limit';
         const limit=state.indexLimit;
         line=typeof limit.message==='string'&&limit.message?'⚠ '+limit.message:'Later history is not indexed here (the viewer’s index bound was reached): newer messages are not shown.';
         // Native transcripts still report their own contained-reader limit.
+        break;
       }
       const signature=kind+'|'+line;
       if(node.dataset.signature===signature)return;
@@ -1491,14 +1512,15 @@
       ribbon();
     }
     function ribbon() {
-      const again=$('ribbon-reconnect'),stale=!!state.session && (state.blocked || !!state.resyncWarn),behind=!!state.session && !stale && !!state.next;
+      const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));
       if(stale)button.dataset.state='stale';else delete button.dataset.state;
-      text($('history-follow-label'),stale?'Not updating':state.follow?(behind || state.indexingContinuation || state.resync?'Following · loading newer':'Following'):
+      const suffix={newer:' · loading newer',older:' · loading older','still-loading':' · still loading',reconnecting:' · reconnecting'}[loading] || '';
+      text($('history-follow-label'),stale?'Not updating':state.follow?'Following'+suffix:
         (state.selectionPause?'Paused · text selected':'Paused')+(state.newCount?` · ${state.newCount} new ↓`:'')+(behind?' · newer below':''));
       button.title=stale?'This conversation stopped updating: '+(state.resyncWarn || state.blockedReason || 'the server refused the next read')+'. Newer messages may exist. ⟳ Reconnect (right end of this ribbon) reloads it at its newest turn.':
         state.follow?'Following the newest turn. Click (or scroll up) to pause; the view then never moves on its own.':
@@ -2037,7 +2059,7 @@
     async function page(cursor=null,mode='forward',bookmark=null) {
       if(!state.session || !state.scope || state.blocked)return 0;
       if(state.loading)return null;
-      const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.abort=new AbortController();controls();
+      const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.loadingMode=mode;state.abort=new AbortController();controls();
       let added=0;state.readError=null;
       try {
         const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data);
@@ -2088,15 +2110,17 @@
           // then the window is behind: Following catches up, Paused shows "newer below".
           const resume=state.rows.get(state.order.at(-1))?.from;
           if(resume)state.next=resume;else if(mode!=='older')state.next=cursor || checkpoint.next;
+          state.rowsAhead=true; // Known rows beyond the resident end, even if none remain beyond this page.
           state.indexingContinuation=null;
         } else if(mode!=='older') {
           // Earlier pages leave the forward cursors as they were: they still continue the newest row.
-          state.next=checkpoint.next;state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
+          state.next=checkpoint.next;state.rowsAhead=typeof data.rowsAhead==='boolean'?data.rowsAhead:null;
+          state.delta=data.deltaCursor;state.indexingContinuation=data.indexingContinuation ?? null;
         }
         state.failures=0;state.nextPoll=state.indexingContinuation?0:readStartedAt+pollDelay();
         const limit=data.indexLimit;
         const source=sourceText();
-        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events${source?' · '+source:''}`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore?' · Later pages available':''}\n`+
+        message('history-status',(data.status==='indexing'?`Loading history … ${state.order.length} events${source?' · '+source:''}`:`${data.status} · ${data.change} · ${state.newCount} new events`)+`${data.hasMore && data.rowsAhead!==false?' · Later pages available':''}\n`+
           (limit ? `${limit.message} Indexed ${limit.indexedRecords} records / ${limit.indexedBytes} source bytes of ${limit.sourceBytes}.\n` : '')+
           `Traces: ${listField(data.traces,'traces').join(', ') || 'none'}\n`+listField(data.diagnostics,'diagnostics').map(d=>`${d?.offset}: ${d?.status}`).join('\n')+
           (state.warnings.size?'\nSome display metadata is unknown; history retained.':''),data.status==='ambiguous'||!!limit);
@@ -2113,9 +2137,11 @@
         state.observationError=e.message;activity();
         if([400,403,404,409,413].includes(e.code) || /schema|identity|limit/.test(e.message)){state.blocked=true;state.blockedReason=e.message;}
         const indexing=(!!state.indexingContinuation || (state.session.source==='host'&&!state.epoch))&&!state.blocked;
-        state.nextPoll=Date.now()+Math.min(indexing?3000:15000,3000*++state.failures);
-        message('history-status',indexing?`Loading history … ${state.order.length} events · Retry in 3 s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!indexing);
-      }} finally {if(generation===state.generation){state.loading=false;controls();}}
+        const delay=Math.min(indexing?3000:15000,3000*++state.failures);
+        state.nextPoll=Date.now()+delay;
+        const stillLoading=(!state.epoch || !!state.indexingContinuation)&&!state.blocked;
+        message('history-status',stillLoading?`Loading history … ${state.order.length} events · Retry in ${delay/1000} s: ${e.message}`:'History unavailable: '+e.message+' · Last visible page retained. Reload/reselect for identity boundaries.',!stillLoading);
+      }} finally {if(generation===state.generation){state.loading=false;state.loadingMode=null;controls();}}
       return added;
     }
     async function latest() {

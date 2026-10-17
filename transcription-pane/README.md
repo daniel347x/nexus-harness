@@ -48,7 +48,8 @@ session details, scope/leaf, target, paging controls, Tools only, preview lines,
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
-between your messages and between final answers, a thinking open/close switch, Tools only and, at its right end,
+between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
+**Reload** (just after Subagents; the same newest-turn reload) and, at its right end,
 **⟳ Reconnect** (round 9b, below).
 "Earlier" is one mechanism (round 6): scrolling to the top, ↑ past the oldest message on screen and
 **Load earlier messages** all load the page before the oldest one shown, above a stable reading
@@ -62,8 +63,12 @@ the viewer keeps exactly one contiguous run of rows: a row is mounted only where
 and over the 200-event bound rows leave from an end only (following: the oldest; paused: the oldest above
 the reading position, else the newest, and the view is then *behind*). It used to keep the row being read
 as an island above the live tail, which is how Dan read a 16:18 message directly above 17:47 with nothing
-marked between. A line under the newest message says whenever it is not the live head: *Loading newer
-messages …*, *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
+marked between. A line under the newest message says what is pending: *Loading older messages above …*
+for an older read, *Loading newer messages …* only for rows ahead (never metadata-only paging),
+or *Still loading. Feel free to send messages while the load completes.* for a writable Manager's first
+page/indexing wait (*Still loading …* for view-only history), with the known MB source progress.
+Transient failures during that wait stay calm, with the actual retry delay. Otherwise it reads
+*Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
 and clicking it reconnects. **⟳ Reconnect** (always available) reads the whole list again (fresh handles),
@@ -80,7 +85,7 @@ again, finds the same conversation by identity, and reads its window again from 
 position (`fromSeq`), checking each returned row against the row at that position (its kind, and its UUID
 wherever both have one). A match takes the fresh handle in place, so a reply cut off mid-stream completes;
 nothing is lost or doubled, Following and the reading position stay as they were, and the wait reads
-*Loading newer messages …* (also while the restarted server rebuilds its index). Rows that do not match
+*Reconnecting … the rows on screen stay.* (the toggle reads *Following · reconnecting*, also while the restarted server rebuilds its index). Rows that do not match
 (new code built them differently) fall back to the full Reconnect reload with a neutral notice. The orange
 **⚠ Not updating …** line appears only when re-acquiring really fails (the conversation is no longer listed,
 or about 30 s of failures); it keeps retrying by itself and clears on success. "Load earlier" reaches back by

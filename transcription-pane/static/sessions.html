@@ -46,7 +46,7 @@
 <div class="controls"><label>Scope / trace <select id="history-scope"></select></label><label>Main leaf <select id="history-leaf"></select></label>
 <button id="history-target" disabled>Use as Send / Refine target</button></div>
 <p id="target-status" role="status">No target action. Open one editor tab on this same origin.</p>
-<div class="controls"><button id="history-reload" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload conversation (lands on the newest turn)</button><button id="history-older" disabled title="Same as scrolling to the top: loads the messages just before the oldest one shown">Load earlier messages</button><button id="history-more" disabled title="Same as scrolling to the bottom: loads the messages just after the newest one shown">Load later messages</button>
+<div class="controls"><button id="history-older" disabled title="Same as scrolling to the top: loads the messages just before the oldest one shown">Load earlier messages</button><button id="history-more" disabled title="Same as scrolling to the bottom: loads the messages just after the newest one shown">Load later messages</button>
 <button id="history-latest" disabled>Jump to latest</button><label><input type="checkbox" id="history-tools"> Tools only</label>
 <label>Preview lines <select id="history-density"><option value="3">3</option><option value="5">5</option></select></label></div>
 <p id="history-status" role="status"></p><p id="inspect-status" role="status">Inspect selects one held call in the existing editor.</p>
@@ -60,6 +60,7 @@
 <button id="ribbon-thinking" class="chip" type="button" aria-pressed="false" title="Open or close every thinking block on screen">Thinking</button>
 <button id="ribbon-tools" class="chip" type="button" aria-pressed="false" title="Show only turns with tool calls (same as Tools only under more info)">Tools only</button>
 <button id="ribbon-subagents" class="chip" type="button" aria-pressed="true" title="Show or fold subagent activity">Subagents</button>
+<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload</button>
 <button id="history-successor" hidden>Select live Manager</button>
 <span id="ribbon-session" class="ribbon-session"></span>
 <button id="ribbon-reconnect" type="button" title="Reconnect / reload: read this conversation again from the server with fresh handles and land on its newest turn, Following. With nothing selected it opens the newest Manager. Use it whenever the view says it stopped updating (e.g. after the pane server restarted).">⟳ Reconnect</button>

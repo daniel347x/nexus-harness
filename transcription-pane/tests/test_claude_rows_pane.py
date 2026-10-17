@@ -163,6 +163,47 @@ class RowsPaneTests(unittest.TestCase):
                 *([{'type':'tool_use','id':'c'+str(n),'name':'Read','input':{'secret':'TOOL'}}] if n%9==0 else [])], 'a'+str(n))
         self.host.build()
 
+    def test_u5_t58a_complete_tail_with_150_incidents_has_metadata_but_no_rows_ahead(self):
+        self.seed(230)
+        for n in range(150):
+            self.host.add(kind='incident', detail={'incident_id':'u5-'+str(n),'category':'unknown'})
+        self.host.build()
+        address = self.address()
+        tail = self.page(address)
+        self.assertEqual(tail['rowSource'], 'host')
+        self.assertEqual([r['seq'] for r in tail['events']], list(range(130,230)))
+        self.assertTrue(tail['hasMore'])
+        self.assertIs(tail.get('rowsAhead'), False)
+        self.assertEqual(len(tail['incidents']), 100)
+        self.assertTrue(tail['nextCursor'])
+        rest = self.page({**address, 'cursor':tail['nextCursor']})
+        self.assertEqual(rest['events'], [])
+        self.assertIs(rest.get('rowsAhead'), False)
+        self.assertFalse(rest['hasMore'])
+        self.assertIsNone(rest['nextCursor'])
+        self.assertEqual([i['incident_id'] for i in tail['incidents']+rest['incidents']],
+                         ['u5-'+str(n) for n in range(150)])
+        self.assertTrue(any(m == 'rows' and p.get('incident_offset') == 100
+                            for m,p in self.host.calls))
+
+    def test_u5_t58b_fallback_indexing_has_rows_ahead_even_at_its_indexed_tail(self):
+        self.seed(30)
+        self.reader = self.facade(False); self.httpd.claude_reader = self.reader
+        address = self.address()
+        original = live.project_through
+        def ten(source, sid, projector, frames=None, **kwargs):
+            return original(source, sid, projector, frames, limit=10, **kwargs)
+        with patch.object(live, 'project_through', side_effect=ten):
+            first = self.page(address)
+        self.assertEqual((first['rowSource'], first['status']), ('fallback', 'indexing'))
+        self.assertTrue(first['hasMore'])
+        self.assertEqual(first['indexingContinuation'], first['nextCursor'])
+        self.assertIs(first.get('rowsAhead'), True)
+        finished = self.page({**address, 'cursor':first['nextCursor']})
+        self.assertEqual(finished['status'], 'complete')
+        self.assertFalse(finished['hasMore'])
+        self.assertIs(finished.get('rowsAhead'), False)
+
     def test_http_pages_and_tail_equal_replay_and_ordinary_tail_is_last_page(self):
         self.assertEqual(normalized({'previewData':{'key':'secret'}}),{'previewData':{'key':'secret'}})
         self.seed()

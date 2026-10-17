@@ -1707,7 +1707,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Paging plus a session-authority target: stable per execution+generation across growth, partial->final swaps and replay diagnostics (which gate Refine context, never Send), with an optional frozen-path pin and an archived ref for an ended session.,
+    #   comment=Paging plus a session-authority target: stable per execution+generation across growth and partial->final swaps; rowsAhead distinguishes pending rows from metadata-only continuations; diagnostics gate Refine context never Send with an optional frozen-path pin and an archived ref for an ended session.,
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
@@ -1902,6 +1902,7 @@ class ClaudeFacade:
                 source='host', role=state.get('role', 'unknown'), executionId=execution, generation=generation,
                 indexRevision=idx.revision, snapshotRevision=pinned_revision, status=idx.status,
                 indexLimit=None if stored else self._index_limit(idx), hasMore=more, rowSource='host' if stored else 'fallback',
+                rowsAhead=end < len(rows) or idx.status == 'indexing',
                 nextCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'forward', idx.revision, diagnostic_end, incident_end)) if more else None,
                 deltaCursor=self._ref('events', (execution, idx.epoch, scope, generation, end, 'delta', idx.revision, diagnostic_end, incident_end)),
                 change='append' if mode == 'delta' else 'snapshot', eventUpdates=updates, summaryUpdates=summaries,

@@ -45,6 +45,14 @@ test('real page loads only shared pure helpers and one history owner, no scanner
   assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js|textarea/);
   assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
 });
+test('T5.7: the one Reload chip is on the ribbon directly after Subagents, not inside more info',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
+  const ribbon=html.match(/<div id="history-ribbon"[^>]*>([\s\S]*?)<\/div>/)?.[1];assert.ok(ribbon);
+  assert.equal((html.match(/id="history-reload"/g)||[]).length,1);
+  assert.match(ribbon,/<button id="ribbon-subagents"[^>]*>Subagents<\/button>\s*<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload<\/button>/);
+  const more=html.slice(html.indexOf('<details id="history-more-info"'),html.indexOf('<div id="history-ribbon"'));
+  assert.doesNotMatch(more,/id="history-reload"/);
+});
 test('T2.7: sidebar markup pins above its own scroll container and program heads stick without changing hover',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(html,/<div class="side-top">[\s\S]*<div id="sessions-pinned" hidden><\/div>\s*<\/div>\s*<div id="sessions-scroll">/);
