@@ -972,3 +972,17 @@ test('U1 watched-parent evidence is timestamped, separate from the selected chil
   assert.equal(f.api.state.parentLive,null);assert.equal(f.api.state.parentLiveAt,0);
   assert.equal(sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='Manager-Session-162').classList.contains('active'),false);
 });
+test('U1 an equal-size replacement native-child page rebuilds entries before rendering its new children',async()=>{
+  const parent={...host,sessionRef:'u1-page-parent',uuid:U(171),executionId:cc(171),capabilities:{subagents:true}};
+  const child=id=>({...host,source:'native',role:'subagent',sessionRef:'u1-page-'+id,parentUuid:parent.uuid,agentId:id,
+    title:'native '+id,scopes:[{scopeRef:'scope-'+id,label:'agent:'+id}]});
+  let rows=[child('first')];
+  const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  await f.api.browse(parent);await f.api.children();
+  const key='a:'+f.api.identityOf(parent)+':';
+  assert.equal(f.api.state.activity.get(key+'first')?.own,'quiet');
+  const before=f.api.state.activity;rows=[child('second')];await f.api.children();
+  assert.equal(f.api.state.activity.get(key+'second')?.own,'quiet','every rendered child has its own current entry, even when quiet');
+  assert.notEqual(f.api.state.activity,before);assert.equal(f.api.state.activity.has(key+'first'),false);
+  assert.match(f.el('subagents-list').textContent,/native second/);
+});

@@ -2159,7 +2159,7 @@
     //   id=opc-pane@pollClaudeSubagents,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Parent-scoped child inventory at three-second cadence with independent explicit paging, hidden-view pause and no target/selection changes.,
+    //   comment=Parent-scoped native child pages at the unchanged three-second cadence; rebuilds sidebar activity before rendering every answered page, including equal-size replacements, with independent paging, hidden-view pause and no target/selection changes.,
     // ]
     async function children(cursor=null) {
       if(!state.childParent || state.childBusy)return;
@@ -2168,10 +2168,9 @@
         const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));
         if(generation!==state.childGeneration)return;envelope(data);
         if(!Array.isArray(data.sessions) || data.sessions.length>8 || data.sessions.some(row=>!ref(row.sessionRef)||!row.parentUuid||row.role!=='subagent'||!Array.isArray(row.scopes)) || (data.hasMore&&!ref(data.nextCursor)))throw new Error('invalid subagent inventory schema');
-        const count=state.children.length;state.children=data.sessions;state.childNext=data.hasMore?data.nextCursor:null;state.childPaged=!!cursor;
-        renderChildren();message('subagents-status',`${data.sessions.length?data.sessions.length+' subagent'+(data.sessions.length===1?'':'s'):'no subagents yet'}${data.hasMore?' · more available':''} · view-only`);
+        state.children=data.sessions;state.childNext=data.hasMore?data.nextCursor:null;state.childPaged=!!cursor;
+        inventory();message('subagents-status',`${data.sessions.length?data.sessions.length+' subagent'+(data.sessions.length===1?'':'s'):'no subagents yet'}${data.hasMore?' · more available':''} · view-only`);
         $('subagents-status').title=`${parent.title || parent.uuid} · transcript growth is not task acceptance`;
-        if(count!==state.children.length)inventory();
         state.childNextPoll=Date.now()+3000;
       } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);}}
       finally {state.childBusy=false;if($('subagents-more'))$('subagents-more').disabled=!state.childNext;}
