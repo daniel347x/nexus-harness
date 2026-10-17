@@ -133,10 +133,11 @@ def test_every_start_path_uses_one_derivation_without_changing_its_prefix(runtim
 
 
 @pytest.mark.parametrize("path,marker", PATHS)
-def test_explicit_titles_are_byte_identical_and_do_not_read_the_socket(runtime, path, marker):
+@pytest.mark.parametrize("title", ["my explicit title @unchanged", ""])
+def test_explicit_titles_are_byte_identical_and_do_not_read_the_socket(runtime, path, marker, title):
     runtime["name"] = AssertionError("explicit titles must not look up the socket")
-    start_path(runtime, path, title="my explicit title @unchanged")
-    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · my explicit title @unchanged"]
+    start_path(runtime, path, title=title)
+    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · {title or '[ap:SOCKET]'}"]
     assert runtime["reads"] == []
 
 

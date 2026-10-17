@@ -415,12 +415,12 @@ def socket_title_hint(name: str, agent: str | None) -> str:
 #   id=oc-seat@socket_title,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=The one start-time title tail for all seats: explicit --title wins without a read; otherwise one socket-name resolve adds plain role/task words after the unchanged socket handle. Any lookup or empty-phrase failure warns once and keeps the old title; no retry or later rename.,
+#   comment=The one start-time title tail for all seats: explicit --title skips the read (empty keeps the socket); otherwise one socket-name resolve adds plain role/task words after the unchanged socket handle. Any lookup or empty-phrase failure warns once and keeps the old title; no retry or later rename.,
 # ]
 def socket_title(socket: str, title: str | None, *, agent: str | None) -> str:
-    """Explicit title, else socket + its readable name hint; optional enrichment must never refuse a start."""
-    if title:
-        return title
+    """Explicit title (empty keeps the socket), else its readable name hint; enrichment never refuses a start."""
+    if title is not None:
+        return title or socket
     try:
         hint = socket_title_hint(socket_name(socket), agent)
         if not hint:
