@@ -323,11 +323,11 @@
     //   id=opc-pane@turnTimes,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Sidebar hover line: a session's first and last recorded turn (any user/assistant/tool record) in Eastern time; an end not recorded, or not read yet, says unknown, never a guess.,
+    //   comment=The first two sidebar hover lines: first and latest turn in Eastern time, before the existing details; unread or unrecorded ends say unknown. Program estimates disclose their inventory-only basis on the new meters.,
     // ]
     function turnTimes(firstAt,lastAt,why='unknown') {
       const first=easternTime(firstAt),last=easternTime(lastAt);
-      return (first?'First: '+first:'first turn: '+why)+' · '+(last?'Last: '+last:'last turn: '+why);
+      return (first?'First: '+first:'first turn: '+why)+'\n'+(last?'Last: '+last:'last turn: '+why);
     }
     // A Claude row's turn times, from its fully read transcript ledger (turnFacts).
     function claudeTurnTimes(row) {
@@ -499,7 +499,7 @@
       const sub=facts?[desc?base:null,facts.models,levels.join(', ')].filter(Boolean).join(' · '):desc?type:'';
       const button=element('button');button.type='button';button.append(element('span',desc || type,'child-title'));
       if(sub)button.append(element('span',sub,'child-sub'));
-      button.title=(row.title || type)+'\n'+claudeTurnTimes(row)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
+      button.title=claudeTurnTimes(row)+'\n'+(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       button.onclick=()=>void browse(row);return button;
@@ -527,10 +527,54 @@
     }
     // ------------------------------------------------------------- program tree (lineage)
     // @beacon[
+    //   id=opc-pane@programFacts,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One fresh program aggregate from listed members only: Claude turn ledger with creation fallback for starts, OpenCode session-stamp estimates; any unknown member endpoint keeps that program endpoint and duration unknown, never a short scanned prefix. No reads or carried state.,
+    // ]
+    function programFacts(members,now) {
+      const stamp=v=>typeof v==='number' && Number.isFinite(v) && v>0 && Number.isFinite(new Date(v*1000).getTime())?v:null;
+      let first=Infinity,last=-Infinity,missingStarts=0,missingEnds=0,scanning=0,claude=0,createdStarts=0,opencode=0;
+      for(const {backend,row} of members) {
+        let start,end;
+        if(backend==='claude') {
+          claude++;start=stamp(row.turnFacts?.firstAt);
+          if(start===null){start=stamp(row.createdAt);if(start!==null)createdStarts++;}
+          end=row.turnFacts?.status==='complete'?stamp(row.turnFacts.lastAt):null;
+          if(end===null && row.turnFacts?.status==='scanning')scanning++;
+        } else {
+          opencode++;start=stamp(row.createdAt);
+          const ends=[stamp(row.updatedAt),stamp(row.idleAt)].filter(v=>v!==null);
+          end=ends.length?Math.max(...ends):null;
+        }
+        // Missing starts/ends cannot be silently omitted from a min/max across the whole program.
+        if(start===null)missingStarts++;else first=Math.min(first,start);
+        if(end!==null && start!==null && end<start)end=null;
+        if(end===null)missingEnds++;else last=Math.max(last,end);
+      }
+      const firstAt=missingStarts?null:first,lastAt=missingEnds?null:last;
+      const duration=firstAt!==null && lastAt!==null?lastAt-firstAt:null;
+      const durationBucket=duration===null?0:1+[600,3600,10800,28800,86400].filter(edge=>duration>=edge).length;
+      const short=n=>n.toFixed(1).replace(/\.0$/,'');
+      const durationLabel=duration===null?'—':duration<60?'<1m':duration<3600?Math.floor(duration/60)+'m':duration<86400?short(duration/3600)+'h':short(duration/86400)+'d';
+      // Eastern calendar days, not 24-hour spans: yesterday stays yesterday over a DST change.
+      const day=seconds=>{const parts={};for(const p of new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'numeric',day:'numeric'}).formatToParts(new Date(seconds*1000)))parts[p.type]=p.value;return Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day))/86400000;};
+      const ageDays=firstAt===null || firstAt>now?null:day(now)-day(firstAt);
+      const ageLabel=ageDays===null?'—':ageDays===0?'today':ageDays<7?ageDays+'d':Math.floor(ageDays/7)+'w';
+      const ageBucket=ageDays===null?'unknown':ageDays===0?'today':ageDays===1?'yesterday':ageDays<7?'recent':'old';
+      const why='unknown'+(scanning?' ('+scanning+' transcript'+(scanning===1?'':'s')+' still being read)':'');
+      const basis=[claude?'Claude Code: own first/latest turn ledger'+(createdStarts?'; creation stamp used for '+createdStarts+' missing first turn'+(createdStarts===1?'':'s')+' (estimate)':'')+'; an unread or missing end stays unknown.':null,
+        opencode?'OpenCode: session creation to max(updated, idle) stamps — estimates of turns, not exact message times.':null,
+        missingStarts?missingStarts+' member start(s) unknown.':null,missingEnds?missingEnds+' member end(s) '+why+'.':null,
+        'Listed sessions only; duration ends at latest turn, never the seal or the current time.'].filter(Boolean).join('\n');
+      return {firstAt,lastAt,duration,durationBucket,durationLabel,ageDays,ageLabel,ageBucket,why,basis};
+    }
+
+    // @beacon[
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Program structure across Claude Code and OpenCode: Conductors by number → their seats → helpers by direct-id edge; unlisted parents leave a dim note, never hide a row. Inventory derives live/active after building the activity map.,
+    //   comment=Program structure across Claude Code and OpenCode: Conductors by number → seats → helpers; unlisted parents never hide a row. Builds one fresh inventory-only time aggregate per program beside its member count; inventory derives live/active from the activity map.,
     // ]
     function lineageTree(claudeRows,ocRows=[]) {
       const programs=new Map(),byId=new Map(),items=[];
@@ -566,7 +610,7 @@
       for(const it of nodes){let at=it.parent,steps=0;while(at && at!==it && steps<12){at=at.parent;steps++;}if(at){it.parent=null;it.note='lineage loop: shown at program level';}}
       for(const it of nodes)(it.parent?it.parent.children:it.home.top).push(it);
       for(const it of nodes)it.children.sort(byCreated);
-      const titleOf=it=>it.backend==='claude'?(it.lin.title || it.row.title):it.row.title;
+      const titleOf=it=>it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,now=Date.now()/1000;
       for(const p of programs.values()) {
         p.top.sort((a,b)=>(a.slot?0:1)-(b.slot?0:1) || (a.slot||0)-(b.slot||0) || byCreated(a,b));
         const newest=[...p.slots.values()].sort((a,b)=>b.slot-a.slot)[0] || p.members.filter(m=>m.lin.kind==='conductor').sort(byCreated).at(-1);
@@ -577,6 +621,7 @@
         p.kind=flag!==undefined?(flag?'quick':'full'):newest?(/^⚡/.test(shortTitle(titleOf(newest)))?'quick':'full'):p.members.some(m=>m.lin.quick===true)?'quick':'full';
         p.managerSession=newest?.lin.managerSession || p.members.map(m=>m.lin.managerSession).find(v=>typeof v==='string') || null;
         p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
+        p.facts=programFacts(p.members,now);
       }
       const ancestors=new Map();
       for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
@@ -796,7 +841,7 @@
     const ocTurnSig=r=>[r.updatedAt,r.idleAt,r.busy===true].join('|');
     function ocTurnLine(r) {
       const t=state.ocTurns.get(r.id);
-      if(!t || t.sig!==ocTurnSig(r))return 'Turn times: reading …';
+      if(!t || t.sig!==ocTurnSig(r))return turnTimes(null,null,'unknown (turn times still being read)');
       if(t.error)return turnTimes(null,null,'unknown (OpenCode did not answer)');
       return turnTimes(t.data.firstAt,t.data.lastAt);
     }
@@ -828,7 +873,7 @@
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
-      const title=()=>[r.title,ocTurnLine(r),r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
+      const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
       button.title=title();
       const hover=()=>void ocTurns(r).then(()=>{button.title=title();});
       button.onpointerenter=hover;button.onfocus=hover;
@@ -842,7 +887,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement and quiet-Conductor runs with reachable open ribbons; renders structural home sections, whole-header toggles and command-only Waiting flags; complete rebuilds replace pointer-held placements/rows, explicit folds release only their own rows, and home counts/paging and saved expanders stay intact.,
+    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program time aggregates; adds aligned count/duration/start-age cells and first-two-line hovers without changing existing program details, styles or controls. Reachable ribbons, command-only Waiting flags, pointer holds, structural sections, home stubs/counts/paging and saved expanders stay intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -943,7 +988,7 @@
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
-        open.title=[name,claudeTurnTimes(row),'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
+        open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
         open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
@@ -1001,8 +1046,22 @@
         const minimal=keys.every(key=>viewOpen(key,key===p.key?p.live || p.active:!key.startsWith('fold:'),entry)===minimalOpen(key));
         const fold=element('span',minimal?'⊞':'⊟','program-fold');fold.title=minimal?'Open everything in this program':'Fold to what is active: everything busy or waiting stays visible';
         pressable(fold,()=>{if(!minimal)for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(keys,minimal?true:minimalOpen,entry);inventory();});title.append(fold);
+        const facts=p.facts,meters=element('span',undefined,'program-meters');
+        const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
+        const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
+        blocks.setAttribute('aria-hidden','true');for(let i=0;i<countBucket;i++)blocks.append(element('span',undefined,'program-count-block'));
+        count.append(blocks,element('span',String(p.count),'program-meter-value'));count.title=p.count+' listed sessions · count blocks: 1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+.';
+        const duration=element('span',undefined,'program-meter-duration'),track=element('span',undefined,'program-duration-track'),bar=element('span',undefined,'program-duration-bar');
+        bar.dataset.bucket=String(facts.durationBucket);track.setAttribute('aria-hidden','true');track.append(bar);duration.append(track,element('span',facts.durationLabel,'program-duration-label'));
+        const basis=facts.basis+(state.oc.stale && p.members.some(m=>m.backend==='opencode')?'\nOpenCode unavailable: its stamps are last known.':'');
+        duration.title='Duration: '+(facts.duration===null?facts.why:facts.durationLabel)+' · first to latest turn. Bar: <10m / <1h / <3h / <8h / <24h / 1d+.\n'+basis;
+        const age=element('span',facts.ageLabel,'program-meter-age');age.dataset.age=facts.ageBucket;
+        age.title='Age from program start: '+(facts.ageDays===null?'unknown':facts.ageDays+' Eastern calendar day(s)')+'; later follow-ups do not reset it.\n'+basis;
+        meters.append(count,duration,age);title.append(meters);
+        // Reserve the live dot's existing width on quiet roots too, without restyling that dot.
+        if(!p.live){const tail=element('span',undefined,'program-meter-tail');tail.setAttribute('aria-hidden','true');title.append(tail);}
         head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
-        head.title=p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
+        head.title=turnTimes(facts.firstAt,facts.lastAt,facts.why)+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
         if(open){const kids=element('div',undefined,'tree-children'),byFirst=new Map(runs.map(run=>[run.members[0].key,run]));

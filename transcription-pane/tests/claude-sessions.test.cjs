@@ -82,6 +82,28 @@ test('U7.3 markup: collapse-all describes home sections and the Running now exce
   assert.match(html,/<button id="sessions-collapse" class="icon" title="Collapse every program and home section; keep Running now visible" aria-label="Collapse programs and home sections">⊟<\/button>/);
   assert.match(html,/<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞<\/button>/);
 });
+test('U9.CSS: new root meters alone own fixed right-aligned cells, log fills and age colours; the original program styles remain exact',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/\.program-meters \{ flex:none; display:inline-grid; grid-template-columns:var\(--program-meter-count-width\) var\(--program-meter-duration-width\) var\(--program-meter-age-width\);[^}]*font:400 var\(--program-meter-fs\)\/1\.45 var\(--mono\);[^}]*text-align:right;/);
+  assert.match(css,/--program-meter-count-width:7ch; --program-meter-duration-width:9ch; --program-meter-age-width:5ch/);
+  assert.match(css,/\.program-meter-count,\.program-meter-duration \{ display:flex; justify-content:flex-end;/);
+  assert.match(css,/\.program-count-block \{[^}]*background:var\(--program-meter-block\)/);
+  assert.match(css,/\.program-duration-bar \{[^}]*width:calc\(100% \* var\(--program-duration-step,0\) \/ 6\); background:var\(--program-meter-yellow\)/);
+  for(let n=1;n<=6;n++)assert.ok(css.includes('.program-duration-bar[data-bucket="'+n+'"] { --program-duration-step:'+n+'; }'));
+  for(const age of ['today','yesterday','recent','old'])assert.ok(css.includes('.program-meter-age[data-age='+age+'] { color:var(--program-age-'+age+'); }'));
+  assert.match(css,/--program-meter-live-space:13px/);assert.match(css,/\.program-meter-tail \{ flex:none; width:var\(--program-meter-live-space\); \}/);
+  for(const rule of [
+    '.program > .program-head { position:sticky; top:0; z-index:1; }',
+    '.program-head { position:relative; display:block; cursor:pointer; border-radius:4px; padding:3px 6px 3px var(--tree-gutter); white-space:nowrap; overflow:hidden; }',
+    '.program-title { display:flex; min-width:0; color:var(--program-title); font-weight:650; }',
+    '.program-title > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }',
+    '.program-meta { display:block; color:var(--program-meta); font-size:var(--fs-micro); overflow:hidden; text-overflow:ellipsis; }',
+    '.program.live > .program-head .program-title::after { content:""; flex:none; align-self:center; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); }',
+    '.program-fold { flex:none; align-self:center; margin-left:auto; padding-left:6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }'
+  ])assert.ok(css.includes(rule),'existing rule unchanged: '+rule);
+  const newRules=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/program-meter|program-count-block|program-duration/.test(m[1]));
+  assert.ok(newRules.every(m=>!/(?:^|,)\s*\.program(?:-head|-title|-meta|-fold)?(?:\s|$|[:>])/.test(m[1].trim())),'no new rule restyles an old element');
+});
 test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
   const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);
   assert.ok(f.el('history-events').textContent.endsWith('🌈'.repeat(100001)));assert.match(f.el('history-events').textContent,/Out stored: —/);

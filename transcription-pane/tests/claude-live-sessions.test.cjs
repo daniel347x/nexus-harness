@@ -534,7 +534,8 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   assert.deepEqual(groups,['Running now · 1 program','Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
   assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
-  assert.match(head.textContent,/Pane round 7: programs⊟\[ap:UHZREM\] · from Manager-Session-184 · 4 sessions/);
+  assert.equal(find(head,'name-text')[0].textContent,'Pane round 7: programs');assert.equal(find(head,'program-fold')[0].textContent,'⊟');
+  assert.equal(find(head,'program-meta')[0].textContent,'[ap:UHZREM] · from Manager-Session-184 · 4 sessions');
   assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
   const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
   const names=find(program,'name-text').map(n=>n.textContent);assert.deepEqual(names.slice(1),['-001','[ap:VRF26N]','[ap:WB93JF]','recheck (d)']);
@@ -907,18 +908,18 @@ test('Dan: hovering a Claude row shows its first and last turn in Eastern time; 
     {...host,sessionRef:'m4',uuid:'u4',executionId:'cc-u4',displayRole:'manager',sessionLabel:'Manager-Session-182',createdAt:6,turnFacts:facts(at('2025-12-31T23:30:00Z'),at('2026-01-01T05:10:00Z'))}];
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
   f.setNow(Date.parse('2026-10-16T02:00:00Z'));await f.api.list();
-  const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n')[1];
-  assert.equal(hover('Manager-Session-185'),'First: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET');            // EDT, the evening across UTC midnight
-  assert.equal(hover('Manager-Session-184'),'First: Thu Oct 15, 4:00 PM ET · last turn: unknown (transcript still being read)');
-  assert.equal(hover('Manager-Session-183'),'first turn: unknown · last turn: unknown');                                // no native transcript: no guess
-  assert.equal(hover('Manager-Session-182'),'First: Wed Dec 31, 2025, 6:30 PM ET · Last: Thu Jan 1, 12:10 AM ET');      // EST, a past year named
+   const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n').slice(0,2).join('\n');
+   assert.equal(hover('Manager-Session-185'),'First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET');            // EDT, the evening across UTC midnight
+   assert.equal(hover('Manager-Session-184'),'First: Thu Oct 15, 4:00 PM ET\nlast turn: unknown (transcript still being read)');
+   assert.equal(hover('Manager-Session-183'),'first turn: unknown\nlast turn: unknown');                                // no native transcript: no guess
+   assert.equal(hover('Manager-Session-182'),'First: Wed Dec 31, 2025, 6:30 PM ET\nLast: Thu Jan 1, 12:10 AM ET');      // EST, a past year named
   // A native subagent's row carries the same line.
   const parent={...host,capabilities:{nativeInput:true,subagents:true}};
   const kid={...host,source:'native',role:'subagent',parentUuid:host.uuid,sessionRef:'child-a',agentId:'a',agentType:'manager-quick',description:'task a',
     title:'Manager-Session-185 ▸ manager-quick · task a',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a',scopeRef:'scope-a'}],turnFacts:facts(at('2026-07-04T23:02:00Z'),at('2026-07-04T23:09:00Z'))};
   const g=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[kid],hasMore:false,status:'complete'}):undefined);
   g.setNow(Date.parse('2026-10-16T02:00:00Z'));await g.api.browse(parent);g.api.state.childNextPoll=0;await g.api.poll();
-  assert.match(g.el('subagents-list').children[0].title,/\nFirst: Sat Jul 4, 7:02 PM ET · Last: Sat Jul 4, 7:09 PM ET\n/);
+   assert.match(g.el('subagents-list').children[0].title,/^First: Sat Jul 4, 7:02 PM ET\nLast: Sat Jul 4, 7:09 PM ET\n/);
 });
 test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
   const rows=[['2026-03-08T06:59:00Z','2026-03-08T07:00:00Z','Sun Mar 8, 1:59 AM ET','Sun Mar 8, 3:00 AM ET'],     // spring forward: 1:59 EST, then 3:00 EDT
@@ -927,9 +928,9 @@ test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
       turnFacts:{status:'complete',records:2,models:[],levels:[],modelsComplete:false,levelsComplete:false,firstAt:at(a),lastAt:at(b)}}));
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
   f.setNow(Date.parse('2026-12-01T00:00:00Z'));await f.api.list();
-  const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n')[1];
-  assert.equal(hover('Manager-Session-170'),'First: Sun Mar 8, 1:59 AM ET · Last: Sun Mar 8, 3:00 AM ET');
-  assert.equal(hover('Manager-Session-171'),'First: Sun Nov 1, 1:30 AM ET · Last: Sun Nov 1, 1:30 AM ET');
+   const hover=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).children[0].title.split('\n').slice(0,2).join('\n');
+   assert.equal(hover('Manager-Session-170'),'First: Sun Mar 8, 1:59 AM ET\nLast: Sun Mar 8, 3:00 AM ET');
+   assert.equal(hover('Manager-Session-171'),'First: Sun Nov 1, 1:30 AM ET\nLast: Sun Nov 1, 1:30 AM ET');
 });
 test('Dan: an OpenCode row reads its turn times on hover, once, cached while its stamps stand; OpenCode down says unknown',async()=>{
   const c=cond(1,'TTTTTT',1),oc=ocRow('turns1',{program:'TTTTTT',kind:'seat',quick:true,conductorN:1,updatedAt:100,idleAt:200,title:'[ap:TTTTTT]-001 ▸ ⚡ quick worker · ask'});
@@ -937,19 +938,133 @@ test('Dan: an OpenCode row reads its turn times on hover, once, cached while its
   const f=fixture(sessionsOf(c),{opencode:url=>url.startsWith('/api/opencode/turns?')?answer:ocEnv([oc])});
   f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TTTTTT',true);await f.api.list();await f.api.ocList();
   const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0];
-  assert.match(button().title,/\nTurn times: reading …\n/);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0,'nothing read before a hover');
+   assert.match(button().title,/^first turn: unknown \(turn times still being read\)\nlast turn: unknown \(turn times still being read\)\n/);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0,'nothing read before a hover');
   button().onpointerenter();await f.flush();await f.flush();
-  assert.match(button().title,/\nFirst: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET\n/);
+   assert.match(button().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET\n/);
   assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),['/api/opencode/turns?id='+oc.id]);
-  f.api.inventory();assert.match(button().title,/Last: Thu Oct 15, 9:48 PM ET/,'a rebuilt row keeps the cached times');
+   f.api.inventory();assert.match(button().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET\n/,'a rebuilt row keeps both cached times as its first two lines');
   button().onpointerenter();await f.flush();assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1,'cached while its stamps stand');
   // OpenCode down: the hover says unknown, never a stale or guessed time.
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',id:oc.id,error:'OpenCode unreachable'};
   f.api.state.oc.rows[0]={...oc,idleAt:300};f.api.inventory();button().onfocus();await f.flush();await f.flush();
-  assert.match(button().title,/\nfirst turn: unknown \(OpenCode did not answer\) · last turn: unknown \(OpenCode did not answer\)\n/);
+   assert.match(button().title,/^first turn: unknown \(OpenCode did not answer\)\nlast turn: unknown \(OpenCode did not answer\)\n/);
 });
 
 // ---------------------------------------------------------------- U1: one per-render activity model, hidden descendants
+const u9Facts=(firstAt,lastAt,status='complete')=>({status,records:2,firstAt,lastAt,models:['claude-opus-5-5'],levels:['high'],modelsComplete:status==='complete',levelsComplete:status==='complete'});
+test('U9.B1: every count edge uses the same listed count as program-meta and one to six logarithmic blocks',async()=>{
+  for(const [count,bucket] of [[1,1],[2,1],[3,1],[4,2],[7,2],[8,3],[15,3],[16,4],[31,4],[32,5],[63,5],[64,6],[128,6]]) {
+    const rows=Array.from({length:count},(_,i)=>seat(300+i,{program:'U9CNTT',kind:'seat',quick:true},{turnFacts:u9Facts(1000,1120)}));
+    const f=fixture(url=>{if(!url.startsWith('/api/claude/sessions'))return;const offset=url.includes('cursor=')?64:0;return env({sessions:rows.slice(offset,offset+64),status:'complete',hasMore:count>64 && offset===0,nextCursor:count>64 && offset===0?'count-page-2':null});});f.setNow(2000000);await f.api.list();
+    const head=find(f.el('sessions-list'),'program-head')[0],meter=find(head,'program-meter-count')[0];
+    assert.equal(meter?.textContent,String(count),'visible count at '+count);
+    assert.equal(meter.dataset.bucket,String(bucket),'log edge at '+count);assert.equal(find(meter,'program-count-block').length,bucket);
+    assert.match(find(head,'program-meta')[0].textContent,new RegExp(' · '+count+' session'+(count===1?'':'s')+' · Conductor not listed$'));
+    assert.match(meter.title,new RegExp('^'+count+' listed sessions'));
+  }
+});
+test('U9.B2: duration bucket boundaries and short labels distinguish minutes, hours and days without counting idle age',()=>{
+  const f=fixture();f.setNow(2000000000000);
+  for(const [seconds,bucket,label] of [[0,1,'<1m'],[59,1,'<1m'],[60,1,'1m'],[120,1,'2m'],[599,1,'9m'],[600,2,'10m'],[2400,2,'40m'],[3599,2,'59m'],[3600,3,'1h'],[10799,3,'3h'],[10800,4,'3h'],[28799,4,'8h'],[28800,5,'8h'],[33480,5,'9.3h'],[86399,5,'24h'],[86400,6,'1d'],[138240,6,'1.6d'],[172800,6,'2d']]) {
+    const p=f.api.lineageTree([cond(300,'U9DURA',1,{turnFacts:u9Facts(1000000,1000000+seconds)})]).programs[0];
+    assert.ok(p.facts,'one aggregate exists at '+seconds);assert.equal(p.facts.duration,seconds);assert.equal(p.facts.durationBucket,bucket,'bar edge at '+seconds);assert.equal(p.facts.durationLabel,label,'label at '+seconds);
+  }
+});
+test('U9.B3: age comes from the first turn in Eastern calendar days, with midnight, week and DST edges',()=>{
+  const f=fixture();f.setNow(Date.parse('2026-10-17T16:00:00Z'));
+  for(const [days,label,bucket] of [[0,'today','today'],[1,'1d','yesterday'],[2,'2d','recent'],[6,'6d','recent'],[7,'1w','old'],[13,'1w','old'],[14,'2w','old'],[21,'3w','old']]) {
+    const start=at('2026-10-17T12:00:00Z')-days*86400,p=f.api.lineageTree([cond(300,'U9AGEE',1,{turnFacts:u9Facts(start,at('2026-10-17T15:00:00Z'))})]).programs[0];
+    assert.ok(p.facts,'age aggregate');assert.equal(p.facts.ageDays,days);assert.equal(p.facts.ageLabel,label);assert.equal(p.facts.ageBucket,bucket);
+  }
+  f.setNow(Date.parse('2026-11-02T04:30:00Z')); // Nov 1 23:30 EST: 24.5 hours after midnight, still today.
+  let p=f.api.lineageTree([cond(300,'U9AGEE',1,{turnFacts:u9Facts(at('2026-11-01T04:00:00Z'),at('2026-11-02T04:00:00Z'))})]).programs[0];
+  assert.equal(p.facts.ageDays,0);assert.equal(p.facts.ageLabel,'today');
+  f.setNow(Date.parse('2026-03-09T04:05:00Z')); // Mar 9 00:05 EDT, ten minutes after yesterday's first turn.
+  p=f.api.lineageTree([cond(300,'U9AGEE',1,{turnFacts:u9Facts(at('2026-03-09T03:55:00Z'),at('2026-03-09T04:00:00Z'))})]).programs[0];
+  assert.equal(p.facts.ageDays,1);assert.equal(p.facts.ageLabel,'1d');
+});
+test('U9.A1: Claude hover starts with two turn lines and retains every old non-time detail from line three',async()=>{
+  const row={...host,turnFacts:u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z'))};
+  const f=fixture(sessionsOf(row));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
+  assert.deepEqual(sidebarItems(f)[0].children[0].title.split('\n'),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET','Manager','UUID native-uuid','fixture','Manager · role from the host registry']);
+});
+test('U9.A2: native-subagent hover puts two turn lines before its full title, recorded-model text and native warning',async()=>{
+  for(const facts of [u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z')),undefined]) {
+    const parent={...host,capabilities:{nativeInput:true,subagents:true}},kid={...host,source:'native',role:'subagent',parentUuid:host.uuid,sessionRef:'child-u9',agentId:'a',agentType:'manager-quick',description:'task',title:'Manager ▸ manager-quick · task',turnFacts:facts,scopes:[{label:'agent:a',scopeRef:'child-scope'}]};
+    const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[kid],hasMore:false,status:'complete'}):undefined);
+    f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.browse(parent);f.api.state.childNextPoll=0;await f.api.poll();
+    const warning=' · native subagent · view-only; transcript growth is not task acceptance';
+    assert.deepEqual(f.el('subagents-list').children[0].title.split('\n'),facts?['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',kid.title,'Recorded by its own turns: claude-opus-5-5 · thinking high'+warning]:['first turn: unknown','last turn: unknown',kid.title+warning]);
+  }
+});
+test('U9.A3: lazy OpenCode hover has two leading lines before, after and across an inventory rebuild; all old details remain',async()=>{
+  const c=cond(300,'U9HOOC',1),oc=ocRow('u9hover',{program:'U9HOOC',kind:'seat',conductorN:1,agent:'quick-worker',updatedAt:2000,idleAt:2100});
+  const f=fixture(sessionsOf(c),{opencode:url=>url.includes('/turns?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')}:ocEnv([oc])});
+  f.setNow(Date.parse('2026-10-17T16:00:00Z'));f.api.state.lineageOpen.set('p:U9HOOC',true);await f.api.list();await f.api.ocList();
+  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click for a glance under this row; read the whole transcript in CodeNomad.'];
+  assert.deepEqual(button().title.split('\n'),['first turn: unknown (turn times still being read)','last turn: unknown (turn times still being read)',...tail]);
+  assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0);button().onfocus();await f.flush();await f.flush();
+  const expected=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',...tail];assert.deepEqual(button().title.split('\n'),expected);
+  f.api.inventory();assert.deepEqual(button().title.split('\n'),expected);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);
+});
+test('U9.A4: program root adds two turn lines and keeps its entire old hover unchanged below, open or closed',async()=>{
+  const c=cond(300,'U9HOVR',1,{turnFacts:u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z'))}),f=fixture(sessionsOf(c));
+  f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();const head=()=>find(f.el('sessions-list'),'program-head')[0];
+  const times=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET'],old=['Pane round 7: programs','[ap:U9HOVR] · quick program · ended · launched from Manager-Session-184'];
+  assert.deepEqual(head().title.split('\n'),[...times,...old,'Click to open it']);head().onclick({stopPropagation(){}});
+  assert.deepEqual(head().title.split('\n'),[...times,...old,'Click to close it']);
+});
+test('U9.aggregate: the first complete inventories combine both backends once, min start / max end, and disclose stamp estimates without extra reads',async()=>{
+  const first=at('2026-10-15T23:02:00Z'),last=at('2026-10-16T01:48:00Z');
+  const c=cond(300,'U9MIXD',1,{createdAt:first-100,turnFacts:u9Facts(first,last-100)}),oc=ocRow('u9mixed',{program:'U9MIXD',createdAt:first+10,updatedAt:last-20,idleAt:last});
+  const f=fixture(sessionsOf(c),{opencode:()=>ocEnv([oc])});f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();await f.api.ocList();
+  let p=f.api.state.tree.programs[0];assert.ok(p.facts,'aggregate on the first complete list');assert.equal(p.count,2);assert.equal(p.facts.firstAt,first);assert.equal(p.facts.lastAt,last);assert.equal(p.facts.duration,last-first);assert.equal(p.facts.ageLabel,'2d');
+  const head=find(f.el('sessions-list'),'program-head')[0],tooltip=find(head,'program-meter-duration')[0].title;
+  assert.deepEqual(head.title.split('\n').slice(0,2),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET']);
+  assert.match(tooltip,/Claude Code: own first\/latest turn ledger/);assert.match(tooltip,/OpenCode: session creation to max\(updated, idle\) stamps — estimates/);assert.match(tooltip,/never the seal or the current time/);
+  const reads=[f.requests.length,f.ocRequests.length],oldFacts=p.facts;f.api.state.oc.rows[0]={...oc,createdAt:first-200,updatedAt:last+3600};f.api.inventory();p=f.api.state.tree.programs[0];
+  assert.notEqual(p.facts,oldFacts,'not a carried aggregate');assert.equal(p.facts.firstAt,first-200);assert.equal(p.facts.lastAt,last+3600);assert.equal(p.facts.duration,last+3600-(first-200));
+  assert.deepEqual([f.requests.length,f.ocRequests.length],reads);assert.ok(f.ocRequests.every(u=>u==='/api/opencode/programs'));assert.ok(f.requests.every(([u])=>u.startsWith('/api/claude/sessions')));
+  f.api.state.oc.stale=true;f.api.inventory();assert.match(find(f.el('sessions-list'),'program-meter-duration')[0].title,/OpenCode unavailable: its stamps are last known/);
+});
+test('U9.unknown: a scanning Claude member never creates a falsely short duration, even beside a complete member; later inventory resolves it',async()=>{
+  const first=at('2026-10-15T23:02:00Z'),c=cond(300,'U9SCAN',1,{createdAt:first,turnFacts:u9Facts(first,first+120)});
+  const scanning=seat(301,{program:'U9SCAN',kind:'seat',conductorN:1},{createdAt:first+10,turnFacts:u9Facts(first+10,null,'scanning'),liveState:{last_activity_at:first+20}});
+  const f=fixture(sessionsOf(c,scanning));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
+  let p=f.api.state.tree.programs[0];assert.ok(p.facts);assert.equal(p.facts.firstAt,first);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.duration,null);assert.equal(p.facts.durationBucket,0);
+  const head=()=>find(f.el('sessions-list'),'program-head')[0];assert.equal(find(head(),'program-meter-duration')[0].textContent,'—');assert.match(head().title,/^First: .*\nlast turn: unknown \(1 transcript still being read\)\n/);assert.match(find(head(),'program-meter-duration')[0].title,/still being read/);
+  scanning.turnFacts=u9Facts(first+10,first+172800);f.api.state.inventory=[c,scanning];const reads=f.requests.length;f.api.inventory();p=f.api.state.tree.programs[0];
+  assert.equal(p.facts.duration,172800);assert.equal(find(head(),'program-meter-duration')[0].textContent,'2d');assert.equal(f.requests.length,reads);
+});
+test('U9.unknown edges: missing, invalid and inverted member stamps stay unknown; start-only fallback is explicitly estimated',()=>{
+  const f=fixture();f.setNow(2000000000000);const c=cond(300,'U9UNKN',1,{createdAt:1000,turnFacts:u9Facts(1000,1120)});
+  for(const over of [{createdAt:null,turnFacts:undefined},{createdAt:'bad',turnFacts:u9Facts(NaN,Infinity)},{createdAt:1200,turnFacts:u9Facts(1200,1100)},{createdAt:1200,turnFacts:u9Facts(1200,1210,'scanning')}]) {
+    const p=f.api.lineageTree([c,seat(301,{program:'U9UNKN',kind:'seat'},over)]).programs[0];assert.ok(p.facts);assert.equal(p.facts.duration,null);assert.equal(p.facts.lastAt,null);assert.equal(p.facts.durationLabel,'—');
+    if(over.createdAt===null || over.createdAt==='bad'){assert.equal(p.facts.firstAt,null);assert.equal(p.facts.ageLabel,'—');assert.equal(p.facts.ageBucket,'unknown');}
+  }
+  let p=f.api.lineageTree([cond(300,'U9UNKN',1,{createdAt:1000,turnFacts:u9Facts(null,1120)})]).programs[0];assert.equal(p.facts.duration,120);assert.match(p.facts.basis,/creation stamp used for 1 missing first turn \(estimate\)/);
+  p=f.api.lineageTree([], [ocRow('unknown',{program:'U9UNKN',createdAt:1000})]).programs[0];assert.equal(p.facts.duration,null);assert.equal(p.facts.lastAt,null);
+  p=f.api.lineageTree([cond(300,'U9UNKN',1,{createdAt:2000000100,turnFacts:u9Facts(2000000100,2000000200)})]).programs[0];assert.equal(p.facts.ageDays,null);assert.equal(p.facts.ageLabel,'—');
+});
+test('U9.placement: Running now and reopened home roots keep aligned cells after collapse-all; stubs, live dot space and folds stay independent',async()=>{
+  const start=at('2026-10-17T12:00:00Z'),quick=cond(300,'U9QUCK',1,{createdAt:start,turnFacts:u9Facts(start,start+120),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const full=cond(301,'U9FULL',1,{lineage:{quickProgram:false},createdAt:start-3*86400,turnFacts:u9Facts(start-3*86400,start-86400)});
+  const f=fixture(sessionsOf(quick,full));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();f.el('sessions-collapse').onclick();
+  const group=label=>f.el('sessions-list').children.find(n=>n.children[0]?.tag==='h3' && headingLabel(n.children[0])===label);
+  assert.equal(find(group('Running now'),'program')[0].children[0].getAttribute('aria-expanded'),'false');
+  for(const label of ['Full programs','Quick programs'])group(label).children[0].onclick({stopPropagation(){}});
+  const running=()=>find(group('Running now'),'program-head')[0],home=()=>find(group('Full programs'),'program-head')[0];
+  for(const head of [running(),home()]){assert.equal(head.getAttribute('aria-expanded'),'false');assert.ok(find(head,'program-meters')[0],'root has its three cells');assert.equal(find(head,'program-meters')[0].children.length,3);assert.equal(find(head,'program-meter-count')[0].textContent,'1');assert.equal(find(head,'program-fold').length,1);}
+  assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');assert.equal(find(home(),'program-meter-duration')[0].textContent,'2d');
+  assert.equal(find(running(),'program-meter-age')[0].textContent,'today');assert.equal(find(home(),'program-meter-age')[0].textContent,'3d');
+  assert.equal(find(running(),'program-meter-tail').length,0,'live dot supplies its original 13px');assert.equal(find(home(),'program-meter-tail').length,1,'quiet root reserves the same trailing space');
+  const stub=find(group('Quick programs'),'session-stub')[0];assert.ok(stub);assert.equal(stub.onclick,undefined);assert.equal(find(stub,'program-meters').length,0);assert.equal(stub.textContent,'↑ Pane round 7: programs · shown at top');
+  find(running(),'program-fold')[0].onclick({stopPropagation(){}});assert.equal(running().getAttribute('aria-expanded'),'true');assert.equal(sidebarItems(f).length,1);assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
+  running().onclick({stopPropagation(){}});assert.equal(running().getAttribute('aria-expanded'),'false');assert.equal(find(running(),'rollup-badge')[0].textContent,'1 busy');
+  f.api.setSidebarHover(true);quick.liveState={primary_turn_open:false};f.api.state.inventory=[quick,full];f.api.inventory();assert.ok(group('Running now'));assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
+  f.api.setSidebarHover(false);assert.equal(group('Running now'),undefined);assert.equal(find(group('Quick programs'),'program-head').length,1);assert.equal(find(group('Quick programs'),'session-stub').length,0);
+});
+
 test('T1.1: a busy helper rolls up through its lead and Conductor only when their tree is hidden',async()=>{
   const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{}}};
   const c=cond(101,'U1TEST',1,live),lead=seat(102,{program:'U1TEST',kind:'seat',seatRole:'lead',conductorN:1,title:'lead'},live);

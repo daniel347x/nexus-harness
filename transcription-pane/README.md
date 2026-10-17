@@ -294,7 +294,7 @@ recorded, e.g. `(Opus 5.5 · high)` or `(Opus 5.5, Fable 5.1 · medium, high)` (
 `multiple models`; levels only when every turn recorded one), from `turnFacts`: the server's incremental read of that
 session's own native transcript (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
 Hovering any row (Claude rows, native subagents, OpenCode rows) shows its first and last turn in Eastern time,
-e.g. `First: Thu Oct 15, 7:02 PM ET · Last: Thu Oct 15, 9:48 PM ET` (DST-correct; a past year is named). A turn is
+with `First: Thu Oct 15, 7:02 PM ET` on line 1 and `Last: Thu Oct 15, 9:48 PM ET` on line 2, before all the existing details (DST-correct; a past year is named). A turn is
 any own user or assistant record (prompt, answer, tool call or result). Claude rows take them from the same ledger
 (`turnFacts.firstAt`/`lastAt`); OpenCode rows read `/api/opencode/turns` on first hover, kept while the row's
 updated/idle stamps stand. An end not recorded, not read yet, or behind an unreadable record says `unknown`.
@@ -321,7 +321,22 @@ program core, `conductor_n`/`registry_n`, `conductor_id`, a helper's `parent_sea
 `[ap:CORE]-NNN` title prefix is read only when no number was stamped; an older oc_quick worker with
 no number (started before its Conductor) belongs to row 001. **A session whose parent is not listed
 sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
-wrong parent.** Expanders per program, Conductor and seat are remembered in this browser
+wrong parent.**
+
+Every full/quick program root, in Running now or its home section, also has three fixed-width,
+right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
+count, a yellow duration bar (<10m / <1h / <3h / <8h / <24h / 1d+) with a short label (`40m`, `9.3h`,
+`1.6d`), and age from the start (`today`, `1d`–`6d`, then whole weeks; Eastern calendar days). Only
+the new age label dims with age; the name and dim second line are unchanged. The root hover starts
+with the program's first/latest times on two lines, keeping its old text below. These are recomputed
+once per inventory from listed members: Claude's own `turnFacts.firstAt`/`lastAt` (creation stamp
+estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt,idleAt)` as a turn-time
+estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
+and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
+as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
+not reset age. No extra request or timer is added.
+
+Expanders per program, Conductor and seat are remembered in this browser
 (`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
 once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show**
 filter flattens the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat

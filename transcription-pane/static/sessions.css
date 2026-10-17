@@ -76,6 +76,10 @@
   --reconnect-attention-bg:#4a2a14; --reconnect-attention-border:#ff9b6b;
   /* ＋ New Manager at the top of the session list */
   --new-manager-bg:#173326; --new-manager-border:#3f9e6a; --new-manager-text:#9fe3bb;
+  /* new program-root cells only; existing program names, metadata and controls keep their theme */
+  --program-meter-fs:10px; --program-meter-count-width:7ch; --program-meter-duration-width:9ch; --program-meter-age-width:5ch; --program-meter-gap:6px; --program-meter-live-space:13px;
+  --program-meter-text:#a3aab6; --program-meter-block:#91accb; --program-meter-yellow:#c9aa65;
+  --program-age-today:#b8bfcb; --program-age-yesterday:#a3aab6; --program-age-recent:#8b93a1; --program-age-old:#7d8594;
 }
 
 /* ------------------------------------------------------------------ page */
@@ -160,6 +164,25 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .rollup-badge[data-state=waiting] { color:var(--waiting-text); }
 .program.live > .program-head .program-title::after { content:""; flex:none; align-self:center; width:7px; height:7px; margin-left:6px; border-radius:50%; background:var(--side-live); }
 .program-meta { display:block; color:var(--program-meta); font-size:var(--fs-micro); overflow:hidden; text-overflow:ellipsis; }
+/* Fixed cells on NEW elements only: the existing name ellipsizes before these shrink. */
+.program-meters { flex:none; display:inline-grid; grid-template-columns:var(--program-meter-count-width) var(--program-meter-duration-width) var(--program-meter-age-width); gap:var(--program-meter-gap); align-self:center; margin-left:var(--program-meter-gap); font:400 var(--program-meter-fs)/1.45 var(--mono); font-variant-numeric:tabular-nums; color:var(--program-meter-text); text-align:right; }
+.program-meter-count,.program-meter-duration { display:flex; justify-content:flex-end; align-items:center; gap:4px; min-width:0; }
+.program-count-blocks { display:inline-flex; justify-content:flex-end; align-items:center; gap:1px; width:17px; flex:none; }
+.program-count-block { display:block; width:2px; height:7px; background:var(--program-meter-block); }
+.program-duration-track { display:flex; justify-content:flex-end; align-items:center; width:18px; flex:none; }
+.program-duration-bar { display:block; height:3px; width:calc(100% * var(--program-duration-step,0) / 6); background:var(--program-meter-yellow); }
+.program-duration-bar[data-bucket="1"] { --program-duration-step:1; }
+.program-duration-bar[data-bucket="2"] { --program-duration-step:2; }
+.program-duration-bar[data-bucket="3"] { --program-duration-step:3; }
+.program-duration-bar[data-bucket="4"] { --program-duration-step:4; }
+.program-duration-bar[data-bucket="5"] { --program-duration-step:5; }
+.program-duration-bar[data-bucket="6"] { --program-duration-step:6; }
+.program-duration-label { min-width:4ch; }
+.program-meter-age[data-age=today] { color:var(--program-age-today); }
+.program-meter-age[data-age=yesterday] { color:var(--program-age-yesterday); }
+.program-meter-age[data-age=recent] { color:var(--program-age-recent); }
+.program-meter-age[data-age=old] { color:var(--program-age-old); }
+.program-meter-tail { flex:none; width:var(--program-meter-live-space); }
 .tree-children { margin-left:var(--tree-indent); border-left:1px solid var(--tree-line); }
 .tree-node { position:relative; padding-left:var(--tree-gutter); }
 .tree-toggle { position:absolute; left:1px; top:5px; cursor:pointer; user-select:none; width:13px; text-align:center; font-size:10px; line-height:16px; border-radius:3px; color:var(--side-group); }
