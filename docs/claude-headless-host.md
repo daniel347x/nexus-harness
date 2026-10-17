@@ -457,9 +457,10 @@ events per transaction, with an await **between** pages so list/state/Send keep 
 reaches the log tail marks complete in the same transaction. Interruption resumes at built_through.
 An unreadable session stays queued, is named in health, and never stops the remaining walk.
 
-Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,remaining_sessions,
-built_through,unreadable}`. Backfill status is idle/running/complete; complete means the walk finished,
-not that unreadable sessions were silently accepted. remaining_sessions includes those not complete;
+Health advertises the four methods, `row_schema:1`, and `rows_backfill:{status,error,remaining_sessions,
+built_through,unreadable}`. Backfill status is idle/running/complete/failed; a task-wide failure names
+its exception class and message (cropped to 200 characters) in error, otherwise null. Complete means
+the walk finished, not that unreadable sessions were silently accepted. remaining_sessions includes those not complete;
 built_through maps execution IDs to numeric watermarks; unreadable lists execution IDs. The pane reads
 complete rows first, cold-opening at the newest page; missing/building/unreadable rows or an older host
 use the same full forward replay from event zero. That fallback retains its two-second budget and
@@ -670,7 +671,9 @@ conversation to resume. Use the state root reported by health (normally
    rows**, and reported **zero mismatches and zero exclusions**; its DB sha256 was unchanged.
    Exclusions are named with reasons from the same snapshot's row-set status/watermark, read-only
    indexed stdout extents, or an unreadable row/body render; both dumps omit the same named session.
-   Reconcile every exclusion with health's unreadable list and report it. An unexpectedly building
+   Reconcile every exclusion with health's unreadable list and report it. Exit 3 fails exclusions
+   health cannot name: replay/rows render failures, unreadable row state, rows behind or absent
+   (an already-failed comparison keeps its nonzero exit). An unexpectedly building
    set means wait, not an equality claim. Require exit 0 and zero mismatches; a check with no
    comparable sessions fails. On any mismatch or failed check, **do not restart the pane**: use step 6
    and report to the conductor. This live command is for the Manager at activation, not the implementer.

@@ -327,10 +327,10 @@ def omit_unreadable(path, unreadable):
 #   id=opc@claude_rows_compare.live_read_only,
 #   slice_labels=opc-rows,
 #   kind=ast,
-#   comment=Activation proof only: one mode=ro connection and BEGIN through both dumps and comparison; names unavailable sessions from snapshot row state and read-only raw extents, then rolls back without Store startup or migrations.,
+#   comment=Activation proof in one mode=ro snapshot without Store startup: names exclusions and returns exit 3 for render/state/absent/behind failures health cannot name unless comparison already failed, then rolls back.,
 # ]
 def live_read_only(args):
-    """The ONLY command allowed to read the live database; never Store startup/migration."""
+    """Read-only activation snapshot; unnamed render/row-state exclusions fail with exit 3."""
     raw_root = Path(args.raw_root).expanduser().resolve()
     directory = Path(args.store).expanduser().resolve() if args.store else raw_root
     scratch = Path('/tmp/opencode').resolve()
@@ -367,6 +367,13 @@ def live_read_only(args):
             for path in (replay, rows):
                 omit_unreadable(path, unreadable)
         result = compare(replay, rows) if included else 1
+        unnamed = [item for item in excluded if
+            item['reason'].startswith(('replay-unreadable:', 'rows-unreadable:')) or
+            item['reason'] in ('rows-state-unreadable', 'rows-behind', 'rows-absent')]
+        if unnamed:
+            print('FAILED: exclusions health does not name: ' + json.dumps(unnamed, sort_keys=True), flush=True)
+            if result == 0:
+                result = 3
         report = {'requested_sessions': len(sids), 'compared_sessions': len(included),
                   'excluded': excluded, 'replay_sha256': file_sha256(replay),
                   'rows_sha256': file_sha256(rows), 'exit': result}

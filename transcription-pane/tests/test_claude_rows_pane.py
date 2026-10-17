@@ -163,6 +163,203 @@ class RowsPaneTests(unittest.TestCase):
                 *([{'type':'tool_use','id':'c'+str(n),'name':'Read','input':{'secret':'TOOL'}}] if n%9==0 else [])], 'a'+str(n))
         self.host.build()
 
+    def test_u6_cf11_fallback_call_tries_rows_origin_before_mode_refusal(self):
+        self.seed(3)
+        original = self.host.call
+        for operation in ('witness', 'snapshot'):
+            for failed in (True, False):
+                with self.subTest(operation=operation, by_origin_failure=failed):
+                    reader = self.facade()
+                    self.host.enabled = False
+                    other = reader.sessions()['sessions'][0]
+                    first = reader.events(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'])
+                    call = next(c for row in first['events'] for c in row['calls'])
+                    retained = reader.indexes[EX]
+                    self.host.enabled = True
+                    origins = []
+                    def read(method, **params):
+                        if method == 'rows' and 'by_origin' in params:
+                            origins.append(params['by_origin'])
+                            if failed:
+                                raise ReaderError(502, 'read-failure', 'synthetic by-origin failure')
+                        return original(method, **params)
+                    with patch.object(self.host, 'call', side_effect=read):
+                        if failed:
+                            result = getattr(reader, operation)(call['callRef'], first['fileEpoch'])
+                            self.assertEqual((result['rowSource'], result['fileEpoch']), ('fallback', first['fileEpoch']))
+                            if operation == 'snapshot':
+                                self.assertIn('TOOL', result['input'])
+                        else:
+                            with self.assertRaises(ReaderError) as refusal:
+                                getattr(reader, operation)(call['callRef'], first['fileEpoch'])
+                            self.assertEqual((refusal.exception.code, refusal.exception.status), (409, 'stale-epoch'))
+                    self.assertEqual(len(origins), 1)
+                    self.assertIs(reader.indexes[EX], retained)
+                    self.assertIsInstance(retained, live.LiveIndex)
+
+    def test_u6_cf12_rows_attempt_deadlines_retry_once_and_discard_every_staged_execution(self):
+        class Clock:
+            offset = 0
+            def monotonic(self):
+                return time.monotonic() + self.offset
+            def __getattr__(self, name):
+                return getattr(time, name)
+        self.seed(3)
+        original = self.host.call
+        sibling = 'cc-22222222-2222-4222-8222-222222222222'
+        cases = [('activity-timeout', None), ('activity-timeout', 60), ('activity-timeout', float('inf')),
+                 ('call-timeout', None), ('final-deadline', None), ('replay-failure', None)]
+        for fault, outer in cases:
+            with self.subTest(fault=fault, outer_budget=outer):
+                clock, reader = Clock(), self.facade()
+                reader.history.host_turn_ledger = lambda *a, **kw: None
+                other = reader.sessions()['sessions'][0]
+                args = dict(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'], fromSeq=0)
+                previous = None if outer is None else clock.monotonic() + outer
+                reader._deadline = previous
+                attempts, replay = [], []
+                tail, info = reader._rows_activity_tail, reader.target_info
+                def staged():
+                    return any(idx is not None for idx in reader._row_reads.values())
+                def activity(idx, state):
+                    if fault in ('activity-timeout', 'replay-failure'):
+                        attempts.append(fault)
+                        other_idx = copy.copy(idx); other_idx.execution = sibling
+                        reader._row_reads[sibling] = other_idx
+                        reader._row_origins[(sibling, 'synthetic')] = {}
+                        raise TimeoutError('synthetic activity tail deadline')
+                    return tail(idx, state)
+                def call(method, **params):
+                    if method == 'replay' and staged() and fault == 'call-timeout':
+                        attempts.append(fault)
+                        clock.offset += 13  # _call wraps this real elapsed observer deadline
+                    elif method == 'replay' and not staged():
+                        replay.append(reader._deadline)
+                        self.assertGreaterEqual(reader._deadline, clock.monotonic() + 11)
+                        if previous is not None:
+                            self.assertGreaterEqual(reader._deadline, previous)
+                        self.assertTrue({EX, sibling}.issubset(reader._rows_failed)
+                                        if fault in ('activity-timeout', 'replay-failure') else EX in reader._rows_failed)
+                        self.assertFalse(any(k[0] == sibling for k in reader._row_origins))
+                        if fault == 'replay-failure':
+                            raise ReaderError(502, 'read-failure', 'synthetic replay failure')
+                    return original(method, **params)
+                def target_info(*args, **kwargs):
+                    result = info(*args, **kwargs)
+                    if staged() and fault == 'final-deadline':
+                        attempts.append(fault)
+                        clock.offset += 13  # after nested checks: expire the outer operation's final check
+                    return result
+                with patch.object(live, 'time', clock), patch.object(self.host, 'call', side_effect=call), \
+                        patch.object(reader, '_rows_activity_tail', side_effect=activity), \
+                        patch.object(reader, 'target_info', side_effect=target_info), \
+                        patch.object(reader, '_discard_rows', wraps=reader._discard_rows) as discard:
+                    if fault == 'replay-failure':
+                        with self.assertRaises(ReaderError) as error:
+                            reader.events(**args)
+                        self.assertEqual(str(error.exception), 'synthetic replay failure')
+                    else:
+                        result = reader.events(**args)
+                        self.assertEqual((result['rowSource'], result['status']), ('fallback', 'complete'))
+                        self.assertEqual([r['seq'] for r in result['events']], [0, 1, 2])
+                    self.assertEqual([c.args[0] for c in discard.call_args_list],
+                                     [EX, sibling] if fault in ('activity-timeout', 'replay-failure') else [EX])
+                self.assertEqual(attempts, [fault])
+                self.assertEqual(len(replay), 1)  # replay failure never starts a third attempt
+                self.assertEqual(reader._deadline, previous)
+                self.assertEqual((reader._row_reads, reader._rows_failed, reader._row_origins), ({}, set(), {}))
+        # No staged rows means today's timeout propagation; unrelated errors are not retry triggers.
+        for error in (TimeoutError('no rows staged'), ReaderError(502, 'read-failure', 'not a deadline')):
+            reader = self.facade()
+            other = reader.sessions()['sessions'][0]
+            with patch.object(reader, '_rows_activity_tail', side_effect=error), \
+                    patch.object(reader, '_refresh', wraps=reader._refresh) as refresh:
+                if isinstance(error, TimeoutError):
+                    self.host.enabled = False
+                    with patch.object(reader, '_state', side_effect=error), self.assertRaises(TimeoutError):
+                        reader.events(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'])
+                    self.host.enabled = True
+                else:
+                    with self.assertRaises(ReaderError) as caught:
+                        reader.events(sessionRef=other['sessionRef'], scopeRef=other['scopes'][0]['scopeRef'])
+                    self.assertIs(caught.exception, error)
+                self.assertEqual(refresh.call_count, 0)
+
+    def test_u6_cf14_secondary_rows_reads_keep_replay_until_own_events_serves_rows(self):
+        self.seed(230)
+        address = self.address()
+        stored = self.page(address)
+        call = next(c for row in stored['events'] for c in row['calls'])
+        self.host.fail = 'row_diagnostics'
+        fallback = self.page({**address, 'fromSeq': 0})
+        retained = self.reader.indexes[EX]
+        self.assertIsInstance(retained, live.LiveIndex)
+        self.host.fail = None
+        for operation in ('context', 'witness', 'snapshot'):
+            with self.subTest(operation=operation):
+                if operation == 'context':
+                    result = self.reader.context(stored['targetRef'], 1)
+                else:
+                    result = getattr(self.reader, operation)(call['callRef'], stored['fileEpoch'])
+                self.assertEqual(result['rowSource'], 'host')
+                self.assertIs(self.reader.indexes[EX], retained)
+                self.assertEqual(retained.epoch, fallback['fileEpoch'])
+        # Secondary reads may still publish their own RowsIndex when no replay slot is retained.
+        del self.reader.indexes[EX]
+        result = self.reader.context(stored['targetRef'], 1)
+        self.assertEqual(result['rowSource'], 'host')
+        self.assertIsInstance(self.reader.indexes[EX], live.RowsIndex)
+        self.reader.indexes[EX] = retained
+        served = self.page({**address, 'fromSeq': 0})
+        self.assertEqual(served['rowSource'], 'host')
+        self.assertIsInstance(self.reader.indexes[EX], live.RowsIndex)
+        code, _, refusal = self.request('/api/claude/events?' + urlencode({**address, 'cursor': fallback['nextCursor']}))
+        self.assertEqual((code, refusal['status']), (409, 'stale-epoch'))
+
+    def test_u6_cf16_grown_stored_leaf_starts_at_zero_and_cursor_continues_pinned_prefix(self):
+        self.seed(150)
+        address = self.address()
+        initial = self.page(address)
+        pinned_uuids = [r['uuid'] for r in self.host.projection.rows if r['scope'] == 'main']
+        for n in range(250):
+            self.host.frame('assistant', [{'type': 'text', 'text': 'growth ' + str(n)}], 'growth' + str(n))
+        self.host.build()
+        pin = dict(targetRef=initial['targetRef'], leafRef=initial['leafRef'], fileEpoch=initial['fileEpoch'])
+        first = self.page(pin)
+        self.assertEqual(first['rowSource'], 'host')
+        self.assertEqual([r['seq'] for r in first['events']], list(range(100)))
+        self.assertTrue(first['hasMore']); self.assertTrue(first['nextCursor'])
+        second = self.page({**pin, 'cursor': first['nextCursor']})
+        self.assertEqual([r['seq'] for r in second['events']], list(range(100, 150)))
+        self.assertFalse(second['hasMore']); self.assertIsNone(second['nextCursor'])
+        self.assertEqual([r['uuid'] for r in first['events'] + second['events']], pinned_uuids)
+        latest = self.page(address)
+        self.assertEqual([r['seq'] for r in latest['events']], list(range(300, 400)))
+
+    def test_u6_cf21_fallback_forward_changed_row_overflow_requires_reload(self):
+        self.seed(230)
+        self.reader = self.facade(False); self.httpd.claude_reader = self.reader
+        address = self.address()
+        first = self.page({**address, 'fromSeq': 120})
+        self.assertEqual(first['rowSource'], 'fallback')
+        idx = self.reader.indexes[EX]
+        self.host.add(kind='ignored', detail={})
+        for row in idx.rows[:100]:
+            row['changed'] = row['body_changed'] = len(self.host.events)
+        boundary = self.page({**address, 'cursor': first['nextCursor']})
+        self.assertEqual(boundary['rowSource'], 'fallback')
+        self.assertEqual([r['seq'] for r in boundary['eventUpdates']], list(range(100)))
+        self.host.add(kind='ignored', detail={})
+        for row in idx.rows[:101]:
+            row['changed'] = row['body_changed'] = len(self.host.events)
+        self.host.calls.clear()
+        code, _, refusal = self.request('/api/claude/events?' + urlencode({**address, 'cursor': first['nextCursor']}))
+        self.assertEqual((code, refusal['status']), (409, 'reload-required'))
+        self.assertNotIn('nextCursor', refusal)
+        self.assertIs(self.reader.indexes[EX], idx)
+        self.assertEqual(idx.epoch, first['fileEpoch'])
+        self.assertFalse(any(m in ('rows', 'rows_changed', 'row_diagnostics') for m, p in self.host.calls))
+
     def test_u5_t58a_complete_tail_with_150_incidents_has_metadata_but_no_rows_ahead(self):
         self.seed(230)
         for n in range(150):

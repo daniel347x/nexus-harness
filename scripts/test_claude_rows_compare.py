@@ -125,7 +125,7 @@ def test_snapshot_names_and_excludes_each_unavailable_session(args, copy_store, 
     else:
         copy_store.path(OTHER, 1, 'stdout').write_bytes(b'')
     copy_store.db.commit()
-    assert proof.live_read_only(args) == 0
+    assert proof.live_read_only(args) == (3 if condition in ('absent', 'behind') else 0)
     report = json.loads((Path(args.out_dir) / 'snapshot-report.json').read_text())
     assert report['requested_sessions'] == 2 and report['compared_sessions'] == 1
     assert report['excluded'] == [{'sid': OTHER, 'reason': reason}]
@@ -146,7 +146,7 @@ def test_snapshot_mismatch_fails_without_publishing_private_values(args, copy_st
 def test_unreadable_stored_structure_is_named_and_omitted_from_both_dumps(args, copy_store, capsys):
     copy_store.db.execute("UPDATE rows SET body=json_set(body,'$.stream_types',NULL) WHERE sid=?", (OTHER,))
     copy_store.db.commit()
-    assert proof.live_read_only(args) == 0
+    assert proof.live_read_only(args) == 3
     report = json.loads((Path(args.out_dir) / 'snapshot-report.json').read_text())
     assert report['compared_sessions'] == 1
     assert report['excluded'] == [{'sid': OTHER, 'reason': 'rows-unreadable:AttributeError'}]
@@ -156,6 +156,64 @@ def test_unreadable_stored_structure_is_named_and_omitted_from_both_dumps(args, 
     output = capsys.readouterr()
     assert f'EXCLUDED {OTHER}: rows-unreadable' in output.out
     assert 'private fixture prose' not in output.out + output.err
+
+
+def test_u6_cf09_snapshot_exclusions_fail_only_unnamed_health_reasons(tmp_path, monkeypatch, capsys):
+    cases = [('replay-render', 'replay-unreadable:OSError', 3),
+             ('rows-render', 'rows-unreadable:AttributeError', 3),
+             ('state', 'rows-state-unreadable', 3), ('behind', 'rows-behind', 3),
+             ('absent', 'rows-absent', 3), ('mismatch-and-absent', 'rows-absent', 1),
+             ('queued', 'rows-queued', 0), ('running', 'rows-running', 0),
+             ('raw', 'raw-unreadable:FileNotFoundError', 0),
+             ('record', 'session-record-unavailable', 0)]
+    for fault, reason, expected in cases:
+        store = Store(tmp_path / fault)
+        try:
+            for sid in (SID, OTHER):
+                store.put('sessions', sid, {'native_uuid': sid, 'execution_id': 'cc-' + sid,
+                    'generation': 1, 'owner': 'gone', 'state': 'exited', 'role': 'Manager',
+                    'cwd': str(tmp_path), 'native_input_open': False})
+                append(store, sid)
+            if fault == 'rows-render':
+                store.db.execute("UPDATE rows SET body=json_set(body,'$.stream_types',NULL) WHERE sid=?", (OTHER,))
+            elif fault == 'state':
+                store.db.execute("UPDATE row_sets SET body='{}' WHERE sid=?", (OTHER,))
+            elif fault in ('absent', 'mismatch-and-absent'):
+                store.db.execute('DELETE FROM row_sets WHERE sid=?', (OTHER,))
+                if fault == 'mismatch-and-absent':
+                    store.db.execute("UPDATE rows SET body=json_set(body,'$.uuid','private-mismatch') WHERE sid=?", (SID,))
+            elif fault in ('behind', 'queued', 'running'):
+                state = SqliteRows(store, OTHER).state()
+                state.update({'built_through': 0} if fault == 'behind' else {'status': fault})
+                store.db.execute('UPDATE row_sets SET body=? WHERE sid=?', (json.dumps(state), OTHER))
+            elif fault == 'raw':
+                store.path(OTHER, 1, 'stdout').unlink()
+            elif fault == 'record':
+                store.db.execute('DELETE FROM sessions WHERE sid=?', (OTHER,))
+            store.db.commit()
+            real_dump = proof.session_dump
+            def render(facade, execution, generation):
+                if fault == 'replay-render' and execution == 'cc-' + OTHER and type(facade).__name__ != 'StoredFacade':
+                    raise OSError('private synthetic render failure')
+                return real_dump(facade, execution, generation)
+            with tempfile.TemporaryDirectory(prefix='u6-exclusions-', dir='/tmp/opencode') as out, \
+                    monkeypatch.context() as inject:
+                forbid_startup(inject)
+                inject.setattr(proof, 'session_dump', render)
+                result = proof.main(['--live-read-only', '--store', str(store.root),
+                    '--raw-root', str(store.root), '--sessions', 'all', '--out-dir', out])
+                report = json.loads((Path(out) / 'snapshot-report.json').read_text())
+                output = capsys.readouterr()
+                assert result == report['exit'] == expected, (fault, output.out, output.err)
+                assert report['excluded'] == [{'sid': OTHER, 'reason': reason}]
+                failed = [line for line in output.out.splitlines() if line.startswith('FAILED: exclusions health does not name: ')]
+                assert len(failed) == (1 if expected else 0), (fault, failed)
+                if failed:
+                    assert OTHER in failed[0] and reason in failed[0]
+                assert 'private synthetic render failure' not in output.out + output.err
+                assert 'private-mismatch' not in output.out + output.err
+        finally:
+            store.db.close()
 
 
 def test_cli_live_root_only_on_explicit_snapshot_path(args, monkeypatch, capsys):

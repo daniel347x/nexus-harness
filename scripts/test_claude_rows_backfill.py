@@ -77,6 +77,113 @@ def drain(store, sid):
     return backend
 
 
+def test_u6_cf08_failed_second_projection_invalidates_until_post_rollback_sync(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    host = host_at(tmp_path)
+    sid = str(uuid.uuid4())
+    backend = SqliteRows(host.store, sid)
+    try:
+        with host.store.batch():
+            backend.save()
+        host.sessions[sid] = SimpleNamespace(rows=backend)  # retained cache, no native process
+        stored = copy.deepcopy(backend.data)
+        advance = backend.advance
+        observations, reload_calls = [], []
+        reload = backend.reload
+        def tracked_reload():
+            reload_calls.append((host.store.depth, host.store.db.in_transaction))
+            return reload()
+        monkeypatch.setattr(backend, 'reload', tracked_reload)
+        def fail_before_save(event):
+            observations.append((host.store.depth, backend.data['incidents'], backend.state()['incidents']))
+            raise OSError('synthetic second advance before save')
+        with pytest.raises(OSError, match='second advance before save'):
+            with host.store.batch():
+                host.store.event(sid, 1, 'incident', {'incident_id': 'first', 'category': 'fixture'})
+                monkeypatch.setattr(backend, 'advance', fail_before_save)
+                host.store.event(sid, 1, 'incident', {'incident_id': 'second', 'category': 'fixture'})
+        assert observations == [(2, 2, 1)]  # first append was saved, but not committed
+        assert not host.store.depth and not host.store.db.in_transaction
+        assert backend.state() == stored
+        assert host.store.db.execute('SELECT COUNT(*) FROM events WHERE sid=?', (sid,)).fetchone()[0] == 0
+        assert host.store.db.execute('SELECT COUNT(*) FROM row_incidents WHERE sid=?', (sid,)).fetchone()[0] == 0
+        # YKI67H: only the next sync must restore the counters; never reload inside the failed batch.
+        assert reload_calls == []
+        backend.sync()
+        assert reload_calls == [(0, False)]
+        assert backend.data == stored
+        assert backend.data == SqliteRows(host.store, sid).data
+        monkeypatch.setattr(backend, 'advance', advance)
+        host.store.event(sid, 1, 'incident', {'incident_id': 'after', 'category': 'fixture'})
+        assert backend.data['incidents'] == backend.state()['incidents'] == 1
+        assert [r[0] for r in host.store.db.execute('SELECT n FROM row_incidents WHERE sid=?', (sid,))] == [0]
+        assert host.rows('cc-' + sid)['incidents'][0]['incident_id'] == 'after'
+        # Also fail before the first save in a batch: no earlier advance changed cache_tag.
+        # Unlike the two-append control above, the old sync cannot detect this rollback itself.
+        stored = copy.deepcopy(backend.data)
+        reload_calls.clear()
+        monkeypatch.setattr(backend, 'advance', fail_before_save)
+        with pytest.raises(OSError, match='second advance before save'):
+            host.store.event(sid, 1, 'incident', {'incident_id': 'first-save-fails', 'category': 'fixture'})
+        assert backend.state() == stored and reload_calls == []
+        backend.sync()
+        assert backend.data == stored
+        assert reload_calls == [(0, False)]
+        monkeypatch.setattr(backend, 'advance', advance)
+        host.store.event(sid, 1, 'incident', {'incident_id': 'after-first-save-failure', 'category': 'fixture'})
+        assert backend.data['incidents'] == backend.state()['incidents'] == 2
+        assert [r[0] for r in host.store.db.execute('SELECT n FROM row_incidents WHERE sid=? ORDER BY n', (sid,))] == [0, 1]
+    finally:
+        close(host)
+
+
+def test_u6_cf18_backfill_task_failures_name_failed_health_without_retry(tmp_path, monkeypatch):
+    import claude_headless.host as module
+    for fault in ('first-select', 'constructor', 'recovery-batch'):
+        host = host_at(tmp_path / fault)
+        sid = str(uuid.uuid4())
+        try:
+            assert host.rows_health().get('error') is None
+            append(host, sid, assistant('synthetic'))
+            queue(host.store, sid, empty=True)
+            before = view(host.store, sid)
+            message = fault + ': ' + 'x' * 240
+            raised, db = [], host.store.db
+            def fail():
+                raised.append(fault)
+                raise OSError(message)
+            with monkeypatch.context() as inject:
+                if fault == 'first-select':
+                    class FirstSelectFailure:
+                        def execute(self, sql, *args):
+                            if sql.startswith('SELECT r.sid, COALESCE(MAX(e.seq),0)'):
+                                fail()
+                            return db.execute(sql, *args)
+                        def __getattr__(self, name):
+                            return getattr(db, name)
+                    inject.setattr(host.store, 'db', FirstSelectFailure())
+                elif fault == 'constructor':
+                    inject.setattr(module, 'SqliteRows', lambda *a, **kw: fail())
+                else:
+                    def page_failure(*args, **kwargs):
+                        raise OSError('synthetic page error before recovery')
+                    inject.setattr(module, 'backfill_rows_page', page_failure)
+                    inject.setattr(SqliteRows, 'save', lambda *a, **kw: fail())
+                asyncio.run(host.backfill_rows())
+            health = host.rows_health()
+            assert raised == [fault]  # task ends; no retries or timeout
+            assert health['status'] == 'failed'
+            assert health['error'] == 'OSError: ' + message[:200]
+            assert health['remaining_sessions'] == 1 and health['unreadable'] == []
+            assert view(host.store, sid) == before and not host.store.db.in_transaction
+            # A separately invoked clean walk clears the prior error; this is not an automatic retry.
+            asyncio.run(host.backfill_rows())
+            assert host.rows_health()['status'] == 'complete'
+            assert host.rows_health()['error'] is None
+        finally:
+            close(host)
+
+
 def test_backfill_rederives_writer_sessions_and_interruption_resumes_exactly(tmp_path):
     host = host_at(tmp_path)
     try:

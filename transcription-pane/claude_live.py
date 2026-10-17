@@ -228,7 +228,7 @@ class StoredScope:
 
 
 def reader_operation(fn):
-    """Nested reads share a budget; a failed rows attempt leaves replay independent."""
+    """Share nested budgets; rows failures/deadlines get one replay retry, then publish by operation."""
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         with self.lock:
@@ -243,18 +243,33 @@ def reader_operation(fn):
             try:
                 try:
                     value = fn(self, *args, **kwargs)
-                except RowsUnavailable as error:
+                    if time.monotonic() > self._deadline:
+                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
+                except (RowsUnavailable, TimeoutError, ReaderError) as error:
                     if depth != 0:
                         raise
-                    self._discard_rows(error.execution)
+                    if isinstance(error, RowsUnavailable):
+                        executions = (error.execution,)
+                    elif (isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError) or
+                          (isinstance(error, ReaderError) and error.code == 502 and
+                           error.status == 'read-failure' and
+                           str(error) == 'pane host read deadline; native execution untouched')):
+                        # _call preserves its existing envelope and chains TimeoutError as the cause.
+                        executions = tuple(ex for ex, idx in self._row_reads.items() if idx is not None)
+                        if not executions:
+                            raise
+                    else:
+                        raise
+                    for execution in executions:
+                        self._discard_rows(execution)
                     # Re-arm the existing observer budget for replay, never shorten an
                     # outer budget (the offline comparison tool supplies infinity).
                     self._deadline = max(self._deadline, time.monotonic() + 12)
                     value = fn(self, *args, **kwargs)
-                if time.monotonic() > self._deadline:
-                    raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
+                    if time.monotonic() > self._deadline:
+                        raise ReaderError(502, 'read-failure', 'pane host read deadline; native execution untouched')
                 if depth == 0:
-                    self._publish_rows(value)
+                    self._publish_rows(value, fn.__name__)
                 return value
             finally:
                 if depth == 0:
@@ -917,9 +932,9 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._publish_rows,
     #   slice_labels=opc-pane,opc-rows,
     #   kind=ast,
-    #   comment=Publishes only the execution actually served from rows by a successful outer read; inventory and incidental heads stay read-local and cannot replace a retained replay drain.,
+    #   comment=Publishes only the execution actually served from rows by a successful outer read; only events may replace its retained LiveIndex, while secondary reads publish only without one and inventory/incidental heads stay read-local.,
     # ]
-    def _publish_rows(self, result):
+    def _publish_rows(self, result, operation):
         if not isinstance(result, dict) or result.get('rowSource') != 'host':
             return
         execution = result.get('executionId')
@@ -928,6 +943,8 @@ class ClaudeFacade:
             execution = call[1][0] if call and call[0] == 'call' else None
         idx = self._row_reads.get(execution)
         if idx is None or idx.epoch != result.get('fileEpoch'):
+            return
+        if operation != 'events' and isinstance(self.indexes.get(execution), LiveIndex):
             return
         self.indexes[execution] = idx
         self.indexes.move_to_end(execution)
@@ -1707,7 +1724,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Paging plus a session-authority target: stable per execution+generation across growth and partial->final swaps; rowsAhead distinguishes pending rows from metadata-only continuations; diagnostics gate Refine context never Send with an optional frozen-path pin and an archived ref for an ended session.,
+    #   comment=Paging plus a session-authority target: only an unpinned stored tail opens newest-first, frozen paths start at zero unless addressed; rowsAhead separates pending rows from metadata and diagnostics gate Refine context never Send.,
     # ]
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
@@ -1778,7 +1795,6 @@ class ClaudeFacade:
             rows = StoredScope(self, idx, scope) if stored else [r for r in idx.rows if r['scope'] == scope]
             # fromSeq: a first page that starts at that row position (seq) with fresh cursors; the
             # viewer resyncs the rows already on screen after a pane-server restart voided its handles.
-            start = max(0, len(rows) - PAGE_EVENTS) if stored and fromSeq is None and not cursor else min(fromSeq or 0, len(rows))
             mode, old_revision = 'forward', idx.revision
             diagnostic_start, incident_start = 0, 0
             if cursor:
@@ -1808,6 +1824,9 @@ class ClaudeFacade:
                 changed = self._rows_changes(idx, scope, revision) if stored else rows
                 if any(r['body_changed'] > revision and (not stored or r['seq'] < boundary) for r in changed):
                     raise ReaderError(409, 'changed-context', 'frozen host path changed; reselect')
+            tail_open = stored and fromSeq is None and not cursor and not leafRef
+            if not cursor:
+                start = max(0, len(rows) - PAGE_EVENTS) if tail_open else min(fromSeq or 0, len(rows))
             if stored:
                 selected_count = len(rows)
                 rows, diagnostic_page, incident_page = self._rows_page(idx, scope, diagnostic_start, incident_start)
@@ -1820,7 +1839,6 @@ class ClaudeFacade:
                 turns = self.history.host_turn_ledger(state.get('native_uuid'), state.get('cwd')) if scope == 'main' else None
             except (ReaderError, OSError):
                 turns = None
-            tail_open = stored and fromSeq is None and not cursor and not leafRef
             numbers = range(len(rows) - 1, start - 1, -1) if tail_open else range(start, len(rows))
             for number in numbers:
                 row = self._event(idx, rows[number], cache, turns)
@@ -2497,14 +2515,17 @@ class ClaudeFacade:
                 readAt=int(time.time() * 1000), exclusions=exclusions[:100], status='stored')
 
     def _call_row(self, callRef, fileEpoch):
+        """Try the rows origin before a mode refusal, so failed inspection can retain replay's call."""
         execution, epoch, origin, generation, scope, number, callid, name = self._get_live(callRef, 'call')
         if fileEpoch != epoch:
             raise ReaderError(409, 'stale-epoch', 'host call epoch mismatch')
         stored = self._rows_available(execution)
         idx = self._row_set(execution) if stored else self._index_live(execution, epoch)
+        row = self._row_origin(idx, origin) if stored else None
         if idx.epoch != epoch:
             raise ReaderError(409, 'stale-epoch', 'host call mode/epoch changed; reselect')
-        row = self._row_origin(idx, origin) if stored else idx.by_origin.get(origin)
+        if not stored:
+            row = idx.by_origin.get(origin)
         matches = [(row, c) for c in row['calls'] if (c['block'], c['id'], c['name']) == (number, callid, name)] if row and row['generation'] == generation and row['scope'] == scope else []
         if len(matches) != 1:
             raise ReaderError(409, 'ambiguous', 'host call witness unavailable')

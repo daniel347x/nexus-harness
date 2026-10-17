@@ -1320,45 +1320,58 @@ class Host:
                 self.reconstruction_failed(record, error)
 
     def append_rows(self, sid, frames=None):
-        """Shared synchronous Store.event hook covers reads, supervisor, controls and stored sessions alike."""
+        """Project in the caller's batch; a failure invalidates the cache for sync after rollback."""
         session = self.sessions.get(sid)
         backend = getattr(session, 'rows', None) or SqliteRows(self.store, sid)
         backend.sync()
         if backend.data['status'] == 'complete':
-            project_through(RowsSource(self.store), sid, RowProjector(backend), frames)
+            try:
+                project_through(RowsSource(self.store), sid, RowProjector(backend), frames)
+            except Exception:
+                # Stored tags are tuples or None. Never reload this still-uncommitted batch.
+                backend.cache_tag = object()
+                raise
 
     # @beacon[
     #   id=opc@Host.backfill_rows,
     #   slice_labels=opc-rows,
     #   kind=ast,
-    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch and an await between; unreadable sessions stay queued and are named in health while the walk continues.,
+    #   comment=Background convergence, live sessions first then newest logs: one 250-event page per batch with an await between; unreadable sessions stay queued while the walk continues, and an escaping task failure names failed status and error in health.,
     # ]
     async def backfill_rows(self):
-        self.rows_backfill_status = 'running'
-        self.rows_unreadable = []
-        sessions = [(r[0], r[1]) for r in self.store.db.execute(
-            "SELECT r.sid, COALESCE(MAX(e.seq),0) FROM row_sets r LEFT JOIN events e ON e.sid=r.sid "
-            "WHERE json_extract(r.body,'$.status')!='complete' GROUP BY r.sid")]
-        sessions.sort(key=lambda item: (item[0] not in self.sessions, -item[1]))
-        for sid, _ in sessions:
-            backend = SqliteRows(self.store, sid)
-            while backend.data['status'] != 'complete':
-                try:
-                    backend = backfill_rows_page(self.store, sid, backend)
-                except Exception:
-                    backend.reload()  # the page, including any partial mutations, rolled back
-                    with self.store.batch():
-                        backend.data['status'] = 'queued'
-                        backend.save()
-                    self.rows_unreadable.append('cc-' + sid)
-                    break
-                await asyncio.sleep(0)  # no transaction spans a yield
-            await asyncio.sleep(0)
-        self.rows_backfill_status = 'complete'
+        """Walk resumable pages once; an escaping failure ends as failed with a health error."""
+        try:
+            self.rows_backfill_status = 'running'
+            self.rows_backfill_error = None
+            self.rows_unreadable = []
+            sessions = [(r[0], r[1]) for r in self.store.db.execute(
+                "SELECT r.sid, COALESCE(MAX(e.seq),0) FROM row_sets r LEFT JOIN events e ON e.sid=r.sid "
+                "WHERE json_extract(r.body,'$.status')!='complete' GROUP BY r.sid")]
+            sessions.sort(key=lambda item: (item[0] not in self.sessions, -item[1]))
+            for sid, _ in sessions:
+                backend = SqliteRows(self.store, sid)
+                while backend.data['status'] != 'complete':
+                    try:
+                        backend = backfill_rows_page(self.store, sid, backend)
+                    except Exception:
+                        backend.reload()  # the page, including any partial mutations, rolled back
+                        with self.store.batch():
+                            backend.data['status'] = 'queued'
+                            backend.save()
+                        self.rows_unreadable.append('cc-' + sid)
+                        break
+                    await asyncio.sleep(0)  # no transaction spans a yield
+                await asyncio.sleep(0)
+            self.rows_backfill_status = 'complete'
+        except Exception as error:
+            self.rows_backfill_status = 'failed'
+            self.rows_backfill_error = f'{type(error).__name__}: {str(error)[:200]}'
 
     def rows_health(self):
+        """Report durable progress plus failed-task status/error; idle and clean walks have no error."""
         states = [(sid, json.loads(body)) for sid, body in self.store.db.execute('SELECT sid, body FROM row_sets')]
         return {'status': self.rows_backfill_status,
+                'error': getattr(self, 'rows_backfill_error', None),
                 'remaining_sessions': sum(body['status'] != 'complete' for _, body in states),
                 'built_through': {'cc-' + sid: body['built_through'] for sid, body in states},
                 'unreadable': list(self.rows_unreadable)}
