@@ -929,16 +929,41 @@ directly; it began as a verbatim copy of the widget's prompts), the dictionary p
 levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
 1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind).
 
-The default system prompt also encourages **section headings** for a long narration, brain dump, brainstorm,
-long list or discussion when topics separate cleanly (organization only, never changing what was said, and
-not for short text), and allows **one bounded exception** to the anti-injection rule: when the speaker directly
-asks the cleanup for a thumbs-up, a single final 👍 line after the unchanged cleaned text. The final fence names
-that same exception. A saved override of a prompt part (Prompt editor, shown as "your override") keeps
-replacing that part's default; **restore default** picks up the new text.
+The default system prompt **requests document formatting** (section 5): a `#` lead heading summarizing anything
+meaningful (none for a short, in-passing message), `##`/`###` section headings where a long narration, brain dump,
+brainstorm, list or discussion separates into topics, and light bold/italic at key points. Headings are the only
+words it adds; the wording is otherwise unchanged. For a selection it formats the selected region fully in the light
+of the whole draft, gives a lead heading only when the selection starts the draft, continues the heading hierarchy
+or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **one bounded
+exception** to the anti-injection rule: when the speaker directly asks the cleanup for an emoji sign-off, a final
+line of a few emojis (a handful at most) after the unchanged cleaned text. The final fence names that same exception.
+A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
+**Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
+then counts as an override of the pane's default.
 
 What changed: the **context** is read from OpenCode instead of hand-copied into ten slots: the newest messages
 first, up to a budget (default 50 KB), Dan's messages and the assistant's prose only. **Tool calls are never
 included**: Anthropic flags tool inputs sent back inside a user message.
+
+**Chat history and the unsent draft are separate.** The request carries up to four read-only/target blocks in
+draft order: `<chat-history>` (earlier turns, already sent; the editable chat-history preamble), then for a
+selection `<draft-before>` (the edit box from its start up to the selection), the protected terms and the
+selected `<transcription>`, and `<draft-after>` (from the selection to the end of the box), then the final
+instruction fence. The two draft blocks have fixed wrappers (not editable parts), so they stay labelled even with
+older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
+selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
+prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Both
+Refine entry points (the button and Alt+R / Alt+Shift+R) take this path. Whitespace-only sides are omitted, and
+**Refine without conversation context** suppresses chat history only, never the draft.
+
+**Bounds:** chat history keeps its own configured budget (⚙, default 50 KiB), exactly as for whole-box Refine; the
+draft never shares it. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
+the end nearest the selection (the before-side's tail, the after-side's head) with a `…` marker, counted in the
+bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row /
+**view** still describe conversation history; the running Refine status reports the chat-history and both draft
+sizes. Four editable prompt parts and saved overrides remain unchanged; restore the system default (and the
+chat-history preamble, if overridden) to adopt the new rules. Activate after merge with a pane page reload only; no
+server restart.
 
 The `cache` row shows the last assistant turn's tokens and cache reads, straight from OpenCode's records.
 
@@ -984,8 +1009,9 @@ Protocol references: [Anthropic streaming](https://docs.anthropic.com/en/api/mes
 `src/resources/messages/messages.ts` (SSE events, block deltas, cumulative usage and terminal message_stop).
 
 Conversation **context remains separately budgeted** (default 50 KB, newest user/assistant prose only, no tools).
-Its partial oldest block is cropped by UTF-8 bytes without splitting code points. The transcription target is
-never cropped to that budget: a selection is sent whole, or the entire box if no selection.
+Selection Refine sends the same chat history, beside its separately bounded draft blocks, as above. Its partial oldest
+block is cropped by UTF-8 bytes without splitting code points. The transcription target is never cropped to that
+budget: a selection is sent whole, or the entire box if no selection.
 
 ### Recovery (not just the clipboard)
 
@@ -1135,6 +1161,14 @@ text/target/queue/thinking regressions. Anthropic stream fixtures cover output b
 output tokens / over 420K characters), split Unicode/SSE framing, errors/EOF/malformed streams, cumulative usage,
 terminal completion, cancellation/pending reads/+30s, and no partial input or result-clipboard replacement.
 The extension's `tests/watcher.html` checks the installed-version selector structure in isolated headless Chrome.
+
+Selection-context regressions: `tests/refine-context.test.cjs` covers all three providers, real OpenCode/native
+context reads, separate chat-history and draft blocks in draft order, the draft sent whole beyond the chat budget,
+the 256 KiB per-side ceiling with Unicode-safe nearest-end cropping, selection edges/whitespace, original
+recovery/edit guards, saved prompt overrides, the formatting and emoji rules of the default prompt and both Refine
+entry points. The retained actual-markup `tests/refine-context.html` suite runs through `run_browser_checks.py` with
+inert history/provider transport and checks real textarea ranges, button focus, Alt+R/Alt+Shift+R, block order,
+replacement and recovery.
 
 Inspector checks: `tests/tool-inspector.test.cjs` covers independent state, last-click/close/stale responses,
 streaming/terminal/error, full Unicode/falsy/empty/stub data, safe rendering, text selection/scroll/resize/copy,

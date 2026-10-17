@@ -17,7 +17,7 @@ import uuid
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
-          'claude-follow')
+          'claude-follow', 'refine-context')
 
 
 class FixtureFiles(http.server.SimpleHTTPRequestHandler):
