@@ -644,7 +644,7 @@ conversation to resume. Use the state root reported by health (normally
    This measures storage startup, not the whole guarded restart/resume. A second completed-copy
    open was **0.117 s**, without another migration.
 2. **Wait for backfill; allow its disk growth.** Read health with
-   `bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
+   `printf '{}' | bash scripts/claude_host.sh call health`. Poll `rows_backfill.status` until `complete`, or until
    every set still not complete is named in `rows_backfill.unreadable`; report those execution IDs.
    The U4 in-process copy walk took **244.546 s (about 4 min 5 s)**; the largest session
    (56,855 events, 5,083 rows across scopes) took **11.621 s**, including interrupt/reopen/resume.
