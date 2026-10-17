@@ -170,14 +170,14 @@
     //   id=opc-pane@contextGauge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The status bar's context pie for every session kind: the newest measured last-call figure the server gave for this session (kept when a later read is unknown), its share of the window colored by the theme thresholds, exact numbers on hover.,
+    //   comment=The status bar's context pie: keeps the last measured figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. Unknown newer reads keep their reason and the old as-of time; theme thresholds color the share and hover gives exact figures.,
     // ]
     function contextGauge() {
       const node=$('context-gauge');if(!node)return;
-      const readout=state.contextReadout,session=state.session?.sessionRef;
+      const readout=state.contextReadout,session=identityOf(state.session);
       if(session && readout?.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0)
-        state.lastContext={...readout,sessionRef:session};
-      const known=session && state.lastContext?.sessionRef===session ? state.lastContext : null;
+        state.lastContext={...readout,identity:session};
+      const known=session && state.lastContext?.identity===session ? state.lastContext : null;
       const set=(kind,title,fill)=>{if(node.dataset)node.dataset.known=kind;node.title=title;node.setAttribute?.('aria-label',title);
         if(fill==null)node.style?.removeProperty?.('--gauge-fill');else node.style?.setProperty?.('--gauge-fill',fill.toFixed(1));};
       if(!known)return set('false','Context: no figure known yet'+(session && typeof readout?.reason==='string' && readout.reason?' ('+readout.reason.slice(0,160)+')':''),null);
@@ -889,7 +889,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program facts once; aligned meters use the square-root duration scale and only root-name colour fades from first turn over the host list window. Existing details, controls, age labels, ribbons, Waiting flags, pointer holds, stubs and paging stay intact.,
+    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program facts once; p.active alone selects the top-painted program rectangle, visible over its sticky root even collapsed. Aligned meters and first-turn name fade keep their scale/window; details, controls, age labels, ribbons, Waiting flags, pointer holds, stubs and paging stay intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1041,7 +1041,7 @@
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
         state.treeDefaults.set(p.key,p.live || p.active);
         const open=viewOpen(p.key,p.live || p.active,entry),box=element('div',undefined,'program'),head=element('div',undefined,'program-head');
-        box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // the outline: visible even when collapsed or scrolled
+        box.classList.toggle('live',p.live);box.classList.toggle('active-program',p.active); // CSS paints its rectangle above the sticky head, including when collapsed
         const toggle=element('span',open?'▾':'▸','tree-toggle'),title=element('span',undefined,'program-title');
         const facts=p.facts,name=element('span',p.title,'name-text');
         if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}

@@ -504,6 +504,55 @@ const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',ses
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+test('U12.10 roots: the top-painted rectangle follows p.active, collapsed/expanded, busy/waiting and both backends, never mere liveness',async()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  // DOM activity already existed: the regression is its painter being covered by the head.
+  assert.match(css,/\.program\.active-program::after \{[^}]*z-index:2;[^}]*pointer-events:none;/,'the root rectangle must paint above the sticky head');
+  const busy=cond(701,'U12BUS',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true,pending_message_uuids:[]}}),
+    waiting=cond(702,'U12WAI',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false,pending_message_uuids:[],background_tasks:{work:{task_type:'local_bash'}}}}),
+    idle=cond(703,'U12IDL',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false,pending_message_uuids:[]}}),
+    oc=ocRow('u12active',{program:'U12OCC',kind:'conductor',conductorN:1,busy:true});
+  const f=fixture(sessionsOf(busy,waiting,idle),{opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
+  const root=core=>find(f.el('sessions-list'),'program').find(p=>p.children[0].title.includes('[ap:'+core+']'));
+  assert.equal(f.api.state.tree.programs.length,4);
+  for(const open of [false,true]) {
+    for(const core of ['U12BUS','U12WAI','U12IDL','U12OCC'])f.api.state.lineageOpen.set('p:'+core,open);
+    f.api.inventory();
+    for(const p of f.api.state.tree.programs) {
+      const node=root(p.core);assert.ok(node);
+      assert.equal(node.classList.contains('active-program'),p.active,'the existing p.active alone selects the painter');
+      assert.equal(p.active,f.api.state.activity.get(p.key).any);
+      assert.equal(node.children[0].getAttribute('aria-expanded'),String(open));
+      assert.equal(node.classList.contains('active-program'),p.core!=='U12IDL','live but idle is not active');
+      assert.equal(headingLabel(node.parentNode.children[0]),p.active?'Running now':'Quick programs');
+    }
+  }
+  assert.match(source,/box\.classList\.toggle\('active-program',p\.active\)/);
+  assert.equal(find(f.el('sessions-list'),'session-stub').length,3,'lifted roots still leave unmarked home stubs, not duplicate programs');
+  f.api.state.oc.stale=true;for(const row of f.api.state.inventory)row.liveState={primary_turn_open:false,pending_message_uuids:[],background_tasks:{}};f.api.inventory();
+  assert.ok(find(f.el('sessions-list'),'program').every(p=>!p.classList.contains('active-program')),'quiet home roots have no running rectangle');
+  assert.ok(sidebarItems(f).every(row=>!row.classList.contains('active')));
+});
+test('U12.13 sections: only top-level h3s receive the new heading style; whole-header clicks, active-only and collapse-all keep their meanings',async()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/#sessions-list > \.session-group > h3 \{[^}]*font-size:var\(--section-heading-fs\)/);
+  const running=cond(711,'U12HDR',1,{liveState:{primary_turn_open:true},state:'ready',lifecycle:'live'}),quiet=cond(712,'U12HDQ',1),
+    manager={...host,sessionRef:'heading-manager',liveState:{primary_turn_open:false}};
+  const f=fixture(sessionsOf(running,quiet,manager));await f.api.list();
+  const groups=()=>f.el('sessions-list').children,headers=()=>groups().map(g=>g.children[0]),allH3=[];
+  const walk=n=>{if(n.tag==='h3')allH3.push(n);for(const child of n.children || [])walk(child);};walk(f.el('sessions-list'));
+  assert.deepEqual(allH3,headers(),'every h3 is one direct section header, never inside a program');
+  const home=()=>groups().find(g=>headingLabel(g.children[0])==='Quick programs'),head=()=>home().children[0],count=headingText(head());
+  head().onclick();assert.equal(home().children.length,1);assert.equal(headingText(head()),count,'label and count do not change');
+  head().onclick();assert.ok(home().children.length>1);
+  const open=head().children.find(c=>c.className==='section-toggle'),event={stopPropagation(){},preventDefault(){}};
+  open.onclick(event);assert.equal(home().children.length,1);head().onclick();
+  head().children.find(c=>c.className==='section-active').onclick(event);
+  assert.equal(head().children.find(c=>c.className==='section-toggle').getAttribute('aria-expanded'),'true','active-only never collapses the section');
+  f.el('sessions-collapse').onclick();assert.ok(groups().filter(g=>headingLabel(g.children[0])!=='Running now').every(g=>g.children.length===1));
+  assert.equal(groups().find(g=>headingLabel(g.children[0])==='Running now').children[0].children[0].getAttribute('aria-expanded'),'true');
+});
+
 test('lineageTree: program → Conductors by number (handoff -001/-002) → seats by number → helpers by their lead; an unlisted parent puts the row one level up with a note',async()=>{
   const f=fixture();
   const c1=cond(1,'UF5GX3',1),c2=cond(2,'UF5GX3',2,{lineage:{entryAction:'resume'}});

@@ -119,6 +119,62 @@ test('U10.CSS bar: only the duration fill changes; its 18px track, height and ye
   assert.ok(css.includes('.program-duration-track { display:flex; justify-content:flex-end; align-items:center; width:18px; flex:none; }'));
   assert.doesNotMatch(css,/--program-duration-step|\.program-duration-bar\[data-bucket=/);
 });
+test('U12.10 CSS: one non-interactive rectangle paints above the opaque sticky head, not behind it',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/\.program\.active-program \{ position:relative; border-radius:5px; \}/);
+  assert.match(css,/\.program\.active-program::after \{ content:""; position:absolute; inset:0; z-index:2; border:1\.5px solid var\(--active-outline\); border-radius:inherit; pointer-events:none; \}/);
+  assert.doesNotMatch(css,/\.program\.active-program \{[^}]*outline:/,'replace the covered outline rather than doubling it');
+  assert.ok(css.includes('.program > .program-head { position:sticky; top:0; z-index:1; }'));
+  assert.ok(css.includes('.session-item.in-active-program { box-shadow:inset 0 0 0 1px var(--active-outline); }'));
+  const painters=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('1.5px solid var(--active-outline)'));
+  assert.equal(painters.length,1);assert.equal(painters[0][1].trim().split('\n').at(-1),'.program.active-program::after','no group, open-state or scroll-position condition');
+});
+test('U12.13 CSS: larger blue-purple headers are scoped to top-level sections, never program or session rows',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(css,/--section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;/);
+  assert.ok(css.includes('#sessions-list > .session-group > h3 { font-size:var(--section-heading-fs); font-weight:650; color:var(--section-heading-color); }'));
+  assert.ok(css.includes('#sessions-list > .session-group > h3 > .section-toggle { font-size:var(--section-heading-toggle-fs); color:var(--section-heading-color); opacity:1; }'));
+  const users=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('var(--section-heading-'));
+  assert.equal(users.length,2);assert.ok(users.every(m=>m[1].trim().split('\n').at(-1).startsWith('#sessions-list > .session-group > h3')));
+  assert.ok(users.every(m=>!/(?:padding|margin|background|border|opacity|font-size):/.test(m[2].replace('opacity:1;','').replace(/font-size:var\(--section-heading-(?:toggle-)?fs\);/,''))),'only header type and colour, no section contents or spacing');
+});
+test('U12.12 gauge: a stale-generation resync keeps the same conversation last figure across fresh handles, with its unknown/as-of disclosure',async()=>{
+  const old={...session,source:'host',role:'Manager',executionId:'cc-gauge-one',generation:1},fresh={...old,sessionRef:'fresh',generation:2},
+    measured={state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:50},
+    unknown={state:'unavailable',reason:'no completed model call yet in this generation'};
+  const events=[{...event(1),seq:0},{...event(2),seq:1}];let stale=false;
+  const f=fixture(url=>{
+    if(url.startsWith('/api/claude/sessions'))return env({sessions:[fresh],hasMore:false,status:'complete'});
+    const q=new URLSearchParams(url.split('?')[1]);
+    if(stale && q.get('sessionRef')===old.sessionRef)return new Response(JSON.stringify({error:'host generation changed; reselect',status:'stale-generation'}),{status:409});
+    return page(events,{sessionRef:q.get('sessionRef'),contextReadout:stale?unknown:measured});
+  },{embedded:false});
+  await f.api.browse(old);const node=f.api.state.rows.get('r1').node;
+  assert.equal(f.el('context-gauge').dataset.known,'true');stale=true;
+  await f.api.page('delta','delta');assert.ok(f.api.state.resync);await f.api.resync();
+  assert.equal(f.api.state.resync,null);assert.equal(f.api.state.session.sessionRef,'fresh');assert.equal(f.api.state.rows.get('r1').node,node,'resync still checks and retains the resident rows');
+  assert.equal(f.el('context-gauge').dataset.known,'true','a reissued handle must not orphan the same conversation figure');
+  assert.match(f.el('context-gauge').title,/294,246 tokens.*29\.4%.*as of.*newest read unknown: no completed model call yet in this generation.*showing the last known figure/);
+  assert.match(f.el('history-activity').textContent,/context unknown/,'the banner never claims a new-generation measurement');
+  await f.api.browse({...fresh,sessionRef:'different',executionId:'cc-gauge-two'});
+  assert.equal(f.el('context-gauge').dataset.known,'false','no figure leaks to a different execution');
+});
+test('U12.12 gauge identity: native handle reissues and child handle reissues retain only their own last figure',async()=>{
+  const measured={state:'measured',occupancy_tokens:42000,window_tokens:100000,measured_at:50};let readout=measured;
+  const f=fixture(url=>{const q=new URLSearchParams(url.split('?')[1]);return page([],{sessionRef:q.get('sessionRef'),contextReadout:readout});},{embedded:false});
+  for(const original of [session,{...session,role:'subagent',parentUuid:'parent-one',agentId:'agent-one'}]) {
+    readout=measured;await f.api.browse(original);readout={state:'unavailable',reason:'not measured yet'};
+    await f.api.browse({...original,sessionRef:original.sessionRef+'-reissued'});
+    assert.equal(f.el('context-gauge').dataset.known,'true','the existing stable identity, not the ephemeral ref, owns the figure');
+    assert.match(f.el('context-gauge').title,/42,000 tokens.*showing the last known figure/);
+    await f.api.browse({...original,sessionRef:'other-child',parentUuid:'parent-two',uuid:'other-native'});
+    assert.equal(f.el('context-gauge').dataset.known,'false','neither another native session nor another parent can borrow it');
+    if(original.role==='subagent') {
+      await f.api.browse({...original,sessionRef:'other-agent',agentId:'agent-two'});
+      assert.equal(f.el('context-gauge').dataset.known,'false','siblings under the same parent stay isolated too');
+    }
+  }
+});
 test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
   const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);
   assert.ok(f.el('history-events').textContent.endsWith('🌈'.repeat(100001)));assert.match(f.el('history-events').textContent,/Out stored: —/);

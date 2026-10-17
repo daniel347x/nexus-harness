@@ -99,7 +99,9 @@ Markdown source (no thinking or tools); rendered code blocks have their own ⧉.
 session's last completed call — for Managers, every subagent (its own sidechain calls from
 its own transcript) and ended sessions — green, then orange, then red by the thresholds in
 the `sessions.css` theme block, exact figures on hover; an unknown newer read keeps the last
-known figure. Following (the default) lands a
+known figure for the same conversation even when a reconnect or pane-server restart reissues
+its handles. The hover keeps that figure's as-of time and says why the newest read is unknown;
+it never borrows another session's or subagent's figure. Following (the default) lands a
 selection on the newest turn (it traverses later pages like Jump to latest) and pins
 every arrival or growth into view (new rows, streaming rows, subagent groups gaining entries);
 scrolling up by hand pauses it, and scrolling back to the
@@ -276,7 +278,8 @@ embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOL
 one keeps the last list) and groups it: **Manager Sessions** first among the home groups (true Managers only), then
 **Full programs** and **Quick programs** (round 7, below), then **Quick workers and helpers · quick-worker**,
 **manager-sessions folder · not Managers**, and one **Other** for all remaining non-program sessions,
-without per-folder subsections; these home sections stay in that order, each listing every
+without per-folder subsections; their larger blue-purple section headers keep the same expanders
+and active-only controls (program headers and the rows inside are unchanged). These home sections stay in that order, each listing every
 session of the group, live writable Managers first, then newest created first (`createdAt`: the
 transcript's first record, else the generation start; never the name), 30 at a time behind a
 **Show N more** at the bottom of that group. In the every-session view, the selected Manager's row and its expanded native subagents are pinned above the scrolling list; selecting a non-Manager session clears the pin. Line 1 of every row starts with the session's real
@@ -351,8 +354,9 @@ first** (round 8): within a group running programs lead, then newest. **Running 
 every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
-so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. Every active program carries an outline (also on its rows when the
-Show filter flattens the tree). Waiting Claude rows, Managers included, show a small **waiting** flag:
+so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. Every active program carries one complete tan rectangle, including its own root row when
+collapsed or expanded; it paints above the sticky header, so an old dim name still visibly runs
+(the row outlines when the Show filter flattens the tree are unchanged). Waiting Claude rows, Managers included, show a small **waiting** flag:
 hover for each background task's shared compact command preview and “waiting, not blocked”. Recorded
 `oc_seat.sh wait` / `oc.sh seat wait` commands show **🔔 Doorbell** (target name, role, program and socket;
 “not blocking: wakes when that session stops”); `oc_map_refresh.sh` shows **🗺️ Map refresh** (folder's first

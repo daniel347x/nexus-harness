@@ -66,9 +66,22 @@
       act('toolA','r6','Edit',[['file_path','/mnt/e/.../transcription-pane/static/sessions.css'],['old_string','.history-event {'],['new_string','.history-event { margin:6px 8px;']]),
       act('toolA','r17','Bash',[['command','node --test transcription-pane/tests/*.test.cjs'],['description','Run the Node suites']]),
       act('toolA','r17','Bash',[['command','git diff --stat'],['description','Review the change']],{status:'pending-or-missing',outputBytes:null})];
-    window.demo={events,live,kids,ev,activity,subagents};
+     // Long active trees, a second collapsed active root and a quiet home root exercise
+     // the root indicator without reading any real program/session inventory.
+     const programs=[],programShot=${JSON.stringify(shot.startsWith('program-'))};
+     if(programShot)for(const [core,title,count,active,days] of [['MCI012','MCI · an old program still running',22,true,18],['PANE12','Pane final round',3,true,1],['QUIET1','An idle program',1,false,0]]) {
+       for(let i=0;i<count;i++)programs.push({...live,sessionRef:core+'-'+i,uuid:core+'-uuid-'+i,executionId:'cc-'+core+'-'+i,
+         role:i?'worker':'conductor',displayRole:i?'worker':'conductor',sessionLabel:null,createdAt:now-days*86400+i,
+         title:i?'Worker '+i+' · isolated offline fixture':'[ap:'+core+']-001 · '+title,
+         lineage:{program:core,kind:i?'seat':'conductor',conductorN:1,quickProgram:core!=='MCI012',title:i?'Worker '+i:'[ap:'+core+']-001 · '+title},
+         capabilities:{history:true,nativeInput:false},lifecycle:active?'live':'ended',state:active?'ready':'exited',
+         liveState:{state:active?'ready':'exited',primary_turn_open:active && i===count-1,pending_message_uuids:[],background_tasks:{}},
+         turnFacts:{status:'complete',firstAt:now-days*86400+i,lastAt:now-days*86400+i+600,models:[],levels:[]}});
+     }
+     if(programShot)window.setInterval=()=>0; // static layout shots do not need poll/clock rebuilds
+     window.demo={events,live,kids,ev,activity,subagents,programs};
     window.fetch=async(url)=>{let data;
-      if(url.startsWith('/api/claude/sessions'))data=env({sessions:[live,sleeping,hist,plain],hasMore:false,status:'complete'});
+       if(url.startsWith('/api/claude/sessions'))data=env({sessions:[live,sleeping,hist,plain,...programs],listWindowDays:14,hasMore:false,status:'complete'});
       else if(url.startsWith('/api/claude/subagents')){const ref=new URLSearchParams(url.split('?')[1]).get('sessionRef');data=env({sessions:kids[ref]||[],hasMore:false,status:'complete'});}
       else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),delta=q.get('cursor')==='delta';
         data=env({sessionRef:q.get('sessionRef'),scopeRef:q.get('scopeRef'),fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events:delta?[]:events,branches:[],traces:[],diagnostics:[],
@@ -87,9 +100,42 @@
   const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('<body>','<body class="embedded">')
     .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(app)}<\/script></body>`);
   const frame=document.getElementById('pane');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);
-  const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  await sleep(150);const api=w.demo.api;
-  await api.browse(api.state.inventory[0]);await sleep(50);await api.children();await sleep(50);
+   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+   await sleep(150);const api=w.demo.api;
+   await api.browse(api.state.inventory[0]);await sleep(50);await api.children();await sleep(50);
+   const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok});
+   if(shot.startsWith('program-')) {
+     const root=core=>[...d.querySelectorAll('.program')].find(p=>p.querySelector('.program-meta').textContent.includes('[ap:'+core+']'));
+     const small=()=>root('PANE12'),smallHead=()=>small().querySelector('.program-head');
+     const paint=w.getComputedStyle(small(),'::after');
+     check('one top-painted non-interactive rectangle',paint.position==='absolute' && paint.zIndex==='2' && paint.pointerEvents==='none' && paint.borderTopStyle==='solid' && w.getComputedStyle(small()).outlineStyle==='none');
+     const open=smallHead().getAttribute('aria-expanded'),r=smallHead().getBoundingClientRect(),hit=d.elementFromPoint(r.left+60,r.top+10);
+     check('overlay does not intercept root pointer hit',smallHead().contains(hit));hit?.click();
+     check('root click toggles',smallHead().getAttribute('aria-expanded')!==open);
+     const beforeFold=smallHead().getAttribute('aria-expanded');small().querySelector('.program-fold').click();
+     check('fold control remains clickable',smallHead().getAttribute('aria-expanded')!==beforeFold);
+     const programToggle=small().querySelector('.tree-toggle'),was=smallHead().getAttribute('aria-expanded');programToggle.click();
+     check('root expander remains clickable',smallHead().getAttribute('aria-expanded')!==was);
+     const header=()=>d.querySelector('#sessions-list > .session-group > h3');
+     const h=header(),label=h.children[1].textContent;h.click();
+     check('whole section header still collapses',header().querySelector('.section-toggle').getAttribute('aria-expanded')==='false');header().click();
+     check('section label survives toggles',header().children[1].textContent===label);
+     check('only section headers get larger type',w.getComputedStyle(header()).fontSize==='15px' && !d.querySelector('.program h3') && w.getComputedStyle(smallHead()).fontSize==='13px');
+     api.state.lineageOpen.set('p:MCI012',shot!=='program-collapsed');
+     api.state.lineageOpen.set('p:PANE12',false);api.inventory();
+     const scroll=d.getElementById('sessions-scroll');
+     if(shot==='program-scrolled') {
+       const long=root('MCI012');scroll.scrollTop+=long.getBoundingClientRect().top-scroll.getBoundingClientRect().top+280;
+       check('program head still sticks while scrolled',Math.abs(long.querySelector('.program-head').getBoundingClientRect().top-scroll.getBoundingClientRect().top)<1);
+     }
+     if(shot==='program-home') {
+       // Styling-only relocation: live placement normally leaves a home stub, not a
+       // duplicate active row. Prove the indicator has no Running-now ancestor dependency.
+       const home=[...d.querySelectorAll('.session-group')].find(g=>g.querySelector('h3')?.textContent.includes('Full programs'));
+       const long=root('MCI012');home.append(long);scroll.scrollTop+=home.getBoundingClientRect().top-scroll.getBoundingClientRect().top;
+       check('same painter in home-section styling probe',w.getComputedStyle(long,'::after').zIndex==='2' && long.parentNode===home);
+     }
+   }
   if(shot==='expanded')d.getElementById('history-more-info').open=true;
   if(shot==='folded')d.getElementById('ribbon-subagents').click();
   if(shot==='activity'){const v=d.getElementById('history-viewport'),run=d.querySelector('.subagent-run');api.setFollow(false,{byScroll:true});v.scrollTop=Math.max(0,run.offsetTop-160);}
@@ -100,6 +146,8 @@
   if(shot==='hover'){const v=d.getElementById('history-viewport'),row=[...d.querySelectorAll('.history-event.turn-tools')].at(-2);api.setFollow(false,{byScroll:true});
     v.scrollTop=Math.max(0,row.offsetTop-260);row.style.borderLeftColor='var(--block-hover-accent)';}
   if(shot==='child'){const child=d.querySelector('#subagents-list button');if(child)child.click();await sleep(300);}
-  await sleep(100);document.title='ready:'+shot;
+   await sleep(100);
+   const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot,checks});document.body.append(report);
+   document.title='ready:'+shot;
 })().catch(e=>{document.body.append(String(e&&e.stack||e));document.title='error';});
 </script>
