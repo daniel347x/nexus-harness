@@ -60,6 +60,7 @@
   --side-fs:13px; --side-item-bg:transparent; --side-item-hover:#20262f; --side-item-selected:#283245;
   --side-selected-border:#7fb2ff; --side-label:#e6eaf0; --side-meta:#7d8594; --side-live:#4fd98a; --side-group:#7d8594;
   --side-child-label:#c9cfd8; --side-selected-outline:rgba(169,201,255,.75);
+  --stub-text:#a39670;
   /* sidebar role badges: the session's real role, whatever its name says */
   --badge-fs:10px; --badge-manager:#3fcf7a; --badge-conductor:#b78cff; --badge-quick:#7fb2ff; --badge-helper:#4db6ac;
   --badge-worker:#a6adb9; --badge-other:#6f7785; --badge-lead:#e9c479;
@@ -91,13 +92,17 @@ main { display:grid; grid-template-columns:clamp(200px,var(--side-width,34%),75%
 body.side-dragging { cursor:col-resize; user-select:none; }
 body:not(.embedded) main { height:calc(100vh - 110px); }
 aside,section { min-width:0; }
-aside { overflow:auto; font-size:var(--side-fs); padding-right:2px; }
+aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
 button,select { font:inherit; background:var(--surface-3); color:inherit; border:1px solid var(--line-strong); border-radius:4px; padding:4px 8px; }
 button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 .controls { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin:4px 0; }
 [role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:var(--error-text); }
 
 /* ------------------------------------------------------------------ sidebar */
+#sessions-scroll { flex:1 1 auto; min-height:0; overflow:auto; }
+.session-stub { color:var(--stub-text); font-size:var(--fs-micro); padding:3px 6px 3px 20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.program > .program-head { position:sticky; top:0; z-index:1; }
+.program > .program-head:not(:hover) { background:var(--bg); }
 /* New Manager and the list controls stay in view while the list scrolls under them */
 .side-top { position:sticky; top:0; z-index:3; background:var(--bg); padding-bottom:2px; }
 .new-manager { margin-bottom:6px; }

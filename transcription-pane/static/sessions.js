@@ -36,7 +36,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Live-first Manager discovery with a fresh sidebar activity model separate from conversation subagent events; automatic parent-only targeting, view-only children and file/scope-isolated Inspect remain unchanged.,
+    //   comment=Live-first Manager discovery with fresh sidebar activity and placement: selected Manager pinned, active roots lifted with home stubs and a pointer hold; parent-only targeting, view-only children and file/scope-isolated Inspect stay unchanged.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -55,7 +55,7 @@
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       focus:null, focusBusy:false, focusNextPoll:0,
-      tree:null, treeDefaults:new Map() };
+      tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -434,6 +434,26 @@
     }
     // The row whose conversation is on screen, also after a restart re-issued every handle.
     function isSelected(row) { return !!state.session && !!row && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
+    // @beacon[
+    //   id=opc-pane@placeOf,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The sole all-view placement decision: selected root Manager pinned, any active entry running, previously running entries held under the pointer, everything else home.,
+    // ]
+    function placeOf(entry) {
+      if(($('sessions-role').value || 'all')==='all' && entry.key.startsWith('r:') &&
+        realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && isSelected(entry.row))return 'pinned';
+      if(activityOf(entry.key).any)return 'running';
+      if(state.sidebarHover && state.placed.get(entry.key)==='running')return 'running';
+      return 'home';
+    }
+    // @beacon[
+    //   id=opc-pane@setSidebarHover,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Holds running placements while the pointer is inside the list; leaving immediately rebuilds from current activity without the hold.,
+    // ]
+    function setSidebarHover(on) { state.sidebarHover=!!on;if(!on)inventory(); }
     function childButton(row,parent) {
       const tail=typeof row.title==='string' && row.title.includes(' ▸ ') ? row.title.slice(row.title.indexOf(' ▸ ')+3) : row.title;
       const type=row.agentType || String(tail || 'subagent').split(' · ')[0],desc=row.description || String(tail || '').split(' · ').slice(1).join(' · ');
@@ -732,10 +752,10 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the single sidebar activity map before rendering the whole inventory: Manager Sessions, Full/Quick program trees across both backends and folder groups; existing expanders, role filter, order and show-more stay unchanged, hidden activity gets a dim badge.,
+    //   comment=Rebuilds sidebar activity and placement: pins the selected Manager, lifts every active root into Running now and leaves inert home stubs; complete lists replace the pointer hold's placements, while home counts/paging and the flattened filter stay intact.,
     // ]
     function inventory() {
-      const fragment=doc.createDocumentFragment(),groups=new Map(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
+      const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
@@ -761,15 +781,17 @@
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
       state.inventoryDirty=false;
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
-        title:'Every active program, full or quick: a session in it has its turn open, or is waiting (turn closed, a background task still open). The whole program moves here, with its Conductors, seats and helpers.'}:
+        title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
       const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[],newest:0};groups.set(g.key,group);}return group;};
       if(filter==='all') {
-        for(const p of tree.programs){const group=groupFor(programGroup(p.active?'running':p.kind));group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
-          if(p.live)group.liveNewest=Math.max(group.liveNewest || 0,p.newest);}
+        for(const p of tree.programs){const group=groupFor(programGroup(p.kind)),place=placeOf(p);placements.set(p.key,place);
+          group.programs.push(p);group.newest=Math.max(group.newest,p.newest);matching+=p.count;
+          if(p.live)group.liveNewest=Math.max(group.liveNewest || 0,p.newest);
+          if(place==='running')groupFor(programGroup('running')).programs.push(p);}
       } else {
-        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(it.home.active?'running':it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
+        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(activityOf(it.home.key).any?'running':it.home.kind));group.flat.push(it);group.newest=Math.max(group.newest,it.created);matching++;}
       }
       for(const row of rows) {
         if(inTree.has(row))continue; // listed in its program
@@ -778,6 +800,11 @@
         if(twins.get(row.uuid)===row)continue; // shown under its host row
         const group=groupFor(groupOf(row));
         group.rows.push(row);group.newest=Math.max(group.newest,created(row));matching++;
+        if(filter==='all') {
+          const entry={key:'r:'+identityOf(row),row},place=placeOf(entry);placements.set(entry.key,place);
+          if(place==='pinned')pinned.append(item(row));
+          else if(place==='running')groupFor(programGroup('running')).rows.push(row);
+        }
       }
       // Live programs first: a program group holding a running program comes before one that holds none (the
       // newest running program first), so today's live work never sits below a page of ended programs. Within a
@@ -877,27 +904,36 @@
           fewer.onclick=()=>{state.groupShown.delete(group.key);inventory();};node.append(fewer);}
         return node;
       }
+      // Stubs are plain text only: the entry's sole interactive row is already drawn at the top.
+      const stub=(name,place)=>element('div','↑ '+name+' · '+(place==='pinned'?'pinned':'shown')+' at top','session-stub');
       for(const group of ordered) {
-        const box=element('div',undefined,'session-group'),heading=element('h3');
-        const count=group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.flat.length) : String(group.rows.length);
+        const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all';
+        const count=running?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
+          group.rows.length?group.rows.length+' session'+(group.rows.length===1?'':'s'):null].filter(Boolean).join(' · '):
+          group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.flat.length) : String(group.rows.length);
         heading.append(element('span',group.label),element('span',' · '+count,'group-count'));heading.title=group.title;box.append(heading);
         if(group.programs && state.oc.status==='unavailable')box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
+        if(running){group.rows.sort((a,b)=>created(b)-created(a));for(const row of group.rows)if(realRole(row)==='manager')box.append(item(row));}
         if(group.programs && filter==='all') {
           const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
           const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
-          programs.forEach((p,i)=>{if(i<limit || selectedIn(p))box.append(programBlock(p));});
+          programs.forEach((p,i)=>{if(i<limit || selectedIn(p))box.append(!running && placements.get(p.key)!=='home'?stub(p.title,placements.get(p.key)):programBlock(p));});
           const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);
         } else {
           const list=group.programs?group.flat.sort((a,b)=>b.created-a.created):group.rows,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.
           list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if(i<limit || isSelected(row))
-            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true,activityKey:entry.key}):(shown++,ocItem(entry,breadcrumb(entry)))):item(row));});
+            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true,activityKey:entry.key}):(shown++,ocItem(entry,breadcrumb(entry)))):
+              filter==='all' && placements.get('r:'+identityOf(row))!=='home'?stub(displayName(row),placements.get('r:'+identityOf(row))):item(row));});
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
+        if(running)for(const row of group.rows)if(realRole(row)!=='manager')box.append(item(row));
         fragment.append(box);
       }
+      $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
+      if(!state.listPartial)state.placed=placements;
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' program sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
     }
     // @beacon[
@@ -2250,6 +2286,8 @@
       });
     }
     function wire() {
+      $('sessions-scroll')?.addEventListener?.('pointerenter',()=>setSidebarHover(true));
+      $('sessions-scroll')?.addEventListener?.('pointerleave',()=>setSidebarHover(false));
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};
@@ -2325,7 +2363,7 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms};
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,setSidebarHover};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

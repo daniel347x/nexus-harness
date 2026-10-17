@@ -45,6 +45,18 @@ test('real page loads only shared pure helpers and one history owner, no scanner
   assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js|textarea/);
   assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
 });
+test('T2.7: sidebar markup pins above its own scroll container and program heads stick without changing hover',()=>{
+  const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  assert.match(html,/<div class="side-top">[\s\S]*<div id="sessions-pinned" hidden><\/div>\s*<\/div>\s*<div id="sessions-scroll">/);
+  assert.match(html,/<div id="sessions-scroll">\s*<details class="mini-more" id="sessions-info">[^]*?<\/details>\s*<div id="sessions-list"><\/div>\s*<\/div>/);
+  assert.match(css,/aside \{ display:flex; flex-direction:column; overflow:hidden; font-size:var\(--side-fs\); padding-right:2px; \}/);
+  assert.match(css,/#sessions-scroll \{ flex:1 1 auto; min-height:0; overflow:auto; \}/);
+  assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/);
+  assert.match(css,/\.program > \.program-head:not\(:hover\) \{ background:var\(--bg\); \}/);
+  assert.match(css,/\.program-head:hover \{ background:var\(--side-item-hover\); \}/);
+  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerenter',\(\)=>setSidebarHover\(true\)\)/);
+  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerleave',\(\)=>setSidebarHover\(false\)\)/);
+});
 test('full >10k/25K/200K safe prose and shared native preview/counts; no selected-body GET on browse',async()=>{
   const f=fixture(()=>page([callEvent(0),event(1,'<img onerror=x>\n\t'+'🌈'.repeat(100001))]));await f.api.browse(session);
   assert.ok(f.el('history-events').textContent.endsWith('🌈'.repeat(100001)));assert.match(f.el('history-events').textContent,/Out stored: —/);
@@ -282,17 +294,17 @@ test('a measured readout without a native window still shows its tokens and as-o
 });
 test('Dan: a collected Manager reads sleeping (reconnects on Send) and stays a selectable Send target',async()=>{
   const live={...session,source:'host',role:'Manager',state:'ready',lifecycle:'live',cwd:'/private',executionId:'cc-new',title:'New live Manager',capabilities:{nativeInput:true,controls:true}};
-  const asleep={...live,title:'Collected Manager',uuid:'collected-uuid',executionId:'cc-collected',generation:1,
+  const asleep={...live,sessionRef:'collected-session',title:'Collected Manager',uuid:'collected-uuid',executionId:'cc-collected',generation:1,
     state:'exited',lifecycle:'sleeping',close_reason:'collected',capabilities:{nativeInput:false,controls:false,reconnect:true},successor:live};
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[asleep,live],status:'complete',hasMore:false}):
-    page([],{targetRef:'archived',targetInfo:{...asleep},liveState:{state:'exited',close_reason:'collected'}}));
+    page([],{sessionRef:asleep.sessionRef,targetRef:'archived',targetInfo:{...asleep},liveState:{state:'exited',close_reason:'collected'}}));
   await f.api.browse(asleep);
   assert.match(f.el('history-activity').textContent,/^sleeping \(reconnects on Send\)/);
   assert.match(f.el('history-capabilities').textContent,/sleeping \(reconnects on Send\).*Send reconnects the conversation/);
   assert.equal(f.el('history-target').disabled,false);      // still selectable as a Send target
   f.api.useTarget();assert.ok(f.messages.some(m=>m.type==='hello'));
   await f.api.list();
-  const row=f.el('sessions-list').children[0].children.map(n=>n.textContent).find(t=>/Collected Manager/.test(t));
+  const row=f.el('sessions-pinned').children[0].textContent;
   assert.match(row,/sleeping \(reconnects on Send\) · Send reconnects it/);
   assert.doesNotMatch(row,/history \/ context only/);
 });

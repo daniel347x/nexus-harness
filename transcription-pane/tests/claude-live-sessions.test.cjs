@@ -39,7 +39,7 @@ function fixture(transport,{opencode}={}) {
   return {api,doc,el,requests,ocRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 // Every session row in the sidebar, across its groups.
-const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found;};
+const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-pinned'));walk(f.el('sessions-list'));return found;};
 test('the whole list is grouped (true Managers first, then by folder) with a real-role badge; filters cover the whole list and browsing never grants input',async()=>{
   const rows=[host,{...host,sessionRef:'conductor',uuid:'c-uuid',role:'Conductor'},{...host,sessionRef:'worker',uuid:'w-uuid',role:'worker'},{...host,sessionRef:'history',uuid:'h-uuid',source:'linux-history',role:'manager'},{...host,sessionRef:'other',uuid:'o-uuid',role:'mystery'}];
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
@@ -377,7 +377,7 @@ test('guard sweep: a stale live-state snapshot never freezes the sidebar spinner
     if(url.startsWith('/api/claude/events'))return page([tool(1)],{liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[],activity:{state:'permission'}}});
   });
   f.setNow(1_000_000);await f.api.list();await f.api.browse(live);await f.flush();
-  const item=()=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found[0];};
+  const item=()=>sidebarItems(f)[0];
   assert.equal(item().classList.contains('active'),false);         // streamed activity never lights it (183)
   f.setNow(1_000_000+20_000);await f.api.list();                    // the view went quiet; inventory refreshed
   assert.equal(item().classList.contains('active'),false);         // host truth: idle, no spinner
@@ -399,8 +399,7 @@ test("183: the Manager's spinner is its own turn only, the same selected or not,
     if(url.startsWith('/api/claude/events'))return page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef'),
       liveState:{...hostState(),activity:{state:turn?'thinking':'writing'}}});
   });
-  const spinning=label=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));
-    return found.find(n=>n.textContent.includes(label)).classList.contains('active');};
+  const spinning=label=>sidebarItems(f).find(n=>n.textContent.includes(label)).classList.contains('active');
   f.setNow(1_000_000);await f.api.list();
   await f.api.browse(manager());await f.flush();
   assert.equal(spinning('Manager-Session-183'),false,'selected: a stale streamed activity and a running subagent are not its turn');
@@ -436,7 +435,7 @@ test('a pane-server restart (every handle re-issued) never lists the watched par
   assert.equal(count(),1,'still once after the restart');
   // Dan opens the parent's subagent toggle (re-issued handle): the children must not also stay
   // in a detached "subagents of the selected session" block.
-  const toggle=()=>{const found=[];const walk=n=>{if(n.className==='session-toggle')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-list'));return found[0];};
+  const toggle=()=>{const found=[];const walk=n=>{if(n.className==='session-toggle')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-pinned'));walk(f.el('sessions-list'));return found[0];};
   const seen=[];
   for(const _ of [1,2]){toggle().onclick();await f.flush();await f.flush();seen.push(count());}
   assert.ok(seen.every(n=>n<=1),'never twice (nested AND in a detached block): '+seen);
@@ -528,7 +527,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   await f.api.list();await f.api.ocList();
   const groups=f.el('sessions-list').children.map(g=>g.children[0].textContent);
   // Its OpenCode worker is busy: the whole program is active, so it sits in Running now, outlined (round 9b).
-  assert.deepEqual(groups,['Running now · 1 program','Manager Sessions · 1','Quick workers and helpers · quick-worker · 1']);
+  assert.deepEqual(groups,['Running now · 1 program','Manager Sessions · 1','Quick programs · 1 program','Quick workers and helpers · quick-worker · 1']);
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
   assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
   assert.match(head.textContent,/Pane round 7: programs\[ap:UHZREM\] · from Manager-Session-184 · 4 sessions/);
@@ -539,7 +538,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   // The lead's tree-node holds the OpenCode helper; the Conductor's holds the lead and the OpenCode worker.
   const conductorNode=program.children[1].children[0],leadNode=conductorNode.children.at(-1).children[0];
   assert.match(leadNode.textContent,/Lead seat:\[ap:VRF26N\].*Helper:\[ap:WB93JF\]/s);
-  assert.match(f.el('sessions-list').children[2].textContent,/Quick worker:Throwaway/);
+  assert.match(f.el('sessions-list').children[3].textContent,/Quick worker:Throwaway/);
   assert.equal(sidebarItems(f).length,4); // Manager, Conductor, lead, the lone quick worker: each Claude row once
 });
 test('expanders: a program closes once it has ended, a click persists the choice, selecting a session opens its ancestors',async()=>{
@@ -672,7 +671,7 @@ test('one definition of active: a turn open or waiting (turn closed, a backgroun
     {...live,liveState:{primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
   const f=fixture(sessionsOf(manager,idleC,waitingC,busyC,busySeat));await f.api.list();
   const heads=f.el('sessions-list').children.map(g=>g.children[0].textContent);
-  assert.deepEqual(heads,['Running now · 2 programs','Manager Sessions · 1','Quick programs · 1 program']);
+  assert.deepEqual(heads,['Running now · 2 programs · 1 session','Manager Sessions · 1','Quick programs · 3 programs']);
   const running=f.el('sessions-list').children[0],programs=find(running,'program');
   assert.ok(programs.every(p=>p.classList.contains('active-program')),'every active program is outlined');
   assert.match(running.textContent,/BBBBBB/);assert.match(running.textContent,/CCCCCC/);
@@ -985,4 +984,143 @@ test('U1 an equal-size replacement native-child page rebuilds entries before ren
   assert.equal(f.api.state.activity.get(key+'second')?.own,'quiet','every rendered child has its own current entry, even when quiet');
   assert.notEqual(f.api.state.activity,before);assert.equal(f.api.state.activity.has(key+'first'),false);
   assert.match(f.el('subagents-list').textContent,/native second/);
+});
+
+// ---------------------------------------------------------------- U2: one placement, pinned Manager, lifted roots and home stubs
+const sidebarGroup=(f,label)=>f.el('sessions-list').children.find(g=>g.children[0]?.children[0]?.textContent===label);
+const assertStub=(group,text)=>{
+  const stubs=find(group,'session-stub');assert.equal(stubs.length,1);const stub=stubs[0];
+  assert.equal(stub.tag,'div');assert.equal(stub.textContent,text);assert.equal(stub.children.length,0);
+  for(const key of ['onclick','onkeydown','onkeyup'])assert.equal(stub[key],undefined);
+  for(const key of ['tabindex','aria-hidden','role'])assert.equal(stub.attributes[key],undefined);
+  return stub;
+};
+test('T2.1: the selected live Manager is pinned once with its watched children and an inert home stub; a Conductor clears the pin',async()=>{
+  const manager={...host,sessionRef:'u2-manager',uuid:U(201),executionId:cc(201),sessionLabel:'Manager-Session-201',
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:true}},c=cond(202,'U2PINS',1);
+  const child={...host,source:'native',role:'subagent',sessionRef:'u2-native',parentUuid:manager.uuid,agentId:'a1',title:'native task',scopes:[{scopeRef:'child-scope',label:'agent:a1'}]};
+  const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[child],status:'complete',hasMore:false}):
+    url.startsWith('/api/claude/events')?page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef')}):sessionsOf(manager,c)(url));
+  await f.api.list();await f.api.browse(manager);await f.api.children();
+  assert.equal(f.api.state.blocked,false);
+  assert.equal(f.el('sessions-pinned').hidden,false);assert.equal(find(f.el('sessions-pinned'),'session-item').length,1);
+  assert.equal(find(f.el('sessions-list'),'session-item').filter(n=>n.textContent.includes('Manager-Session-201')).length,0);
+  assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected')).length,1);
+  assert.equal(f.el('subagents-block').parentNode,f.el('sessions-pinned').children[0]);assert.equal(f.el('subagents-block').hidden,false);
+  assert.equal(f.el('subagents-list').children.length,1);assert.match(f.el('sessions-filter-status').textContent,/1 shown · 2 listed/);
+  assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-201 · pinned at top');
+  const refreshed={...manager,sessionRef:'u2-manager-reissued'};f.api.state.inventory=[refreshed,c];f.api.inventory();
+  assert.equal(find(f.el('sessions-pinned'),'session-item').length,1,'pin follows execution identity after a pane-server restart');
+  f.el('sessions-role').value='manager';f.el('sessions-role').onchange();
+  assert.equal(f.el('sessions-pinned').hidden,true);assert.equal(f.el('sessions-pinned').children.length,0);
+  assert.equal(find(f.el('sessions-list'),'session-stub').length,0);assert.equal(sidebarItems(f).length,1);
+  f.el('sessions-role').value='all';f.el('sessions-role').onchange();
+  assert.equal(f.el('sessions-pinned').hidden,false);
+  await f.api.browse(c);
+  assert.equal(f.api.state.blocked,false);
+  assert.equal(f.el('sessions-pinned').hidden,true);assert.equal(f.el('sessions-pinned').children.length,0);
+  assert.equal(find(sidebarGroup(f,'Running now'),'session-item').length,1,'former pin now lifts normally, since still busy');
+  assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-201 · shown at top');
+});
+test('T2.2: a non-selected Manager waiting on one background task lifts into Running now and keeps its home stub',async()=>{
+  const manager={...host,sessionRef:'u2-wait',uuid:U(211),executionId:cc(211),sessionLabel:'Manager-Session-211',
+    lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
+  const f=fixture(sessionsOf(manager));await f.api.list();
+  const running=sidebarGroup(f,'Running now');assert.ok(running,'waiting root Manager is in Running now');
+  assert.equal(running.children[0].textContent,'Running now · 1 session');
+  assert.equal(running.children[0].title,'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.');
+  assert.equal(find(running,'waiting-flag').length,1);assert.equal(sidebarItems(f).length,1);
+  assert.equal(f.el('sessions-pinned').hidden,true);assertStub(sidebarGroup(f,'Manager Sessions'),'↑ Manager-Session-211 · shown at top');
+});
+test('T2.3: an active host quick worker without program lineage lifts from its folder into Running now',async()=>{
+  const quick=seat(221,{}, {lineage:undefined,title:'unowned quick job',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const f=fixture(sessionsOf(quick));await f.api.list();
+  const running=sidebarGroup(f,'Running now');assert.ok(running,'active standalone quick workers must be lifted');
+  assert.equal(running.children[0].textContent,'Running now · 1 session');
+  assert.equal(find(running,'session-item')[0].classList.contains('active'),true);assert.equal(sidebarItems(f).length,1);
+  assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ unowned quick job · shown at top');
+});
+test('T2.4: lifted Full and Quick programs leave one stub each and their home counts do not change with activity',async()=>{
+  const live={lifecycle:'live',state:'ready'},full=cond(231,'U2FULL',1,{...live,lineage:{quickProgram:false}}),other=cond(232,'U2HOME',1,{...live,lineage:{quickProgram:false}}),quick=cond(233,'U2QUIC',1,live);
+  const f=fixture(sessionsOf(full,other,quick));await f.api.list();
+  const counts=()=>['Full programs','Quick programs'].map(label=>sidebarGroup(f,label).children[0].textContent),before=counts();
+  f.api.state.inventory.find(r=>r.executionId===full.executionId).liveState={primary_turn_open:true};
+  f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={primary_turn_open:true};f.api.inventory();
+  const running=sidebarGroup(f,'Running now');assert.equal(find(running,'program').length,2);
+  assert.ok(sidebarGroup(f,'Quick programs'),'a fully lifted home group must remain, with its program stub and count');
+  assert.equal(running.children[0].textContent,'Running now · 2 programs');assert.deepEqual(counts(),before);
+  assertStub(sidebarGroup(f,'Full programs'),'↑ Pane round 7: programs · shown at top');
+  assertStub(sidebarGroup(f,'Quick programs'),'↑ Pane round 7: programs · shown at top');
+  assert.equal(find(f.el('sessions-list'),'program').length,3,'each program tree is drawn once, not at both placements');
+  assert.equal(sidebarItems(f).length,3,'each open program session is drawn once');
+});
+test('T2.5: the pointer hold keeps a now-quiet quick worker and its stub until leave, without hiding new activity',async()=>{
+  const quick=seat(241,{}, {lineage:undefined,title:'held quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),late=seat(242,{}, {lineage:undefined,title:'new activity',cwd:'/r/other',lifecycle:'live',state:'ready'});
+  const f=fixture(sessionsOf(quick,late));await f.api.list();const initial=f.api.state.placed,key='r:'+f.api.identityOf(quick);
+  f.api.setSidebarHover(true);f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={primary_turn_open:false};f.api.inventory();
+  assert.equal(f.api.state.activity.get(key).any,false);assert.equal(f.api.state.placed.get(key),'running');assert.notEqual(f.api.state.placed,initial);
+  assert.match(sidebarGroup(f,'Running now').textContent,/held quick/);assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ held quick · shown at top');
+  f.api.state.inventory.find(r=>r.executionId===late.executionId).liveState={primary_turn_open:true};f.api.inventory();
+  assert.equal(find(sidebarGroup(f,'Running now'),'session-item').length,2,'new activity can enter while old work is held');
+  f.api.setSidebarHover(false);
+  assert.equal(f.api.state.sidebarHover,false);assert.equal(f.api.state.placed.get(key),'home');
+  assert.doesNotMatch(sidebarGroup(f,'Running now').textContent,/held quick/);
+  assert.equal(find(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'session-stub').length,0);
+  assert.equal(find(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'session-item').length,1);assert.equal(sidebarItems(f).length,2);
+  f.api.state.inventory=[];f.api.inventory();assert.equal(f.api.state.placed.size,0,'complete renders replace, never merge, prior placements');
+});
+test('T2.6: the first and only complete cold-start list already lifts an active quick worker',async()=>{
+  const quick=seat(251,{}, {lineage:undefined,title:'cold quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const f=fixture(sessionsOf(quick));await f.api.list();
+  assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
+  assert.equal(f.api.state.listPartial,false);assert.equal(f.el('sessions-list').children[0].children[0].textContent,'Running now · 1 session');
+  assert.equal(sidebarItems(f).length,1);assert.equal(f.api.state.placed.get('r:'+f.api.identityOf(quick)),'running');
+  assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ cold quick · shown at top');
+});
+test('U2 partial first scans cannot seed the hold, and filtered grouping ignores pinning, stubs and the hold',async()=>{
+  const quick=seat(261,{}, {lineage:undefined,title:'partial quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const f=fixture();const initial=f.api.state.placed;f.api.setSidebarHover(true);
+  f.api.state.inventory=[quick];f.api.state.listPartial=true;f.api.inventory();
+  assert.equal(f.api.state.placed,initial);assert.equal(initial.size,0);assert.ok(sidebarGroup(f,'Running now'));
+  quick.liveState={primary_turn_open:false};f.api.state.listPartial=false;f.api.inventory();
+  assert.equal(sidebarGroup(f,'Running now'),undefined,'a transient partial-list lift cannot hold into the first complete render');
+  quick.liveState={primary_turn_open:true};f.api.inventory();quick.liveState={primary_turn_open:false};
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
+  assert.equal(sidebarGroup(f,'Running now'),undefined);assert.equal(find(f.el('sessions-list'),'session-stub').length,0);
+  assert.equal(find(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'session-item').length,1);assert.equal(f.el('sessions-pinned').hidden,true);
+});
+test('U2 Running now orders Managers, paged programs, then unpaged other roots, with home paging and counts intact',async()=>{
+  const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}};
+  const managers=[2,1].map(n=>({...host,sessionRef:'u2-order-m'+n,uuid:U(270+n),executionId:cc(270+n),sessionLabel:'Manager-Session-'+n,createdAt:n,...live}));
+  const programs=Array.from({length:13},(_,i)=>cond(280+i,'P'+String(i).padStart(5,'0'),1,{...live,createdAt:100+i}));
+  const roots=Array.from({length:31},(_,i)=>seat(300+i,{}, {...live,lineage:undefined,title:'root '+i,createdAt:200+i}));
+  const f=fixture(sessionsOf(...roots,...programs,...managers));await f.api.list();
+  const running=sidebarGroup(f,'Running now');assert.equal(running.children[0].textContent,'Running now · 13 programs · 33 sessions');
+  const entries=running.children.filter(n=>['session-item','program'].includes(n.className));
+  assert.deepEqual(entries.slice(0,2).map(n=>find(n,'name-text')[0].textContent),['Manager-Session-2','Manager-Session-1']);
+  assert.equal(entries[2].className,'program');assert.match(entries[2].textContent,/P00012/);
+  assert.equal(entries[13].className,'program');assert.match(entries[14].textContent,/root 30/);assert.match(entries.at(-1).textContent,/root 0/);
+  assert.equal(find(running,'program').length,12);assert.equal(find(running,'session-item').length,45,'12 program members plus all 33 root rows');
+  const home=sidebarGroup(f,'Quick workers and helpers · quick-worker');assert.equal(home.children[0].textContent,'Quick workers and helpers · quick-worker · 31');
+  assert.equal(find(home,'session-stub').length,30);assert.equal(find(sidebarGroup(f,'Quick programs'),'session-stub').length,12);
+  find(home,'group-foot')[0].children[0].onclick();assert.equal(find(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'session-stub').length,31);
+  f.api.state.session=programs[0];f.api.inventory();
+  assert.equal(find(sidebarGroup(f,'Running now'),'program').length,13,'selectedIn keeps a selected program visible beyond PROGRAM_PAGE');
+  assert.equal(find(sidebarGroup(f,'Quick programs'),'session-stub').length,13,'its selected home stub also stays visible beyond the page');
+  find(sidebarGroup(f,'Running now'),'group-foot')[0].children[0].onclick();
+  assert.equal(find(sidebarGroup(f,'Running now'),'program').length,13);assert.equal(sidebarItems(f).length,46);
+});
+test('U2 the detached watched block stays in the scroll container; hovering never pins or retains an old pin',()=>{
+  const manager={...host,sessionRef:'u2-detached',uuid:U(341),executionId:cc(341),sessionLabel:'Manager-Session-341',capabilities:{subagents:true}};
+  const quick=seat(342,{}, {lineage:undefined,title:'selected worker'}),f=fixture();
+  f.el('sessions-scroll').append(f.el('sessions-info'),f.el('sessions-list'));
+  f.api.state.childParent=manager;f.api.state.session=manager;f.api.inventory();
+  assert.equal(f.el('subagents-block').parentNode,f.el('sessions-scroll'));assert.equal(f.el('subagents-block').hidden,false);
+  f.api.setSidebarHover(true);f.api.state.inventory=[manager,quick];f.api.inventory();
+  assert.equal(f.el('subagents-block').parentNode,f.el('sessions-pinned').children[0]);assert.equal(f.el('sessions-pinned').hidden,false);
+  f.api.state.session=quick;f.api.inventory();
+  assert.equal(f.el('sessions-pinned').hidden,true);assert.equal(f.el('sessions-pinned').children.length,0);
+  assert.equal(sidebarGroup(f,'Running now'),undefined,'a previous pin is not held or made running by hover');
+  assert.equal(find(sidebarGroup(f,'Manager Sessions'),'session-stub').length,0);assert.equal(sidebarItems(f).length,2);
+  assert.equal(f.el('subagents-block').hidden,false,'watched children remain inside their normal expanded row');
 });
