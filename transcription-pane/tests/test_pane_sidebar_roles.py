@@ -156,16 +156,21 @@ class RenameRoute(unittest.TestCase):
 
     def test_a_rename_names_the_row_and_an_empty_name_restores_the_automatic_one(self):
         self.assertEqual(self.row()['title'], MANAGER)
+        before = list(self.host.calls)
         status, reply = self.rename('  Manager-Session-185 ')
+        self.assertEqual(self.host.calls, before, 'rename itself never calls the host')
         self.assertEqual((status, reply['name']), (200, 'Manager-Session-185'), reply)
         self.assertEqual(self.names.get(MANAGER), 'Manager-Session-185')
         row = self.row()
         self.assertEqual((row['sessionLabel'], row['title']), ('Manager-Session-185', 'Manager-Session-185'))
+        before = list(self.host.calls)
         status, reply = self.rename('')
+        self.assertEqual(self.host.calls, before, 'forgetting a name never calls the host')
         self.assertEqual((status, reply['name']), (200, None), reply)
         self.assertIsNone(self.names.get(MANAGER))
         self.assertNotIn('sessionLabel', self.row())
-        self.assertEqual([m for m, _ in self.host.calls if m not in ('list', 'state')], [])  # names never touch the host
+        self.assertEqual([m for m, _ in self.host.calls if m not in ('list', 'state', 'health')], [])
+        self.assertEqual(sum(m == 'health' for m, _ in self.host.calls), 3)  # one per row() inventory
 
     def test_the_rename_route_takes_one_uuid_and_one_printable_name_only(self):
         for name, fields in (('x' * 81, {}), ('tab\there', {}), ('ok', {'uuid': 'not-a-uuid'}),
