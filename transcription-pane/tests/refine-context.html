@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Isolated Refine selection-context browser fixture — inert provider and history</title>
+<title>Isolated Refine chat-history / draft-context browser fixture — inert provider and history</title>
 <style>iframe { width: 900px; height: 900px; border: 0; } pre { white-space: pre-wrap; }</style>
 <iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
 <script>
@@ -54,12 +54,14 @@
       for (let i = 0; i < 100 && w.fixture.api.state.refineAbort; i++) await sleep(10);
       check(entry + ': exactly one complete provider request', w.fixture.requests.length === oldCount + 1 && w.fixture.api.state.refineAbort === null);
       const user = w.fixture.requests.at(-1).messages.at(-1).content;
-      check(entry + ': chat then nonblank widget prefix share the before-context', block(user, 'context') === history + (prefix.trim() ? '\n\n' + prefix : ''));
-      check(entry + ': after-context is separate or absent at the edge', block(user, 'after-context') === (suffix.trim() ? suffix : null));
+      check(entry + ': chat history is its own block, never mixed with the draft', block(user, 'chat-history') === history);
+      check(entry + ': draft before the selection is separate or absent at the edge', block(user, 'draft-before') === (prefix.trim() ? prefix : null));
+      check(entry + ': draft after the selection is separate or absent at the edge', block(user, 'draft-after') === (suffix.trim() ? suffix : null));
       check(entry + ': only selected text is the transcription', block(user, 'transcription') === (entry === 'whole-widget' ? full : 'raw selected words'));
+      check(entry + ': blocks follow draft order (chat, before, transcription, after)', user.indexOf('</chat-history>') < user.indexOf('===== TRANSCRIPTION TO CLEAN') && user.indexOf('</draft-before>') < user.indexOf('===== TRANSCRIPTION TO CLEAN') && (user.indexOf('===== DRAFT AFTER') === -1 || user.indexOf('===== DRAFT AFTER') > user.indexOf('</transcription>')));
       check(entry + ': exact surrounding text survives replacement and full original is recoverable', box.value === prefix + 'Cleaned selection.' + suffix && w.fixture.api.readOriginals()[0].text === full);
-      check(entry + ': final anti-injection fence stays last and tool input stays out', user.indexOf('===== FINAL INSTRUCTION') > user.indexOf('</transcription>') && user.indexOf('===== FINAL INSTRUCTION') > user.indexOf('</after-context>') && !user.includes('EXCLUDED_TOOL_INPUT'));
-      check(entry + ': selection status reports separate before/after sizes, whole-widget status stays unchanged', /context before [0-9.]+ KB · after [0-9.]+ KB/.test(w.fixture.runningStatus) === (entry !== 'whole-widget'));
+      check(entry + ': final anti-injection fence stays last and tool input stays out', user.indexOf('===== FINAL INSTRUCTION') > user.indexOf('</transcription>') && user.indexOf('===== FINAL INSTRUCTION') > user.indexOf('</draft-after>') && !user.includes('EXCLUDED_TOOL_INPUT'));
+      check(entry + ': selection status reports chat and draft sizes separately, whole-widget status stays unchanged', /chat history [0-9.]+ KB · draft before [0-9.]+ KB · after [0-9.]+ KB/.test(w.fixture.runningStatus) === (entry !== 'whole-widget'));
     }
     check('all calls are inert and no page errors occurred', w.fixture.errors.length === 0 && w.fixture.requests.length === 7);
   } catch (e) { checks.push({name:e.message, passed:false}); }

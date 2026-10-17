@@ -58,9 +58,13 @@ const ANTHROPIC_PRICING = { opus: [5, 25, 0.5], sonnet: [3, 15, 0.3], haiku: [1,
 const MAX_TOKENS = 8192;
 const RECOVERY_LIMIT = 2 * 1024 * 1024; // serialized UTF-16 bytes; browser quota is shared with settings/draft
 const RECOVERY_COUNT = 10;
+// Selection Refine sends the rest of the edit box whole: each side (draft before / after the selection)
+// is cropped only past this UTF-8 ceiling, keeping the text nearest the selection. Separate from, and
+// never shared with, the configured chat-history budget.
+const REFINE_DRAFT_LIMIT = 256 * 1024;
 const PARTS = [
   { id: 'system', label: 'System prompt (cleanup behavior)', storage: 'refine_system_prompt', def: REFINE_DEFAULT_SYSTEM_PROMPT, requires: [] },
-  { id: 'context', label: 'Context preamble (before <context>)', storage: 'refine_context_preamble', def: REFINE_DEFAULT_CONTEXT_PREAMBLE, requires: ['{{context}}'] },
+  { id: 'context', label: 'Chat-history preamble (before <chat-history>)', storage: 'refine_context_preamble', def: REFINE_DEFAULT_CONTEXT_PREAMBLE, requires: ['{{context}}'] },
   { id: 'transcription', label: 'Transcription preamble (before text)', storage: 'refine_transcription_preamble', def: REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE, requires: ['{{transcription}}'] },
   { id: 'finalfence', label: 'Final instruction fence (anti-injection)', storage: 'refine_final_fence', def: REFINE_DEFAULT_FINAL_FENCE, requires: [] },
 ];
@@ -895,17 +899,15 @@ function getPart(part) {
   return text;
 }
 function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
-function refineSelectionContext(history, full, start, end) {
-  // Share the existing before-context budget (UI range 5–400 KiB), keeping the text nearest the
-  // selection first: widget prefix, then recent chat. After-context gets a smaller, separate cap.
-  const budget = Math.min(400, Math.max(5, parseInt(ls.get(K.ctxKb, '50'), 10) || 50)) * 1024;
-  const afterBudget = Math.min(8 * 1024, Math.floor(budget / 5));
+function refineSelectionContext(full, start, end) {
+  // The unsent draft around a selection: everything before it and everything after it, never mixed
+  // with chat history. Whitespace-only sides are omitted; each side is cropped only past
+  // REFINE_DRAFT_LIMIT, keeping the end nearest the selection (before: its tail; after: its head).
   const prefix = full.substring(0, start), suffix = full.substring(end);
-  let before = [history, prefix].filter(text => text.trim()).join('\n\n');
-  let after = suffix.trim() ? suffix : '';
-  if (utf8len(before) > budget) before = '…' + utf8Tail(before, budget - utf8len('…'));
-  if (utf8len(after) > afterBudget) after = utf8Head(after, afterBudget - utf8len('…')) + '…';
-  return { before, after };
+  let draftBefore = prefix.trim() ? prefix : '', draftAfter = suffix.trim() ? suffix : '';
+  if (utf8len(draftBefore) > REFINE_DRAFT_LIMIT) draftBefore = '…' + utf8Tail(draftBefore, REFINE_DRAFT_LIMIT - utf8len('…'));
+  if (utf8len(draftAfter) > REFINE_DRAFT_LIMIT) draftAfter = utf8Head(draftAfter, REFINE_DRAFT_LIMIT - utf8len('…')) + '…';
+  return { draftBefore, draftAfter };
 }
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
@@ -1201,7 +1203,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine selection/everything with bounded chat-plus-widget before-context and separate read-only after-context; recover the full original and replace only complete output into unchanged input.,
+//   comment=Refine selection/everything: chat history in its own configured budget, and for a selection the rest of the unsent draft as separate read-only draft-before/draft-after blocks (256 KiB ceiling per side); recover the full original and replace only complete output into unchanged input.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1240,16 +1242,18 @@ async function refine() {
       $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · ' + (usingSel ? 'conversation context read' : 'submitted context') + replayExclusions(ctx);
     }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    const history = ctx ? ctx.text : '';
-    const { before, after } = usingSel ? refineSelectionContext(history, full, a, b) : { before: history, after: '' };
+    const history = ctx && ctx.text.trim() ? ctx.text : '';
+    // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
+    const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
     const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-    const user = (before.trim() ? substitute(part.context, { '{{context}}': before }) + '\n\n' : '')
+    const user = (history ? substitute(part.context, { '{{context}}': history }) + '\n\n' : '')
+      + (draftBefore ? substitute(REFINE_DRAFT_BEFORE_PREAMBLE, { '{{draft_before}}': draftBefore }) + '\n\n' : '')
       + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n'
-      + (after.trim() ? substitute(REFINE_AFTER_CONTEXT_PREAMBLE, { '{{after_context}}': after }) + '\n\n' : '')
+      + (draftAfter ? substitute(REFINE_DRAFT_AFTER_PREAMBLE, { '{{draft_after}}': draftAfter }) + '\n\n' : '')
       + part.finalfence;
     status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
-      + (usingSel ? ' · context before ' + kb(utf8len(before)) + ' · after ' + kb(utf8len(after))
+      + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
     const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
