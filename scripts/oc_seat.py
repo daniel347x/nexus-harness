@@ -53,6 +53,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
   wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again); for a cc- id also
                                                              4 needs attention · 5 UNKNOWN (never done)
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
+          [--model anthropic/M]                            (cc-… only: switch the same conversation's model first)
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
                                                              first (exit 3 = at/past land_by: fork a fresh seat instead),
                                                              sends one message naming [ap:BQP053] and the socket, waits,
@@ -94,8 +95,12 @@ switch OC_CLAUDE_BACKEND=opencode sends anthropic/* back to OpenCode). `quick` a
 system prompt is the same doctrine adapted for Claude Code (claude_headless/seat_prompt.py); the id is `cc-<uuid>`,
 which `wait`, `info`, `socket`, `resume`, `cancel`, `resolve` and `--parent-seat` take (never OpenCode's resolver).
 Before every Claude start: the Max quota guard (exit 6) and the seat cap, 5 busy seats (exit 7); no usable host: exit 8.
-A Claude seat's thinking level is fixed at launch, so `resume --variant` refuses. Its follow-up and context are the
-host's (`resume --check-only` prints the previous call's input).
+A Claude seat's follow-up and context are the host's (`resume --check-only` prints the previous call's input).
+`resume cc-… --model anthropic/M [--variant V]` switches the SAME conversation (history kept) to that model and/or
+level before the message is sent: checked first (the host must support seat switches, i.e. started after that change;
+the current context must fit the new model's measured window), applied through the host's set_model/apply_effort and
+verified by the native readback, else nothing is sent; `info` then shows the new model. One prompt-cache miss on the
+first call after a model switch is expected. On an OpenCode seat `--model` is not implemented yet.
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -1599,6 +1604,9 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 def cmd_resume(a) -> int:
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
+    if getattr(a, "model", None):
+        raise SystemExit(f"❌ resume --model is not implemented yet for OpenCode sessions ({a.sid}); nothing sent. "
+                         "(--variant still switches an OpenCode seat's thinking level.)")
     a.sid = resolve_sid(a.sid)
     code, session = oc_request("GET", f"/api/session/{a.sid}")
     if code != 200 or not isinstance(session, dict):
@@ -1647,17 +1655,21 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; send, acknowledged), then wait; --variant/--window/--land-by refuse (fixed at launch / the host's target).,
+#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; --window/--land-by refuse (the host's target).,
 # ]
 def cmd_resume_claude(a) -> int:
-    """`resume` for a Claude seat. Its thinking level is fixed at launch and its target is the launch target or its
-    role profile, so --variant, --window and --land-by refuse instead of being ignored. --check-only prints the
-    context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0)."""
-    for flag, value in (("--variant", getattr(a, "variant", None)), ("--window", a.window), ("--land-by", a.land_by)):
+    """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
+    refuse instead of being ignored. --model anthropic/M and/or --variant V switch the same conversation's model and
+    thinking level before the follow-up is sent (oc_claude.switch_choice / plan_switch / apply_switch). --check-only
+    prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0)."""
+    for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
         if value is not None:
-            why = ("its thinking level is fixed at launch: start a fresh seat at that level" if flag == "--variant" else
-                   "its target is the launch target or its role profile (shown by --check-only); --force sends past it")
+            why = "its target is the launch target or its role profile (shown by --check-only); --force sends past it"
             raise SystemExit(f"❌ {flag} does not apply to a Claude seat ({a.sid}): {why}")
+    try:
+        switch = oc_claude.switch_choice(getattr(a, "model", None), getattr(a, "variant", None))
+    except oc_backend.SeatError as e:
+        raise SystemExit(str(e)) from None
     with claude_hints():
         if a.check_only:
             ctx = oc_claude.context_of(a.sid)
@@ -1668,7 +1680,8 @@ def cmd_resume_claude(a) -> int:
                 return 3
             return 0
         eid = claude_parent(a.sid)[0]                    # the exact id: the follow-up message names it
-        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force)   # prints its own 📨 line
+        oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force,   # prints its own 📨 line
+                            switch=switch if (switch["model"] or switch["effort"]) else None)
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
         if a.no_wait:
             print(f"   --no-wait: `oc_seat wait {eid} --max 540` until it exits 0 (it reports the follow-up's result)")
@@ -1822,7 +1835,10 @@ def main() -> int:
     r.add_argument("--window", type=int, help="override the seat model's window in tokens (default: the context profile's, else 1M)")
     r.add_argument("--land-by", type=float, help="override the target as a fraction (default: the seat's stamped target, else its model's land_by)")
     r.add_argument("--force", action="store_true", help="send even at or past land_by")
-    r.add_argument("--variant", choices=VARIANTS, help="thinking level for the follow-up. Omit = the seat's own level")
+    r.add_argument("--variant", choices=VARIANTS, help="thinking level for the follow-up. Omit = the seat's own level "
+                   "(a Claude seat switches to it first, verified by readback)")
+    r.add_argument("--model", help="Claude seats (cc-…) only: switch the same conversation to anthropic/M[#level] before "
+                   "the follow-up, verified by readback (OpenCode: not implemented yet)")
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     ca = sub.add_parser("cancel", help="a Claude seat (cc-…) only: cancel its scheduled recovery and close its input "

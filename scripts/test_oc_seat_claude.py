@@ -285,8 +285,10 @@ def test_resume_a_claude_seat(host, monkeypatch):
     eid = rec["execution_id"]
     host.records[eid] = rec
     done_receipt(host, eid)
-    with pytest.raises(SystemExit, match="fixed at launch"):
-        cli(monkeypatch, "resume", eid, "--socket", "[ap:SOCK]", "--variant", "max")
+    code, out = cli(monkeypatch, "resume", eid, "--socket", "[ap:SOCK]", "--variant", "max")
+    assert code != 0 and not host.sent and "set_model" not in host.methods()   # a host without seat switches
+    with pytest.raises(SystemExit, match="not implemented yet for OpenCode"):
+        cli(monkeypatch, "resume", "ses_abc", "--socket", "[ap:SOCK]", "--model", "anthropic/claude-opus-5-5")
     with pytest.raises(SystemExit, match="role profile"):
         oc_seat.cmd_resume_claude(SimpleNamespace(sid=eid, socket="[ap:S]", variant=None, window=None, land_by=0.9,
                                                   check_only=False, force=False, no_wait=True, timeout=5))

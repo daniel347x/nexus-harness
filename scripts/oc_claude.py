@@ -374,6 +374,152 @@ def host_records_escalations(host: HostConnection | None) -> bool:
     return ((getattr(host, "health", None) or {}).get("escalations_at_send") == "recorded")
 
 
+# ------------------------------------------------------------------------------------ switching model / effort
+
+SWITCH_AUTHORITY = "seat-switch:"
+"""claude_headless.controls.SEAT_SWITCH_AUTHORITY: the host lets a seat's setters run only under this prefix."""
+
+
+def host_switches_settings(host: HostConnection | None) -> bool:
+    """The host accepts set_model/apply_effort on a conductor/worker/helper under a seat-switch authority; a host
+    started before that change refuses until Dan's next guarded host restart."""
+    return bool((getattr(host, "health", None) or {}).get("seat_settings_switch"))
+
+
+def switch_choice(model: str | None = None, variant: str | None = None) -> dict:
+    """`--model anthropic/…[#level]` and/or `--variant level` → {"model": host name | None, "effort": level | None}.
+    Both None = no switch asked. A #level that differs from --variant is a conflict."""
+    from claude_headless.launch import EFFORT_LEVELS, _validated_model
+    from oc_backend import model_parts
+    name, effort = None, variant or None
+    if model:
+        parts = model_parts(model)
+        if parts["provider"] != "anthropic":
+            raise SeatError(f"❌ --model {model}: a Claude session switches to an anthropic/* model only")
+        if variant and parts["variant"] and parts["variant"] != variant:
+            raise SeatError("❌ --model #thinking conflicts with --variant; choose one thinking level")
+        try:
+            name = _validated_model(parts["model"])
+        except ValueError:
+            raise SeatError(f"❌ {parts['model']}: the Claude host admits haiku/sonnet/opus/fable or "
+                            "claude-(haiku|sonnet|opus|fable)-N names only") from None
+        effort = effort or parts["variant"]
+    if effort is not None and effort not in EFFORT_LEVELS:
+        raise SeatError(f"❌ thinking level {effort!r} is not a Claude Code effort ({'|'.join(EFFORT_LEVELS)})")
+    return {"model": name, "effort": effort}
+
+
+def current_settings(record: dict) -> dict:
+    """The session's model and effort now: the last verified native readback, else the requested launch choice."""
+    eff = record.get("controls_effective") if isinstance(record.get("controls_effective"), dict) else {}
+    return {"model": record.get("actual_model") or eff.get("model") or record.get("requested_model"),
+            "effort": record.get("actual_effort") or eff.get("effort") or record.get("requested_effort")}
+
+
+def settings_line(record: dict) -> str:
+    """'model: claude-opus-5-5 · xhigh (native readback) · switched from launch claude-fable-5-1 · xhigh' for info."""
+    now = current_settings(record)
+    verified = "native readback" if record.get("actual_model") and record.get("actual_effort") else "requested"
+    launch = record.get("launch") if isinstance(record.get("launch"), dict) else {}
+    first = (launch.get("model"), launch.get("effort"))
+    switched = (f" · switched from launch {first[0]} · {first[1]}"
+                if all(first) and first != (record.get("requested_model"), record.get("requested_effort")) else "")
+    return f"model: {now['model']} · {now['effort']} ({verified}){switched}"
+
+
+def known_window(host: HostConnection, model: str, record: dict | None = None) -> int | None:
+    """The native context window this host has measured for `model` (any session's `context_windows`), or None."""
+    from claude_headless.controls import compare_model
+    rows = [record or {}]
+    try:
+        rows += host.call("list", all=True) or []
+    except SeatError:
+        pass
+    for row in rows:
+        for name, window in ((row or {}).get("context_windows") or {}).items():
+            if type(window) is int and window > 0 and compare_model(model, name) == "match":
+                return window
+    return None
+
+
+# @beacon[
+#   id=oc-claude@plan_switch,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Checks a requested model/effort switch BEFORE anything is resumed or sent: what differs from the session's verified settings, a host that supports seat switches, a non-base role, and the current occupancy against the target model's measured window (refused when it would not fit).,
+# ]
+def plan_switch(host: HostConnection, eid: str, record: dict, choice: dict, *, ctx: dict | None = None,
+                out: Callable = print) -> dict:
+    """→ {"model"?: …, "effort"?: …} holding only what must change ({} = nothing to switch). Raises SeatError (nothing
+    resumed, nothing sent) when the host predates seat switches, the role cannot switch, or the session's current
+    occupancy exceeds the target model's window."""
+    from claude_headless.controls import compare_effort, compare_model
+    if not (choice or {}).get("model") and not (choice or {}).get("effort"):
+        return {}
+    now = current_settings(record)
+    changes = {}
+    if choice.get("model") and compare_model(choice["model"], now["model"]) != "match":
+        changes["model"] = choice["model"]
+    if choice.get("effort") and compare_effort(choice["effort"], now["effort"]) != "match":
+        changes["effort"] = choice["effort"]
+    if not changes:
+        out(f"🔀 {eid}: already on {now['model']} · {now['effort']}; no switch needed")
+        return {}
+    if record.get("role") not in ("conductor", "worker", "helper"):
+        raise SeatError(f"❌ {eid}: a {record.get('role')!r} session cannot switch model or thinking level; nothing sent")
+    if not host_switches_settings(host):
+        raise SeatError(f"❌ {eid}: this Claude host was started before seat model/level switches; they go live at "
+                        "Dan's next guarded host restart. Nothing resumed, nothing sent (re-run without --model/"
+                        "--variant to follow up on the current model).", EXIT_ERROR)
+    if "model" in changes:
+        ctx = ctx if ctx is not None else context_report(host, eid, record)
+        used = (ctx or {}).get("occupancy_tokens") if (ctx or {}).get("ok") else None
+        window = known_window(host, changes["model"], record)
+        if isinstance(used, int) and window and used >= window:
+            raise SeatError(f"⛔ {eid}: its context ({used:,} tokens) does not fit {changes['model']}'s window "
+                            f"({window:,}); nothing sent. Start a fresh seat on that model with the continuation.",
+                            EXIT_CONTEXT)
+        if not window:
+            out(f"   (no {changes['model']} window measured on this host yet; the occupancy check is skipped)")
+    target = {**now, **changes}
+    out(f"🔀 {eid}: switching {now['model']} · {now['effort']} → {target['model']} · {target['effort']} (same "
+        "conversation; the first call on a new model re-writes the prompt cache once)")
+    return changes
+
+
+# @beacon[
+#   id=oc-claude@apply_switch,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Applies a planned switch on a READY idle seat through the host's correlated setters (set_model, then apply_effort, seat-switch: authority), each verified by the native get_settings readback; prints the readback, and refuses to send on anything but applied (a mismatch or uncertain setter leaves Send blocked).,
+# ]
+def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *, why: str = "follow-up",
+                 out: Callable = print) -> dict:
+    """→ the fresh host record once every change is verified by readback. Raises SeatError otherwise (nothing sent);
+    each setter's readback also checks that the dimension it did not name stayed as it was."""
+    for method, key in (("set_model", "model"), ("apply_effort", "effort")):
+        if key not in changes:
+            continue
+        try:
+            rec = host.call(method, execution_id=eid, generation=record.get("generation"),
+                            authority=f"{SWITCH_AUTHORITY}{why}", **{key: changes[key]})
+        except SeatError as e:
+            raise SeatError(f"❌ {eid}: {method} {changes[key]} failed: {str(e).splitlines()[0][:300]}. Nothing sent; "
+                            f"inspect `{HINT} info {eid}`.", EXIT_ATTENTION if e.lost else e.exit_code) from None
+        state = (rec or {}).get("state")
+        read = (rec or {}).get("readback") or {}
+        if state not in ("applied", "no_op_applied", "applied_unverified"):
+            why_not = (rec or {}).get("disclosure") or "no disclosure"
+            raise SeatError(f"❌ {eid}: {method} {changes[key]} is {state} ({why_not}); native readback {read.get('model')} · {read.get('effort')}. Nothing sent; "
+                            f"inspect `{HINT} info {eid}`.", EXIT_ATTENTION)
+        note = " (UNVERIFIED: the readback names nothing different)" if state == "applied_unverified" else ""
+        out(f"   ✓ {method} {changes[key]}: native readback applied.model={read.get('model')} · "
+            f"applied.effort={read.get('effort')}{note}")
+        record = host.call("state", execution_id=eid)
+    out(f"🔀 {eid}: now {record.get('requested_model')} · {record.get('requested_effort')} (verified by readback)")
+    return record
+
+
 # @beacon[
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
@@ -646,6 +792,7 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))
     for reason in s["reasons"]:
         out(f"   - {reason}")
+    out("   " + settings_line(record))
     if record.get("settings_unverified"):
         out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
     if labels.get("prompt_drift"):
@@ -680,12 +827,14 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
-              out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
+              switch: dict | None = None, switch_why: str = "oc_seat resume", out: Callable = print, ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
               sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "resumed", "context", "superseded_recovery"}.
     A still-scheduled automatic recovery is superseded (the follow-up replaces its `continue`); one that is claimed or
     accepted is sending right now, so the follow-up waits for it (exit 2). Open escalations never refuse it: the
-    Conductor writing is their addressee, and the host records them on the receipt."""
+    Conductor writing is their addressee, and the host records them on the receipt. `switch` (switch_choice:
+    {"model", "effort"}) switches the same conversation's model and/or thinking level first: planned before anything
+    is resumed (plan_switch), applied once the seat is ready and verified by readback (apply_switch), then sent."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the follow-up message is empty")
     host = host or connect()
@@ -732,6 +881,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
         if ctx.get("ok") and (ctx.get("target") or {}).get("crossed") and not force:
             raise SeatError(f"⛔ {eid} is at or past its context target: do NOT follow up. Start a fresh seat with the "
                             "continuation as its task (or pass force).", EXIT_CONTEXT)
+    changes = plan_switch(host, eid, record, switch, ctx=ctx, out=out) if switch else {}
     resumed = False
     superseded = None
     with start_lock(host):
@@ -762,12 +912,15 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
         elif record.get("state") != "ready":
             raise SeatError(f"❌ {eid}: state {record.get('state')} (owner {record.get('owner')}); nothing sent")
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
+    if changes:
+        ready = apply_switch(host, eid, ready, changes, why=switch_why, out=out)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
                       clock=clock)
-    out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''})")
+    out(f"📨 FOLLOW-UP sent to {eid} (generation {ready['generation']}{', resumed' if resumed else ''}"
+        f"{', on ' + str(ready.get('requested_model')) + ' · ' + str(ready.get('requested_effort')) if changes else ''})")
     return {"execution_id": eid, "generation": ready["generation"], "message_uuid": receipt["message_uuid"],
             "acknowledged": bool(receipt.get("acknowledged") or receipt.get("completed")), "resumed": resumed,
-            "context": ctx, "superseded_recovery": superseded}
+            "context": ctx, "superseded_recovery": superseded, "switched": changes}
 
 
 # ------------------------------------------------------------------------------------ sockets

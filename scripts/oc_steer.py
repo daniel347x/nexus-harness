@@ -3,6 +3,7 @@
 
     oc.sh steer "[ap:PROG]" --file steer.md (--rules | --asks)
                                [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
+                               [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):
   1. reads the steer text from --file (or `--file -` for stdin) — never JSON on the command line
@@ -46,6 +47,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       the steer is queued through it
     · an idle Claude worker is refused unless --force, as on OpenCode; a Manager conversation, unknown ownership or an
       escalation awaiting a disposition → refused (nothing a wait fixes)
+    · --model anthropic/M and/or --variant LEVEL switch the SAME conversation's model/thinking level before the message
+      is sent (oc_claude.plan_switch / apply_switch: verified by the native readback, else nothing is sent). A switch
+      needs its own turn closed: mid-turn it is refused unless --queue. On an OpenCode target: not implemented yet.
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
@@ -447,15 +451,19 @@ def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | No
 #   id=oc_steer@claude_send,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, then one exact Send confirmed by Claude's echo (oc_claude.deliver; a lost reply reads the receipt, never resends).,
+#   comment=Delivers one steer to a Claude session whose gate is open: host resume first when its process ended, a planned --model/--variant switch (verified by readback), then one exact Send confirmed by Claude's echo (oc_claude.deliver; a lost reply reads the receipt, never resends).,
 # ]
-def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, out=print) -> dict:
-    """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; then oc_claude.deliver
-    (one host Send with a fresh message UUID, observed until Claude echoes it). Raises oc_backend.SeatError."""
+def claude_send(host, eid: str, verdict: str, record: dict, message: str, *, changes: dict | None = None,
+                out=print) -> dict:
+    """One delivery: `resume` → host resume (same conversation, same id) and wait until ready; `changes` (a planned
+    model/effort switch) → oc_claude.apply_switch, verified by readback; then oc_claude.deliver (one host Send with a
+    fresh message UUID, observed until Claude echoes it). Raises oc_backend.SeatError."""
     if verdict == "resume":
         out(f"↻ {eid}: its process had ended; the host resumes the same conversation (same id) …")
         host.call("resume", execution_id=eid)
         record = oc_claude.wait_ready(host, eid, out=out)
+    if changes:
+        record = oc_claude.apply_switch(host, eid, record, changes, why="oc_steer", out=out)
     return oc_claude.deliver(host, eid, record["generation"], message, out=out)
 
 
@@ -520,6 +528,22 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if verdict == "refuse":
         print(f"REFUSED: {reason}. Nothing sent.")
         return 1
+    try:
+        switch = oc_claude.switch_choice(getattr(args, "model", None), getattr(args, "variant", None))
+    except oc_backend.SeatError as e:
+        print(f"{e}")
+        return 1
+    changes = {}
+    if switch["model"] or switch["effort"]:
+        if verdict == "steer" and not args.queue:
+            print("REFUSED: a model/thinking-level switch needs the session's own turn closed, and it is mid-turn. "
+                  "Re-run with --queue (it sends, after the switch, the moment the turn ends). Nothing sent.")
+            return 1
+        try:
+            changes = oc_claude.plan_switch(host, eid, record, switch)
+        except oc_backend.SeatError as e:
+            print(f"{e}")
+            return e.exit_code or 1
     resume_hint = f"`oc.sh seat resume {eid} --socket \"{record.get('socket') or '[ap:SOCKET]'}\"`"
     if verdict == "steer" and args.queue:
         verdict, status = "wait", "mid-turn (--queue)"   # the explicit option: deliver after its turn ends
@@ -568,7 +592,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             verdict, reason, record = got
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         try:
-            receipt = claude_send(host, eid, verdict, record, message)
+            receipt = claude_send(host, eid, verdict, record, message, changes=changes)
             break
         except oc_backend.SeatError as e:
             if _host_refused_busy(e) and args.queue:
@@ -576,7 +600,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                       "watching again")
                 verdict = "wait"
                 continue
-            if _host_refused_busy(e) and steers:
+            if _host_refused_busy(e) and steers and not changes:
                 print("   ↺ it began a new turn just before the send (nothing delivered); steering it instead")
                 verdict, status = "steer", "mid-turn (a turn began as it was sent)"
                 record = host.call("state", execution_id=eid)
@@ -677,6 +701,10 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   kind=ast,
 # ]
 async def run(args: argparse.Namespace) -> int:
+    switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
+    if switching and args.sid and not is_claude_handle(args.sid):
+        print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
+        return 1
     text = read_text_source(args.file)
     nnn, source = manager_session_and_source(args)
     _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
@@ -689,6 +717,9 @@ async def run(args: argparse.Namespace) -> int:
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
     if session.get("backend") == "claude":
         return await run_claude(args, session, short, row, text, nnn)
+    if switching:
+        print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
+        return 1
     sid = session["id"]
     is_worker = is_worker_session(session)
     md = session.get("metadata") or {}
@@ -809,6 +840,10 @@ def main() -> None:
                     help=f"Claude Code targets steered mid-turn: seconds to watch for delivery (default "
                          f"{CLAUDE_DELIVER_WAIT:.0f}); still queued after it = exit 0 with the receipt id, never resent")
     ap.add_argument("--dry-run", action="store_true", help="print the resolved session, status and exact message; send nothing")
+    ap.add_argument("--model", help="Claude Code targets: switch the same conversation to anthropic/M[#level] first "
+                                    "(verified by readback; needs its turn closed, else --queue). OpenCode: not implemented yet")
+    ap.add_argument("--variant", choices=("low", "medium", "high", "xhigh", "max"),
+                    help="Claude Code targets: switch its thinking level first (as --model). OpenCode: not implemented yet")
     args = ap.parse_args()
     sys.exit(asyncio.run(run(args)))
 
