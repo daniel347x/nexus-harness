@@ -530,7 +530,15 @@ lives in `oc_client.py`. Two modules:
 or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
-`variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. `--parent-seat`
+`variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. On both backends,
+all `oc_seat` worker/helper/lead starts (quick, dispatch and forks) keep the existing title prefix
+and socket handle, then append a plain role and task phrase from the socket's own name (up to
+twelve words, 120 characters for the phrase). Only a role explicitly named in the first meaningful
+segment is used; otherwise the phrase stands alone. Decorations, status prefixes, the launching
+agent, tags, handles and session ids are omitted from the hint, and `@` never enters it. A supplied
+`--title` still wins unchanged, without reading the socket. This is one name-only read at start;
+a failed/unusable read or empty phrase warns once and keeps the old socket-only title, never
+refusing the start. Existing sessions are not renamed; no host or pane restart is needed. `--parent-seat`
 takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `wait`, `info`, `socket`,
 `resume` (`--model anthropic/M`/`--variant V` switch the same conversation first, verified by readback;
 `--window`/`--land-by` refuse: the target is the host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list

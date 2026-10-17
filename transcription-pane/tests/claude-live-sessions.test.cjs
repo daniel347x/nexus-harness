@@ -609,6 +609,39 @@ test('role word first on line 1 and the script prefixes stripped; a name chosen 
   const g=fixture(sessionsOf(s));await g.api.list();
   assert.match(find(g.el('sessions-list'),'session-item')[0].textContent,/^Quick worker:My chosen name/);
 });
+test('socket-derived titles from Python survive shortTitle and name both Claude and OpenCode sidebar rows',async()=>{
+  // Exercise the actual one-time derivation, not hand-written title tails; no Workflowy or backend calls.
+  const cases=[
+    ['⚡ QUICK · IMPLEMENTER · U8 · seat session names · quick-sol61-fast-xhigh #prog-result','quick-sol61-fast-xhigh','implementer · U8 · seat session names'],
+    ['⚡ QUICK · IMPLEMENTER · U7 · sidebar add-ons · quick-sol61-fast-xhigh','quick-sol61-fast-xhigh','implementer · U7 · sidebar add-ons'],
+    ['✍️ Prompt · for the U8 implementer (seat session names) · recon C · Pane Usability Round #prog-recon','sol61-xhigh','implementer · U8 seat session names · recon C · Pane Usability Round'],
+    ['✍️ Prompt · for findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round #prog-recon','sol61-xhigh','findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round'],
+    ['🔧 Helper · U4 pre-fix evidence · for ses_eb7a5ff80ffeUV1n3NH9LANpDm','quick-ds41-flash','helper · U4 pre-fix evidence'],
+    ['🔧 Helper · title consumers sweep (boom/CLI/pane) · for cc-ca4dc56e-6e73-48d1-b521-268593ed642b','quick-ds41-flash','helper · title consumers sweep boom/CLI/pane'],
+    ['📁 Audit 1 · general · wave @62a475b · split #wfy-ns--local','quick-sol61-fast-xhigh','Audit 1 · general · wave 62a475b · split'],
+    ['⚡ QUICK · FINDINGS_AUDITOR · 🔎 Findings · wave @62a475b · quick-sol61-fast-xhigh','quick-sol61-fast-xhigh','findings auditor · Findings · wave 62a475b'],
+    ['⚖️ DISPATCHED · RESULT · stage 0 · contract [ap:W8HN1F] · opus55','opus55','stage 0'],
+  ];
+  const code=`import json,sys
+sys.path.insert(0,sys.argv[1])
+import oc_seat
+titles=[]
+for name,agent,_ in json.load(sys.stdin):
+    oc_seat.socket_name=lambda socket: "[ap:SOCKET] "+name
+    titles.append("[ap:PROG01]-008 ▸ ⚡ quick worker · "+oc_seat.socket_title("[ap:SOCKET]",None,agent=agent))
+print(json.dumps(titles,ensure_ascii=False))`;
+  const titles=JSON.parse(require('node:child_process').execFileSync('python3',['-c',code,path.resolve(__dirname,'../../scripts')],
+    {input:JSON.stringify(cases),encoding:'utf8',env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}}));
+  const f=fixture();
+  titles.forEach((title,i)=>assert.equal(f.api.shortTitle(title),'[ap:SOCKET] · '+cases[i][2]));
+  const c=cond(1,'PROG01',8),s=seat(2,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title:titles[0]},
+    {lifecycle:'live',state:'ready'});
+  const g=fixture(sessionsOf(c,s),{opencode:()=>ocEnv([ocRow('u8title',{program:'PROG01',kind:'seat',quick:true,
+    conductorN:8,busy:true,title:titles[7]})])});
+  await g.api.list();await g.api.ocList();
+  assert.ok(find(g.el('sessions-list'),'session-item').some(n=>n.textContent.startsWith('Quick worker:[ap:SOCKET] · implementer · U8 · seat session names')));
+  assert.match(find(g.el('sessions-list'),'oc-item')[0].textContent,/Quick worker:\[ap:SOCKET\] · findings auditor · Findings · wave 62a475b/);
+});
 
 // ---------------------------------------------------------------- round 8: Open in CodeNomad, live programs first
 test('Open in CodeNomad on the glance: posts the session, its folder and title, then follows the request (missing tab → which folder to open → done) without touching the conversation view',async()=>{

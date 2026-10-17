@@ -19,6 +19,12 @@ from oc_backend import SeatError
 from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
 
+@pytest.fixture(autouse=True)
+def socket_names(monkeypatch):
+    """No start test may ask the live Workflowy daemon for its optional title hint."""
+    monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
+
+
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     """A fake Claude host behind every oc_claude connect, and OpenCode answering with no sessions."""

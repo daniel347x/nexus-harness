@@ -737,9 +737,10 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics.,
+#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
+    """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget."""
     programs: list[str] = list(args.program or [])
     modal_note = ""
     program_infos: list[dict[str, Any]] = []
@@ -835,7 +836,7 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
             md = metadata(w)
             parent = next(iter(links(w)), None)
             emit(f"    · {w['id']} · {st_of(w['id'], {}):7} · {ago((w.get('time') or {}).get('updated')):>8} · "
-                  f"{brief(md.get('kind') or 'worker', 20)}/{brief(w.get('agent') or md.get('agent') or '?', 35)} · {brief(w.get('title'), 70)}"
+                  f"{brief(md.get('kind') or 'worker', 20)}/{brief(w.get('agent') or md.get('agent') or '?', 35)} · {brief(w.get('title'), 180)}"
                   + (f" ← {brief(parent, 36)}" if parent else "")
                   + (f" · {brief(phase_note(w), 80)}" if phase_note(w) else "")
                   + (f" · ! {brief(owner.problem, 100)}" if owner.problem else ""))

@@ -24,6 +24,12 @@ from test_oc_claude import FakeHost, done_receipt, eid_of, live
 CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fable51-xhigh", "fable51-max")
 
 
+@pytest.fixture(autouse=True)
+def socket_names(monkeypatch):
+    """Optional title enrichment never reaches the live Workflowy daemon from an offline start."""
+    monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
+
+
 def run(fn, *args, **kw):
     out = io.StringIO()
     with redirect_stdout(out):
@@ -133,7 +139,7 @@ def test_an_opencode_fresh_lead_seat_and_a_level_override(host, opencode):
     (c,) = opencode["created"]
     assert (c["metadata"]["kind"], c["metadata"]["seat_role"], c["metadata"]["fresh"]) == ("seat", "lead", True)
     assert c["metadata"]["variant"] == "low"
-    assert c["model"]["variant"] == "low" and c["title"] == "[ap:PROG]-003 ▸ seat · [ap:SEAT]"
+    assert c["model"]["variant"] == "low" and c["title"] == "[ap:PROG]-003 ▸ seat · [ap:SEAT] · implementer · fixture task"
     assert opencode["sent"][0][1].startswith(f"You are a LEAD SEAT (session {sid})")
     assert "🚀 LEAD SEAT ses_fresh1" in out
     with pytest.raises(SystemExit, match="conflicts"):
@@ -199,7 +205,7 @@ def test_a_claude_fresh_lead_seat_at_its_level(host):
     sid, out = run(oc_seat.start_dispatch, agent="opus55-xhigh", socket="[ap:LEAD]", program="[ap:PROG]", lead=True)
     assert host.launched["effort"] == "xhigh" and host.launched["role"] == "worker"
     assert (host.launched["labels"]["kind"], host.launched["labels"]["seat_role"]) == ("seat", "lead")
-    assert host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD]"
+    assert host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD] · implementer · fixture task"
     assert host.sent[-1].startswith(f"You are a LEAD SEAT (session {sid}) in program [ap:PROG], started fresh")
     assert f"🚀 LEAD SEAT {sid}" in out
     run(oc_seat.start_dispatch, agent="opus5", socket="[ap:L2]", program="[ap:PROG]", variant="max")
@@ -228,8 +234,9 @@ def test_quota_cap_and_drift_refuse_before_any_launch(host, monkeypatch):
     monkeypatch.setenv("OC_CLAUDE_MAX_SEATS", "5")  # the cap under test, never the live .oc_config.json
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     for name, value in (("oc_status", lambda: (True, {})), ("oc_sessions", lambda: []),
-                        ("manager_session", lambda: "183"), ("conductor_of", lambda p: None)):
-        monkeypatch.setattr(oc_seat, name, value)
+                        ("manager_session", lambda: "183"), ("conductor_of", lambda p: None),
+                        ("socket_name", lambda socket: "Implementer · fixture task")):
+        monkeypatch.setattr(oc_seat, name, value, raising=False)
     for i in range(1, 6):
         host.records[eid_of(i)] = live(i, socket=f"[ap:S{i}]", pending_message_uuids=["m"])
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:NEW]", "--program", "[ap:P]",

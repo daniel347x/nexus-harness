@@ -275,7 +275,8 @@ class RuntimeAdmission(unittest.TestCase):
         with patch.object(oc_seat, "resolve_sid", return_value="ses_mgr"), \
              patch.object(oc_seat, "session_of", return_value=src), \
              patch.object(oc_seat, "oc_messages", return_value=[{"id": "msg_boundary"}]), \
-             patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "title_prefix", return_value="test"), \
+              patch.object(oc_seat, "guard_socket"), patch.object(oc_seat, "title_prefix", return_value="test"), \
+              patch.object(oc_seat, "socket_name", return_value="Implementer · fixture task", create=True), \
              patch.object(oc_seat, "manager_session", return_value="169"), \
              patch.object(oc_seat, "fork_session", return_value="ses_fork") as fork, \
              patch.object(oc_seat, "set_model") as switch, patch.object(oc_seat, "send"):
