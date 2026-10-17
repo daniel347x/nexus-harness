@@ -1141,7 +1141,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming the input settles it regardless of origin; every other gate holds for both.,
+    #   comment=One journaled user line per caller UUID (never resent). An ordinary Send needs the session's own turn closed; a steer joins it through native next-step queuing (a native retry included). Any primary result naming a human input settles it regardless of origin; recovery actions keep their old rule and every other gate holds for both.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -2066,7 +2066,7 @@ class Host:
     #   id=opc@Host.reconcile_pending_inputs,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-    #   comment=Settles inputs from same-session named primary results of any origin; same-generation started or delivered-steer evidence before an idle closed result releases unmatched holds as stale uncertain (never a mere Send acknowledgement). Journals each in one batch, also on reconstruct; never replays or uses time.,
+    #   comment=Settles user inputs from named primary results of any origin; same-generation started or delivered-steer evidence before an idle closed result releases unmatched holds as stale uncertain (never a mere Send acknowledgement). Recovery-action receipts keep their user-origin-only rule. Journals each in one batch, also on reconstruct; never replays or uses time.,
     # ]
     def reconcile_pending_inputs(self, record, *, message_uuids=()):
         """Reconcile only evidence-backed input holds, live or reconstructed, without reclassifying results.
@@ -2075,6 +2075,8 @@ class Host:
         steer followed by a closed result on a now-idle turn is only stale/uncertain. An ordinary Send's
         echo acknowledges the line, not necessarily a model delivery; mere idle, acknowledgement or
         elapsed time proves neither: a just-sent input may not have started its native turn yet.
+        Recovery-action receipts retain their existing user-origin-only result rule, including on
+        reconstruct; neither a background result nor the stale rule changes recovery disposition.
         Receipt/result/event/pending changes share the stdout batch, or one local batch at startup.
         """
         sid = record['native_uuid']
@@ -2105,13 +2107,15 @@ class Host:
                 generation = receipt.get('generation')
                 named = next((r for r in receipt.get('results', [])
                     if isinstance(r, dict) and mid in (r.get('user_message_uuids') or [r.get('user_message_uuid')])
+                    and (not receipt.get('recovery_id') or user_origin(r.get('origin')))
                     and isinstance(r.get('identity'), (list, tuple)) and len(r['identity']) == 4
                     and native_seq(r.get('cursor'), r['identity'][3], 'result') is not None), None)
                 evidence = None
                 if named is not None:
                     evidence = {'reason': 'named_primary_result', 'result_cursor': named['cursor'],
                                 'origin': named.get('origin')}
-                elif (not receipt.get('completed') and generation == record.get('generation')
+                elif (not receipt.get('completed') and not receipt.get('recovery_id')
+                      and generation == record.get('generation')
                       and record.get('primary_turn_open') is False and native_turn_over(record)
                       and not record.get('native_wake_pending')
                       and record.get('primary_turn_cursor') == record.get('last_result_cursor')):

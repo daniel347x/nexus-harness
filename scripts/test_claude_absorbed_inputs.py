@@ -266,15 +266,20 @@ def test_u11_reconstruct_repairs_old_receipts_without_replay_or_duplicate_events
 def test_u11_background_supervision_and_recovery_classification_are_unchanged(projection, error):
     host, session = projection
     mid = accept(session)
-    receipt = host.store.get('receipts', session.sid, mid)
+    action_mid = accept(session)
+    receipt = host.store.get('receipts', session.sid, action_mid)
     receipt['recovery_id'] = 'existing-recovery'
-    host.store.put('receipts', session.sid, receipt, mid)
-    recovery = {'recovery_id': 'existing-recovery', 'status': 'accepted'}
+    host.store.put('receipts', session.sid, receipt, action_mid)
+    recovery = {'recovery_id': 'existing-recovery', 'status': 'accepted', 'action_uuid': action_mid,
+                'incident_cursor': receipt['intent_cursor'], 'source_message_uuids': [mid]}
     host.store.put('recoveries', session.sid, recovery, 'existing-recovery')
     session.update(native_retry_active=True, interrupt_authorized={'authority': 'fixture'},
                    pending_recovery='existing-recovery')
-    frame(session, result(mid, is_error=error, result='API Error: 529 INERT' if error else 'done'))
+    frame(session, result(mid, user_message_uuids=[mid, action_mid], is_error=error,
+                          result='API Error: 529 INERT' if error else 'done'))
     assert host.store.get('receipts', session.sid, mid)['completed']
+    assert not host.store.get('receipts', session.sid, action_mid)['completed']
+    assert action_mid in session.pending  # an internal recovery action is not an absorbed human input
     assert host.store.records('recoveries') == [recovery]  # no background recovery_result or new continue
     assert session.record['pending_recovery'] == 'existing-recovery'
     assert session.record['interrupt_authorized'] == {'authority': 'fixture'}
@@ -284,6 +289,11 @@ def test_u11_background_supervision_and_recovery_classification_are_unchanged(pr
     if error:
         assert incident[0]['handler'] == 'wait_continue_once' and incident[0]['escalation']['status'] == 'pending'
     assert host.store.last_background_result(session.sid)['terminal_error'] is error
+    # The same background receipt must not make startup pronounce the recovery completed either.
+    host.sessions.pop(session.sid)
+    host.reconstruct(copy.deepcopy(session.record))
+    assert host.store.get('recoveries', session.sid, 'existing-recovery')['status'] == 'blocked'
+    assert not host.store.get('receipts', session.sid, action_mid)['completed']
 
 
 def test_u11_settlement_receipt_event_and_pending_rollback_with_native_read(projection, monkeypatch):

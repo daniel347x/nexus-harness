@@ -479,6 +479,8 @@ U04 extends `NativeSession.project/control`, `Host.dispatch/launch`, Store proje
 Results retain input UUID(s), origin, result_index, text/errors/denials, generation and raw cursor.
 Any primary result naming a Send or steer completes that input, including a task-notification
 wake turn that absorbed it; origin still governs background incidents and recoveries, unchanged.
+Internal recovery-action receipts keep their existing user-origin-only completion rule and are
+not released by stale-input reconciliation.
 Each completion journals `input_settled` with the result cursor. At native idle with the primary
 turn closed, no queued turn, pending native request or wake turn due, a model-delivered steer's
 exact echo or a native `started`
