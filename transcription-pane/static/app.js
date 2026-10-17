@@ -91,6 +91,12 @@ function utf8Tail(s, maxBytes) {
   while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++; // no split Unicode code point
   return new TextDecoder().decode(bytes.subarray(start));
 }
+function utf8Head(s, maxBytes) {
+  const bytes = new TextEncoder().encode(s);
+  let end = Math.min(bytes.length, maxBytes);
+  while (end > 0 && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--; // no split Unicode code point
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
 function short(sid) { return sid ? sid.slice(0, 12) + '…' : ''; }
 
 // @beacon[
@@ -889,6 +895,18 @@ function getPart(part) {
   return text;
 }
 function substitute(text, map) { let out = text; for (const k in map) out = out.split(k).join(map[k]); return out; }
+function refineSelectionContext(history, full, start, end) {
+  // Share the existing before-context budget (UI range 5–400 KiB), keeping the text nearest the
+  // selection first: widget prefix, then recent chat. After-context gets a smaller, separate cap.
+  const budget = Math.min(400, Math.max(5, parseInt(ls.get(K.ctxKb, '50'), 10) || 50)) * 1024;
+  const afterBudget = Math.min(8 * 1024, Math.floor(budget / 5));
+  const prefix = full.substring(0, start), suffix = full.substring(end);
+  let before = [history, prefix].filter(text => text.trim()).join('\n\n');
+  let after = suffix.trim() ? suffix : '';
+  if (utf8len(before) > budget) before = '…' + utf8Tail(before, budget - utf8len('…'));
+  if (utf8len(after) > afterBudget) after = utf8Head(after, afterBudget - utf8len('…')) + '…';
+  return { before, after };
+}
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
   if (!key) {
@@ -1183,7 +1201,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine selection/everything with budgeted context and full-original recovery before request; replace only complete output and unchanged input, clipboard is supplemental.,
+//   comment=Refine selection/everything with bounded chat-plus-widget before-context and separate read-only after-context; recover the full original and replace only complete output into unchanged input.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1219,16 +1237,21 @@ async function refine() {
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     if (frozen.backend === 'claude' && ctx) {
       state.ctx = ctx;
-      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · submitted context' + replayExclusions(ctx);
+      $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · ' + (usingSel ? 'conversation context read' : 'submitted context') + replayExclusions(ctx);
     }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    const context = ctx ? ctx.text : '';
+    const history = ctx ? ctx.text : '';
+    const { before, after } = usingSel ? refineSelectionContext(history, full, a, b) : { before: history, after: '' };
     const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-    const user = (context.trim() ? substitute(part.context, { '{{context}}': context }) + '\n\n' : '')
-      + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n' + part.finalfence;
+    const user = (before.trim() ? substitute(part.context, { '{{context}}': before }) + '\n\n' : '')
+      + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n'
+      + (after.trim() ? substitute(REFINE_AFTER_CONTEXT_PREAMBLE, { '{{after_context}}': after }) + '\n\n' : '')
+      + part.finalfence;
     status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
-      + (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'), 'info');
+      + (usingSel ? ' · context before ' + kb(utf8len(before)) + ' · after ' + kb(utf8len(after))
+        + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
+        (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
     const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     const cleaned = (res.text || '').replace(/\s+$/, '');
