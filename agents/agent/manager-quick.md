@@ -64,7 +64,7 @@ If your prompt hands you a **Project Map**, render it **in full** (`anchor(verb=
 
 ## 5 · If you change mapped code: beacons
 
-Slices stay useful only because agents keep them current. **Curate, don't carpet-bomb:** a beacon only for an entry point a future agent would look for or a consequential multi-step function, never for a thin helper its parent already shows. Write the block **in the same edit** as the code. For a label-only change use `beacon(verb='tags.ensure' | 'tags.remove')`. The map lags until the next refresh (the conductor runs it; you never do), so keep your own list of the symbols you added, changed or removed, and report it.
+Slices stay useful only because agents keep them current. **Curate, don't carpet-bomb:** a beacon only for an entry point a future agent would look for or a consequential multi-step function, never for a thin helper its parent already shows. Write the block **in the same edit** as the code. **When you change a function that already carries a beacon, update its comment (and docstring) in that same edit**, so it still says what the code does now: a stale beacon comment misleads every agent that renders the slice. For a label-only change use `beacon(verb='tags.ensure' | 'tags.remove')`. The map lags until the next refresh (the conductor runs it; you never do), so keep your own list of the symbols you added, changed or removed, and report it.
 
 The block, exactly: directly above the definition, one field per comment line, each line ending in a comma; `comment` is optional and is what the slice shows beside the signature; several labels are comma-separated.
 
