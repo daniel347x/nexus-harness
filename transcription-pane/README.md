@@ -330,7 +330,7 @@ so the whole program moves there. Each lifted or pinned entry leaves a dim, non-
 Show filter flattens the tree). Waiting rows, Managers included, show a small **waiting** flag. OpenCode
 rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
 flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟ / ⊞** beside the Show filter collapse or
-expand every program (remembered like the expanders). **OpenCode
+expand every program (remembered like the expanders; global ⊞ also opens quiet-Conductor folds). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows. Section chevrons collapse whole groups, and **active only** (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
 outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
