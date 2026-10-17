@@ -20,7 +20,7 @@ is absent (exit 8) or predates the seat interface (it needs Dan's guarded host r
 
 QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
 freshest native rate-limit frame across the host's records must show five-hour utilization below 0.80 and seven-day
-below 0.85 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A
+below 0.95 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A
 follow-up to a seat that already exists is never refused for quota, only warned (Dan, Manager-Session-185); overage in
 use refuses both. A rate-limit status this code does not know warns and passes. At most
 5 seats (roles worker · helper · base) may be busy at once (Dan's ruling), else exit 7. Thresholds: .oc_config.json
@@ -60,7 +60,7 @@ HOST_START = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
 EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_QUOTA, EXIT_CAP, EXIT_NO_HOST = 4, 5, 6, 7, 8
 
-DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.85, "claude_max_seats": 5}
+DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.95, "claude_max_seats": 5}
 THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
                  "claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
                  "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
@@ -495,7 +495,7 @@ def start_lock(host: HostConnection, budget: float = 120.0):
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.85 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse.,
+#   comment=D5 before every new Claude seat/Conductor: refuse at five-hour ≥ 0.80 or seven-day ≥ 0.95 (exit 6) or when 5 seats are already busy (exit 7), both with "use the cast row's fallback"; thresholds configurable. A follow-up to a running seat only warns on the quota lines (Dan's ruling); overage and the seat cap still refuse.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,

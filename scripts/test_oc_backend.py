@@ -210,7 +210,7 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
         guard(frame(.80, .1))
     assert e.value.exit_code == B.EXIT_QUOTA and "fallback" in str(e.value) and "five-hour" in str(e.value)
     with pytest.raises(SeatError) as e:
-        guard(frame(.1, .85), role="conductor")
+        guard(frame(.1, .95), role="conductor")
     assert e.value.exit_code == B.EXIT_QUOTA and "seven-day" in str(e.value)
     with pytest.raises(SeatError) as e:
         guard(frame(.6, .1), OC_CLAUDE_QUOTA_FIVE_HOUR="0.5")
@@ -243,7 +243,7 @@ def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
 
 
 def test_settings_validation():
-    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .85, "claude_max_seats": 5,
+    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .95, "claude_max_seats": 5,
                    "claude_backend": "claude", "claude_backend_source": None}
     assert S({"claude_quota_seven_day": .9})["claude_quota_seven_day"] == .9
     for bad in ({"claude_quota_five_hour": 0}, {"claude_quota_five_hour": 1.5}, {"claude_max_seats": -1},
