@@ -173,17 +173,18 @@ def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refres
             recovery = Path(str(auth_path) + ".usage-recovery.json")
             if recovery.exists():
                 raise RuntimeError(f"an interrupted renewal needs review: {recovery}; not rotating again")
-            fingerprint = hashlib.sha256(raw).hexdigest()
+            fingerprint = hashlib.sha256(tokens["refresh_token"].encode()).hexdigest()
             if pending.exists():
                 journal = json.loads(pending.read_text())
-                if not isinstance(journal, dict) or not isinstance(journal.get("auth_sha256"), str):
+                saved_key = journal.get("refresh_sha256") if isinstance(journal, dict) else None
+                if not isinstance(saved_key, str) or len(saved_key) != 64 or any(c not in "0123456789abcdef" for c in saved_key):
                     raise RuntimeError(f"invalid renewal journal needs manual review: {pending}")
-                if journal.get("auth_sha256") == fingerprint:
+                if saved_key == fingerprint:
                     raise RuntimeError(f"previous Codex renewal outcome is uncertain; NOT retrying its refresh token; "
                                        f"review {pending} or run `codex login`")
-                pending.unlink()  # credentials were replaced externally; the old attempt cannot consume this pair
+                pending.unlink()  # an actually different refresh token, not merely a reformatted auth file
             _atomic_private(Path(str(auth_path) + ".usage.bak"), raw)
-            _atomic_private(pending, json.dumps({"auth_sha256": fingerprint, "started_at": now}).encode())
+            _atomic_private(pending, json.dumps({"refresh_sha256": fingerprint, "started_at": now}).encode())
             attempted = True
             try:
                 response = refresh(tokens["refresh_token"])

@@ -174,6 +174,7 @@ def test_uncertain_refresh_then_401_never_reuses_token_in_this_or_later_poll(tmp
         raise oc_usage.UsageHTTPError(401)
 
     first = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=refresh)
+    path.write_text(json.dumps(json.loads(path.read_text()), indent=4))  # formatting is NOT a new credential pair
     second = oc_usage.chatgpt_usage(fetch, path, NOW + 1, None, refresh=refresh)
     assert not first["ok"] and not second["ok"]
     assert calls.count("refresh") == 1 and "secret" not in json.dumps(first)
