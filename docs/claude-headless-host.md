@@ -652,7 +652,26 @@ OpenCode Conductor cannot start any subagent at all: every program worker starts
 
 Exit codes: 0 done · 1 error · 2 still running · 3 follow-up at/past the context target · 4 needs
 attention (escalation, blocked recovery, launch never ready, input never completed) · 5 UNKNOWN
-(ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host.
+(ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host ·
+9 a Manager's doorbell handed over. `oc_seat.sh wait` is one interface for both backends: an OpenCode
+target gives 0 / 2 / 5 (the server cannot be read: never "still running") / 1 (no such session, or
+deleted) the same way; 4 is Claude-only (OpenCode has no escalations or host recoveries).
+
+**One Manager holds a doorbell at a time** (`scripts/oc_doorbell.py`). `wait` tells its caller from
+its process ancestry: the nearest ancestor is this Claude Code process (`CLAUDE_PID`, its host
+execution in `CC_CONTEXT_EXECUTION_ID`, role `Manager` on the host record) or an OpenCode server
+(`OPENCODE_SESSION_ID`, a Manager-agent session with no parent and no seat metadata). Only a Manager's
+waiter is registered (`~/.local/state/opencode-companion/doorbells/‹target›.json`, under an flock:
+the claim, live waiters by pid plus process start time, handovers). A Manager's wait closes every
+earlier Manager conversation's live waiter on the same target: that waiter prints `🔕 doorbell on …
+HANDED OVER to Manager-Session-NNN …` and exits 9 on its next poll lap (≤ 5 s), so the earlier
+conversation wakes once and is told it no longer holds it; `--keep-others` leaves them. An earlier
+Manager arming or re-arming under a newer Manager's claim is refused with the same line and exit 9
+(`--force` arms anyway, never taking the newer claim). Earlier and newer are the conversations' own
+start times (`first_launched_at`, `time.created`), not the `.oc_config.json` number, which names the
+newest session; that number (or `--session NNN`) is only the label. Conductors, seats, workers,
+helpers and terminals are never registered, never closed and never close a Manager's.
+
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
