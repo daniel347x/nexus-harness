@@ -41,7 +41,8 @@ PATHS = [
 @pytest.fixture
 def runtime(monkeypatch):
     """Record starts without touching a daemon, a host store or an OpenCode session."""
-    seen = {"titles": [], "reads": [], "sent": [], "name": "⚡ QUICK · IMPLEMENTER · U8 · seat session names"}
+    seen = {"titles": [], "reads": [], "sent": [], "name": "⚡ QUICK · IMPLEMENTER · U8 · seat session names",
+            "note": "dispatch:\n  role: IMPLEMENTER\n", "ancestors": ""}
 
     def name(socket):
         seen["reads"].append(socket)
@@ -65,6 +66,7 @@ def runtime(monkeypatch):
         return {"message_uuid": "m123456789", "acknowledged": True}
 
     monkeypatch.setattr(oc_seat, "socket_name", name, raising=False)  # also runs against the pre-U8 archive
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda s: (name(s), seen["note"], seen["ancestors"]))
     monkeypatch.setattr(oc_seat, "Workflowy", no_workflowy)
     monkeypatch.setattr(oc_seat, "agent_model", lambda a: "openai/gpt-6.1-sol")
     monkeypatch.setattr(oc_seat, "agent_variant", lambda a: "xhigh")
@@ -116,9 +118,16 @@ def start_path(runtime, path, *, title=None, agent=None, program="[ap:PROG]"):
 @pytest.mark.parametrize("name,agent,path,hint", CORPUS)
 def test_real_socket_names_say_what_the_seat_is_doing(runtime, name, agent, path, hint):
     runtime["name"] = "[ap:SOCKET] " + name
+    role = "PROMPT RECON" if name.startswith("✍️ Prompt") else "IMPLEMENTER"
+    if "FINDINGS_AUDITOR" in name:
+        role = "FINDINGS AUDITOR"
+    elif name.startswith("📁 Audit"):
+        role = "ADJUDICATOR"
+    runtime["note"] = f"dispatch:\n  role: {role.replace(' ', '_')}\n"
     start_path(runtime, path, agent=agent)
     marker = dict(PATHS)[path]
-    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · {hint}"]
+    own_role = "" if "helper" in path else f"{role} · "
+    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · {own_role}{hint}"]
     assert runtime["reads"] == ["[ap:SOCKET]"]
     tail = runtime["titles"][0].split("[ap:SOCKET]", 1)[1]
     for forbidden in ("@", "▸", "#", "[ap:", "ses_", "cc-", agent):
@@ -128,28 +137,36 @@ def test_real_socket_names_say_what_the_seat_is_doing(runtime, name, agent, path
 @pytest.mark.parametrize("path,marker", PATHS)
 def test_every_start_path_uses_one_derivation_without_changing_its_prefix(runtime, path, marker):
     start_path(runtime, path)
-    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · implementer · U8 · seat session names"]
+    role = "" if "helper" in path else "IMPLEMENTER · "
+    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · {role}implementer · U8 · seat session names"]
     assert runtime["reads"] == ["[ap:SOCKET]"]
 
 
 @pytest.mark.parametrize("path,marker", PATHS)
 @pytest.mark.parametrize("title", ["my explicit title @unchanged", ""])
-def test_explicit_titles_are_byte_identical_and_do_not_read_the_socket(runtime, path, marker, title):
-    runtime["name"] = AssertionError("explicit titles must not look up the socket")
+def test_explicit_detail_cannot_suppress_program_socket_or_role_but_helpers_are_unchanged(runtime, path, marker, title):
     start_path(runtime, path, title=title)
-    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · {title or '[ap:SOCKET]'}"]
-    assert runtime["reads"] == []
+    if "helper" in path:
+        assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · {title or '[ap:SOCKET]'}"]
+        assert runtime["reads"] == []
+    else:
+        detail = f" · {title}" if title else ""
+        assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · IMPLEMENTER{detail}"]
+        assert runtime["reads"] == ["[ap:SOCKET]"]
 
 
 @pytest.mark.parametrize("path,marker", PATHS)
 @pytest.mark.parametrize("name", [RuntimeError("offline\nwith a second line"), None, "", "⚡ QUICK · HELPER · #prog-result"])
 def test_failed_or_empty_socket_names_warn_once_and_still_start_with_the_old_title(runtime, capsys, path, marker, name):
     runtime["name"] = name
+    if "helper" not in path:
+        runtime["monkeypatch"].setattr(oc_seat, "program_title_source", lambda s: (_ for _ in ()).throw(ValueError("unavailable")))
     start_path(runtime, path)
-    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET]"]
-    assert runtime["reads"] == ["[ap:SOCKET]"]
+    role = "" if "helper" in path else " · WORKER (ROLE UNKNOWN)"
+    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET]{role}"]
+    assert runtime["reads"] == (["[ap:SOCKET]"] if "helper" in path else [])
     warnings = [line for line in capsys.readouterr().out.splitlines() if "socket title lookup" in line]
-    assert len(warnings) == 1 and "keeping the socket-only title" in warnings[0]
+    assert len(warnings) == 1
 
 
 @pytest.mark.parametrize("path,marker", [("quick", "⚡ quick worker"), ("quick-claude", "⚡ quick worker"),
@@ -163,9 +180,10 @@ def test_unnumbered_and_manager_fork_prefixes_stay_as_before(runtime, path, mark
 @pytest.mark.parametrize("role", ["SPEC_AUTHOR", "strictness-pass", "RESIDENT_RECON", "PROMPT_RECON", "lead seat"])
 def test_role_words_become_plain_words_without_inventing_roles(runtime, role):
     runtime["name"] = f"⚡ QUICK · {role} · U5 · writing requirements"
+    runtime["note"] = f"session_role: {role.replace(' ', '_')}"
     start_path(runtime, "quick")
     plain = role.lower().replace("_", " ").replace("-", " ")
-    assert runtime["titles"][0].endswith(f"[ap:SOCKET] · {plain} · U5 · writing requirements")
+    assert runtime["titles"][0].endswith(f"[ap:SOCKET] · {plain.upper()} · {plain} · U5 · writing requirements")
 
 
 def test_phrase_is_twelve_words_and_a_single_huge_word_cannot_block_host_launch(runtime):
@@ -247,3 +265,97 @@ def test_boom_worker_roster_keeps_the_task_phrase_readable_on_both_backends(monk
     assert asyncio.run(oc_view.run_selected(args)) == 0
     roster = next(line for line in capsys.readouterr().out.splitlines() if f"· {child} ·" in line)
     assert title in roster
+
+
+@pytest.mark.parametrize("role", [
+    "SPEC_AUTHOR", "SPEC_AUDITOR", "IMPLEMENTER", "DOCUMENTATION_MAINTAINER", "AUDIT_DESIGNER",
+    "FOCUSED_AUDITOR", "WHOLE_UNIT_AUDITOR", "CLOSURE_AUDITOR", "VERDICT_REVIEWER",
+    "AUDIT_CHALLENGE_REVIEWER", "CONSENSUS_PARTICIPANT", "CONSOLIDATOR", "CONSOLIDATION_AUDITOR",
+    "PROSE_WORKER", "PROSE_REVIEWER", "RECON", "PROMPT_RECON", "FINDINGS_AUDITOR", "ADJUDICATOR",
+    "NAVIGATOR", "PRISM", "FAN_IN", "COMPARATOR", "FUTURE_ROLE",
+])
+def test_every_roster_identifier_is_its_marker_without_a_parallel_runtime_roster(role):
+    assert oc_seat.title_role("Task", f"```yaml\ndispatch:\n  role: {role} # own assignment\n```") == role.replace("_", " ")
+
+
+@pytest.mark.parametrize("name", [
+    "✍️ Prompt · for N05's strictness pass, then N06's and N05's implementers · resident recon A⁵ · opus55-xhigh",
+    "✍️ Prompt · for N06b's implementer, then N05's implementer · resident recon A⁶ · opus55-xhigh",
+])
+def test_resident_prompt_recons_are_not_the_workers_they_frame(runtime, name):
+    runtime["name"] = name
+    runtime["note"] = "```yaml\ndispatch:\n  role: PROMPT_RECON\n  prompt_for:\n    - socket: '[ap:TARGET]'\n      dispatch:\n        role: IMPLEMENTER\n```"
+    start_path(runtime, "dispatch-claude-lead", agent="opus55-xhigh")
+    tail = runtime["titles"][0].split("[ap:SOCKET]", 1)[1]
+    assert tail.startswith(" · PROMPT RECON · ")
+    assert tail.endswith(oc_seat.socket_title_hint(name, "opus55-xhigh"))
+
+
+def test_nested_target_dispatch_and_guarded_historical_tail_are_not_own_roles():
+    assert oc_seat.title_role("ordinary job", "prompt_for:\n  - dispatch:\n      role: IMPLEMENTER\n") is None
+    assert oc_seat.title_role("ordinary job", "plain prompt\n... | omitted lines\ndispatch:\n  role: RECON\n") is None
+    assert oc_seat.title_role("ordinary job", "dispatch:\n  prompt_for:\n    dispatch:\n      role: IMPLEMENTER\n") is None
+
+
+@pytest.mark.parametrize("indent", [" ", "    ", "\t"])
+def test_own_dispatch_role_is_not_tied_to_two_space_yaml_formatting(indent):
+    note = f'dispatch:\n{indent}agent: a\n{indent}role: "PROMPT_RECON" # own role\n{indent}prompt_for:\n{indent}{indent}dispatch:\n{indent}{indent}{indent}role: IMPLEMENTER\n'
+    assert oc_seat.title_role("Task", note) == "PROMPT RECON"
+
+
+def test_legacy_prompt_socket_shape_does_not_mistake_target_strictness_for_its_role():
+    assert oc_seat.title_role("✍️ Prompt · for strictness pass · N05", "") == "PROMPT RECON"
+    assert oc_seat.title_role("⚡ QUICK · strictness pass · UnitSpec N05", "dispatch:\n  role: SPEC_AUTHOR\n") == "STRICTNESS"
+    assert oc_seat.title_role("⚖️ DISPATCHED · RESULT · stage 0 · N06a", "") == "IMPLEMENTER"
+    assert oc_seat.title_role("ordinary job", "session_role: PROSE_WORKER\n") == "PROSE WORKER"
+    assert oc_seat.title_role("ordinary job", "dispatch:\n  role: WHOLE_SESSION_AUDITOR\n") == "WHOLE UNIT AUDITOR"
+
+
+@pytest.mark.parametrize("role", ["IMPLEMENTER", "FOCUSED_AUDITOR", "FINDINGS_AUDITOR", "ADJUDICATOR", "CONSOLIDATOR"])
+def test_chain_placement_marks_all_round_roles_not_just_the_implementer(runtime, role):
+    runtime["note"] = f"dispatch:\n  role: {role}\n"
+    runtime["ancestors"] = "# ⦿ Program\n## ⦿ 📁 Implementation\n### ⦿ [ap:CHAIN] 📁 Chain 2 · charter [ap:WO] ▸4\n#### • socket"
+    start_path(runtime, "quick-claude")
+    assert f"[ap:SOCKET] · REMEDIATION · {role.replace('_', ' ')} · " in runtime["titles"][0]
+
+
+def test_general_audit_is_not_a_chain_and_task_words_do_not_manufacture_ancestry(runtime):
+    runtime["name"] = "📁 Audit 2 · whole-unit · late · N06"
+    runtime["note"] = "dispatch:\n  role: WHOLE_UNIT_AUDITOR\n"
+    runtime["ancestors"] = "# ⦿ Program\n## ⦿ 📁 Implementation\n### • Audit 2 · after Chain 1"
+    start_path(runtime, "quick")
+    assert " · WHOLE UNIT AUDITOR · " in runtime["titles"][0]
+    assert "REMEDIATION" not in runtime["titles"][0]
+
+
+def test_unknown_quick_role_is_honest_explicit_detail_survives_and_socket_is_once(runtime, capsys):
+    runtime["note"] = "Your untyped custom task"
+    runtime["name"] = "ordinary job"
+    start_path(runtime, "quick", title="[ap:SOCKET] · keep every word @42")
+    assert runtime["titles"][0].endswith("[ap:SOCKET] · WORKER (ROLE UNKNOWN) · keep every word @42")
+    assert runtime["titles"][0].count("[ap:SOCKET]") == 1
+    assert "role for [ap:SOCKET] unknown" in capsys.readouterr().out
+
+
+def test_program_source_is_bounded_no_resolve_or_full_prompt_and_context_failure_does_not_refuse(monkeypatch, capsys):
+    calls = []
+
+    class FakeWorkflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def call(self, family, verb, params):
+            calls.append((family, verb, params))
+            if verb == "ancestors":
+                raise RuntimeError("offline ancestry")
+            return "[name: not editable] [ap:SOCKET] ⚖️ RESULT · stage 0 · N06a\n[note: guarded]\ndispatch:\n  role: IMPLEMENTER\n... | omitted\n  role: RECON"
+
+    monkeypatch.setattr(oc_seat, "Workflowy", FakeWorkflowy)
+    result = oc_seat.socket_title("[ap:SOCKET]", "custom detail", agent="a", program_worker=True)
+    assert result == "[ap:SOCKET] · IMPLEMENTER · custom detail"
+    assert calls == [("node", "read", {"node_handle": "[ap:SOCKET]", "max_lines": 80}),
+                     ("node", "ancestors", {"node_handle": "[ap:SOCKET]"})]
+    assert "remediation context unknown" in capsys.readouterr().out

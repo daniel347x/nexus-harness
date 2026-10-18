@@ -544,14 +544,22 @@ or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick ag
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
 `variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. On both backends,
-all `oc_seat` worker/helper/lead starts (quick, dispatch and forks) keep the existing title prefix
-and socket handle, then append a plain role and task phrase from the socket's own name (up to
-twelve words, 120 characters for the phrase). Only a role explicitly named in the first meaningful
-segment is used; otherwise the phrase stands alone. Decorations, status prefixes, the launching
-agent, tags, handles and session ids are omitted from the hint, and `@` never enters it. A supplied
-`--title` still wins unchanged, without reading the socket. This is one name-only read at start;
-a failed/unusable read or empty phrase warns once and keeps the old socket-only title, never
-refusing the start. Existing sessions are not renamed; no host or pane restart is needed. `--parent-seat`
+program worker/lead starts (quick, dispatch and forks) keep the existing ownership prefix, then
+`[ap:SOCKET] · ROLE · existing detail`. The worker's **own** top-level `dispatch.role` supplies the
+marker (underscores become spaces), never a nested `prompt_for` role; a no-dispatch quick prompt
+puts `session_role: ROLE` beside its opening SkyView line. This is display metadata, not a dispatch
+or write grant. A SPEC_AUTHOR's strictness-pass socket says `STRICTNESS`; a Toolkit `Chain N`
+ancestor adds `REMEDIATION` (also implied by FOCUSED_AUDITOR), including for split findings and
+adjudication. Role alone cannot distinguish a first implementer from a remediation implementer.
+No parallel role roster is stored in the scripts. Legacy named role/Prompt/stage-0 socket shapes
+are fallbacks; no usable role says `WORKER (ROLE UNKNOWN)` with a warning, never a guessed role.
+Automatic detail is the existing socket-name hint (twelve words, 120 characters for the task
+phrase); `--title` supplies verbatim detail but cannot remove the socket/role, even when empty.
+Two read-only calls at start share one Workflowy connection: a guarded 80-line socket read
+(long notes: head/tail; role headers belong at the top) and cached ancestry, never a subtree render.
+Unavailable evidence warns and never refuses a launch; ancestry failure leaves remediation context
+unknown. Helpers and non-program starts retain the old name-only/explicit-title policy unchanged.
+Existing sessions are not renamed; no host or pane restart is needed. `--parent-seat`
 takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `wait`, `info`, `socket`,
 `resume` (`--model anthropic/M`/`--variant V` switch the same conversation first, verified by readback;
 `--window`/`--land-by` refuse: the target is the host's), `cancel` and `resolve` take `cc-` ids; the one-session-per-socket guard and `socket` list

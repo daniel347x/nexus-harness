@@ -28,6 +28,8 @@ CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fabl
 def socket_names(monkeypatch):
     """Optional title enrichment never reaches the live Workflowy daemon from an offline start."""
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
+        "Implementer · fixture task", "dispatch:\n  role: IMPLEMENTER\n", ""))
 
 
 def run(fn, *args, **kw):
@@ -113,7 +115,7 @@ def test_an_opencode_fresh_worker(host, opencode):
     (c,) = opencode["created"]
     assert c["agent"] == "sol61-xhigh" and "directory" not in c          # the server's own folder: home, ~/AGENTS.md
     assert c["model"] == {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "xhigh"}
-    assert c["title"] == "[ap:PROG]-003 ▸ worker · the unit"
+    assert c["title"] == "[ap:PROG]-003 ▸ worker · [ap:SOCK] · IMPLEMENTER · the unit"
     assert c["metadata"] == {"kind": "seat", "fresh": True, "seat_role": "worker", "program": "[ap:PROG]",
                              "socket": "[ap:SOCK]", "agent": "sol61-xhigh", "model": "openai/gpt-6.1-sol",
                              "manager_session": "183", "variant": "xhigh", "conductor_sid": "cc-cond", "conductor_n": 3,
@@ -139,7 +141,7 @@ def test_an_opencode_fresh_lead_seat_and_a_level_override(host, opencode):
     (c,) = opencode["created"]
     assert (c["metadata"]["kind"], c["metadata"]["seat_role"], c["metadata"]["fresh"]) == ("seat", "lead", True)
     assert c["metadata"]["variant"] == "low"
-    assert c["model"]["variant"] == "low" and c["title"] == "[ap:PROG]-003 ▸ seat · [ap:SEAT] · implementer · fixture task"
+    assert c["model"]["variant"] == "low" and c["title"] == "[ap:PROG]-003 ▸ seat · [ap:SEAT] · IMPLEMENTER · implementer · fixture task"
     assert opencode["sent"][0][1].startswith(f"You are a LEAD SEAT (session {sid})")
     assert "🚀 LEAD SEAT ses_fresh1" in out
     with pytest.raises(SystemExit, match="conflicts"):
@@ -189,7 +191,7 @@ def test_a_claude_fresh_worker(host, opencode, monkeypatch):
     assert (p["socket_handle"], p["program"], p["parent"], p["owning_conductor"], p["context_target"]) == (
         "[ap:SOCK]", "[ap:PROG]", None, "cc-cond", 0.5)
     labels = p["labels"]
-    assert labels["title"] == "[ap:PROG]-003 ▸ worker · spec"
+    assert labels["title"] == "[ap:PROG]-003 ▸ worker · [ap:SOCK] · IMPLEMENTER · spec"
     assert (labels["kind"], labels["seat_role"], labels["fresh"], labels["manager_session"], labels["variant"],
             labels["composer"]) == ("seat", "worker", True, "183", "high", "cast-worker")
     assert (labels["conductor_id"], labels["conductor_n"], labels["model_ref"]) == ("cc-cond", 3,
@@ -205,7 +207,7 @@ def test_a_claude_fresh_lead_seat_at_its_level(host):
     sid, out = run(oc_seat.start_dispatch, agent="opus55-xhigh", socket="[ap:LEAD]", program="[ap:PROG]", lead=True)
     assert host.launched["effort"] == "xhigh" and host.launched["role"] == "worker"
     assert (host.launched["labels"]["kind"], host.launched["labels"]["seat_role"]) == ("seat", "lead")
-    assert host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD] · implementer · fixture task"
+    assert host.launched["labels"]["title"] == "[ap:PROG]-003 ▸ seat · [ap:LEAD] · IMPLEMENTER · implementer · fixture task"
     assert host.sent[-1].startswith(f"You are a LEAD SEAT (session {sid}) in program [ap:PROG], started fresh")
     assert f"🚀 LEAD SEAT {sid}" in out
     run(oc_seat.start_dispatch, agent="opus5", socket="[ap:L2]", program="[ap:PROG]", variant="max")

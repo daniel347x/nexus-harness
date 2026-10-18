@@ -23,6 +23,8 @@ from test_oc_claude import FakeHost, done_receipt, eid_of, live
 def socket_names(monkeypatch):
     """No start test may ask the live Workflowy daemon for its optional title hint."""
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
+    monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
+        "Implementer · fixture task", "session_role: IMPLEMENTER\n", ""))
 
 
 @pytest.fixture
@@ -89,7 +91,7 @@ def test_claude_quick_worker_start(host, monkeypatch):
     assert (p["socket_handle"], p["program"], p["parent"], p["owning_conductor"], p["context_target"]) == (
         "[ap:JOB]", "[ap:ROOT]", None, "ses_cond", 0.4)
     labels = p["labels"]
-    assert labels["title"] == "[ap:ROOT]-002 ▸ ⚡ quick worker · the job"
+    assert labels["title"] == "[ap:ROOT]-002 ▸ ⚡ quick worker · [ap:JOB] · IMPLEMENTER · the job"
     assert (labels["kind"], labels["quick"], labels["manager_session"], labels["variant"]) == ("seat", True, "183", "high")
     assert (labels["conductor_id"], labels["conductor_n"], labels["composer"]) == ("ses_cond", 2, "quick-worker")
     assert host.sent == [f"You are a QUICK WORKER (session {sid}) in program [ap:ROOT]. Your socket is [ap:JOB]: its "
@@ -107,7 +109,7 @@ def test_oc_quick_numbers_its_pre_conductor_worker_001_on_both_backends(host, mo
         lookup_conductor=False, conductor_n=1)
     labels = host.launched["labels"]
     assert labels["conductor_n"] == 1 and "conductor_id" not in labels and host.launched["owning_conductor"] is None
-    assert labels["title"] == "[ap:ROOT]-001 ▸ ⚡ quick worker · the job"
+    assert labels["title"] == "[ap:ROOT]-001 ▸ ⚡ quick worker · [ap:JOB] · IMPLEMENTER · the job"
     created = {}
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
