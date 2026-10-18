@@ -519,7 +519,7 @@ lives in `oc_client.py`. Two modules:
   never OpenCode's `resolve_sid`. **Host** `connect()`: `OC_CLAUDE_HOST_SOCKET` overrides the
   default socket; an absent host or one without `seat_interface` refuses (exit 8); it never starts
   a host. **Quota guard** `quota_guard` before every new seat or Conductor: the freshest native
-  rate-limit frame across records must show five-hour < 0.80 and seven-day < 0.95 (a window past
+  rate-limit frame across records must show five-hour < 0.80 and seven-day < 0.97 (a window past
   its reset counts as reset), else exit 6; at most 5 busy seats (worker/helper/base), else exit 7.
   Only a known exhausted status counts as exhausted (an unrecognised one warns). A follow-up to an
   existing seat is never refused for quota, only warned; overage in use refuses both.
