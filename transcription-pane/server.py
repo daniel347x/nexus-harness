@@ -23,7 +23,6 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
 from email.header import decode_header, make_header
 import ipaddress
 import json
@@ -37,6 +36,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from typing import NamedTuple
 from urllib.parse import quote, urlencode, urlsplit, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -159,8 +159,7 @@ def strict_json(raw):
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 
-@dataclass(frozen=True)
-class RemoteOriginPolicy:
+class RemoteOriginPolicy(NamedTuple):
     origin: str
     authority: str
     login: str

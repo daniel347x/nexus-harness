@@ -229,6 +229,8 @@ class PhoneRemoteTests(unittest.TestCase):
 
     def test_main_attaches_policy_once_without_changing_loopback_bind(self):
         policy = self.enable()
+        with self.assertRaises(AttributeError):
+            policy.login = 'not mutable'
         with patch.object(server, 'ThreadingHTTPServer') as server_factory:
             with patch.object(server, 'load_remote_policy', return_value=policy) as load:
                 with contextlib.redirect_stdout(io.StringIO()):
