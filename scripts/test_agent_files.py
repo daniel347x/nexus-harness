@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 AGENT_DIR = Path(__file__).resolve().parents[1] / 'agents' / 'agent'
-WORKER_DENIED_TOOLS = ('subagent', 'execute', 'question', 'skill', 'websearch', 'webfetch')
+WORKER_DENIED_TOOLS = ('subagent', 'execute', 'question', 'skill')
 
 try:
     import yaml
@@ -48,8 +48,8 @@ class AgentFiles(unittest.TestCase):
                                               f'{key} must be plain text; quote it if it starts with [ or {{ or contains ": "')
 
     def test_every_worker_agent_file_denies_the_tools_workers_never_use(self):
-        """Workers, lead seats and helpers never dispatch, ask, load skills or browse: denying those tools takes
-        about 6.3K tokens off every request (Manager-Session-146). A new worker agent file copies the same block.
+        """Workers, lead seats and helpers deny native dispatch, code mode, questions and skills, not browsing.
+        A new worker agent file copies the same four-tool block; editing and web tools remain available.
         Only `mode: subagent` files are worker agents; a `mode: primary` agent (the Manager, manager.md) is a
         conversation the human holds and keeps every tool."""
         workers = 0
@@ -64,6 +64,14 @@ class AgentFiles(unittest.TestCase):
                 self.assertLessEqual(set(WORKER_DENIED_TOOLS), denied,
                                      f'add the permissions block denying {", ".join(WORKER_DENIED_TOOLS)}')
         self.assertTrue(workers, 'no mode: subagent agent files found')
+
+    def test_manager_quick_generator_keeps_the_committed_tool_policy(self):
+        """The restart regenerates this agent: its source must not restore retired web denials."""
+        from build_manager_quick_agent import HEADER
+        generated = yaml.safe_load(frontmatter(HEADER))
+        committed = yaml.safe_load(frontmatter((AGENT_DIR / 'manager-quick.md').read_text(encoding='utf-8')))
+        self.assertEqual(generated['permissions'], committed['permissions'])
+        self.assertEqual({r['action'] for r in generated['permissions']}, set(WORKER_DENIED_TOOLS))
 
     def test_every_agent_file_names_its_mode(self):
         """The tool-denial rule keys on `mode`, so a file without one would slip past it silently."""

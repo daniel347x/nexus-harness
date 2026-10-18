@@ -7,22 +7,22 @@
   },
   "conductor": {
     "system_prompt_mode": "replace",
-    "tools": ["Bash", "Read", "Grep", "Glob", "TaskStop"],
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
   },
   "worker": {
     "system_prompt_mode": "append",
-    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
   },
   "helper": {
     "system_prompt_mode": "append",
-    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
   },
   "base": {
     "system_prompt_mode": "append",
-    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
+    "tools": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"],
     "disable_skills": true
   }
 }

@@ -60,10 +60,11 @@ def test_native_mechanics_replace_the_opencode_ones(compose, agent):
     text = compose(agent, strict=True)["text"]
     for native in ("mcp__workflowy__node", "mcp__context__context_status", "run_in_background: true",
                    "Never `cmd &`", "Grep and Glob", "Read returns at most 2,000 lines", sp.OC_SEAT,
-                   "no Agent tool", "`cc-…` id"):
+                   "WebFetch and WebSearch", "no Agent tool", "`cc-…` id"):
         assert native in text, native
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
-                          "plugin-provided", "OpenCode's own", "`read` returns", "`read` tool"):
+                          "plugin-provided", "OpenCode's own", "`read` returns", "`read` tool",
+                          "no web tool"):
         assert opencode_only not in text, opencode_only
 
 
@@ -137,6 +138,7 @@ def test_conductor_prompt_is_preamble_body_doctrine_runtime_and_stands_alone():
     import json
     roles = json.loads((sp.REPO / "config" / "claude-headless-roles.json").read_text(encoding="utf-8"))
     assert roles["conductor"]["system_prompt_mode"] == "replace" and "Agent" not in roles["conductor"]["tools"]
+    assert roles["conductor"]["tools"] == roles["worker"]["tools"]   # all-or-nothing: same built-ins, Edit/Write/web included
 
 
 def test_conductor_doctrine_is_the_sources_with_only_the_declared_overrides():
@@ -158,12 +160,14 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "--max 3000", "never above 3300", "confirm that a background waiter is registered for every in-flight",
                  "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
                  f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
-                 "no Edit or Write tool", "a steer reaches a busy Claude\n  session at its next tool step", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
+                 "never writes code", "Every seat role now carries the same built-ins", "implementation authority",
+                 "a steer reaches a busy Claude\n  session at its next tool step", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
                  "the same command with `--lead`", "A Claude agent's lead seat is always fresh",
                  f"bash {sp.OC_SEAT} resume ‹id›", "execution: {backend: claude"):
         assert rule in text, rule
     for opencode_only in ("the shell tool's `workdir`", "the `grep` and `glob` tools", "`outputPath`",
-                          "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool"):
+                          "plugin-provided", "OpenCode's own", "Watch your fill with the context_status tool",
+                          "no Edit or Write tool", "no web tool"):
         assert opencode_only not in text, opencode_only
     assert "cannot dispatch that worker yet" not in text                    # fresh seats: every worker has a script
     assert "cc-0" not in text and sp.compose_conductor_prompt() == sp.compose_conductor_prompt()   # no id; deterministic

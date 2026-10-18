@@ -57,8 +57,10 @@ project and local settings; strict MCP loads only our generated configuration. N
 there, and administrative/account policy remains Claude's. Never use `--bare` or an API-key fallback.
 
 Fresh launches read the settings and role policy below and compose today's prompt/MCP snapshots.
-The host imports Python when it starts: changing host/composer/launcher code requires an **idle,
-guarded host restart**. Repository JSON changes need only a fresh launch. Resume deliberately keeps
+The host imports Python when it starts: changing host-side modules requires an **idle,
+guarded host restart**. Repository JSON changes need only a fresh launch. Seat prompts
+(`seat_prompt.py`) are composed by each short-lived CLI invocation, so their tool sentences also
+apply to fresh seats without a host restart. Resume deliberately keeps
 the stored prompt/settings/MCP **and original role policy**, with only the Workflowy URL token re-resolved
 at resume time and its change journaled; old generations without a role policy
 keep append/default tools. Native system-prompt snapshots also persist on resume: **Session 181
@@ -67,7 +69,7 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | Customization | Why / repository authority | Switch back for a future fresh launch |
 |---|---|---|
 | Manager `system_prompt_mode:"replace"` → `--system-prompt-file` | `config/claude-headless-roles.json`, read by `launch.role_policy/build_launch`. The composed Manager is the persona, not an appendix after Claude's coding/automatic-compaction instructions. Billing tag + SDK identity remain. | Set **Manager** mode to `"append"`; no other role changes. |
-| Seat roles (U1a): `conductor` replace + `[Bash,Read,Grep,Glob,TaskStop]`; `worker`/`helper`/`base` append + `[Bash,Read,Edit,Write,Grep,Glob,TaskStop]`; all `disable_skills:true` | Same role file. Explicit lists make settled seats collectable (a `"default"` tool set is never collected); no Agent (no native grandchildren), no WebFetch/WebSearch (the cast files deny them), no Monitor. Started through `scripts/oc_claude.py`. | Edit a role's entry for future fresh launches; `"default"` makes that role's processes ineligible for automatic collection. |
+| Seat roles: `conductor` replace; `worker`/`helper`/`base` append; all carry `[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]` and `disable_skills:true` | Same role file. Explicit lists make settled seats collectable (a `"default"` tool set is never collected); no Agent (no native grandchildren), no Monitor. Editing and web tools are available to every role without changing Conductor doctrine. Started through `scripts/oc_claude.py`. | Edit a role's entry for future fresh launches; resume retains its original list. `"default"` makes that role's processes ineligible for automatic collection. |
 | Manager `tools:[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop,Agent,SendMessage]` → `--tools` | Same role file. Explicitly restores WSL Grep/Glob, retains background Bash/TaskStop + all strict MCP tools and the native Manager quick agent; SendMessage steers the Manager's own native subagents (a running one at its next tool round, a finished one is resumed); `manager-quick` children list it in `disallowedTools`, and ListAgents stays out. `crossSessionInbound` is left at its default (Dan's ruling). Excludes AskUserQuestion, plan/cron/wakeup/worktree/Workflow/NotebookEdit/Skill. This controls availability, **not** permission preapproval; no `--allowedTools`. | Edit that list; `"default"` restores the native set but WSL can omit Grep/Glob. Do not substitute an allow-list. |
 | Manager `disable_skills:true` → `--disable-slash-commands` | Same role file. Drops Skill and the skills catalog cleanly; does not disable background completion notifications or file expansion globally. | Set false and add Skill to the tools list if intentionally restoring calls. |
 | `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH="16384"` | `config/claude-headless-settings.json.env`; all eight Workflowy descriptions are sent whole instead of four being cut at 4096. | Remove to restore native default truncation (not recommended). |

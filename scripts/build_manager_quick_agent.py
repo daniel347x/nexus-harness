@@ -23,8 +23,6 @@ permissions:
   - {action: execute, resource: "*", effect: deny}
   - {action: question, resource: "*", effect: deny}
   - {action: skill, resource: "*", effect: deny}
-  - {action: websearch, resource: "*", effect: deny}
-  - {action: webfetch, resource: "*", effect: deny}
 ---
 """
 

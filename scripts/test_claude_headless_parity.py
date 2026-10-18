@@ -25,6 +25,16 @@ def test_manager_persona_tools_and_settings(tmp_path):
     assert 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS' not in result['env']
 
 
+@pytest.mark.parametrize('role', ['Manager', 'conductor', 'worker', 'helper', 'base'])
+def test_every_role_keeps_edit_and_web_tools_without_permission_preapproval(tmp_path, role):
+    result = build(tmp_path, role=role)
+    tools = pair(result['argv'], '--tools').split(',')
+    assert {'Edit', 'Write', 'WebFetch', 'WebSearch'} <= set(tools)
+    assert '--allowedTools' not in result['argv']
+    if role != 'Manager':
+        assert 'Agent' not in tools and 'Monitor' not in tools
+
+
 def test_policy_can_switch_back_per_role_and_resume_keeps_original(tmp_path, monkeypatch):
     config = tmp_path / 'roles.json'
     config.write_text(json.dumps({'default': {

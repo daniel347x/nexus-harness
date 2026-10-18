@@ -305,9 +305,10 @@ read without upgrading. No credentials, email/account IDs or inherited env value
 Fresh role persona/tool choices come from `config/claude-headless-roles.json`: Manager replaces the
 coding prompt, explicitly selects eleven built-ins (including Grep/Glob, background Bash/TaskStop, Agent
 and SendMessage for its own native subagents), and disables skills; MCP tools remain strict/eager. Seat roles name their tools too, so settled seats
-are collectable: `conductor` replaces the coding prompt with `[Bash,Read,Grep,Glob,TaskStop]`;
-`worker`/`helper`/`base` append to it with `[Bash,Read,Edit,Write,Grep,Glob,TaskStop]`; none has
-Agent, WebFetch/WebSearch or Monitor, and all disable skills. `config/claude-headless-settings.json` carries
+are collectable, and every seat role carries the same nine built-ins (Dan's all-or-nothing ruling)
+`[Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop]`: `conductor` replaces the coding prompt,
+`worker`/`helper`/`base` append to it; none has Agent or Monitor, and all disable skills. That is
+availability, not authority: a Conductor still never writes code. `config/claude-headless-settings.json` carries
 the description cap16384, eager tool setting and empty attribution/no-git-instructions policy.
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).

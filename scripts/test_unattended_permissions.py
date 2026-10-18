@@ -27,7 +27,7 @@ def test_host_baseline_is_explicit_and_questions_cannot_wait():
         {"action": "*", "resource": "*", "effect": "allow"},
         {"action": "question", "resource": "*", "effect": "deny"},
     ]
-    for action in ("read", "edit", "shell", "external_directory", "ssh-gpu1_run-command",
+    for action in ("read", "edit", "write", "patch", "webfetch", "websearch", "shell", "external_directory", "ssh-gpu1_run-command",
                    "workflowy_node", "future_ordinary_tool"):
         assert effect(action, CONFIG["permissions"]) == "allow"
     assert effect("question", CONFIG["permissions"]) == "deny"
@@ -44,12 +44,12 @@ def test_every_role_restriction_survives_global_allow():
         assert effect("question", CONFIG["permissions"], rules) == "deny", path.name
         assert effect("shell", CONFIG["permissions"], rules) == "allow", path.name
         assert effect("ssh-gpu1_run-command", CONFIG["permissions"], rules) == "allow", path.name
+        for action in ("edit", "write", "patch", "webfetch", "websearch"):
+            assert effect(action, CONFIG["permissions"], rules) == "allow", (path.name, action)
         if agent["mode"] == "subagent":
             workers += 1
-            for action in ("subagent", "execute", "question", "skill", "websearch", "webfetch"):
+            for action in ("subagent", "execute", "question", "skill"):
                 assert effect(action, CONFIG["permissions"], rules) == "deny", path.name
-        if path.stem in ("manager", "manager-gpt"):
-            assert effect("websearch", CONFIG["permissions"], rules) == "allow"
         if path.stem == "conductor":   # never a subagent inside a program: workers start by oc_seat.sh
             assert effect("subagent", CONFIG["permissions"], rules) == "deny"
     assert workers
@@ -62,7 +62,7 @@ def test_session_rules_are_later_not_a_safe_place_for_wildcard_allow():
                   [{"action": "shell", "resource": "*", "effect": "ask"}]) == "ask"
 
 
-def test_search_is_deterministic_without_disabling_manager_search():
+def test_search_is_deterministic_for_every_role():
     # Fixed existing native provider: config activation, not a new account or token in git.
     assert CONFIG["websearch"] == {"provider": "exa"}
 

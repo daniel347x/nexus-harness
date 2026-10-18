@@ -96,8 +96,9 @@ def expected_argv(settings, mcp, prompt, session_flag="--session-id"):
         "--model", MODEL,
         "--effort", EFFORT,
         "--append-system-prompt-file", str(prompt),
-        # The repository's explicit worker policy (U1a): collectable, no Agent/Web tools.
-        "--tools", "Bash,Read,Edit,Write,Grep,Glob,TaskStop",
+        # The repository's explicit worker policy (U1a): collectable; every seat role now carries
+        # Edit/Write and the web tools, no Agent.
+        "--tools", "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch,TaskStop",
         "--disable-slash-commands",
         session_flag, SESSION_ID,
     ]
@@ -719,17 +720,16 @@ def test_forced_collector_gates_are_materialized_and_override_hostile_inheritanc
 
 
 def test_repository_seat_roles_are_explicit_and_collectable(tmp_path, manager_doctrine):
-    """U1a: every non-Manager role names its tools, so the collector can close settled seats."""
-    expected = {"worker": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
-                "helper": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
-                "base": ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "TaskStop"],
-                "conductor": ["Bash", "Read", "Grep", "Glob", "TaskStop"]}
+    """U1a: every non-Manager role names its tools, so the collector can close settled seats. Dan's
+    all-or-nothing ruling: every seat role carries the same built-ins, WebFetch/WebSearch and Edit/Write included."""
+    seat_tools = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "TaskStop"]
+    expected = {role: seat_tools for role in ("worker", "helper", "base", "conductor")}
     for role, tools in expected.items():
         result = build(tmp_path, role=role)
         policy = result["safe"]["role_policy"]
         assert policy["tools"] == tools and policy["disable_skills"] is True
         assert policy["system_prompt_mode"] == ("replace" if role == "conductor" else "append")
-        for denied in ("Agent", "WebFetch", "WebSearch", "Monitor"):
+        for denied in ("Agent", "Monitor"):
             assert denied not in tools
         envelope = result["safe"]["collector_envelope"]
         assert envelope["eligible"] is True and envelope["reasons"] == [], (role, envelope["reasons"])

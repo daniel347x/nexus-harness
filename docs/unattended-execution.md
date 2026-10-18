@@ -12,9 +12,11 @@ The last matching action/resource rule wins. Worker/conductor tool denials there
 host baseline. **Never put a wildcard allow in a session**: it would override the role denials.
 Forks and native children inherit session permissions; a restart does not clear stored overrides.
 
-Manager native search is retained with a fixed existing `exa` integration. Pinning a provider
+Every role has file-editing and native web search/fetch permissions. Search uses the fixed existing `exa` integration. Pinning a provider
 avoids the native first-use provider-selection Form; it does not guarantee future network/auth/rate
-availability. Worker/conductor search denials remain. No new account, paid service or credential
+availability. Worker/conductor denials cover only `subagent`, `execute`, `question` and `skill`.
+OpenCode selects `patch` for GPT models and `edit`/`write` for other models; all three actions are allowed.
+No new account, paid service or credential
 is provisioned by this config. Interactive native questions are denied rather than autoanswered;
 a substantive decision still belongs in a visible human-authority HALT.
 
