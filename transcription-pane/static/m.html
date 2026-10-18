@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151922">
+  <title>Managers</title>
+  <link rel="manifest" href="/m.webmanifest">
+  <link rel="stylesheet" href="/m.css">
+</head>
+<body>
+  <main id="m-page">
+    <header><h1>Managers</h1><span>Claude Code</span></header>
+    <nav aria-label="Managers"><div id="m-list-status" role="status">Loading Managers…</div><div id="m-managers"></div></nav>
+    <section id="m-chat" aria-label="Conversation">
+      <h2 id="m-title">Choose a Manager</h2>
+      <div id="m-state" role="status"></div>
+      <div id="m-read-status" role="status"></div>
+      <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
+    </section>
+    <section id="m-composer" aria-label="Message">
+      <label for="m-draft">Dictate or type</label>
+      <textarea id="m-draft" rows="4" placeholder="Your message" spellcheck="true"></textarea>
+      <div id="m-actions">
+        <button id="m-refine" type="button">Refine</button>
+        <button id="m-send" type="button">Send</button>
+        <button id="m-recheck" type="button">Re-check settings</button>
+      </div>
+      <div id="m-status" role="status" aria-live="polite"></div>
+      <div id="m-release"></div>
+      <details id="m-setup">
+        <summary>Refine setup (only Refine needs a key)</summary>
+        <p>Saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
+        <label for="m-provider">Provider</label>
+        <select id="m-provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option><option value="deepinfra">DeepInfra</option></select>
+        <label for="m-key">API key</label><input id="m-key" type="password" autocomplete="off">
+        <label for="m-model">Refine model</label><input id="m-model" type="text" autocapitalize="none" spellcheck="false">
+        <label for="m-thinking">Thinking</label><select id="m-thinking"><option>low</option><option selected>medium</option><option>high</option></select>
+        <label for="m-dictionary">Dictionary (JSON array of spellings)</label><textarea id="m-dictionary" rows="3" spellcheck="false"></textarea>
+        <label for="m-import">Import settings JSON (contains your API key)</label><textarea id="m-import" rows="3" autocapitalize="none" spellcheck="false" placeholder="Paste the PC export; leaving this field imports it"></textarea>
+        <div id="m-setup-status" role="status"></div>
+      </details>
+      <details id="m-original-details"><summary>Last original (copy to recover)</summary><textarea id="m-original" rows="5" readonly aria-label="Full last original"></textarea></details>
+      <details><summary>Send receipts</summary><div id="m-receipts"></div></details>
+      <div id="m-unreadable"></div>
+    </section>
+  </main>
+  <script src="/vendor/marked.umd.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/message-markdown.js"></script>
+  <script src="/refine-defaults.js"></script>
+  <script src="/refine-core.js"></script>
+  <script src="/m.js"></script>
+</body>
+</html>

@@ -132,6 +132,28 @@ class PhoneRemoteTests(unittest.TestCase):
                 self.assertEqual(self.request('/api/claude/sessions?role=Manager', headers)[0], 200)
                 self.assertEqual(self.request('/api/pane-quiet', headers)[0], 200)
 
+    def test_phone_page_and_trailing_slash_pass_the_configured_origin_policy(self):
+        self.enable()
+        for route in ('/m', '/m/', '/m.html'):
+            for origin in (None, ORIGIN):
+                with self.subTest(route=route, origin=origin):
+                    code, headers, html = self.request(route, self.headers(origin=origin))
+                    self.assertEqual(code, 200)
+                    self.assertIn(b'id="m-actions"', html)
+                    self.assertIn(b'src="/m.js"', html)
+                    self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(self.host.writes, [])
+
+    def test_phone_page_is_refused_with_remote_off_and_loopback_still_loads(self):
+        for route in ('/m', '/m/', '/m.html'):
+            with self.subTest(route=route):
+                code, headers, result = self.request(route, self.headers(origin=None))
+                self.assertEqual(code, 403)
+                self.assertEqual(result['status'], 'origin')
+                self.assertNotIn('Access-Control-Allow-Origin', headers)
+                self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
+        self.assertEqual(self.host.writes, [])
+
     def test_off_by_default_absent_empty_and_invalid_config_refuse_without_upstream(self):
         # An ephemeral server with no injected attribute has the same OFF default.
         self.assertFalse(hasattr(self.httpd, 'remote_origin_policy'))

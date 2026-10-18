@@ -1326,13 +1326,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css"):
+        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html"):
             try:
                 self._claude_origin()
             except ReaderError as e:
                 return self._json(e.code, envelope(status=e.status, error=str(e)))
             if rel == "sessions":
                 rel = "sessions.html"  # fixed page, never an outside-static resolver
+            elif rel in ("m", "m/"):
+                rel = "m.html"  # fixed phone page through the same Claude origin policy
         if rel in ("tool-record-text.js", "tool-preview-core.js"):
             if rel == "tool-preview-core.js":
                 host = self.headers.get("Host")

@@ -1111,9 +1111,9 @@ reload the pane. No OpenCode/proxy restart is needed.
 
 ### Remote Claude access through Tailscale Serve (optional; OFF by default)
 
-The pane still binds only to `127.0.0.1:9911`. To reach its existing guarded Claude APIs and
-`/sessions` page from your own phone, use **HTTPS Tailscale Serve, not Funnel**. This is a
-server access setting, not a new phone UI or a login page. Loopback clients work exactly as
+The pane still binds only to `127.0.0.1:9911`. To reach its guarded Claude APIs, `/sessions`
+viewer and [phone Manager page `/m`](#phone-manager-page-m) from your own phone, use
+**HTTPS Tailscale Serve, not Funnel**. This is a server access setting, not a login page. Loopback clients work exactly as
 before, without a Tailscale identity. Nothing installs Tailscale or restarts services automatically.
 
 1. **Windows PC and iPhone:** install Tailscale, sign into the same account/tailnet and turn on
@@ -1156,8 +1156,8 @@ before, without a Tailscale identity. Nothing installs Tailscale or restarts ser
    It waits for the quiet conditions described above; from a Manager's own turn, run it in
    the background so it can proceed after that turn ends. No Claude host or OpenCode restart.
    The policy is read once at server startup: editing the file alone does not change the
-   running server. Reload pages for changed browser code. This supplies access for the phone
-   page (a separate UI change); it does not make the PC's OpenCode or tool-preview paths remote-capable.
+    running server. Reload pages for changed browser code. This supplies access for `/m`;
+    it does not make the PC's OpenCode or tool-preview paths remote-capable.
 
 On the configured remote authority only, every guarded request needs exactly one
 `Tailscale-User-Login` equal to the configured login. Serve strips client-supplied identity
@@ -1189,6 +1189,79 @@ and **has no origin gate**. Serve exposes that pre-existing route to the tailnet
 is not an all-path firewall; stopping the Serve mapping removes that remote mapping. A separate
 `/oc/*` origin guard is not shipped here. Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
+### Phone Manager page `/m`
+
+**Activation has not been performed by this implementation.** After Dan or his Manager does
+the guarded restart in the remote-access steps above, open **`https://<pc>.<tailnet>.ts.net/m`**
+on the iPhone with Tailscale connected. Use the exact HTTPS origin from `tailscale serve status`,
+not a bare tailnet IP over HTTP (Send needs a secure browser UUID). `/m/` works too.
+Optionally choose Safari **Share → Add to Home Screen**. Enter/import Refine settings where
+you will actually use it: a Home Screen app or another browser may have separate storage and
+need its own import. Do not clear site data to troubleshoot a Send.
+
+The page immediately lists **Claude Code host-registered Managers only**, live or sleeping,
+newest created first, and keeps refreshing. Tap one to read its latest user/assistant prose,
+rendered as Markdown, including tables. Tool calls/results and thinking are omitted. Reading
+never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
+It is not the desktop pane: no tool inspector, context View, native model controls, New Manager,
+push notifications or offline/service-worker mode.
+
+Dictate/type in the box, then use the three normal buttons:
+
+- **Refine** cleans the whole box using that Manager's own main conversation (50 KiB), your
+  dictionary and the shared browser Refine engine. It uses the default prompts, or imported
+  prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
+  **Last original** holds the full untrimmed original as selectable read-only text for recovery.
+  A failed context read is shown; tap Refine again to retry, never silently run without it.
+  Cancel uses the same button while running; no phone inference deadline or message-length cap.
+  Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
+- **Send** needs no Refine key. It reconnects a sleeping Manager on this deliberate press and
+  sends once; a Manager busy with its own turn receives a host steer at its next tool step.
+  Settings-unverified is a note, not a Send blocker. The phone saves and reads back its exact
+  UUID/original/submitted/identity journal before one POST. A lost reply queries that receipt
+  only, never resends. Only an exact ACK (or durable queued steer) clears unchanged text for
+  the same Manager; exact delivered text restored after a reload can clear too. If still stuck
+  after about 30 seconds, look at the conversation, then use **I checked — release it**. This
+  conditional link records your disposition and preserves the original, making no POST; any
+  later press of Send is a genuinely new message. Unreadable journal records are shown as
+  copyable raw text and set aside without holding Send. **Send receipts** retains the outcomes.
+- **Re-check settings** makes one read-only `get_settings` request, even while busy or held on
+  settings, to show the applied model/thinking and clear a matching stale host hold. It sets
+  nothing. The status says Send is open, still held (the host's reason), or did not verify.
+
+A phone Send appears in the PC's existing polled conversation about a second later while that
+view is visible; drafts and keys do not sync between devices. The phone's draft, selection,
+last original and per-message journals use only **`pane_m_v1:*`** keys, separate from the PC
+pane even when `/m` is opened on the same PC origin. Refine's **`refine_*`** settings are
+deliberately compatible. Browser/profile/origin-local storage is not a server backup; quota
+failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
+its original backup fails, with the original retained on the page and a visible note.
+
+**Bring your existing PC Refine key, model and dictionary with one paste:**
+
+1. On the **PC pane tab where your working Refine settings live**, open **⚙ → Import settings**
+   and copy its one-line export snippet. Open that same tab's DevTools Console (F12 → Console),
+   paste/run the snippet, and copy the resulting JSON (the snippet copies it to the clipboard).
+   Alternatively run this equivalent in that PC pane Console:
+
+   ```js
+   copy(JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>k.startsWith('refine_')).map(k=>[k,localStorage.getItem(k)]))))
+   ```
+
+2. Transfer that JSON privately to your phone: **it contains your API key**. In `/m`, unfold
+   **Refine setup → Import settings JSON**, paste once and leave the field. It imports/persists
+   provider, API keys, model/model lists, thinking, **`refine_dictionary`** (include this for your
+   AP-ID/symbol spellings), and prompt overrides; cost and all `pane_*` entries are ignored.
+   It never rewrites an override you did not import. No confirmation is needed.
+3. Or enter the provider, key, model and dictionary directly in the same disclosure; fields
+   save when changed. With no saved choice the default is Anthropic `claude-opus-5-5`, medium
+   thinking, model-default output allowance. A rejected key can be replaced there without
+   clearing other settings. Reading and Send already work before any of this.
+
+To switch off, use **Turn guarded remote access OFF** and the exact Serve-off command above.
+The `/oc/*` proxy caveat there still applies: the Claude switch is not an all-path firewall.
+Live iPhone, Tailscale and paid-provider acceptance remain Dan's post-activation try.
+
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks
@@ -1199,7 +1272,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains eight Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all eleven `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1207,7 +1280,13 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout
 and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other seven retained suites keep their existing virtual-time runner.
+the other ten retained suites keep their existing virtual-time runner. `phone-manager.html`
+loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
+host/provider transports. It checks the cold Managers-only list and table, all three real
+buttons, context/dictionary Refine → journaled Send → exact clear, failure/cancel/edit safety,
+uncertain receipt-only recovery/reload, sleeping reconnect, busy steer, settings-unverified,
+conditional release and read-only Re-check. `test_phone_remote.py` covers `/m` and `/m/`
+accepted with the configured Serve headers and refused with remote OFF.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture
