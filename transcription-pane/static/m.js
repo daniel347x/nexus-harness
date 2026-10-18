@@ -15,8 +15,13 @@ const phoneManager = (() => {
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
-    localStorage.setItem(key, value);
-    if (read(key) !== value) throw new Error('browser storage readback failed');
+    try {
+      localStorage.setItem(key, value);
+      if (read(key) !== value) throw new Error('browser storage readback failed');
+    } catch (e) {
+      throw new Error('Browser storage is full or unavailable. Copy your draft and Last original somewhere safe; '+
+        'do not clear site data while any Send is unresolved. '+e.message);
+    }
   }
   function setting(key, fallback=null) {
     if (state.config.has(key)) return state.config.get(key);
@@ -258,8 +263,31 @@ const phoneManager = (() => {
       typeof op.witness?.page === 'string' && Number.isSafeInteger(op.witness.selectionRevision) && Number.isSafeInteger(op.witness.draftRevision) &&
       op.witness.executionId === op.target.executionId && ['pending','uncertain','accepted','settled','refused','released'].includes(op.state);
   }
+  // @beacon[
+  //   id=opc-pane@prunePhoneJournals,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Retains the newest 50 finished phone Sends from live storage; unresolved or unreadable records and ACKs still needing draft handling are never pruned.,
+  // ]
+  function prunePhoneJournals() {
+    const finished=[];
+    for (let i=0;i<localStorage.length;i++) {
+      const key=localStorage.key(i); if (!key?.startsWith(KEYS.send)) continue;
+      const raw=read(key); let op;
+      try { op=JSON.parse(raw); } catch (_) { continue; }
+      if (journalValid(op,key) && ['settled','refused','released'].includes(op.state) &&
+          !(op.state === 'settled' && op.receipt?.acknowledged && !op.handledAck)) finished.push({key,raw,op});
+    }
+    finished.sort((a,b)=>b.op.createdAt-a.op.createdAt || a.key.localeCompare(b.key));
+    for (const {key,raw,op} of finished.slice(50)) {
+      if (read(key) !== raw) continue; // Another tab's newer, possibly unresolved record wins.
+      localStorage.removeItem(key); state.journals.delete(op.messageUuid);
+    }
+  }
   function saveJournal(op) {
+    prunePhoneJournals(); // Free an existing backlog before attempting the durable write.
     const key=KEYS.send+op.messageUuid; write(key,JSON.stringify(op)); state.journals.set(op.messageUuid,op);
+    prunePhoneJournals();
   }
   function restoreJournals() {
     try {
@@ -271,6 +299,7 @@ const phoneManager = (() => {
           if (!state.journals.has(op.messageUuid)) state.journals.set(op.messageUuid,op);
         } catch (_) { state.badJournals.set(key,raw); }
       }
+      prunePhoneJournals();
     } catch (e) { notice('Phone journal could not be read: '+e.message+' · a new Send must still save its journal.',true); }
     renderJournals();
   }

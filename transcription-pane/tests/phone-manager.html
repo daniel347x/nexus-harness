@@ -32,7 +32,9 @@
       Date.now=()=>fixture.now;
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
         getItem:k=>{fixture.storage.push(['get',k]);if(fixture.failStorage?.('get',k))throw new Error('fixture storage read failure');return fixture.store.get(k)??null;},
-        setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');fixture.store.set(k,String(v));},
+        setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');
+          if(fixture.quota&&[...fixture.store].reduce((n,[key,value])=>n+(key===k?0:2*(key.length+value.length)),2*(k.length+String(v).length))>fixture.quota)
+            throw new DOMException('fixture site quota exceeded','QuotaExceededError');fixture.store.set(k,String(v));},
         removeItem:k=>fixture.store.delete(k)}});
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       const target=q=>[fixture.A,fixture.B].find(t=>t.executionId===q.executionId);
@@ -234,6 +236,48 @@
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('exact old receipt may clear identical restored same-Manager draft without resend',box.value===''&&phoneFixture.posts.length===postCount);
     phoneFixture.mode='ack';edit('After corrupt record.');await api.send();check('corrupt record does not prevent a genuinely new journaled Send',box.value===''&&phoneFixture.posts.length===postCount+1);
+
+    // A months-old phone profile: clean its backlog even before a draft or setting is saved.
+    const prefix='pane_m_v1:send:',template=phoneFixture.posts.at(-1).op;
+    for(const key of [...phoneFixture.store.keys()])if(key.startsWith(prefix))phoneFixture.store.delete(key);
+    const seed=(i,state,target=A,extra={})=>{
+      const messageUuid='33333333-3333-4333-8333-'+String(i).padStart(12,'0');
+      const original='Retained phone original '+i+' '+ '雪'.repeat(900);
+      const op={...template,target:{...template.target,...target},messageUuid,original,submitted:original.trim(),createdAt:phoneFixture.now+i,
+        state,witness:{...template.witness,executionId:target.executionId},handledAck:true,...extra};
+      phoneFixture.store.set(prefix+messageUuid,JSON.stringify(op));return op;
+    };
+    for(let i=0;i<1005;i++)seed(i,['settled','refused','released'][i%3]);
+    const protectedOps=['pending','uncertain','accepted'].map((state,i)=>seed(2000+i,state,B,{createdAt:1}));
+    protectedOps.push(seed(2003,'settled',B,{createdAt:1,handledAck:false,receipt:{acknowledged:true}}));
+    const protectedRaw=new Map(protectedOps.map(op=>[prefix+op.messageUuid,phoneFixture.store.get(prefix+op.messageUuid)]));
+    phoneFixture.store.set(prefix+'broken','{unreadable phone record');
+    phoneFixture.store.set(prefix+'invalid',JSON.stringify({state:'settled',createdAt:0}));
+    const otherKeys=new Map([...phoneFixture.store].filter(([key])=>!key.startsWith(prefix)));
+    phoneFixture.quota=5*1024*1024;phoneFixture.receiptMode='null';phoneFixture.now+=3000;
+    await mount();
+    const finished=()=>[...phoneFixture.store].filter(([key])=>key.startsWith(prefix)&&!protectedRaw.has(key)&&!['broken','invalid'].some(s=>key===prefix+s));
+    check('reload prunes a 1005-Send backlog to exactly the newest 50 finished records',finished().length===50&&
+      finished().every(([,raw])=>JSON.parse(raw).createdAt>=phoneFixture.now-3000+955)&&api.state.journals.size===54);
+    check('pruning preserves every old unresolved UUID and ACK still needing handling',protectedOps.every(op=>api.state.journals.has(op.messageUuid))&&
+      protectedOps.every(op=>phoneFixture.store.has(prefix+op.messageUuid))&&phoneFixture.requests.some(([url])=>url.includes('messageUuid='+protectedOps[1].messageUuid)));
+    check('pruning leaves unreadable/invalid journals and all non-phone-Send storage untouched',phoneFixture.store.get(prefix+'broken')==='{unreadable phone record'&&
+      phoneFixture.store.get(prefix+'invalid')===JSON.stringify({state:'settled',createdAt:0})&&[...otherKeys].every(([key,value])=>phoneFixture.store.get(key)===value));
+    edit('Draft saves after backlog cleanup.');el('model').value='after-cleanup/model';el('model').dispatchEvent(new w.Event('change'));
+    check('startup cleanup frees draft and Refine-settings saves under a 5 MiB quota',JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value&&
+      phoneFixture.store.get('refine_openrouter_model')==='after-cleanup/model');
+    const longRunPosts=phoneFixture.posts.length;
+    for(let i=0;i<1050;i++){phoneFixture.now++;edit('Long-running phone Send '+i);await api.send();}
+    check('1050 more deliberate Sends stay journaled, clear on exact ACK and retain only 50 finished records',phoneFixture.posts.length===longRunPosts+1050&&
+      phoneFixture.posts.slice(longRunPosts).every(post=>post.journalBeforePost)&&box.value===''&&finished().length===50&&api.state.journals.size===54);
+    check('continued pruning never evicts any unresolved or unreadable Send',protectedOps.every(op=>phoneFixture.store.has(prefix+op.messageUuid))&&
+      phoneFixture.store.has(prefix+'broken')&&phoneFixture.store.has(prefix+'invalid'));
+    // Remaining protected/other site data can still exhaust quota: refuse visibly, never POST.
+    phoneFixture.quota=1;edit('Full storage must keep this draft.');const fullPosts=phoneFixture.posts.length;await api.send();
+    check('unrecoverable quota visibly explains safe recovery without an unjournaled POST',phoneFixture.posts.length===fullPosts&&box.value==='Full storage must keep this draft.'&&
+      el('status').dataset.error==='true'&&el('status').textContent.includes('storage is full or unavailable')&&el('status').textContent.includes('Copy your draft')&&
+      el('status').textContent.includes('do not clear site data while any Send is unresolved'));
+    phoneFixture.quota=null;
     check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
