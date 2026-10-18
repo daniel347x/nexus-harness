@@ -278,7 +278,9 @@ embedded and standalone views. **Sidebar (round 6):** the browser reads the WHOL
 one keeps the last list) and groups it: **Manager Sessions** first among the home groups (true Managers only), then
 **Full programs** and **Quick programs** (round 7, below), then **Quick workers and helpers · quick-worker**,
 **manager-sessions folder · not Managers**, and one **Other** for all remaining non-program sessions,
-without per-folder subsections; their larger blue-purple section headers keep the same expanders
+without per-folder subsections. The role decides a home section (Manager → Manager Sessions; quick worker or
+helper → Quick workers and helpers); the working folder only places a session with no such role (label-less
+history in the quick-worker folder, the manager-sessions folder, else Other). Their larger blue-purple section headers keep the same expanders
 and active-only controls (program headers and the rows inside are unchanged). These home sections stay in that order, each listing every
 session of the group, live writable Managers first, then newest created first (`createdAt`: the
 transcript's first record, else the generation start; never the name), 30 at a time behind a
@@ -326,6 +328,17 @@ no number (started before its Conductor) belongs to row 001. **A session whose p
 sits one level higher with a dim "started by …, not listed" note: never hidden, never under the
 wrong parent.**
 
+**Freestanding quick workers.** A quick worker a Manager starts outside any program (`oc_seat quick` without
+`--program`), and its helpers, on either backend, sit in **Quick workers and helpers** as one forest built by
+the same `lineageTree`: each helper under its lead by its immutable `parent_seat` (a Claude lead's OpenCode
+helpers too), its subagents under it, the same never-hide rule (a helper whose lead is not listed stays at
+section level with the dim note). Edges come from the stamped launch facts only: a Claude row's `lineage` without a
+`program` (`labels.quick`, no program), an OpenCode row without `program` (metadata `quick`, `kind` seat or helper);
+no title is parsed. Trees and the label-less history rows of that section are ordered together, newest created
+first (a tree by its root); rows carry their backend flag and, having no program row above them, "for
+Manager-Session-NNN". A busy or waiting tree moves to Running now whole, with a stub at home, like a program; the
+Show filter flattens it with a `Quick workers ▸ …` breadcrumb; selecting a session opens its lead.
+
 Every full/quick program root, in Running now or its home section, also has three fixed-width,
 right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–63 / 64+) plus the same session
 count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
@@ -366,7 +379,7 @@ OpenCode
 rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a busy session under it is
 flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter collapses every program and every home section, keeping **Running now** open; **⊞** still opens programs, tree nodes and quiet-Conductor folds without reopening sections (choices remembered like the expanders). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group; its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
-same tree with an **OpenCode** flag (Claude rows in a program say **Claude Code**), a busy spinner,
+same tree, and freestanding ones the quick-worker forest, with an **OpenCode** flag (Claude rows in a tree say **Claude Code**), a busy spinner,
 outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
 cost, its last five text messages (each clipped) and its `ses_…` id with a copy button — and never
 selects, browses or targets anything in the conversation view; the whole transcript stays in
@@ -376,10 +389,10 @@ extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the
 claims it, clicks that tab and the session's row, and reports back. The button reads pending →
 "✓ shown in CodeNomad" or "✗ ‹what was missing›". With no tab for that folder it says "Open the
 CodeNomad tab for ‹folder›", and the request waits up to a minute, completing by itself once the tab
-is open. With no CodeNomad page answering, it says so. Warm forks and OpenCode sessions that belong to no program are not listed; only program
-sessions created in the last 45 days are. OpenCode is read by the pane server (below), beside the
+is open. With no CodeNomad page answering, it says so. Only program sessions and freestanding quick workers and
+helpers created in the last 45 days are listed; warm forks and every other OpenCode session are not. OpenCode is read by the pane server (below), beside the
 Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
-with an "OpenCode unavailable" line (and earlier OpenCode rows marked "last known").
+with an "OpenCode unavailable" line in the program sections and Quick workers and helpers (and earlier OpenCode rows marked "last known").
 An ended Manager identifies and links the newest ready Manager in the same workspace, and a
 sleeping one says nothing is lost: Send reconnects it. Selecting a live or initializing Manager targets only the integrated panel's actual parent;
 history/subagent browsing and Inspect never retarget it. **Use as Send / Refine target** addresses only the integrated panel's
@@ -412,13 +425,15 @@ handling; no cross-origin OPTIONS grant; no-store):
   paging with `hasMore`/`nextCursor`, no age filter or first-N cutoff. Rows carry display-only
   `displayRole`/`roleSource`, `managerSession`, `hostTwin` and a chosen name's `nameSource`.
   Program rows also carry `lineage` (program core, kind, `conductorN`, `conductorId`, `parentSeat`,
-  `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title). Rows here and from
+  `seatRole`, quick/fresh/quickProgram, `entryAction`, `managerSession`, label title); a freestanding quick
+  worker or helper carries the same `lineage` without `program`. Rows here and from
   `/api/claude/subagents` carry display-only `turnFacts` (`status`, `records`, first-use `models`/`levels`,
   `modelsComplete`, `levelsComplete`; `firstAt`/`lastAt` epoch seconds of its own first and last turn
   record, `lastAt` only once read to its end; absent when unknown).
 - `GET /api/opencode/programs` — no query; OpenCode's session list and busy map read server-side
-  (Basic auth stays in the server), cached 8 s, returned as program-tree rows
-  (`opencode_programs.program_rows`). Past 8 s the last answer is served at once while one background
+  (Basic auth stays in the server), cached 8 s, returned as tree rows (`opencode_programs.program_rows`):
+  program sessions with their `program`, freestanding quick workers and helpers without one, each with its
+  display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
   refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; only the very first read waits
   (10 s). OpenCode down answers `status:"unavailable"` with the reason.
 - `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost

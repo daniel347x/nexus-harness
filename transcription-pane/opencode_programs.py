@@ -1,9 +1,10 @@
-"""OpenCode program sessions for the sidebar's program tree, and one session's glance (read-only, bounded).
+"""OpenCode sessions for the sidebar's trees, and one session's glance (read-only, bounded).
 
-The pane lists OpenCode sessions only where they belong to a program (Conductors, seats, helpers, workers and the
-subagent children under them), so a mixed program reads as one tree beside its Claude Code sessions. Warm forks and
-sessions that belong to no program are not listed. Reading a transcript stays CodeNomad's job: a glance is the
-session's status, outcome, model, cost and its last few text messages.
+The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
+children under them), so a mixed program reads as one tree beside its Claude Code sessions, and the freestanding quick
+workers and helpers a Manager starts with no program (stamped `quick`), which sit in the sidebar's quick-worker section
+beside the Claude ones. Warm forks and any other session are not listed. Reading a transcript stays CodeNomad's job: a
+glance is the session's status, outcome, model, cost and its last few text messages.
 
 Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
 timeouts and size bounds; the Claude rows never wait on it (the browser asks separately), and a failure is reported
@@ -25,8 +26,9 @@ REFRESH_TIMEOUT = 120.0              # a background refresh behind the served li
 GLANCE_TIMEOUT = 5.0
 CACHE_SECONDS = 8.0
 MAX_SESSIONS = 6000                  # read at most this many sessions from OpenCode
-MAX_ROWS = 2500                      # list at most this many program sessions
-WINDOW_DAYS = 45                     # program sessions created within this window
+MAX_ROWS = 2500                      # list at most this many sessions
+WINDOW_DAYS = 45                     # sessions created within this window
+SOCKET_LIMIT = 128                   # characters of a launch socket handle (display only), as on the Claude rows
 GLANCE_MESSAGES = 5
 GLANCE_TEXT = 1200                   # characters per glance message
 TURN_PAGE = 20                       # messages read from each end for the first/last turn times
@@ -110,11 +112,13 @@ def _identity(value) -> str | None:
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=OpenCode sessions → the sidebar's program-tree rows: metadata first (program, kind, conductor_n/sid, parent_seat, seat_role), the scripts' title prefix only as the fallback (old Conductors carry no metadata), subagent children by parentID; warm forks and non-program sessions dropped. Pure and bounded.,
+#   comment=OpenCode sessions → the sidebar's tree rows: program sessions (metadata first, the scripts' title prefix only as the fallback for old Conductors) and freestanding quick workers/helpers (metadata quick, no program; never a title read), each with its socket; subagent children by parentID; warm forks and every other session dropped. Pure and bounded.,
 # ]
 def program_rows(sessions: list, busy: set, now: float | None = None) -> list[dict]:
-    """OpenCode sessions → the program tree's rows (display only). Metadata decides; the title prefix is only the
-    fallback for sessions launched before the scripts stamped it. Subagent children join through parentID."""
+    """OpenCode sessions → the sidebar's tree rows (display only). Metadata decides; the title prefix is only the
+    fallback for program sessions launched before the scripts stamped it. A freestanding quick worker or helper (stamped
+    `quick` with no program) is listed without a program, from its metadata alone. Subagent children join through
+    parentID."""
     now = time.time() if now is None else now
     horizon = now - WINDOW_DAYS * 86400
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
@@ -123,13 +127,17 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
     for sid, s in by_id.items():
         md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
         parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
-        if s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper") and _core(md.get("program"))):
+        # A Manager's quick worker or helper started with no program: listed by its stamped metadata only.
+        freestanding = (md.get("quick") is True and md.get("kind") in ("seat", "worker", "helper")
+                        and md.get("program") in (None, ""))
+        if s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper")
+                                      and (_core(md.get("program")) or freestanding)):
             continue                                         # a plain subagent child: joins below, by parentID
         title = _text(s.get("title")) or ""
         if md.get("kind") == "warm":
             continue                                         # a parked warm fork, never a working session
         core = _core(md.get("program"))
-        cond_title, seat_title = CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title)
+        cond_title, seat_title = (None, None) if freestanding else (CONDUCTOR_TITLE.match(title), SEAT_TITLE.match(title))
         if seat_title and seat_title.group(4).lower() == "warm":
             continue
         kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
@@ -137,8 +145,8 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
             core, kind = cond_title.group(1), "conductor"
         if not core and seat_title:
             core = seat_title.group(1)
-        if not core:
-            continue                                         # not a program session: not listed
+        if not core and not freestanding:
+            continue                                         # neither a program session nor a freestanding quick one
         if not kind:
             word = seat_title.group(4).lower() if seat_title else ""
             kind = ("conductor" if cond_title and not seat_title else "helper" if word == "helper"
@@ -150,6 +158,8 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
             if prefix and prefix.group(1) == core and _number(prefix.group(2)):
                 n, source = _number(prefix.group(2)), "title"
         row = {"id": sid, "kind": kind, "program": core}
+        if isinstance(md.get("socket"), str) and 0 < len(md["socket"].strip()) <= SOCKET_LIMIT:
+            row["socket"] = md["socket"].strip()             # the job Anchor Point it works for (display only)
         if parent:
             row["parentId"] = parent                         # e.g. a helper `oc_seat spawn --fire` made its lead's child
         if n is not None:
@@ -181,7 +191,7 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
             md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
             if md.get("kind") == "warm":
                 continue
-            rows[sid] = {"id": sid, "kind": "subagent", "program": rows[parent]["program"], "parentId": parent}
+            rows[sid] = {"id": sid, "kind": "subagent", "program": rows[parent].get("program"), "parentId": parent}
             grew = True
     out = []
     for sid, row in rows.items():

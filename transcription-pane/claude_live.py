@@ -647,11 +647,13 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The program tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session); malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record, from the immutable launch labels only (program core, Conductor number, Conductor id, helper's lead, seat role, quick/full, Manager Session); a freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. Malformed values drop out, the title prefix is only the fallback for a missing number. Display only.,
     # ]
     @staticmethod
     def _lineage(record):
-        """Where a host session sits in its program's tree (display only), or None for a non-program session.
+        """Where a host session sits in the sidebar's trees (display only): its program's tree, the freestanding
+        quick-worker forest (a quick worker or helper started with no program: no `program` key), or None for any
+        other session.
 
         Every field comes from labels the oc_* scripts stamp at launch (immutable); a value of the wrong shape is
         dropped, never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was stamped."""
@@ -659,19 +661,23 @@ class ClaudeFacade:
         program = record.get('program') if isinstance(record.get('program'), str) else ''
         found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', program.strip())
         core = found.group(1) if found else labels.get('program_core')
-        if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
-            return None
         role = str(record.get('role') or '').lower()
+        if not isinstance(core, str) or not re.fullmatch(r'[A-Z0-9]{6}', core):
+            # Freestanding only when no program was given at all: a malformed one still drops out.
+            if program.strip() or labels.get('program_core') is not None or labels.get('quick') is not True \
+                    or role not in ('worker', 'helper'):
+                return None
+            core = None
         kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
         kind = 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
-        lineage = {'program': core, 'kind': kind}
+        lineage = {'program': core, 'kind': kind} if core else {'kind': kind}
 
         def number(value):
             return value if type(value) is int and 1 <= value <= 999 else None
 
         n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        if n is None and title:
+        if n is None and title and core:
             prefix = re.match(r'\s*\[ap:' + core + r'\]-(\d{3})(?!\d)', title)
             if prefix and number(int(prefix.group(1))):
                 n, lineage['numberSource'] = int(prefix.group(1)), 'title'
@@ -703,7 +709,7 @@ class ClaudeFacade:
         summary['displayRole'] = self._display_role(record)
         lineage = self._lineage(record)
         if lineage:
-            summary['lineage'] = lineage  # the program tree's edges (display only)
+            summary['lineage'] = lineage  # the sidebar tree's edges (display only): a program's, or freestanding
         if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
             summary['socket'] = record['socket']  # launch provenance, including non-program sessions
         if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}', labels['manager_session']):

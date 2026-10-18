@@ -58,17 +58,35 @@ class Lineage(unittest.TestCase):
         self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat'}, program='[ap:bad]')))
         self.assertIsNone(ClaudeFacade._lineage({'role': 'worker', 'labels': 'not a dict'}))
 
+    def test_a_freestanding_quick_worker_or_helper_carries_its_edges_without_a_program(self):
+        worker = ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': True, 'manager_session': '193',
+                                                          'title': '▸ ⚡ quick worker · t'}, program=None))
+        self.assertEqual(worker, {'kind': 'seat', 'quick': True, 'managerSession': '193', 'title': '▸ ⚡ quick worker · t'})
+        helper = ClaudeFacade._lineage(record('helper', {'kind': 'helper', 'quick': True, 'parent_seat': 'ses_fswork1xxx'},
+                                              program=None, parent='ses_fswork1xxx'))
+        self.assertEqual(helper, {'kind': 'helper', 'parentSeat': 'ses_fswork1xxx', 'quick': True})
+        # Only a quick seat with no program at all: a Manager, an unlabelled worker or a malformed program has none.
+        self.assertIsNone(ClaudeFacade._lineage(record('Manager', {'kind': 'seat', 'quick': True}, program=None)))
+        self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat'}, program=None)))
+        self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': 'yes'}, program=None)))
+        self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': True}, program='[ap:bad]')))
+        self.assertIsNone(ClaudeFacade._lineage(record('worker', {'kind': 'seat', 'quick': True, 'program_core': 'x'}, program=None)))
+
     def test_the_inventory_row_carries_the_lineage(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         seat = host_record('bbbbbbbb-2222-4222-8222-222222222222', role='worker', cwd='/fixture/quick-worker')
         seat.update(program=f'[ap:{CORE}]', labels={'kind': 'seat', 'quick': True, 'conductor_n': 1, 'manager_session': '184'})
         manager = host_record('aaaaaaaa-1111-4111-8111-111111111111', cwd='/fixture/manager-sessions')
-        facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': temp.name}]), FleetHost([manager, seat]))
+        lone = host_record('cccccccc-3333-4333-8333-333333333333', role='worker', cwd='/fixture/quick-worker')
+        lone.update(socket='[ap:SOCKCC]', labels={'kind': 'seat', 'quick': True, 'manager_session': '193'})
+        facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': temp.name}]), FleetHost([manager, seat, lone]))
         rows = {r['uuid'][:8]: r for r in facade.sessions()['sessions']}
         self.assertEqual(rows['bbbbbbbb']['lineage'], {'program': CORE, 'kind': 'seat', 'conductorN': 1, 'quick': True,
                                                        'managerSession': '184'})
         self.assertNotIn('lineage', rows['aaaaaaaa'])
+        self.assertEqual((rows['cccccccc']['lineage'], rows['cccccccc']['socket']),
+                         ({'kind': 'seat', 'quick': True, 'managerSession': '193'}, '[ap:SOCKCC]'))
 
 
 def oc_session(sid, title, metadata=None, parent=None, created=NOW - 3600, **extra):
@@ -113,6 +131,47 @@ class ProgramRows(unittest.TestCase):
         self.assertEqual(rows['ses_newcond0001']['quickProgram'], True)
         self.assertEqual(seat['createdAt'], NOW - 3600)        # seconds, like the Claude rows
         self.assertFalse(any('metadata' in r or 'password' in json.dumps(r) for r in rows.values()))
+
+    def test_freestanding_quick_workers_and_helpers_are_listed_from_metadata_alone_each_row_with_its_socket(self):
+        quick = {'quick': True, 'program': None, 'manager_session': '193'}
+        sessions = SESSIONS + [
+            oc_session('ses_fswork1xxx', '▸ ⚡ quick worker · Research', {**quick, 'kind': 'seat', 'socket': '[ap:SOCKOC]'}),
+            oc_session('ses_fshelp1xxx', '▸ ⚡ quick helper · sweep',                    # a Claude lead's OpenCode helper
+                       {**quick, 'kind': 'helper', 'socket': '[ap:SOCKH1]', 'parent_seat': LEAD}),
+            oc_session('ses_fsfire1xxx', '▸ ⚡ quick helper · fired', {**quick, 'kind': 'helper', 'parent_seat': 'ses_fswork1xxx'},
+                       parent='ses_fswork1xxx'),                                            # a helper started as its lead's child
+            oc_session('ses_fschild1xx', 'explore (@general subagent)', parent='ses_fswork1xxx'),   # the worker's own subagent
+            oc_session('ses_fsfork1xxx', 'Manager-Session-193 ▸ ⚡ quick fork worker · fork',
+                       {**quick, 'kind': 'seat', 'fork': True, 'socket': '[ap:SOCKFK]'}),
+            # Not freestanding quick work: no quick stamp, a warm base, a malformed program, a quick-looking title alone.
+            oc_session('ses_fsplain1xx', '▸ ⚡ quick worker · plain', {'kind': 'seat', 'program': None}),
+            oc_session('ses_fswarm1xxx', 'warm', {**quick, 'kind': 'warm'}),
+            oc_session('ses_fsbadprog1', '[ap:bad] ▸ ⚡ quick worker · x', {**quick, 'kind': 'seat', 'program': '[ap:bad]'}),
+            oc_session('ses_fstitle1xx', '▸ ⚡ quick worker · no metadata'),
+        ]
+        rows = {r['id']: r for r in program_rows(sessions, {'ses_fshelp1xxx'}, NOW)}
+        self.assertEqual({sid for sid in rows if sid.startswith('ses_fs')},
+                         {'ses_fswork1xxx', 'ses_fshelp1xxx', 'ses_fsfire1xxx', 'ses_fschild1xx', 'ses_fsfork1xxx'})
+        worker = rows['ses_fswork1xxx']
+        self.assertEqual({k: worker[k] for k in ('kind', 'quick', 'managerSession', 'socket', 'directory') if k in worker},
+                         {'kind': 'seat', 'quick': True, 'managerSession': '193', 'socket': '[ap:SOCKOC]'})
+        self.assertNotIn('program', worker)
+        helper = rows['ses_fshelp1xxx']
+        self.assertEqual((helper['kind'], helper['parentSeat'], helper['socket'], helper['busy']), ('helper', LEAD, '[ap:SOCKH1]', True))
+        fired = rows['ses_fsfire1xxx']
+        self.assertEqual((fired['kind'], fired['parentId'], fired['parentSeat']), ('helper', 'ses_fswork1xxx', 'ses_fswork1xxx'))
+        child = rows['ses_fschild1xx']
+        self.assertEqual(child, {**child, 'kind': 'subagent', 'parentId': 'ses_fswork1xxx'})
+        self.assertNotIn('program', child)
+        self.assertEqual((rows['ses_fsfork1xxx']['kind'], rows['ses_fsfork1xxx']['socket']), ('seat', '[ap:SOCKFK]'))
+        self.assertTrue(all('conductorN' not in rows[sid] and 'numberSource' not in rows[sid] for sid in rows if sid.startswith('ses_fs')))
+        # Program rows carry their socket too (display only), and nothing else changed for them.
+        self.assertEqual(program_rows([oc_session('ses_seat0000001', f'[ap:{CORE}]-001 ▸ worker · x',
+                                                  {'kind': 'seat', 'program': f'[ap:{CORE}]', 'socket': '[ap:SOCKPR]'})],
+                                      set(), NOW)[0]['socket'], '[ap:SOCKPR]')
+        self.assertNotIn('socket', rows['ses_seat0000001'])
+        long = program_rows([oc_session('ses_fslong1xxx', 't', {**quick, 'kind': 'seat', 'socket': 'x' * 129})], set(), NOW)
+        self.assertNotIn('socket', long[0])
 
 
 class FakeOpenCode:

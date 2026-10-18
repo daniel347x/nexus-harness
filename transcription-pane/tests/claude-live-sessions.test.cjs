@@ -1407,7 +1407,7 @@ test('T2.4: lifted Full and Quick programs leave one stub each and their home co
   assert.equal(sidebarItems(f).length,3,'each open program session is drawn once');
 });
 test('T2.5: the pointer hold keeps a now-quiet quick worker and its stub until leave, without hiding new activity',async()=>{
-  const quick=seat(241,{}, {lineage:undefined,title:'held quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),late=seat(242,{}, {lineage:undefined,title:'new activity',cwd:'/r/other',lifecycle:'live',state:'ready'});
+  const quick=seat(241,{}, {lineage:undefined,title:'held quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),late=seat(242,{}, {lineage:undefined,displayRole:'worker',title:'new activity',cwd:'/r/other',lifecycle:'live',state:'ready'});
   const f=fixture(sessionsOf(quick,late));await f.api.list();const initial=f.api.state.placed,key='r:'+f.api.identityOf(quick);
   f.api.setSidebarHover(true);f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={primary_turn_open:false};f.api.inventory();
   assert.equal(f.api.state.activity.get(key).any,false);assert.equal(f.api.state.placed.get(key),'running');assert.notEqual(f.api.state.placed,initial);
@@ -1661,7 +1661,8 @@ test('U7.1 hold: activity splitting an open ribbon never hides already shown Con
 test('U7.2: only structural home sections remain in fixed order, with arbitrary folders pooled into one paged Other',async()=>{
   const full=cond(721,'U7FULL',1,{...quietLive,lineage:{quickProgram:false}}),quick=cond(722,'U7QUIC',1,quietLive);
   const manager={...host,sessionRef:'u7-manager',uuid:U(723),executionId:cc(723),displayRole:'manager',cwd:'/random/manager-sessions',createdAt:1};
-  const root=(n,cwd,over={})=>seat(n,{}, {...quietLive,lineage:undefined,cwd,title:'arbitrary '+n,...over});
+  // Plain workers outside any program: no role-based home, so their working folder places them.
+  const root=(n,cwd,over={})=>seat(n,{}, {...quietLive,lineage:undefined,displayRole:'worker',cwd,title:'arbitrary '+n,...over});
   const worker=root(724,'C:\\anywhere\\quick-worker'),old=root(725,'C:\\anywhere\\manager-sessions',{title:'early real conversation',displayRole:'history'});
   const others=Array.from({length:32},(_,i)=>root(730+i,i===0?'/home/dan':i===1?'unknown':'/work/new-folder-'+i,{createdAt:100+i}));
   const active=root(770,'/mixed/brand-new',{liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(...others,active,quick,old,worker,manager,full));await f.api.list();
@@ -1671,12 +1672,12 @@ test('U7.2: only structural home sections remain in fixed order, with arbitrary 
   find(other(),'group-foot')[0].children[0].onclick();assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,33);
   assert.equal(find(other(),'session-stub').length,1);assert.ok(find(other(),'session-open').some(n=>n.title.includes('/work/new-folder-31')),'row hovers retain exact folders');
   assert.equal(find(sidebarGroup(f,'manager-sessions folder · not Managers'),'session-item').length,1);
-  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();assert.ok(sidebarGroup(f,'Other'));assert.equal(sidebarItems(f).length,34,'role filtering still covers every standalone quick worker');
+  f.el('sessions-role').value='worker';f.el('sessions-role').onchange();assert.ok(sidebarGroup(f,'Other'));assert.equal(sidebarItems(f).length,34,'role filtering still covers every standalone worker');
 });
 test('U7.3: collapse-all persists every home section closed, leaves Running now and the pin visible, and expand-all keeps its program-only meaning',async()=>{
   const c=cond(780,'U7COMP',1,{...quietLive,liveState:{primary_turn_open:true},lineage:{quickProgram:false}}),q=cond(781,'U7CQUT',1,quietLive);
   const manager={...host,sessionRef:'u7-pin',uuid:U(782),executionId:cc(782),displayRole:'manager',liveState:{primary_turn_open:true}};
-  const worker=seat(783,{}, {...quietLive,lineage:undefined}),old={...worker,sessionRef:'u7-old',uuid:U(784),executionId:cc(784),cwd:'/x/manager-sessions'},other={...worker,sessionRef:'u7-other',uuid:U(785),executionId:cc(785),cwd:'/anything/new'};
+  const worker=seat(783,{}, {...quietLive,lineage:undefined}),old={...worker,sessionRef:'u7-old',uuid:U(784),executionId:cc(784),displayRole:'worker',cwd:'/x/manager-sessions'},other={...worker,sessionRef:'u7-other',uuid:U(785),executionId:cc(785),displayRole:'worker',cwd:'/anything/new'};
   const rows=[c,q,manager,worker,old,other],storage=memoryStorage(),f=fixture(sessionsOf(...rows),{storage});await f.api.list();f.api.state.session=manager;f.api.inventory();
   sectionControl(f,'Full programs','section-active').onclick();sectionControl(f,'Running now','section-toggle').onclick();
   assert.equal(sidebarGroup(f,'Running now').children.length,1);f.el('sessions-collapse').onclick();
@@ -1699,4 +1700,133 @@ test('U7.4: header text and empty header space toggle once; active-only stays in
   clickNode(label());assert.equal(collapsed(),true);clickNode(sectionControl(f,'Full programs','section-active'));assert.equal(collapsed(),true);assert.equal(f.api.state.sections.activeOnly.has('programs:full'),false);
   for(const key of ['Enter',' ']){let stopped=false;sectionControl(f,'Full programs','section-toggle').onkeydown({key,preventDefault(){},stopPropagation(){stopped=true;}});assert.equal(stopped,true);}
   assert.equal(collapsed(),true);clickNode(sectionControl(f,'Full programs','section-toggle'));assert.equal(collapsed(),false,'a chevron click must not toggle twice through its parent');
+});
+
+// ---------------------------------------------------------------- freestanding quick workers: one forest across backends
+// A Manager's quick workers and helpers outside any program: a Claude row's lineage has no program, an OpenCode row none.
+const fsOc=(id,over)=>ocRow(id,{program:undefined,quick:true,managerSession:'193',directory:'/r/quick-worker',...over});
+const forestRows=()=>{
+  const lead=seat(901,{kind:'seat',quick:true,managerSession:'193',title:'▸ ⚡ quick worker · Claude lead'},{managerSession:'193',socket:'[ap:SOCKCC]',createdAt:5000});
+  const helper=seat(902,{kind:'helper',quick:true,parentSeat:lead.executionId,managerSession:'193',title:'▸ ⚡ quick helper · Claude sweep'},
+    {role:'helper',displayRole:'helper',managerSession:'193',createdAt:5100});
+  const ocHelper=fsOc('fshelp1',{kind:'helper',parentSeat:lead.executionId,title:'▸ ⚡ quick helper · OpenCode sweep',createdAt:5200});
+  const ocWorker=fsOc('fswork1',{kind:'seat',title:'▸ ⚡ quick worker · Research: Sol vs Astra',socket:'[ap:SOCKOC]',createdAt:6000});
+  const ocHelper2=fsOc('fshelp2',{kind:'helper',parentSeat:ocWorker.id,title:'▸ ⚡ quick helper · OpenCode check',createdAt:6100});
+  const orphan=fsOc('fsorph1',{kind:'helper',parentSeat:'ses_gonegonegone1',title:'▸ ⚡ quick helper · legacy',createdAt:4000});
+  const history={...host,sessionRef:'fs-history',uuid:U(903),source:'native',role:'history',displayRole:'quick-worker',roleSource:'folder',
+    title:'old quick transcript',cwd:'/r/quick-worker',createdAt:5500};
+  return {lead,helper,ocHelper,ocWorker,ocHelper2,orphan,history,claude:[lead,helper,history],oc:[ocHelper,ocWorker,ocHelper2,orphan]};
+};
+const forestFixture=(r,{rows=r.claude,transport=null,opencode=null}={})=>fixture(transport || sessionsOf(...rows),
+  {opencode:opencode || (url=>url==='/api/opencode/programs'?ocEnv(r.oc):undefined)});
+const QUICK_LABEL='Quick workers and helpers · quick-worker';
+test('freestanding quick workers of both backends form one forest in Quick workers and helpers: helpers under their lead across backends, an unlisted lead never hides a helper, history stays a flat row by creation time',async()=>{
+  const r=forestRows(),f=forestFixture(r);await f.api.list();await f.api.ocList();
+  const tree=f.api.state.tree,node=row=>tree.byId.get(row.executionId || row.id);
+  assert.equal(tree.programs.length,0);
+  assert.deepEqual(new Set(tree.forest.top.map(it=>it.id)),new Set([r.lead.executionId,r.ocWorker.id,r.orphan.id]));
+  assert.equal(node(r.helper).parent,node(r.lead));assert.equal(node(r.ocHelper).parent,node(r.lead),'an OpenCode helper sits under its Claude lead');
+  assert.equal(node(r.ocHelper2).parent,node(r.ocWorker));
+  assert.equal(node(r.orphan).parent,null);assert.equal(node(r.orphan).note,'started by ses_gonegonegone…, not listed');
+  assert.deepEqual(Array.from(tree.ancestors.get('s:'+r.ocHelper2.id)),['s:'+r.ocWorker.id],'no program row above a freestanding node');
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 7']);
+  const section=sidebarGroup(f,QUICK_LABEL);
+  // Newest first: the OpenCode worker's tree, the flat transcript, the Claude lead's tree, the orphan helper.
+  assert.deepEqual(section.children.slice(1).map(n=>[n.className,find(n,'name-text')[0].textContent]),
+    [['tree-node','Research: Sol vs Astra'],['session-item','old quick transcript'],['tree-node','Claude lead'],['tree-node','legacy']]);
+  assert.deepEqual(find(section,'role-word').map(n=>n.textContent),['Quick worker:','Helper:','Quick worker:','Quick worker:','Helper:','Helper:','Helper:']);
+  assert.deepEqual(find(section,'backend-chip').map(n=>n.textContent),['OpenCode','OpenCode','Claude Code','Claude Code','OpenCode','OpenCode'],'tree nodes name their backend; the flat transcript row does not');
+  const row=name=>find(section,'session-item').find(n=>find(n,'name-text')[0]?.textContent===name);
+  assert.match(row('Claude lead').textContent,/host · ended · history \/ context only · for Manager-Session-193/,'no program row above it names the Manager Session');
+  assert.match(row('Research: Sol vs Astra').textContent,/OpenCode idle · succeeded · deepseek-v4.1-flash#max · \$0.001 · for Manager-Session-193$/);
+  assert.equal(find(row('legacy'),'session-note')[0].textContent,'started by ses_gonegonegone…, not listed');
+  assert.equal(sidebarItems(f).length,3,'each Claude row once: the lead, its helper, the transcript');
+  assert.equal(f.el('sessions-filter-status').textContent,'7 shown · 7 listed · 3 in the whole inventory · OpenCode: 4 sessions');
+});
+test('a busy freestanding helper lifts its lead\'s whole tree into Running now with a home stub; an idle OpenCode lead over a busy helper waits (best effort)',async()=>{
+  const r=forestRows();r.ocHelper.busy=true;r.ocHelper2.busy=true;
+  const f=forestFixture(r);await f.api.list();await f.api.ocList();
+  const running=sidebarGroup(f,'Running now');assert.ok(running);
+  assert.equal(headingText(running.children[0]),'Running now · 5 sessions');
+  assert.deepEqual(running.children.slice(1).map(n=>find(n,'name-text')[0].textContent),['Research: Sol vs Astra','Claude lead']);
+  const home=sidebarGroup(f,QUICK_LABEL);
+  assert.deepEqual(find(home,'session-stub').map(n=>n.textContent),['↑ Research: Sol vs Astra · shown at top','↑ Claude lead · shown at top']);
+  assert.equal(headingText(home.children[0]),QUICK_LABEL+' · 7','home counts do not change with activity');
+  assert.equal(f.api.state.activity.get('s:'+r.lead.executionId).kids.busy,1);assert.equal(f.api.state.placed.get('s:'+r.lead.executionId),'running');
+  const waiting=find(running,'waiting-flag');assert.equal(waiting.length,1);assert.match(waiting[0].title,/best effort/);
+  assert.ok(find(running,'oc-item').filter(n=>n.classList.contains('active')).length===2,'both busy OpenCode helpers spin');
+  r.ocHelper.busy=false;r.ocHelper2.busy=false;await f.api.ocList();
+  assert.equal(sidebarGroup(f,'Running now'),undefined);assert.equal(find(sidebarGroup(f,QUICK_LABEL),'session-stub').length,0);
+});
+test('the role filter flattens freestanding nodes in their own section under a Quick workers breadcrumb, keeping the Manager Session',async()=>{
+  const r=forestRows(),f=forestFixture(r);await f.api.list();await f.api.ocList();
+  f.el('sessions-role').value='helper';f.el('sessions-role').onchange();
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 4']);
+  assert.deepEqual(find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent),['Quick workers ▸ Quick worker Research: Sol vs Astra ▸',
+    'Quick workers ▸ Quick worker Claude lead ▸','Quick workers ▸ Quick worker Claude lead ▸','Quick workers ▸']);
+  assert.match(sidebarItems(f).find(n=>/Claude sweep/.test(n.textContent)).textContent,/for Manager-Session-193/);
+  f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
+  assert.deepEqual(find(f.el('sessions-list'),'name-text').map(n=>n.textContent),['Research: Sol vs Astra','old quick transcript','Claude lead']);
+  assert.equal(sidebarGroup(f,'Running now'),undefined);
+});
+test('a freestanding OpenCode quick worker opens its glance with Open in CodeNomad for its folder; the conversation view never changes',async()=>{
+  const r=forestRows(),glance={schemaVersion:1,backend:'opencode',status:'complete',id:r.ocWorker.id,title:r.ocWorker.title,busy:false,directory:'/r/quick-worker',parentId:null,messages:[]};
+  const posts=[],transport=(url,opts)=>{
+    if(url==='/api/focus-request' && opts?.method==='POST'){const body=JSON.parse(opts.body);posts.push(body);return {schemaVersion:1,request:{nonce:body.nonce,state:'pending',missingTab:null,noPage:false,outcome:null}};}
+    return sessionsOf(...r.claude)(url);};
+  const f=forestFixture(r,{transport,opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv(r.oc)});
+  await f.api.list();await f.api.ocList();const before={session:f.api.state.session,generation:f.api.state.generation};
+  find(f.el('sessions-list'),'oc-item').find(n=>find(n,'name-text')[0].textContent==='Research: Sol vs Astra').children[0].onclick();await f.flush();await f.flush();
+  assert.deepEqual(f.ocRequests.filter(u=>u.startsWith('/api/opencode/glance')),['/api/opencode/glance?id='+r.ocWorker.id]);
+  const button=find(f.el('sessions-list'),'focus-open')[0];assert.equal(button.disabled,false);
+  button.onclick({stopPropagation(){}});await f.flush();await f.flush();
+  assert.deepEqual({...posts[0],nonce:undefined},{sessionId:r.ocWorker.id,directory:'/r/quick-worker',title:r.ocWorker.title,parentId:null,nonce:undefined});
+  assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);assert.equal(f.messages.length,0);
+});
+test('a Manager\'s doorbell on a freestanding quick worker names it, its role, "no program" and its socket, on either backend',async()=>{
+  const r=forestRows(),manager={...host,sessionRef:'fs-bell',uuid:U(904),executionId:cc(904),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-193',
+    cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bell:u4Task('bash /x/scripts/oc_seat.sh wait '+r.ocWorker.id+' --max 540')}}};
+  const f=forestFixture(r,{rows:[manager,...r.claude]});await f.api.list();await f.api.ocList();
+  const bell=()=>find(f.el('sessions-list'),'waiting-flag').find(n=>n.textContent==='🔔 Doorbell');
+  assert.equal(bell().title.split('\n')[1],'🔔 waits on Research: Sol vs Astra · Quick worker · no program · socket [ap:SOCKOC] — not blocking: wakes when that session stops');
+  f.api.state.inventory.find(x=>x.executionId===manager.executionId).liveState.background_tasks={bell:u4Task('oc.sh seat wait '+r.lead.executionId)};f.api.inventory();
+  assert.equal(bell().title.split('\n')[1],'🔔 waits on Claude lead · Quick worker · no program · socket [ap:SOCKCC] — not blocking: wakes when that session stops');
+});
+test('selecting a freestanding Claude helper opens its lead; collapse-all closes the quick-worker section, expand-all opens its tree nodes only',async()=>{
+  const r=forestRows(),f=forestFixture(r);await f.api.list();await f.api.ocList();
+  f.api.state.lineageOpen.set('s:'+r.lead.executionId,false);f.api.inventory();
+  assert.equal(sidebarItems(f).some(n=>/Claude sweep/.test(n.textContent)),false,'a closed lead hides its helpers');
+  await f.api.browse(r.helper);
+  assert.equal(f.api.state.lineageOpen.get('s:'+r.lead.executionId),true);
+  assert.equal(sidebarItems(f).filter(n=>n.classList.contains('selected') && /Claude sweep/.test(n.textContent)).length,1);
+  f.el('sessions-collapse').onclick();assert.equal(sidebarGroup(f,QUICK_LABEL).children.length,1,'collapse-all closes the section');
+  f.api.state.lineageOpen.set('s:'+r.ocWorker.id,false);f.el('sessions-expand').onclick();
+  assert.equal(f.api.state.lineageOpen.get('s:'+r.ocWorker.id),true,'expand-all opens freestanding tree nodes');
+  assert.equal(sidebarGroup(f,QUICK_LABEL).children.length,1,'and never reopens a section');
+});
+test('home sections follow the role, the working folder only without one: a quick fork in the Manager\'s folder and a Claude quick worker elsewhere sit in Quick workers, a plain worker in Other; OpenCode down says so there',async()=>{
+  const fork=fsOc('fsfork1',{kind:'seat',directory:'/r/manager-sessions',title:'Manager-Session-193 ▸ ⚡ quick fork worker · fork job',createdAt:7000});
+  const away=seat(905,{kind:'seat',quick:true,title:'▸ ⚡ quick worker · elsewhere'},{cwd:'/home/dan',createdAt:7100});
+  const plain=seat(906,{}, {lineage:undefined,displayRole:'worker',cwd:'/home/dan',title:'plain worker',createdAt:7200});
+  let answer=ocEnv([fork]);const f=fixture(sessionsOf(away,plain),{opencode:()=>answer});await f.api.list();await f.api.ocList();
+  assert.equal(f.api.shortTitle(fork.title),'fork job');
+  assert.deepEqual(f.el('sessions-list').children.map(g=>headingText(g.children[0])),[QUICK_LABEL+' · 2','Other · 1']);
+  assert.deepEqual(find(sidebarGroup(f,QUICK_LABEL),'name-text').map(n=>n.textContent),['elsewhere','fork job']);
+  answer={schemaVersion:1,backend:'opencode',status:'unavailable',error:'OpenCode unreachable: refused',sessions:[]};await f.api.ocList();
+  const quick=sidebarGroup(f,QUICK_LABEL);
+  assert.match(quick.textContent,/OpenCode unavailable: OpenCode unreachable: refused · OpenCode rows show their last known state/);
+  assert.match(find(quick,'oc-item')[0].textContent,/OpenCode unavailable \(last known\)/);
+  assert.doesNotMatch(sidebarGroup(f,'Other').textContent,/OpenCode unavailable/);
+});
+test('active-only Quick workers hides quiet entries and keeps a once-active freestanding tree until it is turned off',async()=>{
+  const r=forestRows();r.ocHelper.busy=true;
+  const f=forestFixture(r);await f.api.list();await f.api.ocList();
+  sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
+  const home=()=>sidebarGroup(f,QUICK_LABEL),names=()=>find(home(),'name-text').map(n=>n.textContent);
+  assert.deepEqual(find(home(),'session-stub').map(n=>n.textContent),['↑ Claude lead · shown at top'],'the active tree is in Running now');
+  assert.deepEqual(names(),[],'quiet entries are hidden');
+  r.ocHelper.busy=false;await f.api.ocList();
+  assert.deepEqual(names(),['Claude lead','Claude sweep','OpenCode sweep'],'once shown it stays, opened as first shown');
+  sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
+  assert.equal(names().length,7,'turning it off restores the whole section');
 });

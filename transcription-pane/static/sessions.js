@@ -249,10 +249,11 @@
       return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
         (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'');
     }
-    // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·"):
-    // the program tree (or the breadcrumb) already says all of that.
+    // A row's name without the title prefixes the oc_* scripts write ("[ap:CORE]-001 ▸ ⚡ quick worker ·", a
+    // programless quick fork's "Manager-Session-NNN ▸ ⚡ quick fork worker ·"): the tree, the breadcrumb or
+    // the row's own line already says all of that.
     function shortTitle(text) {
-      return String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*▸\s*/,'')
+      return String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}\s*(?=▸)/,'').replace(/^\s*▸\s*/,'')
         .replace(/^(?:⚡\s*)?(?:quick\s+)?(?:fork worker|worker|helper|seat)\s*·\s*/i,'').trim();
     }
     // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
@@ -335,13 +336,25 @@
       return turnTimes(f?.firstAt,f?.lastAt,f?.status==='scanning'?'unknown (transcript still being read)':'unknown');
     }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
-    // Structural home groups: true Managers, the two already recognised workspace kinds,
-    // then one catch-all. Arbitrary folder names never create sections or need an allowlist.
+    // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
+    const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
+      title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
+    // Structural home groups: true Managers, quick workers and helpers, the manager-sessions
+    // workspace, then one catch-all. The role decides; the working folder only where no role is
+    // known (label-less history). Arbitrary folder names never create sections or need an allowlist.
+    // @beacon[
+    //   id=opc-pane@groupOf,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The home section of a session outside a program: its role decides (Manager → Manager Sessions; quick worker or helper → Quick workers and helpers), the working folder only without one (quick-worker, manager-sessions, else Other). Freestanding trees are homed in the same Quick workers section.,
+    // ]
     function groupOf(row) {
-      if(realRole(row)==='manager')return {key:'managers',label:'Manager Sessions',
+      const real=realRole(row);
+      if(real==='manager')return {key:'managers',label:'Manager Sessions',
         title:'Every Manager conversation, newest first: the host registry says Manager (or, for an older transcript with no host record, it sits in manager-sessions and opens with a Manager-Session label). A name alone never makes a session a Manager.'};
+      if(real==='quick-worker' || real==='helper')return QUICK_SECTION;
       const cwd=String(row.cwd || 'unknown'),leaf=cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd;
-      if(leaf==='quick-worker')return {key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',title:'Sessions whose working folder is '+cwd};
+      if(leaf==='quick-worker')return QUICK_SECTION;
       if(leaf==='manager-sessions')return {key:'folder:manager-sessions',label:'manager-sessions folder · not Managers',title:'Sessions in the manager-sessions working folder that are not identified as Managers.'};
       return {key:'other',label:'Other',title:'Every other session outside a program or the recognised Manager/quick-worker groups; each row keeps its working folder on hover.'};
     }
@@ -417,7 +430,7 @@
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Fresh per-render activity for every program, member, root and native child; visits children before parents and is the sole model for sidebar busy/waiting marks and hidden-descendant counts.,
+    //   comment=Fresh per-render activity for every program, member, freestanding tree node, flat root and native child; visits children before parents and is the sole model for sidebar busy/waiting marks and hidden-descendant counts.,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -442,6 +455,7 @@
         map.set(it.key,entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0));
       };
       for(const p of tree.programs){for(const it of p.top)visit(it);map.set(p.key,entry('quiet',sumKids(p.top)));}
+      for(const it of tree.forest?.top || [])visit(it);
       for(const row of roots)map.set('r:'+identityOf(row),entry(activeNow(row)?'busy':waitingNow(row)?'waiting':'quiet',undefined,nativeAgents(row)));
       // The watched native list may be detached (its parent is not in this inventory).
       if(state.childParent && !parents.has(identityOf(state.childParent)))nativeAgents(state.childParent);
@@ -576,17 +590,22 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Program structure across Claude Code and OpenCode: Conductors → seats → helpers; unlisted parents never hide a row. Builds fresh program facts including first-turn fade over the inventory's host list window and the duration scale; inventory derives live/active from the activity map.,
+    //   comment=Every session tree across Claude Code and OpenCode from the launch edges: per program Conductors → seats → helpers, plus one freestanding forest (quick workers and helpers outside any program, each helper under its lead, across backends) homed in the quick-worker section; unlisted parents never hide a row. Builds fresh program facts including first-turn fade over the inventory's host list window and the duration scale; inventory derives live/active from the activity map.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
-      const programs=new Map(),byId=new Map(),items=[];
+      const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
       const program=core=>{if(!programs.has(core))programs.set(core,{core,key:'p:'+core,slots:new Map(),top:[],members:[]});return programs.get(core);};
-      for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' && /^[A-Z0-9]{6}$/.test(row.lineage?.program || ''))
+      // The freestanding forest's pseudo-home: no program row of its own; its roots sit in their section.
+      const forest={key:'forest',forest:true,groupKey:QUICK_SECTION.key,slots:new Map(),top:[],members:[]};
+      // Claude: a program's lineage, or a freestanding one (labels quick, no program). OpenCode: the server
+      // lists program sessions and freestanding quick ones only, so a row with no program is freestanding.
+      for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' &&
+          (coreOf(row.lineage?.program) || (row.lineage && !row.lineage.program && row.lineage.quick===true)))
         items.push({backend:'claude',row,lin:row.lineage,id:row.executionId});
-      for(const row of ocRows)if(typeof row?.id==='string' && /^[A-Z0-9]{6}$/.test(row.program || ''))items.push({backend:'opencode',row,lin:row,id:row.id});
+      for(const row of ocRows)if(typeof row?.id==='string' && (coreOf(row.program) || !row.program))items.push({backend:'opencode',row,lin:row,id:row.id});
       for(const it of items){if(byId.has(it.id))continue;byId.set(it.id,it);
         Object.assign(it,{key:'s:'+it.id,children:[],parent:null,note:null,created:typeof it.row.createdAt==='number'&&Number.isFinite(it.row.createdAt)?it.row.createdAt:0});
-        it.home=program(it.lin.program);it.home.members.push(it);}
+        it.home=coreOf(it.lin.program)?program(it.lin.program):forest;it.home.members.push(it);}
       const nodes=[...byId.values()],number=v=>Number.isSafeInteger(v) && v>0?v:null,byCreated=(a,b)=>a.created-b.created;
       const label=n=>'Conductor -'+String(n).padStart(3,'0'),short=id=>String(id).startsWith('cc-')?String(id).slice(0,11):String(id).slice(0,16)+'…';
       for(const it of nodes.filter(x=>x.lin.kind==='conductor').sort((a,b)=>(number(a.lin.conductorN)||1e9)-(number(b.lin.conductorN)||1e9) || byCreated(a,b))) {
@@ -598,6 +617,7 @@
         const lin=it.lin,p=it.home,pid=lin.parentSeat || lin.parentId;let note=null;
         // The only direct-id edge: a helper's lead (or an OpenCode child's parent).
         if(pid){const lead=byId.get(pid);if(lead && lead!==it && lead.home===p){it.parent=lead;continue;}note='started by '+short(pid)+', not listed';}
+        if(p.forest){it.note=note;continue;} // outside a program there are no Conductor edges
         let n=number(lin.conductorN);
         if(!n && lin.conductorId){const c=byId.get(lin.conductorId);if(c?.lin.kind==='conductor')n=number(c.lin.conductorN);}
         if(n){const slot=p.slots.get(n);if(slot)it.parent=slot;else note=note || 'started by '+label(n)+(lin.conductorId?' ('+short(lin.conductorId)+')':'')+', not listed';it.note=note;continue;}
@@ -625,10 +645,13 @@
         p.newest=Math.max(0,...p.members.map(m=>m.created));p.count=p.members.length;
         p.facts=programFacts(p.members,now,listWindowDays);
       }
+      // Ancestors are the expanders above a node: its program row, then its tree parents (a forest node: parents only).
       const ancestors=new Map();
-      for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);keys.unshift(it.home.key);ancestors.set(it.key,keys);}
-      return {programs:[...programs.values()],byId,ancestors};
+      for(const it of nodes){const keys=[];for(let at=it.parent;at;at=at.parent)keys.unshift(at.key);if(!it.home.forest)keys.unshift(it.home.key);ancestors.set(it.key,keys);}
+      return {programs:[...programs.values()],forest,byId,ancestors};
     }
+    // A tree node and every node under it.
+    function subtree(it) { const out=[it];for(const child of it.children)out.push(...subtree(child));return out; }
     // Program liveness stays distinct from activity: Claude not ended, OpenCode busy in this render's map.
     function memberLive(it) { return it.backend==='opencode' ? activityOf(it.key).own==='busy' : !ended(it.row); }
     function nodeRole(it) {
@@ -642,10 +665,10 @@
         return conductorName(it.lin.conductorN,it.backend==='claude'?(it.lin.title || it.row.title):it.row.title,it.home.title,it.lin.entryAction);
       return it.backend==='claude'?displayName(it.row):shortTitle(it.row.title) || it.row.title || it.row.id;
     }
-    // One line under a filtered (flattened) row: where it sits in its program.
+    // One line under a filtered (flattened) row: where it sits in its program, or in the freestanding forest.
     function breadcrumb(it) {
       const chain=[];for(let at=it.parent;at;at=at.parent)chain.unshift(at);
-      return ['[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
+      return [it.home.forest?'Quick workers':'[ap:'+it.home.core+']',...chain.map(a=>a.lin.kind==='conductor'?'-'+String(a.lin.conductorN || '?').padStart(3,'0'):
         (ROLE_BADGE[nodeRole(a)] || 'Session')+' '+nodeName(a).slice(0,40))].join(' ▸ ')+' ▸';
     }
     function lineageOpen(key,fallback) { return state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
@@ -713,24 +736,30 @@
       const stored=[];
       for(const p of tree.programs){const keys=open?programKeys(p,conductorRuns(p)):[p.key];
         if(activeOverlay(p))setViewOpen(keys,open,p);else stored.push(...keys);}
+      // Freestanding trees have no program row: ⊞ opens their nodes, ⊟ closes their section.
+      const forestKeys=tree.forest.members.filter(it=>it.children.length).map(it=>it.key);
+      if(open && forestKeys.length){if(activeOverlay(tree.forest))setViewOpen(forestKeys,true,tree.forest);else stored.push(...forestKeys);}
       if(stored.length)setLineageOpen(stored,open);
       if(!open){
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
+        if(tree.forest.members.length)state.sections.collapsed.add(QUICK_SECTION.key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
         state.sections.collapsed.delete('programs:running');storeSections();
       }
       inventory();
     }
-    // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click).
+    // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
+    // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
     function reveal(row) {
       const it=state.tree?.byId.get(row?.executionId),keys=state.tree?.ancestors.get('s:'+(row?.executionId || ''));
-      for(const key of keys || [])if(!viewOpen(key,state.treeDefaults.get(key) ?? true,it?.home))setViewOpen(key,true,it?.home);
+      const home=it?.home.forest?{groupKey:state.placed.get(keys?.[0] || it.key)==='running'?'programs:running':it.home.groupKey}:it?.home;
+      for(const key of keys || [])if(!viewOpen(key,state.treeDefaults.get(key) ?? true,home))setViewOpen(key,true,home);
     }
     // @beacon[
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=OpenCode program rows for the tree, read beside (never in front of) the Claude list on their own 15 s cadence; a failure keeps the last rows marked "OpenCode unavailable" and the Claude rows render as before.,
+    //   comment=OpenCode's tree rows (program sessions and freestanding quick workers/helpers), read beside (never in front of) the Claude list on their own 15 s cadence; a failure keeps the last rows marked "OpenCode unavailable" and the Claude rows render as before.,
     // ]
     async function ocList() {
       if(state.ocBusy)return;state.ocBusy=true;
@@ -871,7 +900,9 @@
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
       const meta=element('span',undefined,'session-meta');
-      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost)].filter(Boolean).join(' · ')));
+      // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
+      const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
+      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · ')));
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
@@ -889,7 +920,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program facts once; p.active alone selects the top-painted program rectangle, visible over its sticky root even collapsed. Aligned meters and first-turn name fade keep their scale/window; details, controls, age labels, ribbons, Waiting flags, pointer holds, stubs and paging stay intact.,
+    //   comment=Rebuilds activity, placement, quiet-Conductor runs and program facts once; program groups hold programs, home sections backend-neutral entries (flat rows, freestanding quick-worker trees, filtered nodes with a breadcrumb) placed by role. p.active alone selects the top-painted program rectangle, visible over its sticky root even collapsed. Aligned meters and first-turn name fade keep their scale/window; details, controls, age labels, ribbons, Waiting flags, pointer holds, stubs and paging stay intact.,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -908,7 +939,8 @@
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
         primaries.find(p=>p.sessionRef===watched.sessionRef) || primaries.find(p=>p.uuid && p.uuid===watched.uuid) || null;
       const block=$('subagents-block');let placed=false;
-      // Program sessions (host rows with launch labels, and OpenCode's program rows) form one tree per program.
+      // Sessions with launch edges (Claude host rows, OpenCode's rows) form one tree per program, plus the
+      // freestanding forest of quick workers and helpers outside any program.
       const tree=lineageTree(primaries,state.oc.rows,state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(filter==='all' && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
@@ -922,32 +954,48 @@
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
         {key:'programs:'+kind,label:kind==='quick'?'Quick programs':'Full programs',programs:true,
         title:(kind==='quick'?'Quick programs (Conductor-based)':'Full programs')+': each program → its Conductor sessions by number → the seats each one started → their helpers, Claude Code and OpenCode together. A session whose parent is not listed sits one level higher, with a note.'};
-      const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,rows:[],programs:g.programs ? [] : null,flat:[]};groups.set(g.key,group);}return group;};
+      // A group holds programs (program groups) and entries, backend-neutral: a flat root row
+      // {key:'r:…',row}, a freestanding tree {key:'s:…',node} or, under a filter, one flattened tree
+      // node {key:'s:…',node,crumb}. size = the sessions an entry stands for (its group's count).
+      const groupFor=g=>{let group=groups.get(g.key);if(!group){group={...g,entries:[],programs:g.programs ? [] : null};groups.set(g.key,group);}return group;};
+      const sessionsIn=entries=>entries.reduce((sum,entry)=>sum+entry.size,0);
       if(filter==='all') {
         for(const p of tree.programs){const group=groupFor(programGroup(p.kind)),place=placeOf(p);placements.set(p.key,place);
           group.programs.push(p);matching+=p.count;
           if(place==='running')groupFor(programGroup('running')).programs.push(p);}
+        for(const it of tree.forest.top){const entry={key:it.key,node:it,created:it.created,size:subtree(it).length},place=placeOf(entry);
+          placements.set(entry.key,place);groupFor(QUICK_SECTION).entries.push(entry);matching+=entry.size;
+          if(place==='running')groupFor(programGroup('running')).entries.push(entry);}
       } else {
-        for(const it of tree.byId.values())if(nodeRole(it)===filter){const group=groupFor(programGroup(activityOf(it.home.key).any?'running':it.home.kind));group.flat.push(it);matching++;}
+        // Flattened with a breadcrumb: a program's node in its program group (Running now while the program is
+        // active), a freestanding node in its home section (filtered views ignore Running now, like flat roots).
+        for(const it of tree.byId.values())if(nodeRole(it)===filter){
+          const group=groupFor(it.home.forest?QUICK_SECTION:programGroup(activityOf(it.home.key).any?'running':it.home.kind));
+          group.entries.push({key:it.key,node:it,crumb:breadcrumb(it),created:it.created,size:1});matching++;}
       }
       for(const row of rows) {
-        if(inTree.has(row))continue; // listed in its program
+        if(inTree.has(row))continue; // listed in its tree
         if(filter!=='all' && realRole(row)!==filter)continue;
         if(filter==='all' && role(row)==='subagent' && parentOf(row))continue; // shown under its parent
         if(twins.get(row.uuid)===row)continue; // shown under its host row
-        const group=groupFor(groupOf(row));
-        group.rows.push(row);matching++;
+        const entry={key:'r:'+identityOf(row),row,created:created(row),size:1};
+        groupFor(groupOf(row)).entries.push(entry);matching++;
         if(filter==='all') {
-          const entry={key:'r:'+identityOf(row),row},place=placeOf(entry);placements.set(entry.key,place);
+          const place=placeOf(entry);placements.set(entry.key,place);
           if(place==='pinned')pinned.append(item(row));
-          else if(place==='running')groupFor(programGroup('running')).rows.push(row);
+          else if(place==='running')groupFor(programGroup('running')).entries.push(entry);
         }
       }
+      // Program groups newest first; home sections keep open (writable) sessions first, then newest first,
+      // freestanding trees by their root's creation among the flat rows.
+      const liveEntry=entry=>!!entry.row && writable(entry.row);
+      for(const group of groups.values())group.entries.sort(group.programs?(a,b)=>b.created-a.created:(a,b)=>Number(liveEntry(b))-Number(liveEntry(a)) || b.created-a.created);
       // Active work leads in Running now; home sections have the fixed structural order.
       // Inside each program group, live programs still lead (programBlock order below).
       const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
-      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false}={}) {
+      // freestanding: a node outside any program (no program row above it names its Manager Session).
+      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
         const canExpand=role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched);
@@ -963,8 +1011,8 @@
             const oc=state.oc.rows.find(r=>r.id===match[1]),target=state.inventory.find(r=>r.executionId===match[1]) || oc;
             const name=target?(oc?shortTitle(target.title) || target.title || target.id:displayName(target)):'not listed';
             const word=target?(oc?ROLE_BADGE[nodeRole({backend:'opencode',row:target})]:roleLabel(target)):'not listed';
-            const core=target?.lineage?.program || target?.program;
-            return '🔔 waits on '+name+' · '+word+' · '+(core?'[ap:'+core+']':'program not recorded')+' · '+
+            const core=target?.lineage?.program || target?.program,freestandingTarget=!!tree.byId.get(match[1])?.home.forest;
+            return '🔔 waits on '+name+' · '+word+' · '+(core?'[ap:'+core+']':freestandingTarget?'no program':'program not recorded')+' · '+
               (target?.socket?'socket '+target.socket:'socket not recorded')+' — '+recogniser.note;
           }
           if(recogniser?.kind==='map-refresh')return '🗺️ map refresh of folder '+match[1].slice(0,8)+' · since '+(clock(task.started_at) || 'not recorded');
@@ -982,7 +1030,7 @@
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         if(node || crumb)meta.append(backendChip('claude'));
-        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb))));
+        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb) && !freestanding)));
         // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)".
         const facts=factsParts(row.turnFacts);
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
@@ -1023,7 +1071,7 @@
         shown++;
         return item;
       }
-      // One session of a program's tree and, when open, the sessions it started.
+      // One session of a tree (a program's or a freestanding one) and, when open, the sessions it started.
       function treeNode(it,entry) {
         const box=element('div',undefined,'tree-node'),kids=it.children,open=kids.length?viewOpen(it.key,true,entry):false;
         if(it.lin.kind==='conductor')unfolded.add(it.key);
@@ -1083,6 +1131,7 @@
         return box;
       }
       const selectedIn=p=>p.members.some(m=>m.backend==='claude' && isSelected(m.row));
+      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>it.backend==='claude' && isSelected(it.row));
       function foot(group,total,limit,page,unit) {
         if(!(total>limit || limit>page))return null;
         const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);
@@ -1094,11 +1143,21 @@
       }
       // Stubs are plain text only: the entry's sole interactive row is already drawn at the top.
       const stub=(name,place)=>element('div','↑ '+name+' · '+(place==='pinned'?'pinned':'shown')+' at top','session-stub');
+      // One entry: a flattened node under its breadcrumb, a freestanding tree, or a flat root row. At home, an
+      // entry drawn in Running now (or pinned) leaves its stub instead.
+      const drawEntry=(entry,groupKey)=>{
+        const it=entry.node;
+        if(entry.crumb){if(it.lin.kind==='conductor')unfolded.add(it.key);
+          return it.backend==='claude'?item(it.row,{crumb:entry.crumb,inActive:it.home.active===true,activityKey:it.key,freestanding:!!it.home.forest}):(shown++,ocItem(it,entry.crumb));}
+        if(filter==='all' && groupKey!=='programs:running' && placements.get(entry.key)!=='home')return stub(it?nodeName(it):displayName(entry.row),placements.get(entry.key));
+        return it?treeNode(it,{...entry,groupKey}):item(entry.row);
+      };
       for(const group of ordered) {
         const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all';
+        const sessions=sessionsIn(group.entries);
         const count=running?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
-          group.rows.length?group.rows.length+' session'+(group.rows.length===1?'':'s'):null].filter(Boolean).join(' · '):
-          group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.flat.length) : String(group.rows.length);
+          sessions?sessions+' session'+(sessions===1?'':'s'):null].filter(Boolean).join(' · '):
+          group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.entries.length) : String(sessions);
         const collapsed=state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
         sectionToggle.title=collapsed?'Show this section':'Collapse this section';sectionToggle.setAttribute('aria-expanded',String(!collapsed));
         const toggleSection=()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();};
@@ -1115,33 +1174,34 @@
           const overlay=activeOverlay({...entry,groupKey:group.key});if(!overlay)return true;
           if(!overlay.shown.has(entry.key) && !activityOf(entry.key).any)return false;
           overlay.shown.add(entry.key);
-          if(entry.key.startsWith('p:'))for(const key of programKeys(entry,folds.get(entry.key)))if(!overlay.open.has(key))overlay.open.set(key,minimalOpen(key));
+          const keys=entry.key.startsWith('p:')?programKeys(entry,folds.get(entry.key)):entry.node && !entry.crumb?subtree(entry.node).filter(it=>it.children.length).map(it=>it.key):[];
+          for(const key of keys)if(!overlay.open.has(key))overlay.open.set(key,minimalOpen(key));
           return true;
         };
-        if(group.programs && state.oc.status==='unavailable')box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
-        if(running){group.rows.sort((a,b)=>created(b)-created(a));for(const row of group.rows)if(realRole(row)==='manager')box.append(item(row));}
+        // Every section that lists OpenCode rows says so when OpenCode does not answer.
+        if((group.programs || group.key===QUICK_SECTION.key) && state.oc.status==='unavailable')
+          box.append(element('div','OpenCode unavailable: '+state.oc.error+(state.oc.stale?' · OpenCode rows show their last known state':' · Claude Code sessions only')+' · retrying','oc-unavailable'));
+        const isManager=entry=>!!entry.row && realRole(entry.row)==='manager';
+        if(running)for(const entry of group.entries)if(isManager(entry))box.append(item(entry.row));
         if(group.programs && filter==='all') {
           const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
           const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
           programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p))box.append(!running && placements.get(p.key)!=='home'?stub(p.title,placements.get(p.key)):programBlock(p,group.key));});
           const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);
         } else {
-          const list=group.programs?group.flat.sort((a,b)=>b.created-a.created):group.rows,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
+          const list=group.entries,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
           // The session on screen stays listed even beyond its group's limit.
-          list.forEach((entry,i)=>{const row=group.programs?entry.row:entry;if((i<limit || isSelected(row)) && includeEntry(group.programs?entry:{key:'r:'+identityOf(row),row})){
-            if(group.programs && entry.lin.kind==='conductor')unfolded.add(entry.key);
-            box.append(group.programs?(entry.backend==='claude'?item(row,{crumb:breadcrumb(entry),inActive:entry.home.active===true,activityKey:entry.key}):(shown++,ocItem(entry,breadcrumb(entry)))):
-              filter==='all' && placements.get('r:'+identityOf(row))!=='home'?stub(displayName(row),placements.get('r:'+identityOf(row))):item(row));}});
+          list.forEach((entry,i)=>{if((i<limit || entrySelected(entry)) && includeEntry(entry))box.append(drawEntry(entry,group.key));});
           const more=foot(group,list.length,limit,GROUP_PAGE,'');if(more)box.append(more);
         }
-        if(running)for(const row of group.rows)if(realRole(row)!=='manager')box.append(item(row));
+        if(running)for(const entry of group.entries)if(!isManager(entry))box.append(drawEntry(entry,group.key));
         fragment.append(box);
       }
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
-      $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' program sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
+      $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
     }
     // @beacon[
     //   id=opc-pane@renameSession,
