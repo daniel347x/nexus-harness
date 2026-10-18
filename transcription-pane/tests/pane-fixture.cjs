@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const {webcrypto} = require('node:crypto');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 const defaults = fs.readFileSync(path.join(__dirname, '../static/refine-defaults.js'), 'utf8');
+const core = fs.readFileSync(path.join(__dirname, '../static/refine-core.js'), 'utf8');
 const sseFrame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
 function messageEvents(response) {
   const j = response || {};
@@ -40,7 +41,7 @@ function streamResponse(input, { sizes = [4096], chunks, readHook, failAt = -1, 
   return { ok: true, headers: new Headers({ 'Content-Type': 'text/event-stream; charset=utf-8' }), body };
 }
 
-function pane({ provider = 'anthropic', response, clipboardFails = false, storage, fetchHook, responseHook, manualTimers = false } = {}) {
+function pane({ provider = 'anthropic', response, clipboardFails = false, storage, fetchHook, responseHook, manualTimers = false, coreHook } = {}) {
   storage ||= new Map();
   storage.set('refine_provider', provider);
   storage.set(`refine_${provider}_api_key`, 'offline-fixture-not-a-key');
@@ -77,7 +78,9 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
     },
   };
   vm.createContext(ctx);
-    vm.runInContext(defaults + '\n' + app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
+  vm.runInContext(defaults + '\n' + core, ctx);
+  if (coreHook) coreHook(ctx);
+  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage,
     failWrites: () => { failWrite = true; },
     // Manual-timer mode: reconnect readiness sleeps are driven explicitly by the test.

@@ -49,13 +49,6 @@ const PROVIDERS = {
   openrouter: { label: 'OpenRouter', models: ['anthropic/claude-opus-4.8', 'anthropic/claude-sonnet-5', 'anthropic/claude-haiku-4.5'] },
   deepinfra: { label: 'DeepInfra', models: ['zai-org/GLM-5.2'] },
 };
-const ENDPOINT = {
-  anthropic: 'https://api.anthropic.com/v1/messages',
-  openrouter: 'https://openrouter.ai/api/v1/chat/completions',
-  deepinfra: 'https://api.deepinfra.com/v1/openai/chat/completions',
-};
-const ANTHROPIC_PRICING = { opus: [5, 25, 0.5], sonnet: [3, 15, 0.3], haiku: [1, 5, 0.1] }; // $/MTok in, out, cache read
-const MAX_TOKENS = 8192;
 const RECOVERY_LIMIT = 2 * 1024 * 1024; // serialized UTF-16 bytes; browser quota is shared with settings/draft
 const RECOVERY_COUNT = 10;
 // Selection Refine sends the rest of the edit box whole: each side (draft before / after the selection)
@@ -867,11 +860,7 @@ function getModels(p) {
 function getModel(p) { const m = ls.get(K.model[p]); const list = getModels(p); return m && list.includes(m) ? m : list[0]; }
 function getThink() { const v = ls.get(K.think, 'medium'); return ['low', 'medium', 'high'].includes(v) ? v : 'medium'; }
 function refineOutputPolicy(p, model) {
-  // Manager verified the Anthropic-direct Opus 5.5 catalogue: 1M context / 128,000 output.
-  // Do not infer this allowance for aliases, routed models, or other providers/models.
-  return p === 'anthropic' && model === 'claude-opus-5-5'
-    ? { defaultTokens: 128000, maxTokens: 128000 }
-    : { defaultTokens: MAX_TOKENS, maxTokens: 65536 };
+  return opcRefineCore.refineOutputPolicy(p, model);
 }
 function getOutputTokens(p = getProvider(), model = getModel(p)) {
   const policy = refineOutputPolicy(p, model);
@@ -887,10 +876,7 @@ function renderOutputSettings() {
     + 'default ' + policy.defaultTokens + ', allowed up to ' + policy.maxTokens + ' tokens. Thinking may share this cap; fixed Claude thinking is added separately. Actual generated tokens cost money; incomplete output never replaces input.';
 }
 function thinkClampFor(model, level) {
-  const m = String(model || '').toLowerCase();
-  if (/qwen/.test(m)) return level === 'high' ? 'xhigh' : level;
-  if (/kimi-k3|kimi[-_.]?k[-_.]?3|glm-5[-._][3-9]|glm-[6-9]|deepseek/.test(m)) return level === 'medium' ? 'low' : level;
-  return level;
+  return opcRefineCore.thinkClampFor(model, level);
 }
 function getPart(part) {
   let text = ls.get(part.storage);
@@ -918,264 +904,36 @@ function ensureKey(p) {
   return key || null;
 }
 function dictTerms() { try { const a = JSON.parse(ls.get(K.dict, '[]')); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-function isWordChar(ch) { return !!ch && /[A-Za-z0-9_]/.test(ch); }
 function protectedBlock(text) {
-  const present = [];
-  for (const term of dictTerms()) {
-    if (!term) continue;
-    let from = 0, idx;
-    while ((idx = text.indexOf(term, from)) !== -1) {
-      const before = idx > 0 ? text.charAt(idx - 1) : '';
-      const after = idx + term.length < text.length ? text.charAt(idx + term.length) : '';
-      if (!isWordChar(before) && !isWordChar(after)) { present.push(term); break; }
-      from = idx + 1;
-    }
-  }
-  if (!present.length) return '';
-  return [
-    '===== PROTECTED TERMS (custom vocabulary already applied to the text below) =====',
-    'These terms were applied by a personal auto-correct dictionary — a semi-smart, pre-established list',
-    'of custom words/phrases set up by the user — BEFORE this text reached you. They are almost always the',
-    'intended, deliberate forms. DEFAULT: reproduce each EXACTLY as written — keep its casing, spelling,',
-    'and punctuation, do not split or join it, and do not "correct" it into an ordinary word or phrase.',
-    'ESCAPE HATCH: that dictionary is far less intelligent than you, so it occasionally MISFIRES (applies',
-    'a custom term where the surrounding context clearly shows an ordinary word was meant). If — and ONLY',
-    'if — you have VERY HIGH confidence from context that a specific listed term was such a misfire, you',
-    'may change it back; otherwise keep it. Bias heavily toward keeping these.',
-    present.map((t) => '- ' + t).join('\n'),
-    '',
-  ].join('\n') + '\n';
+  return opcRefineCore.protectedBlock(text, dictTerms());
 }
 function estimateAnthropicCost(model, usage) {
-  if (!usage) return null;
-  const m = String(model || '').toLowerCase();
-  const key = Object.keys(ANTHROPIC_PRICING).find((k) => m.includes(k));
-  if (!key) return null;
-  const [inPer, outPer, readPer] = ANTHROPIC_PRICING[key];
-  return ((usage.input_tokens || 0) * inPer + (usage.output_tokens || 0) * outPer
-    + (usage.cache_read_input_tokens || 0) * readPer + (usage.cache_creation_input_tokens || 0) * inPer) / 1e6;
+  return opcRefineCore.estimateAnthropicCost(model, usage);
 }
 
 function incompleteResponse(reason) {
-  const e = new Error('Refine output not accepted (' + reason + '). Original intact in the box/recovery. For an output limit, increase the Refine output budget deliberately or refine smaller selections.');
-  e.noRetry = true; // a semantic failure is not a network error; never pay for automatic retries
-  return e;
+  return opcRefineCore.incompleteResponse(reason);
 }
 function responseText(p, j) {
-  if (!j || j.error) throw incompleteResponse('provider error/invalid response');
-  if (j.status && j.status !== 'completed') throw incompleteResponse('status ' + j.status);
-  if (j.incomplete_details) throw incompleteResponse('incomplete response');
-  if (p === 'anthropic') {
-    if (j.stop_reason !== 'end_turn') throw incompleteResponse('stop_reason ' + (j.stop_reason || 'missing'));
-    if (!Array.isArray(j.content) || j.content.some((b) => b?.type === 'refusal' || (b?.type !== 'text' && b?.type !== 'thinking' && b?.type !== 'redacted_thinking'))) {
-      throw incompleteResponse('refusal/unsupported content');
-    }
-    const text = j.content.filter((b) => b?.type === 'text').map((b) => b.text).join('');
-    if (j.content.some((b) => b?.type === 'text' && typeof b.text !== 'string') || !text.trim()) throw incompleteResponse('empty/invalid text');
-    return text;
-  }
-  const c = j.choices?.[0];
-  if (c?.finish_reason !== 'stop') throw incompleteResponse('finish_reason ' + (c?.finish_reason || 'missing'));
-  // OpenRouter may expose the underlying provider stop reason in addition to its normalized one.
-  if (c.native_finish_reason && !['stop', 'end_turn', 'stop_sequence', 'STOP'].includes(c.native_finish_reason)) throw incompleteResponse('native_finish_reason ' + c.native_finish_reason);
-  if (c.message?.refusal || c.message?.tool_calls?.length || c.message?.function_call) throw incompleteResponse('refusal/tool response');
-  const text = c.message?.content;
-  if (typeof text !== 'string' || !text.trim()) throw incompleteResponse('empty/invalid text');
-  return text;
+  return opcRefineCore.responseText(p, j);
 }
 
-// @beacon[
-//   id=opc-pane@readAnthropicStream,
-//   slice_labels=opc-pane,
-//   kind=ast,
-//   comment=Buffer Anthropic SSE text by block index; merge cumulative usage and require terminal message_stop/end_turn, fail closed on malformed/partial/error/aborted streams without paid continuation.,
-// ]
 async function readAnthropicStream(resp, ctrl) {
-  if (resp.headers?.get('Content-Type')?.toLowerCase().split(';')[0].trim() !== 'text/event-stream' || !resp.body?.getReader) {
-    throw incompleteResponse('Anthropic streaming response unavailable');
-  }
-  let reader;
-  try { reader = resp.body.getReader(); } catch (err) { throw incompleteResponse('unreadable Anthropic stream'); }
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  const blocks = new Map();
-  let message = null, terminal = false, finalDelta = false;
-  let line = '', afterCR = false, eventName = '', data = [];
-  const checkAbort = () => { if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError'); };
-  const mergeUsage = (usage, initial = false) => {
-    if (!usage || typeof usage !== 'object' || !Number.isInteger(usage.output_tokens) || usage.output_tokens < 0 ||
-        (initial && (!Number.isInteger(usage.input_tokens) || usage.input_tokens < 0))) throw incompleteResponse('missing/invalid stream usage');
-    for (const k of ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']) {
-      if (usage[k] !== undefined && (!Number.isInteger(usage[k]) || usage[k] < 0)) throw incompleteResponse('invalid stream token usage');
-    }
-    message.usage = { ...message.usage, ...usage }; // cumulative counters overwrite, never add deltas
-  };
-  const dispatch = () => {
-    const name = eventName, raw = data.join('\n'); eventName = ''; data = [];
-    if (name === 'ping') return;
-    // Anthropic documents future event types; ignore unknown event names, not known malformed events.
-    if (name && !['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop', 'error', 'message'].includes(name)) return;
-    if (!raw) { if (name) throw incompleteResponse('empty stream event'); return; }
-    let e;
-    try { e = JSON.parse(raw); } catch (err) { throw incompleteResponse('malformed stream JSON'); }
-    if (!e || typeof e.type !== 'string' || (name && name !== 'message' && name !== e.type)) throw incompleteResponse('stream event type mismatch');
-    if (e.type === 'error') throw incompleteResponse('stream error ' + (e.error?.type || 'unknown'));
-    if (e.type === 'ping') return;
-    if (!['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop'].includes(e.type)) return;
-    if (terminal) throw incompleteResponse('event after message_stop');
-    if (e.type === 'message_start') {
-      if (message || !e.message || e.message.role !== 'assistant' || !Array.isArray(e.message.content) || e.message.content.length) throw incompleteResponse('invalid/duplicate message_start');
-      message = { ...e.message, content: [], usage: {} }; mergeUsage(e.message.usage, true); return;
-    }
-    if (!message) throw incompleteResponse('stream event before message_start');
-    if (e.type === 'message_delta') {
-      if ([...blocks.values()].some((b) => !b.stopped) || !e.delta || typeof e.delta !== 'object') throw incompleteResponse('premature/invalid message_delta');
-      Object.assign(message, e.delta); mergeUsage(e.usage);
-      if (e.delta.stop_reason != null) {
-        if (finalDelta) throw incompleteResponse('duplicate terminal message_delta');
-        finalDelta = true;
-        if (e.delta.stop_reason !== 'end_turn') throw incompleteResponse('stop_reason ' + e.delta.stop_reason);
-      }
-      return;
-    }
-    if (e.type === 'message_stop') {
-      if (!finalDelta || message.stop_reason !== 'end_turn' || [...blocks.values()].some((b) => !b.stopped)) throw incompleteResponse('message_stop without complete output');
-      terminal = true; return;
-    }
-    if (finalDelta || !Number.isInteger(e.index) || e.index < 0) throw incompleteResponse('invalid stream block order/index');
-    if (e.type === 'content_block_start') {
-      const block = e.content_block;
-      if (blocks.has(e.index) || !block || !['text', 'thinking', 'redacted_thinking'].includes(block.type) ||
-          (block.type === 'text' && typeof block.text !== 'string')) throw incompleteResponse('invalid/unsupported/refusal stream block');
-      // Keep text only. Thinking/signatures are validated but never accumulated into the textarea.
-      blocks.set(e.index, { type: block.type, text: block.type === 'text' ? [block.text] : [], stopped: false }); return;
-    }
-    const block = blocks.get(e.index);
-    if (!block || block.stopped) throw incompleteResponse('delta/stop for absent or closed block');
-    if (e.type === 'content_block_stop') { block.stopped = true; return; }
-    const delta = e.delta;
-    if (block.type === 'text' && delta?.type === 'text_delta' && typeof delta.text === 'string') block.text.push(delta.text);
-    else if (block.type === 'text' && delta?.type === 'citations_delta' && delta.citation) { /* not transcription text */ }
-    else if (block.type === 'thinking' && ((delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') ||
-        (delta?.type === 'signature_delta' && typeof delta.signature === 'string'))) { /* deliberately not retained */ }
-    else throw incompleteResponse('unsupported/invalid stream delta');
-  };
-  const onLine = (value) => {
-    if (!value) { dispatch(); return; }
-    if (value.startsWith(':')) return;
-    const colon = value.indexOf(':'), field = colon < 0 ? value : value.slice(0, colon);
-    let v = colon < 0 ? '' : value.slice(colon + 1); if (v.startsWith(' ')) v = v.slice(1);
-    if (field === 'event') eventName = v; else if (field === 'data') data.push(v);
-  };
-  const decodeLines = (text) => {
-    for (const ch of text) {
-      if (afterCR) { afterCR = false; if (ch === '\n') continue; }
-      if (ch === '\r' || ch === '\n') { onLine(line); line = ''; afterCR = ch === '\r'; }
-      else line += ch;
-    }
-  };
-  const cancel = () => { reader.cancel().catch(() => {}); };
-  ctrl.signal.addEventListener('abort', cancel, { once: true });
-  try {
-    checkAbort();
-    for (;;) {
-      const chunk = await reader.read(); checkAbort();
-      if (chunk.done) { decodeLines(decoder.decode()); break; }
-      decodeLines(decoder.decode(chunk.value, { stream: true }));
-    }
-    if (line || eventName || data.length) throw incompleteResponse('unterminated SSE frame/EOF');
-    if (!terminal) throw incompleteResponse('stream EOF before message_stop');
-    const ordered = [...blocks.entries()].sort(([a], [b]) => a - b);
-    if (ordered.some(([index], i) => index !== i)) throw incompleteResponse('missing stream block');
-    message.content = ordered.map(([, b]) => ({ type: b.type, ...(b.type === 'text' ? { text: b.text.join('') } : {}) }));
-    return message;
-  } catch (err) {
-    if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (err.noRetry) throw err;
-    // Once streaming starts, EOF/read/UTF-8 failure is not permission for a second paid generation.
-    throw incompleteResponse('stream interrupted/invalid encoding');
-  } finally {
-    ctrl.signal.removeEventListener('abort', cancel);
-    try { await reader.cancel(); } catch (err) { /* already closed/errored */ }
-    reader.releaseLock();
-  }
+  return opcRefineCore.readAnthropicStream(resp, ctrl);
 }
 
-// @beacon[
-//   id=opc-pane@callOnce,
-//   slice_labels=opc-pane,
-//   kind=ast,
-//   comment=One model-budgeted Refine request; Anthropic SSE buffered until terminal completion, chat providers keep JSON; fail closed without automatic semantic/stream retries.,
-// ]
+function refineCallOptions(p, model, apiKey, system, user, ctrl) {
+  return { provider: p, model, apiKey, system, user, controller: ctrl,
+    // Preserve the PC's settings read on each existing retry, without page reads inside the core.
+    get thinking() { return getThink(); }, get outputTokens() { return getOutputTokens(p, model); },
+    deadline: () => state.refineTimeoutEnd };
+}
 async function callOnce(p, model, apiKey, system, user, ctrl) {
-  const timer = setInterval(() => {
-    if (ctrl.signal.aborted) return clearInterval(timer);
-    if (state.refineTimeoutEnd && Date.now() >= state.refineTimeoutEnd) { ctrl.reason_ = 'timeout'; ctrl.abort(); clearInterval(timer); }
-  }, 500);
-  try {
-    const lvl = getThink();
-    if (p === 'openrouter' || p === 'deepinfra') {
-      const b = { model, max_tokens: getOutputTokens(p, model), messages: [{ role: 'system', content: system }, { role: 'user', content: user }], usage: { include: true } };
-      if (p === 'openrouter') b.reasoning = { effort: thinkClampFor(model, lvl) }; else b.reasoning_effort = thinkClampFor(model, lvl);
-      const resp = await fetch(ENDPOINT[p], {
-        method: 'POST', signal: ctrl.signal,
-        headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json', 'X-Title': 'Transcription Control (OpenCode pane)' },
-        body: JSON.stringify(b),
-      });
-      const j = await resp.json().catch(() => null);
-      if (!resp.ok) { const e = new Error((j && j.error && (j.error.message || j.error)) || 'HTTP ' + resp.status); e.status = resp.status; throw e; }
-      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const txt = responseText(p, j);
-      const cost = j.usage ? (typeof j.usage.estimated_cost === 'number' ? j.usage.estimated_cost : (typeof j.usage.cost === 'number' ? j.usage.cost : null)) : null;
-      return { text: txt, cost, estimated: false };
-    }
-    const b = { model, max_tokens: getOutputTokens(p, model), stream: true, system, messages: [{ role: 'user', content: user }] };
-    const m = String(model).toLowerCase();
-    if (/claude-3|claude-(opus|sonnet|haiku)-4-[0-5](?![0-9])/.test(m)) {
-      const budget = { low: 4096, medium: 10240, high: 20480 }[lvl] || 10240;
-      b.thinking = { type: 'enabled', budget_tokens: budget };
-      b.max_tokens += budget; // reserve the selected text allowance separately from fixed thinking
-    } else {
-      b.thinking = { type: 'adaptive' };
-      b.output_config = { effort: lvl };
-    }
-    const resp = await fetch(ENDPOINT.anthropic, {
-      method: 'POST', signal: ctrl.signal,
-      headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', 'Content-Type': 'application/json' },
-      body: JSON.stringify(b),
-    });
-    if (!resp.ok) {
-      const j = await resp.json().catch(() => null);
-      const e = new Error((j && j.error && (j.error.message || j.error.type)) || 'HTTP ' + resp.status); e.status = resp.status; throw e;
-    }
-    const j = await readAnthropicStream(resp, ctrl);
-    if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    const txt = responseText(p, j);
-    return { text: txt, cost: estimateAnthropicCost(model, j.usage), estimated: true };
-  } catch (err) {
-    if (err && err.name === 'AbortError') {
-      const e = new Error(ctrl.reason_ === 'user' ? 'Refine canceled.' : 'Refine timed out.');
-      e.userCanceled = ctrl.reason_ === 'user'; e.wasAbort = ctrl.reason_ !== 'user'; throw e;
-    }
-    throw err;
-  } finally { clearInterval(timer); }
+  return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl));
 }
 
 async function callWithRetry(p, model, apiKey, system, user, ctrl) {
-  const delays = [500, 1000, 2000, 4000, 8000];
-  let networkTries = 0, lastErr = null;
-  for (let attempt = 0; attempt <= delays.length; attempt++) {
-    try { return await callOnce(p, model, apiKey, system, user, ctrl); } catch (err) {
-      lastErr = err;
-      if (err.userCanceled || err.wasAbort || err.noRetry) throw err;
-      const isNetwork = err.status === undefined;
-      const transient = isNetwork || err.status === 429 || (err.status >= 500 && err.status <= 599);
-      if (!transient || attempt === delays.length) throw err;
-      if (isNetwork && ++networkTries > 2) throw err;
-      await new Promise((res) => setTimeout(res, delays[attempt]));
-      if (ctrl.signal.aborted) throw err;
-    }
-  }
-  throw lastErr || new Error('Refine request failed');
+  return opcRefineCore.callWithRetry(refineCallOptions(p, model, apiKey, system, user, ctrl));
 }
 
 function showRefineRunning(ctrl) {
@@ -1203,7 +961,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Refine selection/everything: chat history in its own configured budget, and for a selection the rest of the unsent draft as separate read-only draft-before/draft-after blocks (256 KiB ceiling per side); recover the full original and replace only complete output into unchanged input.,
+//   comment=PC Refine adapter uses the shared request/provider core with live cancel/+30s; retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -1246,17 +1004,14 @@ async function refine() {
     // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
     const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
     const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-    const user = (history ? substitute(part.context, { '{{context}}': history }) + '\n\n' : '')
-      + (draftBefore ? substitute(REFINE_DRAFT_BEFORE_PREAMBLE, { '{{draft_before}}': draftBefore }) + '\n\n' : '')
-      + protectedBlock(target) + substitute(part.transcription, { '{{transcription}}': target }) + '\n\n'
-      + (draftAfter ? substitute(REFINE_DRAFT_AFTER_PREAMBLE, { '{{draft_after}}': draftAfter }) + '\n\n' : '')
-      + part.finalfence;
+    const request = opcRefineCore.buildRequest({ transcription: target, parts: part, history,
+      draftBefore, draftAfter, dictionaryTerms: dictTerms() });
     status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
-    const res = await callWithRetry(p, model, apiKey, part.system, user, ctrl);
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl);
     await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');

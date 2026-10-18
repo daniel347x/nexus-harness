@@ -6,7 +6,7 @@
   const checks=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw new Error(name);};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,sessions,viewer,css]=await Promise.all(['index.html','app.js','refine-defaults.js','sessions.js','sessions.html','sessions.css'].map(read));
+    const [html,app,defaults,refineCore,sessions,viewer,css]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','sessions.js','sessions.html','sessions.css'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=s=>s.replace(/<\/script/gi,'<\\/script'),ref=c=>c.repeat(32),env=d=>({schemaVersion:1,backend:'claude',...d});
@@ -25,7 +25,7 @@
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});window.confirm=()=>true;`;
     const owner=app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,initializeTargetState,acceptClaudeTarget,renderTarget,blockClaudeTarget,reselectCurrentManager,wire};wire();initializeTargetState();';
     const ownerHTML=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(owner)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(owner)}<\/script></body>`);
     for(const id of ['editor-a','editor-b']){const frame=document.getElementById(id),ready=new Promise(r=>frame.onload=r);frame.srcdoc=ownerHTML;await ready;}
     const a=document.getElementById('editor-a').contentWindow,b=document.getElementById('editor-b').contentWindow;
     const apiA=a.fixture.api,apiB=b.fixture.api;a.document.getElementById('transcript').value='dictation in this pane 😀';b.document.getElementById('transcript').value='other pane dictation';

@@ -946,7 +946,9 @@ Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Tran
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
 directly; it began as a verbatim copy of the widget's prompts), the dictionary protect-list, Anthropic / OpenRouter / DeepInfra, thinking
 levels, retry, cancel and +30 s. Settings use the **same localStorage key names** as the widget, so they import
-1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind).
+1:1 (⚙ → Import settings; the panel shows the one-line console snippet to run in TypingMind). The shared
+provider/request engine is `static/refine-core.js` (`opcRefineCore`); `index.html` loads it after the defaults
+and before the PC page adapter, `app.js`, and other pages can load defaults + core without the PC page.
 
 The default system prompt **requests document formatting** (section 5): a `#` lead heading summarizing anything
 meaningful (none for a short, in-passing message), `##`/`###` section headings where a long narration, brain dump,

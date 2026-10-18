@@ -6,7 +6,7 @@
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,inspector,historyHTML,historyJS,historyCSS]=await Promise.all(['index.html','app.js','refine-defaults.js','tool-inspector.js','sessions.html','sessions.js','sessions.css'].map(read));
+    const [html,app,defaults,refineCore,inspector,historyHTML,historyJS,historyCSS]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js','sessions.html','sessions.js','sessions.css'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
@@ -51,7 +51,7 @@
     `;
     const frame=document.getElementById('pane');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,renderTarget,setBackend,send,wire,pollWatcher,refreshContext,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,renderTarget,setBackend,send,wire,pollWatcher,refreshContext,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(80);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),box=el('transcript');
     box.value='unsaved dictation 😀';box.focus();check('OpenCode has no Claude frame load or layout',!el('claude-sessions-frame').getAttribute('src')&&el('claude-viewer').hidden&&!d.body.classList.contains('claude-mode'));

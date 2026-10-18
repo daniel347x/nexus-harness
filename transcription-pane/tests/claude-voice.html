@@ -9,7 +9,7 @@
   const check=(name,passed)=>{rows.push({name,passed:!!passed});if(!passed)throw new Error(name);};
   try {
     const base=new URL('../static/',location.href), read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,inspector]=await Promise.all(['index.html','app.js','refine-defaults.js','tool-inspector.js'].map(read));
+    const [html,app,defaults,refineCore,inspector]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js'].map(read));
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const mock=`
       window.fixture={providers:[],contextReads:0,targetReads:0,copied:[],errors:[],failContext:false,replaceSource:false,defer:false,release:null};
@@ -52,7 +52,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
