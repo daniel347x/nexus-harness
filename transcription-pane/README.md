@@ -1187,11 +1187,13 @@ tailscale serve --bg http://127.0.0.1:9911 off
 tailscale serve status
 ```
 
-**Existing proxy caveat:** `/oc/*` already proxies to OpenCode with its server-side Basic auth
-and **has no origin gate**. Serve exposes that pre-existing route to the tailnet even while
-`pane-remote.json` is OFF. Generic static files also keep their existing policy. The new switch
-is not an all-path firewall; stopping the Serve mapping removes that remote mapping. A separate
-`/oc/*` origin guard is not shipped here. Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
+**The `/oc/*` OpenCode proxy is loopback same-origin only:** it forwards to OpenCode with the
+server-side Basic auth only for a single `127.0.0.1`/`localhost` Host on the pane's port, an
+absent or matching Origin, and no cross-site fetch (and grants no preflight). A Serve request
+carries the tailnet Host, so it is refused with 403 and never reaches OpenCode, whether or not
+`pane-remote.json` is ON. Generic static files keep their existing policy; the remote switch is
+not an all-path firewall, and stopping the Serve mapping removes the remote mapping entirely.
+Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
 ### Phone Manager page `/m`
 

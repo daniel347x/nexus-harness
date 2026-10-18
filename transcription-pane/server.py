@@ -1255,6 +1255,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._json(502, {"error": f"OpenCode unreachable: {e}"})
 
+    def _loopback_same_origin(self):
+        """One loopback Host (127.0.0.1/localhost on our port), Origin absent or that same origin, no cross-site fetch."""
+        host = self.headers.get("Host")
+        port = self.server.server_address[1]
+        return (host in (f"127.0.0.1:{port}", f"localhost:{port}") and
+                len(self.headers.get_all("Host", [])) == 1 and
+                self.headers.get("Origin") in (None, "http://" + host) and
+                len(self.headers.get_all("Origin", [])) <= 1 and
+                self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none"))
+
     # ---- routes
     def _route(self):
         path = urlsplit(self.path).path
@@ -1312,6 +1322,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(502, {"error": f"Send failed: {e}"})
         if self.path.startswith("/oc/"):
+            # The desktop pane's own OpenCode proxy: loopback same-origin only, so
+            # Tailscale Serve (or any non-loopback Host) never reaches OpenCode here.
+            if not self._loopback_same_origin():
+                return self._json(403, {"error": "OpenCode proxy is loopback same-origin only"})
             return self._proxy()
         if self.path.startswith("/api/active-session"):
             if self.command == "POST":
@@ -1336,15 +1350,8 @@ class Handler(BaseHTTPRequestHandler):
             elif rel in ("m", "m/"):
                 rel = "m.html"  # fixed phone page through the same Claude origin policy
         if rel in ("tool-record-text.js", "tool-preview-core.js"):
-            if rel == "tool-preview-core.js":
-                host = self.headers.get("Host")
-                port = self.server.server_address[1]
-                if (host not in (f"127.0.0.1:{port}", f"localhost:{port}") or
-                        len(self.headers.get_all("Host", [])) != 1 or
-                        self.headers.get("Origin") not in (None, "http://" + host) or
-                        len(self.headers.get_all("Origin", [])) > 1 or
-                        self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
-                    return self._json(403, {"error": "fixed loopback same-origin preview core only"})
+            if rel == "tool-preview-core.js" and not self._loopback_same_origin():
+                return self._json(403, {"error": "fixed loopback same-origin preview core only"})
             # One maintained browser snapshot/counting implementation, also packaged
             # with the extension, plus the one pure preview core. Fixed paths only;
             # no general outside-static access.
@@ -1363,6 +1370,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "history page grants no cross-origin preflight"})
         if urlsplit(self.path).path == "/tool-preview-core.js":
             return self._json(403, {"error": "preview core grants no cross-origin preflight"})
+        if urlsplit(self.path).path.startswith("/oc/"):
+            return self._json(403, {"error": "OpenCode proxy grants no cross-origin preflight"})
         if urlsplit(self.path).path.startswith("/api/claude/"):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path.startswith("/api/opencode/"):

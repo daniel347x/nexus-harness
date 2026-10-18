@@ -80,6 +80,29 @@ class HTTPIntegrityTests(unittest.TestCase):
             self.post("/oc/api/session/ses_offline/prompt", raw)
             self.assertEqual(self.received[-1][1], raw, "legacy proxy forwards exact raw bytes including whitespace")
 
+    def test_legacy_proxy_refuses_non_loopback_host_and_cross_origin(self):
+        port = self.base.rsplit(":", 1)[1]
+        cases = [{"Host": "host1.example.ts.net"},
+                 {"Origin": "https://host1.example.ts.net"},
+                 {"Sec-Fetch-Site": "cross-site"},
+                 {"Origin": "http://localhost:9899"}]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                before = len(self.received)
+                request = urllib.request.Request(self.base + "/oc/api/session/ses_offline/prompt", data=b"{}",
+                                                 headers={"Content-Type": "application/json", **extra}, method="POST")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(request, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                self.assertEqual(len(self.received), before, "nothing reaches OpenCode")
+        request = urllib.request.Request(self.base + "/oc/api/session", method="OPTIONS")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+        # Same-origin loopback (the desktop pane) still passes.
+        self.assertEqual(self.post("/oc/api/session/ses_offline/prompt", b"{}"), {"data": {"id": "offline-id"}})
+        self.assertTrue(port)
+
 
 if __name__ == "__main__":
     unittest.main()
