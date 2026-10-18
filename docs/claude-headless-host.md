@@ -655,7 +655,8 @@ attention (escalation, blocked recovery, launch never ready, input never complet
 (ownership or host unreachable; never "done") · 6 Max quota high · 7 seat cap · 8 no usable host ·
 9 a Manager's doorbell handed over. `oc_seat.sh wait` is one interface for both backends: an OpenCode
 target gives 0 / 2 / 5 (the server cannot be read: never "still running") / 1 (no such session, or
-deleted) the same way; 4 is Claude-only (OpenCode has no escalations or host recoveries).
+deleted) the same way; 4 is Claude-only (OpenCode has no escalations or host recoveries), and a
+socket doorbell's (below).
 
 **One Manager holds a doorbell at a time** (`scripts/oc_doorbell.py`). `wait` tells its caller from
 its process ancestry: the nearest ancestor is this Claude Code process (`CLAUDE_PID`, its host
@@ -671,6 +672,24 @@ Manager arming or re-arming under a newer Manager's claim is refused with the sa
 start times (`first_launched_at`, `time.created`), not the `.oc_config.json` number, which names the
 newest session; that number (or `--session NNN`) is only the label. Conductors, seats, workers,
 helpers and terminals are never registered, never closed and never close a Manager's.
+
+**A doorbell on a socket** (`scripts/oc_socket_wait.py`): `oc_seat.sh wait --socket "[ap:JOB]"
+[--max N] [--keep-others] [--force]` waits on whatever job a socket names, so any session can ring
+one even on an earlier Manager's own `manager-quick` subagent, which has no id. Same exit codes and
+output shape as an id wait (1 = no such socket); the one-Manager registry is keyed by the socket.
+The first case that applies: (1) sessions on the socket (`oc_seat.sh socket`): the id wait on the
+newest one, a busy one first; (2) an OpenCode Manager's `manager-quick` child started since the
+socket was created whose first prompt names the socket: the id wait on it; (3) otherwise (a Claude
+Code `manager-quick` child) the socket note itself, **one `node.read` every 90 s**, nothing heavier.
+Done (0) = the newest marker heading is a `## Result` or a PARTIAL (a `## Continuation` after it
+means the work resumed) and the note is unchanged on the next read, then a done line, the Max quota
+line, a rule and the section's last 1500 characters. Liveness comes from the host's live Manager
+records: a background `local_agent` task started since the socket was created (Bash waiters are
+`local_bash` and ignored), unsettled background tasks, or the Manager's own turn open. No Result and
+none of those on two reads 90 s apart (and still no session on the socket; a socket under 10
+minutes old is still starting) = 4 needs attention. That signal cannot tell one subagent from
+another, so it only ever says "needs attention", never "done". A socket or host that cannot be
+read (or an OpenCode server that cannot be, while an OpenCode child is possible) = 5 at `--max`.
 
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is

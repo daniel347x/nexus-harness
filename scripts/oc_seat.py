@@ -57,6 +57,14 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              Session's waiter on the same target, which exits 9 HANDED OVER
                                                              (--keep-others: leave it); an earlier Manager is refused, 9
                                                              (--force: arm anyway). Every other caller: unchanged
+  wait    --socket "[ap:JOB]" [--max 540] [--keep-others] [--force]
+                                                           → the same doorbell on a job's socket (oc_socket_wait.py): its
+                                                             newest session by id; else an OpenCode Manager's manager-quick
+                                                             child naming it; else (a Claude manager-quick child, no id)
+                                                             the note, read every 90 s: 0 once a ## Result or PARTIAL has
+                                                             landed and the note is unchanged on the next read · 4 no
+                                                             Result and no Manager left that could write one · 1 no such
+                                                             socket; 2, 5 and 9 as above
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
           [--model anthropic/M]                            (cc-… only: switch the same conversation's model first)
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
@@ -128,6 +136,7 @@ from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
+import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -1523,10 +1532,24 @@ def cmd_dispatch(a) -> int:
 #   comment=`oc_seat socket "[ap:S]"`: every session ever started on one socket (quick, fork, seat or helper; OpenCode and Claude), busy or idle, newest first, from the session metadata and the Claude host's records: how a resumed quick-program Conductor finds a worker whose id was never recorded.,
 # ]
 def cmd_socket(a) -> int:
-    core = ap_core(a.socket) or a.socket
     ok, status = oc_status()
+    rows = socket_rows(a.socket, oc_sessions(), ok, status)
+    if not ok:
+        print("⚠️  could not read /api/session/active: busy or idle is unknown for every OpenCode row below")
+    if not rows:
+        print(f"(no session was ever started on {a.socket})")
+        return 0
+    for created, sid, state, kind, title in rows:
+        print(f"{sid} · {state} · {kind} · created {hms(created)} · {title[:90]}")
+    return 0
+
+
+def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> list[tuple]:
+    """Every session ever started on one socket, both backends, newest first: (created ms, id, BUSY · idle · ?, kind,
+    title). `sessions`/`ok`/`status` are OpenCode's list and /api/session/active (oc_status)."""
+    core = ap_core(socket) or socket
     rows = []
-    for s in oc_sessions():
+    for s in sessions:
         md = s.get("metadata") or {}
         on = md.get("socket") or ""
         if on and (ap_core(on) or on) == core:
@@ -1535,22 +1558,15 @@ def cmd_socket(a) -> int:
             state = ("BUSY" if s["id"] in status else "idle") if ok else "?"
             rows.append(((s.get("time") or {}).get("created") or 0, s["id"], state, f"{md.get('kind') or '?'}{flavour}",
                          s.get("title") or ""))
-    for c in claude_sessions_on_socket(a.socket):
+    for c in claude_sessions_on_socket(socket):
         created = int(float(c.get("created") or 0) * 1000)          # host records: epoch seconds
         lab = c.get("labels") or {}
         flavour = " · quick" if c.get("quick") else (f" · fresh {lab.get('seat_role') or ''}".rstrip() if lab.get("fresh")
                                                     else "")
         rows.append((created, c["id"], "BUSY" if c.get("busy") else "idle",
                      f"{c.get('kind') or '?'}{flavour} · Claude Code", c.get("title") or ""))
-    if not ok:
-        print("⚠️  could not read /api/session/active: busy or idle is unknown for every OpenCode row below")
-    if not rows:
-        print(f"(no session was ever started on {a.socket})")
-        return 0
     rows.sort(key=lambda r: r[0], reverse=True)
-    for created, sid, state, kind, title in rows:
-        print(f"{sid} · {state} · {kind} · created {hms(created)} · {title[:90]}")
-    return 0
+    return rows
 
 
 def claude_sessions_on_socket(socket: str) -> list[dict]:
@@ -1725,35 +1741,40 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
 #   kind=ast,
 #   comment=One wait for either backend: a cc- id → oc_claude.wait (0 done · 2 running · 4 needs attention · 5 UNKNOWN, never done); anything else → the OpenCode do_wait.,
 # ]
-def wait_any(sid: str, max_s: int) -> int:
+def wait_any(sid: str, max_s: int, superseded=None) -> int:
     """`wait` for any session id: a Claude one (`cc-…`) through the Claude host, else OpenCode's do_wait."""
     if oc_backend.is_claude_handle(sid):
         with claude_hints():
-            return oc_claude.wait(sid, max_s=max_s)
-    return do_wait(sid, max_s)
+            return oc_claude.wait(sid, max_s=max_s, superseded=superseded)
+    return do_wait(sid, max_s, superseded=superseded)
 
 
 # @beacon[
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID [--max] [--keep-others] [--force]`: one doorbell for either backend. A Manager caller (oc_doorbell.identify_caller) registers its waiter: it closes earlier Managers' waiters on the target, is refused (9) under a newer Manager's claim, and exits 9 when handed over; every other caller waits exactly as before.,
+#   comment=`oc_seat wait SID | --socket "[ap:JOB]" [--max] [--keep-others] [--force]`: one doorbell for either backend, or for a socket (socket_wait). A Manager caller (oc_doorbell.identify_caller) registers its waiter on the target (the session id, or the socket): it closes earlier Managers' waiters there, is refused (9) under a newer Manager's claim, and exits 9 when handed over; every other caller waits exactly as before.,
 # ]
 def cmd_wait(a) -> int:
-    claude = oc_backend.is_claude_handle(a.sid)
-    sid = a.sid if claude else resolve_sid(a.sid)
+    if bool(a.sid) == bool(a.socket):
+        raise SystemExit("❌ wait takes one target: a session id (ses_… or cc-…) or --socket \"[ap:JOB]\""
+                         + (", not both" if a.sid else ""))
+    claude = bool(a.sid) and oc_backend.is_claude_handle(a.sid)
+    sid = None if a.socket else a.sid if claude else resolve_sid(a.sid)
     caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
     if note:
         print(note, flush=True)
     bell = None
     if caller:
-        bell = oc_doorbell.arm(oc_claude.exact_id(sid) if claude else sid, caller,
-                               keep_others=a.keep_others, force=a.force)
+        target = (oc_socket_wait.canonical(a.socket) if a.socket else oc_claude.exact_id(sid) if claude else sid)
+        bell = oc_doorbell.arm(target, caller, keep_others=a.keep_others, force=a.force)
         for line in bell.lines:
             print(line, flush=True)
         if bell.refused:
             return oc_backend.EXIT_HANDED_OVER
     try:
+        if a.socket:
+            return socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None)
         if claude:
             with claude_hints():
                 return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None)
@@ -1761,6 +1782,98 @@ def cmd_wait(a) -> int:
     finally:
         if bell:
             bell.disarm()
+
+
+def _socket_sessions(label: str) -> tuple[list[dict], bool, dict, str | None]:
+    """OpenCode's sessions and busy map for a socket wait: (sessions, active known, status, why unknown)."""
+    try:
+        sessions = oc_sessions()
+    except Exception as e:  # noqa: BLE001  — a restart or an outage: its sessions on the socket are not known
+        why = f"the OpenCode server could not be read ({str(e).splitlines()[0][:160] if str(e) else type(e).__name__})"
+        print(f"❓ {label}: {why}; an OpenCode session on this socket cannot be ruled out", flush=True)
+        return [], False, {}, why
+    ok, status = oc_status()
+    return sessions, ok, status, None
+
+
+def _socket_delegate(label: str, sid: str, why: str, max_s: int, superseded) -> int:
+    print(f"🔔 {label}: {why}; waiting on {sid}", flush=True)
+    code = wait_any(sid, max_s, superseded=superseded)
+    if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
+        print(f"   (a socket doorbell: re-arm it as `{SEAT_HINT} wait --socket \"{label}\" --max {max_s}`)")
+    return code
+
+
+def _socket_pick(label: str, socket: str, listing: tuple, max_s: int, superseded) -> int | None:
+    """Case 1: sessions on the socket → the id wait on the newest busy one, else the newest; None when there is none."""
+    sessions, ok, status, _ = listing
+    rows = socket_rows(socket, sessions, ok, status)
+    if not rows:
+        return None
+    busy = [r for r in rows if r[2] == "BUSY"]
+    _, sid, state, kind, _ = (busy or rows)[0]
+    return _socket_delegate(label, sid, f"{len(rows)} session(s) on this socket, the newest {'busy ' if busy else ''}"
+                            f"one is {kind} ({state.lower()})", max_s, superseded)
+
+
+def _manager_subagents(since: float | None, opencode_unknown: str | None):
+    """Case 3's liveness: the Claude host's live Manager conversations that may still run the job's subagent."""
+    def holders() -> list[tuple[str, str]]:
+        if opencode_unknown:
+            raise RuntimeError(opencode_unknown)                 # an OpenCode subagent cannot be ruled out
+        try:
+            host = oc_claude.connect(require_seats=False)
+        except oc_backend.SeatError as e:
+            if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
+                return []                                         # no Claude host at all: no Claude Manager either
+            raise
+        return oc_socket_wait.subagent_holders(host.call("list"), since)
+    return holders
+
+
+def _socket_quota() -> str | None:
+    try:
+        return oc_claude._quota(oc_claude.connect(require_seats=False))
+    except oc_backend.SeatError:
+        return None
+
+
+# @beacon[
+#   id=oc-seat@socket_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat wait --socket "[ap:JOB]"`: the socket doorbell, by what the socket names (first that applies): sessions on it → the id wait on the newest (busy first) · an OpenCode Manager's manager-quick child whose first prompt names it → the id wait on that · else (a Claude manager-quick child, no id) oc_socket_wait.watch on the note (one read per 90 s; done only from the socket). Same exit codes and output as an id wait; 1 no such socket.,
+# ]
+def socket_wait(socket: str, max_s: int, superseded=None) -> int:
+    """The socket doorbell (oc_socket_wait's docstring has the three cases and the done rule)."""
+    label = socket = oc_socket_wait.canonical(socket)        # `ap:JOB`, `[ap:job]` … all match the sessions' `[ap:JOB]`
+    listing = _socket_sessions(label)
+    picked = _socket_pick(label, socket, listing, max_s, superseded)
+    if picked is not None:
+        return picked
+    try:
+        created = oc_socket_wait.socket_created(socket)
+    except oc_socket_wait.SocketGone as e:
+        raise SystemExit(f"❌ no such socket {label}: {e}") from None
+    except Exception as e:  # noqa: BLE001  — watch reads it again and says UNKNOWN if it still cannot
+        created = None
+        print(f"❓ {label}: the socket's creation time could not be read ({str(e).splitlines()[0][:160]})", flush=True)
+    sessions, opencode_unknown = listing[0], listing[3]
+    child = None
+    if not opencode_unknown:
+        try:
+            child = oc_socket_wait.opencode_quick_child(socket, sessions, since=created)
+        except Exception as e:  # noqa: BLE001
+            opencode_unknown = f"the OpenCode server could not be read ({str(e).splitlines()[0][:160]})"
+        if child:
+            return _socket_delegate(label, child, "an OpenCode Manager's manager-quick child is on this socket", max_s,
+                                    superseded)
+
+    def recheck(remaining: float) -> int | None:
+        return _socket_pick(label, socket, _socket_sessions(label), int(remaining), superseded)
+    return oc_socket_wait.watch(socket, max_s, read=lambda: oc_socket_wait.read_socket(socket),
+                                holders=_manager_subagents(created, opencode_unknown), created=created,
+                                quota=_socket_quota, recheck=recheck, superseded=superseded, hint=SEAT_HINT)
 
 
 # @beacon[
@@ -2061,9 +2174,13 @@ def main() -> int:
     d.set_defaults(fn=cmd_dispatch)
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)
-    w = sub.add_parser("wait", help="wait for a session (ses_… or cc-…): 0 done · 2 still running · 5 UNKNOWN (never "
-                       "done) · 9 a Manager's doorbell handed over; a cc- id also 4 needs attention")
-    w.add_argument("sid"); w.add_argument("--max", type=int, default=540)
+    w = sub.add_parser("wait", help="wait for a session (ses_… or cc-…), or with --socket for the job on a socket (a "
+                       "Manager's manager-quick subagent included): 0 done · 2 still running · 5 UNKNOWN (never done) · "
+                       "9 a Manager's doorbell handed over; a cc- id or a socket also 4 needs attention")
+    w.add_argument("sid", nargs="?", help="the session id; omit it with --socket")
+    w.add_argument("--socket", help="wait on the job whose socket this is (\"[ap:JOB]\"): its sessions by id, else its "
+                   "note read every 90 s until a ## Result or PARTIAL lands")
+    w.add_argument("--max", type=int, default=540)
     w.add_argument("--keep-others", action="store_true", help="a Manager's waiter: leave earlier Manager Sessions' "
                    "doorbells on this target running (default: close them)")
     w.add_argument("--force", action="store_true", help="a Manager's waiter: arm even though a newer Manager Session "
