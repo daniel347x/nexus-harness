@@ -641,7 +641,7 @@ every journal key (originals included) is downloaded as a file and kept in this 
 `pane_claude_journal_disposition_v1`, and only then is the journal cleared; with no copy possible it
 refuses. Nothing is resent.
 Each execution+generation has its own journal bounded to 4 MiB serialized UTF-16, with space
-reserved for compact receipt metadata; origin-wide keys are reference indexes. Receipt text is
+reserved for compact receipt metadata; origin-wide reference indexes merge other same-profile tabs' stored slots. Receipt text is
 referenced, not duplicated. Legacy single-operation journals are preserved/migrated, not cleared.
 The existing originals bound remains 2 MiB.
 
@@ -650,7 +650,8 @@ POST success or pipe write never clears the editor. Only the exact durable UUID/
 replay ACK (for a steer: its durable native `queued` receipt) can clear the unchanged draft on the
 same target/revisions/page. An edit (even away
 and back), retarget, backend change or reload keeps it. Last-sent/full originals remain available.
-Draft clear is itself persisted/read back before clearing the visible box. Completion is a turn
+Send flushes this tab's pending draft save before journaling; a failed flush retains the box without blocking Send.
+Draft clear requires the stored draft still to equal the sent original, and is itself persisted/read back before clearing the visible box. Completion is a turn
 receipt, not task acceptance or proof that background tools stopped.
 
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
@@ -674,7 +675,8 @@ so, and a Send's status line adds the warning; Re-check settings verifies. Effec
 correlated control receipt are shown.
 The model/thinking badge says **applied** only when `controls_effective` and
 `setting_control_state: applied` agree with a verified observation; otherwise it
-says **pending**, never treating the dropdown's requested selection as applied.
+says **pending**, never treating the dropdown's requested selection as applied. Idle dropdowns follow changed
+verified applied readbacks; an unapplied local choice or in-flight/unsettled control is preserved across polls.
 Model switches can invalidate cache; no simulated TUI dialog/global default writes. Polls only observe
 host state/receipts; their 12 s observer budget never cancels host work or native control waits.
 Measured previous-call context is available under supervision; unattended seats remain later work.
@@ -1051,7 +1053,9 @@ Save an oversized original externally and work in smaller pieces. Settings/API k
 
 This is browser-profile/origin-local recovery, **not an archive or server backup**: `localhost:9911` and
 `127.0.0.1:9911` have separate storage, browser-data clearing/private-mode shutdown can remove it, and repeated
-work evicts older entries. Use one pane tab; concurrent tabs are not a transactional archive. Copy/export important
+work evicts older entries. Alternating same-profile pane tabs retain each other's journal references, and an old
+Send acknowledgement cannot erase another tab's changed stored draft; originals are still bounded, not a
+transactional multi-tab archive or synchronized unsent edits. Copy/export important
 brain dumps to a file. Unsaved dictation before any Refine/Send still depends on the ordinary debounced draft save.
 No earlier lost originals can be reconstructed by this update.
 

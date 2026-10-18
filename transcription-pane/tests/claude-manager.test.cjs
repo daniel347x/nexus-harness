@@ -56,6 +56,55 @@ test('registered Manager capability is accepted; workers cannot borrow writable 
   assert.equal(f.api.validatedClaudeTarget(env,t.targetRef).capabilities.nativeInput,true);
   for(const role of ['worker','helper','conductor','base'])assert.throws(()=>f.api.validatedClaudeTarget({...env,targetInfo:{...t,role}},t.targetRef));
 });
+test('F2: idle controls follow changed verified model/effort for the same target, adding an absent model',async()=>{
+  const f=setup(); f.server.live.setting_control_state='applied'; await f.api.pollClaudeManager();
+  const choicesFor=f.api.state.claudeChoicesFor;
+  f.server.live.controls_effective={model:'new-native-model',effort:'max'};
+  await f.api.pollClaudeManager();
+  assert.equal(f.api.state.claudeChoicesFor,choicesFor);
+  assert.equal(f.el('claude-model').value,'new-native-model'); assert.equal(f.el('claude-effort').value,'max');
+  assert.ok(f.el('claude-model').options.some(o=>o.value==='new-native-model'));
+  assert.match(f.el('claude-effective').textContent,/new-native-model · thinking max · applied/);
+  assert.equal(controlPosts(f).length,0); assert.equal(posts(f).length,0);
+});
+test('F2: local unapplied choices survive repeated unchanged and changed verified polls',async()=>{
+  const f=setup(); f.server.live.setting_control_state='applied'; await f.api.pollClaudeManager();
+  f.el('claude-model').value='my-unapplied-model'; f.el('claude-effort').value='low';
+  for (let i=0;i<2;i++) await f.api.pollClaudeManager();
+  f.server.live.controls_effective={model:'external-applied-model',effort:'max'};
+  for (let i=0;i<2;i++) await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-model').value,'my-unapplied-model'); assert.equal(f.el('claude-effort').value,'low');
+  assert.match(f.el('claude-effective').textContent,/external-applied-model · thinking max · applied/);
+  assert.equal(controlPosts(f).length,0);
+});
+test('F2: in-flight/unsettled control preserves choices; settled readback follows without a false dirty edit',async()=>{
+  const f=setup(); f.server.live.setting_control_state='applied'; await f.api.pollClaudeManager();
+  f.api.state.claudeControlSending=true;
+  f.server.live.controls_effective={model:'external-model',effort:'low'}; await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-model').value,'claude-sonnet-5-5');
+  f.api.state.claudeControlSending=false;
+  await f.api.controlClaude('apply_effort','max');
+  f.server.live.controls_effective={model:'external-model',effort:'max'}; await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-model').value,'claude-sonnet-5-5');
+  Object.assign(f.server.controls.get(f.api.state.claudeControl.requestId),{state:'applied',applied:true});
+  await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-model').value,'external-model'); assert.equal(f.el('claude-effort').value,'max');
+});
+test('F3: host pending-message reason does not claim another device’s message is this browser’s',()=>{
+  const f=setup(); f.server.live.pending_message_uuids=['other-device-message'];
+  assert.equal(f.api.claudeBusy(f.server.live),'the Manager is still answering a previous message');
+  assert.equal(f.api.claudeSteerBlock(f.server.live),'');
+});
+test('F2: applied local model choice settles while a native effort change follows; target changes discard old choices',async()=>{
+  const f=setup(); f.server.live.setting_control_state='applied'; await f.api.pollClaudeManager();
+  f.el('claude-model').value='my-applied-model'; await f.api.controlClaude('set_model','my-applied-model');
+  Object.assign(f.server.controls.get(f.api.state.claudeControl.requestId),{state:'applied',applied:true});
+  f.server.live.controls_effective={model:'my-applied-model',effort:'low'}; await f.api.pollClaudeManager();
+  assert.equal(f.el('claude-model').value,'my-applied-model'); assert.equal(f.el('claude-effort').value,'low');
+  f.el('claude-model').value='unapplied'; f.api.state.claudeTarget={...f.t,generation:2};
+  f.api.renderClaudeManager();
+  assert.equal(f.el('claude-model').value,'my-applied-model'); assert.equal(f.el('claude-effort').value,'low');
+});
 test('long Unicode/multiline full original and exact submission are journaled before one POST; acceptance never clears',async()=>{
   const f=setup(),full=' \n'+('🧭 café 漢字\n\nlong paragraph\t😀\r\n'.repeat(4500))+'THE-TAIL\n ';
   f.box.value=full;

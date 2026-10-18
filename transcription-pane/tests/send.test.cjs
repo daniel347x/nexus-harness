@@ -12,12 +12,14 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
   const box = { value: 'hello\n\nworld', focus() {} }, button = {};
   const writes = [], confirmations = [], statuses = [], storage = {};
   const state = { draftRevision: 0, target: { id: 'ses_fixture', title: 'fixture', agent: 'manager' }, targetSource: source, watcher: { revision: 3 } };
-  let draftSaves = 0;
+  let draftClears = 0;
   const ctx = {
     state, $: id => id === 'transcript' ? box : button,
     status: (s, kind) => statuses.push([s, kind]),
     confirm: s => { confirmations.push(s); return confirm(s); },
-    ls: { get: () => mode, set: (k, v) => { storage[k] = v; } }, K: { targetMode: 'mode', lastSent: 'last' },
+    ls: { get: k => k === 'mode' ? mode : storage[k] ?? null,
+      set: (k, v) => { storage[k] = v; if (k === 'draft' && v === '') draftClears++; } },
+    K: { targetMode: 'mode', lastSent: 'last', draft: 'draft' }, draftTimer: null,
     oc: async (method, route) => {
       assert.equal(method, 'GET'); assert.equal(route, '/api/session/active');
       if (activeHook) await activeHook(state);
@@ -31,11 +33,16 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
     },
     navigator: { clipboard: { writeText: async () => {} } },
     retainOriginal: () => true, copyText: async () => true,
-    saveDraft: () => { draftSaves++; return true; }, setTimeout: () => {}, refreshContext: () => {},
+    setTimeout: () => {}, clearTimeout() {}, refreshContext: () => {},
   };
-  const changed = app.indexOf('function draftChanged() {');
-  vm.createContext(ctx); vm.runInContext(app.slice(changed, app.indexOf('\n}', changed)+2)+'\n'+app.slice(start, end), ctx);
-  return { ctx, box, button, writes, confirmations, statuses, storage, saves: () => draftSaves };
+  // Lift the real persistence helpers too: the ordinary Send-time flush is not
+  // a destructive clear, and clearSavedDraft must read the actual saved original.
+  const helpers = ['draftChanged','saveDraft','clearSavedDraft'].map(name=>{
+    const from = app.indexOf('function '+name+'() {') >= 0 ? app.indexOf('function '+name+'() {') : app.indexOf('function '+name+'(original) {');
+    assert.ok(from >= 0); return app.slice(from,app.indexOf('\n}',from)+2);
+  }).join('\n');
+  vm.createContext(ctx); vm.runInContext(helpers+'\n'+app.slice(start, end), ctx);
+  return { ctx, box, button, writes, confirmations, statuses, storage, clears: () => draftClears };
 }
 
 test('normal Send carries session authority, preserves paragraphs and clears draft only on success', async () => {
@@ -43,12 +50,13 @@ test('normal Send carries session authority, preserves paragraphs and clears dra
   assert.deepEqual(p.writes[0], { text: 'hello\n\nworld', sessionId: 'ses_fixture', targetMode: 'follow', watcherRevision: 3 });
   assert.equal(p.box.value, ''); assert.equal(p.storage.last, 'hello\n\nworld');
   assert.match(p.statuses.at(-1)[0], /thinking xhigh/);
-  assert.equal(p.saves(), 1); assert.equal(p.button.disabled, false);
+  assert.equal(p.clears(), 1); assert.equal(p.button.disabled, false);
   assert.equal(p.ctx.state.draftRevision,1);
 });
 test('failed switch retains transcript and lastSent, never falls back to /oc prompt', async () => {
   const p = pane({ error: 'thinking switch failed; prompt NOT sent' }); await p.ctx.send();
-  assert.equal(p.box.value, 'hello\n\nworld'); assert.equal(p.saves(), 0); assert.equal(p.storage.last, undefined);
+  assert.equal(p.box.value, 'hello\n\nworld'); assert.equal(p.clears(), 0); assert.equal(p.storage.last, undefined);
+  assert.equal(p.storage.draft,'hello\n\nworld'); // ordinary Send-time debounce flush, not a clear
   assert.match(p.statuses.at(-1)[0], /switch failed.*still in the box/);
 });
 test('queued Send explicitly warns that selector will not be applied', async () => {
@@ -86,5 +94,5 @@ test('duplicate hotkeys cannot send twice while awaiting active status', async (
 });
 test('draft edited while Send is in flight is not erased', async () => {
   const p = pane({ sendHook: box => { box.value = 'new dictation'; } }); await p.ctx.send();
-  assert.equal(p.box.value, 'new dictation'); assert.equal(p.saves(), 0);
+  assert.equal(p.box.value, 'new dictation'); assert.equal(p.clears(), 0);
 });

@@ -80,8 +80,9 @@ test('quota failure after successful Send is not misreported as send failure; re
   let p; p = pane({ fetchHook: (ctx, url) => { if (url === '/api/send') p.failWrites(); } });
   p.box.value = original; p.api.state.target = { id: 'ses_fixture', title: 'fixture' };
   await p.api.send();
-  assert.equal(p.box.value, ''); assert.equal(p.api.readOriginals()[0].text, original);
-  assert.match(p.el('status').textContent, /sent.*last-sent shortcut not saved.*cleared draft NOT saved/);
+  assert.equal(p.box.value, original); assert.equal(p.api.readOriginals()[0].text, original);
+  assert.equal(p.storage.get(p.api.K.draft),original);
+  assert.match(p.el('status').textContent, /sent.*last-sent shortcut not saved.*draft NOT cleared/);
   assert.doesNotMatch(p.el('status').textContent, /send failed/);
 });
 

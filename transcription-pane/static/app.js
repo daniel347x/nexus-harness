@@ -1364,18 +1364,42 @@ async function claudeRequest(url, body, budgetMs = 12000) {
     return data;
   } finally { clearTimeout(timer); }
 }
+function readClaudeJournals(key) {
+  const raw = ls.get(key); if (!raw) return new Map();
+  const saved = JSON.parse(raw), id = key === K.claudeSend ? 'messageUuid' : 'requestId';
+  const operations = saved.schemaVersion === 2 ? (() => {
+    if (!Array.isArray(saved.slots) || new Set(saved.slots).size !== saved.slots.length || saved.slots.some(s=>typeof s !== 'string' || !/^cc-[0-9a-f-]{36}\/[1-9][0-9]*$/.test(s))) throw new Error('invalid native journal references; preserve storage');
+    return saved.slots.map(slot=>{const op=JSON.parse(ls.get(key+':'+slot,'null'));if(!op || claudeOperationKey(op.target)!==slot)throw new Error('native journal reference missing or changed; preserve storage');return op;});
+  })() : [saved];
+  for (const op of operations) {
+    const t = op.target;
+    if (op.schemaVersion !== 1 || !t || !isClaudeManager(t) || !targetRefValid(t.targetRef) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(op[id] || '') ||
+        (key === K.claudeSend && (typeof op.original !== 'string' || typeof op.submitted !== 'string' || !op.submitted || !op.frozen)) ||
+        (key === K.claudeControl && !['set_model','apply_effort','interrupt'].includes(op.operation))) {
+      throw new Error('invalid saved native operation; preserve storage and inspect receipts before Send');
+    }
+  }
+  return new Map(operations.map(op=>[claudeOperationKey(op.target),op]));
+}
+// @beacon[
+//   id=opc-pane@saveClaudeJournal,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Saves and reads back a bounded execution/generation journal; validates and merges the latest stored references with local/legacy slots so alternating tabs retain each other's recovery; corrupt references still refuse before Send.,
+// ]
 function saveClaudeJournal(key, value) {
-  // Each execution/generation owns its own bounded journal. The origin-wide key
-  // is only a reference index; uncertain old-target text is never overwritten.
   const slot = claudeOperationKey(value.target), storageKey = key+':'+slot;
   const encoded = JSON.stringify(value);
   if (encoded.length*2 + (!value.receipt ? 16384 : 0) > 4*1024*1024) throw new Error('native operation journal exceeds browser recovery bound; save externally');
-  const map = journalMap(key), slots = [...new Set([...map.keys(),slot])];
+  const map = journalMap(key), stored = readClaudeJournals(key);
+  const merged = new Map([...stored,...map]);
+  const slots = [...new Set([...merged.keys(),slot])];
   const index = JSON.stringify({schemaVersion:2,slots});
   if (index.length*2 > 4*1024*1024) throw new Error('native journal reference index exceeds recovery bound; preserve storage');
   // Migrate legacy entries before replacing their reference index. A failed
   // migration leaves the old v1 recovery record in place and prevents the POST.
-  for (const [oldSlot,old] of map) if (oldSlot !== slot && ls.get(key+':'+oldSlot) === null) {
+  for (const [oldSlot,old] of merged) if (oldSlot !== slot && ls.get(key+':'+oldSlot) === null) {
     const prior = JSON.stringify(old); ls.set(key+':'+oldSlot,prior);
     if (ls.get(key+':'+oldSlot) !== prior) throw new Error('native legacy journal migration readback failed');
   }
@@ -1386,21 +1410,9 @@ function saveClaudeJournal(key, value) {
 }
 function initializeClaudeJournal() {
   try {
-    for (const [key,field,id] of [[K.claudeSend,'claudeSend','messageUuid'],[K.claudeControl,'claudeControl','requestId']]) {
-      const raw = ls.get(key); if (!raw) continue;
-      const saved = JSON.parse(raw);
-      const operations = saved.schemaVersion === 2 ? (() => {
-        if (!Array.isArray(saved.slots) || new Set(saved.slots).size !== saved.slots.length || saved.slots.some(s=>typeof s !== 'string' || !/^cc-[0-9a-f-]{36}\/[1-9][0-9]*$/.test(s))) throw new Error('invalid native journal references; preserve storage');
-        return saved.slots.map(slot=>{const op=JSON.parse(ls.get(key+':'+slot,'null'));if(!op || claudeOperationKey(op.target)!==slot)throw new Error('native journal reference missing or changed; preserve storage');return op;});
-      })() : [saved];
-      for (const op of operations) {
+    for (const [key,field] of [[K.claudeSend,'claudeSend'],[K.claudeControl,'claudeControl']]) {
+      for (const op of readClaudeJournals(key).values()) {
       const t = op.target;
-      if (op.schemaVersion !== 1 || !t || !isClaudeManager(t) || !targetRefValid(t.targetRef) ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(op[id] || '') ||
-          (field === 'claudeSend' && (typeof op.original !== 'string' || typeof op.submitted !== 'string' || !op.submitted || !op.frozen)) ||
-          (field === 'claudeControl' && !['set_model','apply_effort','interrupt'].includes(op.operation))) {
-        throw new Error('invalid saved native operation; preserve storage and inspect receipts before Send');
-      }
       // Saved flags are not fresh receipt evidence. Never clear a restored draft from an old page.
       // Older v1 receipts duplicated the text. Keep its exact operation texts once.
       if (field === 'claudeSend' && op.receipt) { delete op.receipt.original; delete op.receipt.submitted; }
@@ -1418,7 +1430,7 @@ function currentClaudeOperation(op) {
 //   id=opc-pane@claudeBusy,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Send gate mirrors the host's own-turn rule: background agents/tasks (native running after the primary result) and a subagent's permission prompts never block; the Manager's own turn, retries, recovery and unknown state do, with a plain-words reason.,
+//   comment=Send gate mirrors the host's own-turn rule: background agents/tasks and subagent permission prompts never block; own turns/retries/unknown state give a plain reason without claiming another device's pending message belongs to this browser.,
 // ]
 function claudeBusy(s) {
   if (!s) return '';
@@ -1433,7 +1445,7 @@ function claudeBusy(s) {
     Object.values(s.pending_native_requests).some(r => !r || typeof r !== 'object' || typeof r.agent_id !== 'string');
   // A scheduled automatic recovery is no turn: Dan's Send replaces its `continue` (the host
   // cancels it), and only a recovery already sending is refused, by the host itself.
-  return s.pending_message_uuids?.length ? 'the Manager is still answering your previous message' :
+  return s.pending_message_uuids?.length ? 'the Manager is still answering a previous message' :
     s.native_retry_active ? 'Claude Code is retrying a failed request' :
     native === 'requires_action' && !closed ? 'the Manager is waiting for a permission answer' :
     native === 'running' && !closed ? 'the Manager is working on its own turn' :
@@ -1462,7 +1474,7 @@ function claudeRecoveryNote(s) {
 //   id=opc-pane@renderClaudeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager model/thinking badge claims applied only from verified effective readback and applied control state; pending/requested choices never masquerade as native settings; settings the host cannot verify read ⚠ settings unverified (Send goes through) and open incidents list with Resolve.,
+//   comment=Verified native model/thinking readback updates idle dropdowns but preserves local unapplied choices and in-flight controls; the badge never calls a requested choice applied; unverifiable settings keep Send open and incidents list with Resolve.,
 // ]
 function renderClaudeManager() {
   const panel = $('claude-manager-panel'); if (!panel) return;
@@ -1476,11 +1488,27 @@ function renderClaudeManager() {
   // goes through, and the pane says so plainly (a positive mismatch still blocks, host-side).
   const unverified = !verified && s?.settings_unverified === true && !s.settings_mismatch && !observed?.error;
   const choicesFor = manager ? state.claudeTarget.executionId+'/'+state.claudeTarget.generation : null;
-  if (verified && state.claudeChoicesFor !== choicesFor) {
-    const model = $('claude-model');
-    if (model.options && ![...model.options].some(o=>o.value === applied.model)) model.add(new Option(applied.model,applied.model));
-    model.value = applied.model; $('claude-effort').value = applied.effort;
-    state.claudeChoicesFor = choicesFor;
+  if (verified) {
+    const model = $('claude-model'), effort = $('claude-effort'), previous = state.claudeAppliedChoices;
+    const fresh = state.claudeChoicesFor !== choicesFor || !previous;
+    // Compare against the last choices WE populated, not against a moving readback:
+    // a deferred poll/control must not turn an idle, old display into a local edit.
+    const pending = state.claudeControlSending || pendingClaudeControl();
+    // A now-applied local selection is no longer dirty. Reconcile each field so
+    // applying a model can also follow an effort changed by that native switch.
+    if (!fresh && !pending) {
+      if (model.value === applied.model) previous.choiceModel = applied.model;
+      if (effort.value === applied.effort) previous.choiceEffort = applied.effort;
+    }
+    const dirty = !fresh && (model.value !== previous.choiceModel || effort.value !== previous.choiceEffort);
+    if (fresh || !pending && !dirty) {
+      if (model.options && ![...model.options].some(o=>o.value === applied.model)) model.add(new Option(applied.model,applied.model));
+      model.value = applied.model; effort.value = applied.effort;
+      state.claudeChoicesFor = choicesFor;
+      state.claudeAppliedChoices = {choiceModel:applied.model,choiceEffort:applied.effort};
+    }
+    // Keep the last verified pair even when a local choice/control prevents following it.
+    Object.assign(state.claudeAppliedChoices,{model:applied.model,effort:applied.effort});
   }
   $('claude-effective').textContent = state.claudeJournalError ? 'RECOVERY BLOCKED · '+state.claudeJournalError : !manager ? 'View-only target; any receipt below belongs to its labeled original Manager' :
     (applied?.model || 'Model unknown')+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? 'applied' : unverified ? '⚠ settings unverified' : 'pending');
@@ -1605,14 +1633,18 @@ function applyClaudeSendReceipt(op, data) {
   // Send's draft still waits for the exact replay ACK.
   if ((op.acknowledged || queued) && !op.handledAck) {
     let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
-    const unchanged = sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
+    const unchanged = !op.draftSaveFailed && sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
     if (saved && unchanged) {
       // Persist the cleared draft BEFORE clearing the visible editor. Quota failure preserves it.
-      try { ls.set(K.draft,''); if (ls.get(K.draft) !== '') throw new Error('draft clear readback failed'); }
+      let cleared;
+      try { cleared = clearSavedDraft(op.original); }
       catch (e) { op.note += ' · draft NOT cleared: '+e.message; saveClaudeJournal(K.claudeSend,op); return; }
-      $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
-      op.note += ' · unchanged draft cleared; original retained';
-    } else op.note += saved ? ' · draft/page/target changed; draft retained' : ' · last-sent NOT saved; draft retained';
+      if (cleared) {
+        $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
+        op.note += ' · unchanged draft cleared; original retained';
+      } else op.note += ' · stored draft changed; draft retained';
+    } else op.note += !saved ? ' · last-sent NOT saved; draft retained' : op.draftSaveFailed ?
+      ' · draft NOT saved at Send; draft retained' : ' · draft/page/target changed; draft retained';
     op.handledAck = true; saveClaudeJournal(K.claudeSend,op);
     // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
     copyText(op.submitted);
@@ -1718,7 +1750,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send (a host steer when the Manager is busy with its own turn: it lands at its next tool step) saves exact full original and caller UUID before one POST; a collected/ended conversation reconnects first (idempotent, never a resend — an earlier Send on the same conversation still needs its exact durable receipt before a new UUID), every await is bracketed by the frozen-then-rebound target revision, and only exact replay ACK and unchanged revisions permit clearing the draft.,
+//   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear.,
 // ]
 async function sendClaude() {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
@@ -1744,8 +1776,11 @@ async function sendClaude() {
         (prior.note || 'receipt unresolved')+'). Look at the conversation: if you know whether it arrived, press “I checked — release it” and Send again. It is never resent; your draft is kept.','err','send:'+prior.messageUuid);
     }
   }
-  const frozen = freezeRefineTarget(), full = $('transcript').value, text = full.trim();
+  const full = $('transcript').value, text = full.trim();
   if (!text) return status('nothing to send','err');
+  // Send can return a queued steer before the ordinary 400 ms input debounce.
+  // Flush our deliberate edit now, never at ACK over another tab's newer text.
+  clearTimeout(draftTimer); const draftSaved = saveDraft(), frozen = freezeRefineTarget();
   state.sending = true; renderTarget();
   let op;
   try {
@@ -1811,7 +1846,8 @@ async function sendClaude() {
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
     // the unchanged draft exactly as an ordinary live Send does.
     op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,at:Date.now(),
-      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true,...(steer ? {steer:true} : {})};
+      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true,
+      ...(!draftSaved ? {draftSaveFailed:true} : {}),...(steer ? {steer:true} : {})};
     saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
     (rebound ? reboundExact : original)();
@@ -1912,7 +1948,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Backend-discriminated Send: native registered Manager uses exact receipts; OpenCode retains its thinking/queue bridge and target/watcher guards.,
+//   comment=Backend-discriminated Send: native Manager uses exact receipts; OpenCode retains its thinking/queue and target/watcher guards, flushes its input debounce at Send and preserves another tab's changed stored draft on automatic clear.,
 // ]
 async function send() {
   if (state.sending) return;
@@ -1930,6 +1966,7 @@ async function send() {
   const mode = ls.get(K.targetMode, 'follow');
   const revision = state.watcher?.revision;
   const body = { text, sessionId: t.id, targetMode: mode === 'follow' ? 'follow' : 'manual', watcherRevision: revision };
+  clearTimeout(draftTimer); const draftSavedAtSend = saveDraft();
   state.sending = true;
   $('send-btn').disabled = true;
   try {
@@ -1950,12 +1987,18 @@ async function send() {
     let lastSaved = true;
     try { ls.set(K.lastSent, text); } catch (e) { lastSaved = false; }
     const copied = await copyText(text);
-    let draftSaved = true;
-    if (state.backend !== 'claude' && state.targetRevision === targetRevision && box.value.trim() === text) { box.value = ''; draftChanged(); draftSaved = saveDraft(); } // retain edits/retarget made during Send
+    let draftSaved = draftSavedAtSend, storedChanged = false;
+    if (draftSaved && state.backend !== 'claude' && state.targetRevision === targetRevision && box.value === full) {
+      try {
+        if (clearSavedDraft(full)) { box.value = ''; draftChanged(); clearTimeout(draftTimer); }
+        else storedChanged = true;
+      } catch (_) { draftSaved = false; }
+    } // retain edits/retarget or another tab's saved text during Send
     status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking
       + (state.backend === 'claude' || state.targetRevision !== targetRevision ? ' · target changed; current draft retained' : '')
       + ' · original in recovery' + (copied ? '' : ' · clipboard unavailable') + (lastSaved ? '' : ' · last-sent shortcut not saved')
-      + (draftSaved ? '' : ' · cleared draft NOT saved (reload may restore already-sent text)'), draftSaved ? 'ok' : 'err');
+      + (storedChanged ? ' · stored draft changed; draft retained' : '')
+      + (draftSaved ? '' : ' · draft NOT cleared: cleared draft could not be persisted/read back'), draftSaved ? 'ok' : 'err');
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
@@ -2063,6 +2106,12 @@ function wireSettings() {
 
 // ---------------------------------------------------------------- wiring
 let draftTimer = null;
+function clearSavedDraft(original) {
+  if (ls.get(K.draft) !== original) return false;
+  ls.set(K.draft,'');
+  if (ls.get(K.draft) !== '') throw new Error('draft clear readback failed');
+  return true;
+}
 function saveDraft() {
   try { ls.set(K.draft, $('transcript').value); return true; }
   catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); return false; }

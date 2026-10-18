@@ -49,16 +49,17 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   const pendingTimers = [];
   const el = id => {
     if (!elements.has(id)) elements.set(id, {
-      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {},
+      value: '', textContent: '', innerHTML: '', selectionStart: 0, selectionEnd: 0, style: {}, options: [],
       focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; },
-      add(o) { if (!this.value) this.value = o.value; }, showModal() {}, close() {}, addEventListener(name, fn) { this['on'+name] = fn; },
+      add(o) { this.options.push(o); if (!this.value) this.value = o.value; }, showModal() {}, close() {}, addEventListener(name, fn) { this['on'+name] = fn; },
     });
     return elements.get(id);
   };
   let failWrite = false;
   const ctx = {
     document: { getElementById: el, addEventListener() {} }, TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams, crypto:webcrypto,
-    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => {
+    localStorage: { get length() { return storage.size; }, key: i => [...storage.keys()][i] ?? null,
+      getItem: k => storage.get(k) ?? null, setItem: (k, v) => {
       if (failWrite) throw new Error('fixture quota exceeded'); storage.set(k, v);
     }, removeItem: k => storage.delete(k) },
     navigator: { clipboard: { writeText: async t => { copies.push(t); if (clipboardFails) throw new Error('denied'); } } },
@@ -80,7 +81,7 @@ function pane({ provider = 'anthropic', response, clipboardFails = false, storag
   vm.createContext(ctx);
   vm.runInContext(defaults + '\n' + core, ctx);
   if (coreHook) coreHook(ctx);
-  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
+  vm.runInContext(app.replace(/main\(\);\s*$/, '') + '\nthis.api = {state, K, refine, send, retainOriginal, readOriginals, responseText, callWithRetry, callOnce, readAnthropicStream, showRecovery, saveDraft, buildContext, getOutputTokens, refineOutputPolicy, renderOutputSettings, wireSettings, freezeRefineTarget, sameRefineTarget, revalidateRefineTarget, draftChanged, invalidateTarget, renderTarget, refreshContext, wire, validatedClaudeTarget, setBackend, pollWatcher, renderClaudeLayout, sendClaude, pollClaudeManager, controlClaude, initializeClaudeJournal, saveClaudeJournal, renderClaudeManager, isClaudeManager, reconnectableManager, sleepingManagerText, endedManagerText, validateReconnect, awaitReconnectedManager, blockClaudeTarget, reselectCurrentManager, acceptClaudeTarget, initializeTargetState, hostSessionMatches, openNewManager, launchNewManager, adoptLaunchedManager, renderNewManager, restoreLaunch, handleTargetMessage, claudeBusy, claudeSteerBlock, claudeRecoveryNote, pendingConversationSend, stuckClaudeSend, releaseClaudeSend, exportClearClaudeJournal, replayExclusions, copyText, status, resolveStatus};', ctx);
   return { ctx, api: ctx.api, box: el('transcript'), el, requests, copies, storage,
     failWrites: () => { failWrite = true; },
     // Manual-timer mode: reconnect readiness sleeps are driven explicitly by the test.
