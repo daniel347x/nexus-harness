@@ -4,28 +4,38 @@
     bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh usage
     bash …/oc.sh usage --json
 
-Read-only, and it spends no quota on either side:
+Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
     Code's own OAuth token from ~/.claude/.credentials.json → five-hour, weekly (all models) and every model-scoped
     weekly limit (Fable today). If that call is impossible, it falls back to the host's last native rate-limit frame
     (oc_backend.quota_line: five-hour and seven-day only, no Fable).
-  • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage (what Codex CLI's /status reads) with the Codex login
-    in ~/.codex/auth.json → the weekly window and each model's availability flag (Astra). OpenCode's own ChatGPT login
-    is refused by that endpoint, so the Codex login is the only key.
-Tokens are read, never refreshed, rewritten or printed. An expired token prints one line with its expiry time.
+  • ChatGPT plan: GET https://chatgpt.com/backend-api/wham/usage with ~/.codex/auth.json. Its access token renews
+    automatically within five minutes of expiry (or once on HTTP 401), using Codex's OAuth refresh flow. The complete
+    Codex-format file is replaced atomically, with a private auth.json.usage.bak backup. OpenCode's credentials are
+    NEVER changed. --refresh-codex exercises renewal now. Never run a Codex login/refresh concurrently with this command.
+    An uncertain refresh outcome leaves a private .usage-pending.json journal and blocks automatic reuse of the possibly
+    consumed refresh token; review it/reconnect rather than retrying rotation blindly.
+    The token-sharing OpenCode route supplies neither quota headers nor a token accepted by wham/usage.
+Every ChatGPT reading names its source and age. On failure the last successful reading is explicitly STALE, never
+treated as current (even across a reset). Cache: $XDG_STATE_HOME/opencode-companion/chatgpt-usage.json. Codex and
+OpenCode can be signed into different accounts: this reading is for the Codex account, not a verified OpenCode match.
+Tokens are never printed. Missing/revoked refresh credentials need `codex login`, not routine access-token expiry.
 Exit 0 when at least one provider answered, 1 when neither did. Study: [ap:K39RWO].
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import copy
+import hashlib
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,27 +51,180 @@ CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CHATGPT_CACHE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "opencode-companion/chatgpt-usage.json"
 TIMEOUT = 20
 
 Fetch = Callable[[str, dict], Any]  # (url, headers) -> parsed JSON; raises on failure
 
 
-def http_json(url: str, headers: dict) -> Any:
-    req = urllib.request.Request(url, headers=headers)
+class UsageHTTPError(RuntimeError):
+    def __init__(self, status: int, code: str = ""):
+        self.status, self.code = status, code
+        super().__init__(f"HTTP {status}" + (f" ({code})" if code else ""))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward credentials to a redirect target
+
+
+def _request_json(url: str, headers: dict, body: dict | None = None) -> Any:
+    req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return json.loads(r.read())
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=TIMEOUT) as r:
+            return json.loads(r.read(2 * 1024 * 1024))
     except urllib.error.HTTPError as e:
-        detail = ""
+        code = ""
         try:
-            body = json.loads(e.read() or b"{}")
-            err = body.get("error") if isinstance(body, dict) else None
-            detail = (err.get("type") or err.get("code") or err.get("message")) if isinstance(err, dict) else (err or "")
+            data = json.loads(e.read(65536) or b"{}")
+            err = data.get("error") if isinstance(data, dict) else None
+            candidate = (err.get("code") or err.get("type")) if isinstance(err, dict) else err
+            if candidate in {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+                              "rejected_by_access_enforcement", "no_matching_rule"}:
+                code = candidate
         except Exception:  # noqa: BLE001
             pass
-        raise RuntimeError(f"HTTP {e.code}" + (f" {detail}" if detail else "")) from None
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise RuntimeError(f"{type(e).__name__}: {getattr(e, 'reason', e)}") from None
+        raise UsageHTTPError(e.code, code) from None
+    except Exception as e:  # do not echo server bodies, request headers or tokens
+        raise RuntimeError(f"request failed ({type(e).__name__})") from None
+
+
+def http_json(url: str, headers: dict) -> Any:
+    return _request_json(url, headers)
+
+
+def refresh_codex_token(refresh_token: str) -> dict:
+    """Codex CLI login/auth/manager.rs: JSON refresh grant; no retry of a possibly rotated refresh token."""
+    return _request_json(CODEX_TOKEN_URL, {"Content-Type": "application/json", "Accept": "application/json"},
+                         {"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh_token})
+
+
+def _atomic_private(path: Path, data: bytes) -> None:
+    """Durable 0600 same-directory replacement (also used for the credential backup)."""
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+# @beacon[
+#   id=oc-usage@codex_login,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Renews Codex near expiry or on 401 under an interprocess lock; durable pre-POST journal prevents retrying ambiguous rotation; private atomic backup/replacement and recovery guard concurrent changes; never touches OpenCode credentials.,
+# ]
+def codex_login(auth_path: Path, now: float, force: bool = False, refresh=refresh_codex_token) -> tuple[dict, list[str], bool]:
+    """Return document, safe notes and whether a renewal POST was attempted. CLI writers do not share our lock."""
+    try:
+        raw = auth_path.read_bytes()
+        auth = json.loads(raw)
+        tokens = auth["tokens"]
+        if auth.get("auth_mode", "chatgpt") != "chatgpt" or not isinstance(tokens.get("access_token"), str):
+            raise ValueError()
+    except Exception:
+        raise RuntimeError("no usable Codex ChatGPT login; `codex login` creates it") from None
+    exp = jwt_exp(tokens["access_token"])
+    try:
+        old_refresh = datetime.fromisoformat(auth["last_refresh"].replace("Z", "+00:00")).timestamp() < now - 8 * 86400
+    except (KeyError, ValueError, TypeError):
+        old_refresh = False
+    if not force and not (exp is not None and exp <= now + 300) and not (exp is None and old_refresh):
+        return auth, [], False
+    if not tokens.get("refresh_token"):
+        message = "Codex login cannot renew: missing refresh token; run `codex login`"
+        if exp is not None and exp > now:
+            return auth, [message + "; trying the still-valid access token"], False
+        raise RuntimeError(message + (f" (access token expired at {when(exp)})" if exp is not None else ""))
+    attempted = False
+    pending = Path(str(auth_path) + ".usage-pending.json")
+    try:
+        import fcntl  # the launcher runs in WSL; never attempt an unlocked credential rewrite
+        if auth_path.is_symlink():
+            raise RuntimeError("refusing to replace a symlinked Codex auth file")
+        fd = os.open(str(auth_path) + ".usage.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as lock:
+            deadline = time.monotonic() + TIMEOUT + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("another usage reader is renewing Codex; try again shortly")
+                    time.sleep(0.05)
+            current = auth_path.read_bytes()
+            if current != raw:  # another reader/CLI already changed it; re-evaluate rather than rotate twice
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return codex_login(auth_path, now, force=False, refresh=refresh)
+            recovery = Path(str(auth_path) + ".usage-recovery.json")
+            if recovery.exists():
+                raise RuntimeError(f"an interrupted renewal needs review: {recovery}; not rotating again")
+            fingerprint = hashlib.sha256(raw).hexdigest()
+            if pending.exists():
+                journal = json.loads(pending.read_text())
+                if not isinstance(journal, dict) or not isinstance(journal.get("auth_sha256"), str):
+                    raise RuntimeError(f"invalid renewal journal needs manual review: {pending}")
+                if journal.get("auth_sha256") == fingerprint:
+                    raise RuntimeError(f"previous Codex renewal outcome is uncertain; NOT retrying its refresh token; "
+                                       f"review {pending} or run `codex login`")
+                pending.unlink()  # credentials were replaced externally; the old attempt cannot consume this pair
+            _atomic_private(Path(str(auth_path) + ".usage.bak"), raw)
+            _atomic_private(pending, json.dumps({"auth_sha256": fingerprint, "started_at": now}).encode())
+            attempted = True
+            try:
+                response = refresh(tokens["refresh_token"])
+            except UsageHTTPError as e:
+                # An explicit rejection did not issue tokens. A timeout/5xx or unreadable success may have rotated them.
+                if e.status in (400, 401, 403, 404, 405, 415, 422, 429):
+                    pending.unlink()
+                raise
+            if not isinstance(response, dict) or not isinstance(response.get("access_token"), str) or not response["access_token"]:
+                raise RuntimeError("Codex renewal returned no access token")
+            updated = copy.deepcopy(auth)
+            for key in ("id_token", "access_token", "refresh_token"):
+                if response.get(key) is not None:
+                    if not isinstance(response[key], str) or not response[key]:
+                        raise RuntimeError("Codex renewal returned an invalid token field")
+                    updated["tokens"][key] = response[key]
+            updated["last_refresh"] = datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z")
+            encoded = (json.dumps(updated, indent=2) + "\n").encode()
+            # Keep issued tokens recoverable if a CLI login raced us or storage replacement fails after rotation.
+            _atomic_private(recovery, encoded)
+            if auth_path.read_bytes() != raw:
+                raise RuntimeError(f"Codex auth changed during renewal; NOT overwritten; issued credentials retained in {recovery}")
+            _atomic_private(auth_path, encoded)
+            pending.unlink()
+            try:
+                recovery.unlink()
+            except OSError:
+                return updated, [f"Codex access token renewed; could not remove private recovery file {recovery}"], True
+            return updated, ["Codex access token renewed automatically"], True
+    except Exception as e:
+        # Our errors are fixed text; never stringify arbitrary refresh/IO exceptions (they may carry secrets).
+        detail = str(e) if type(e) in (RuntimeError, UsageHTTPError) and refresh is refresh_codex_token else type(e).__name__
+        message = f"Codex renewal failed: {detail}; revoked/expired refresh credentials require `codex login`"
+        recovery = Path(str(auth_path) + ".usage-recovery.json")
+        if recovery.exists():
+            message += f"; private issued-token recovery file needs review: {recovery}"
+        elif pending.exists():
+            message += f"; renewal outcome uncertain, automatic refresh retry blocked by {pending}"
+        if exp is not None and exp > now:
+            return auth, [message + "; trying the still-valid access token"], attempted
+        raise RuntimeError(message) from None
 
 
 def when(value: Any) -> str:
@@ -160,29 +323,15 @@ def _window(w: Any, now: float) -> dict | None:
     return {"label": label, "percent": w.get("used_percent"), "resets_at": reset}
 
 
-def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: float | None = None) -> dict:
-    """{"ok": True, plan, windows, models: {name: {available, available_at}}, limit_reached} or {"ok": False, …}."""
-    now = time.time() if now is None else now
-    try:
-        tokens = json.loads(auth_path.read_text())["tokens"]
-        token, account = tokens["access_token"], tokens.get("account_id")
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"no Codex login in {auth_path} ({type(e).__name__}); `codex login` creates it"}
-    exp = jwt_exp(token)
-    if exp is not None and exp <= now:
-        return {"ok": False, "expired_at": exp,
-                "error": f"the Codex login token in {auth_path} expired at {when(exp)} "
-                         "(Dan: `codex login` renews it; this script never refreshes it)"}
-    headers = {"Authorization": f"Bearer {token}", "User-Agent": "codex_cli_rs/0.50.0", "originator": "codex_cli_rs",
-               "Accept": "application/json"}
-    if account:
-        headers["ChatGPT-Account-Id"] = account
-    try:
-        data = fetch(CHATGPT_USAGE_URL, headers)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"usage endpoint: {e}"}
-    rl = data.get("rate_limit") or {}
+def _chatgpt_payload(data: Any, now: float) -> dict:
+    """Normalize only known quota fields; a changed/empty response must not look like available quota."""
+    if not isinstance(data, dict) or not isinstance(data.get("rate_limit"), dict):
+        raise RuntimeError("usage endpoint returned no rate-limit object")
+    rl = data["rate_limit"]
     windows = [w for w in (_window(rl.get("primary_window"), now), _window(rl.get("secondary_window"), now)) if w]
+    if not windows or not all(isinstance(w["percent"], (int, float)) and 0 <= w["percent"] <= 100
+                              and isinstance(w["resets_at"], (int, float)) for w in windows):
+        raise RuntimeError("usage endpoint returned no valid quota windows")
     extra = data.get("additional_rate_limits")
     for item in extra if isinstance(extra, list) else []:
         if isinstance(item, dict):
@@ -194,13 +343,98 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
     models = {name: {"available": m.get("available"), "available_at": m.get("available_at")}
               for name, m in (data.get("model_usage") or {}).items() if isinstance(m, dict)}
     return {"ok": True, "plan": data.get("plan_type"), "windows": windows, "models": models,
-            "limit_reached": bool(rl.get("limit_reached")), "token_expires_at": exp}
+            "limit_reached": bool(rl.get("limit_reached")), "source": "wham/usage · Codex login (auto-refresh)",
+            "observed_at": now, "age_seconds": 0, "stale": False}
+
+
+def _cached_chatgpt(cache_path: Path | None, now: float, error: str, account_key: str | None) -> dict:
+    result = {"ok": False, "error": error}
+    if cache_path is None:
+        return result
+    try:
+        saved = json.loads(cache_path.read_text())
+        if account_key and saved.get("account_key") != account_key:
+            return {**result, "notes": ["last reading belongs to a different Codex account; not shown"]}
+        age = now - saved["observed_at"]
+        if age < 0 or not isinstance(saved.get("windows"), list) or not saved["windows"]:
+            return result
+        return {**saved, **result, "stale": True, "age_seconds": age,
+                "notes": ["historical Codex-account reading only; NOT current quota or verified OpenCode account"]}
+    except Exception:
+        return result
+
+
+# @beacon[
+#   id=oc-usage@chatgpt_usage,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads wham quota with auto-renewed Codex credentials; retries one 401 after renewal and falls back only to an explicitly stale account-bound last reading with age; never prints credentials.,
+# ]
+def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: float | None = None,
+                  cache_path: Path | None = CHATGPT_CACHE, force_refresh: bool = False,
+                  refresh=refresh_codex_token) -> dict:
+    """Fresh endpoint reading or an explicitly stale last-good snapshot, never stale quota presented as live."""
+    now = time.time() if now is None else now
+    account_key = None
+    notes = []
+    try:
+        # Identify the cache account even when renewal fails. Never emit the account ID itself.
+        try:
+            before = json.loads(auth_path.read_text())
+        except Exception:
+            raise RuntimeError("no usable Codex ChatGPT login; run `codex login`") from None
+        account = (before.get("tokens") or {}).get("account_id")
+        if account:
+            account_key = hashlib.sha256(account.encode()).hexdigest()
+        auth, notes, renewal_attempted = codex_login(auth_path, now, force_refresh, refresh)
+        tokens = auth["tokens"]
+        account = tokens.get("account_id")
+        if not account:
+            raise RuntimeError("Codex login has no account ID; run `codex login`")
+        account_key = hashlib.sha256(account.encode()).hexdigest()
+        for attempt in range(2):
+            headers = {"Authorization": f"Bearer {tokens['access_token']}", "User-Agent": "codex_cli_rs/0.161.0",
+                       "originator": "codex_cli_rs", "Accept": "application/json", "ChatGPT-Account-Id": account}
+            try:
+                data = fetch(CHATGPT_USAGE_URL, headers)
+                break
+            except UsageHTTPError as e:
+                if e.status != 401 or attempt or renewal_attempted:
+                    raise
+                auth, renewed_notes, renewal_attempted = codex_login(auth_path, now, force=True, refresh=refresh)
+                notes.extend(renewed_notes)
+                tokens = auth["tokens"]
+                if tokens.get("account_id") != account:
+                    raise RuntimeError("Codex account changed during usage request; try again")
+        reading = _chatgpt_payload(data, now)
+        reading.update(token_expires_at=jwt_exp(tokens["access_token"]), account_key=account_key, notes=notes)
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_private(cache_path, (json.dumps(reading) + "\n").encode())
+            except Exception:
+                reading["notes"].append("could not save last-good usage snapshot")
+        return reading
+    except Exception as e:
+        error = str(e) if type(e) in (RuntimeError, UsageHTTPError) else f"usage unavailable ({type(e).__name__}); check Codex login/network"
+        reading = _cached_chatgpt(cache_path, now, error, account_key)
+        reading["notes"] = notes + reading.get("notes", [])
+        return reading
 
 
 # ------------------------------------------------------------------------------------ output
 
 def _pct(v: Any) -> str:
     return f"{v:g}%" if isinstance(v, (int, float)) else "?"
+
+
+def _as_of(reading: dict) -> str:
+    at = reading.get("observed_at")
+    if not isinstance(at, (int, float)):
+        return "as of unknown"
+    age = max(0, reading.get("age_seconds", 0))
+    age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.0f}m" if age < 3600 else f"{age / 3600:.1f}h"
+    return f"as of {datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} ({age_text} old)"
 
 
 def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[str]:
@@ -219,21 +453,33 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
         lines.append(f"🔋 Claude Max: unavailable: {claude.get('error')}")
         if frame_line:
             lines.append(f"   last host frame (no Fable limit): {frame_line}")
-    if chatgpt.get("ok"):
+    if chatgpt.get("ok") or chatgpt.get("stale"):
         exp = chatgpt.get("token_expires_at")
         lines.append(f"🔋 ChatGPT plan ({chatgpt.get('plan') or '?'})"
+                     + ("  ⚠️ STALE — historical reading, NOT current quota" if chatgpt.get("stale") else "")
                      + ("  ⏸️ LIMIT REACHED" if chatgpt.get("limit_reached") else "")
-                     + (f"  · Codex login token valid until {when(exp)}" if exp else ""))
+                     + (f"  · access token valid until {datetime.fromtimestamp(exp).astimezone().strftime('%Y-%m-%d %H:%M %Z')}"
+                        if exp and not chatgpt.get("stale") else ""))
+        lines.append(f"   source: {chatgpt.get('source') or '?'} · {_as_of(chatgpt)}")
+        if chatgpt.get("stale"):
+            lines.append(f"   current reading unavailable: {chatgpt.get('error')}")
+        else:
+            lines.append("   account: Codex login; match to OpenCode's selected account is not verified")
         for w in chatgpt["windows"]:
-            lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  resets {when(w['resets_at'])}")
+            lines.append(f"   {w['label']:<14}{_pct(w['percent']):>5}  "
+                         + ("recorded reset " if chatgpt.get("stale") else "resets ") + when(w['resets_at']))
         if not chatgpt["windows"]:
             lines.append("   no rate-limit window reported")
         for name, m in chatgpt["models"].items():
-            state = ("available now" if m.get("available") else
+            state = ("availability unknown" if m.get("available") is None else "available now" if m.get("available") else
                      f"NOT available until {when(m['available_at'])}" if m.get("available_at") else "NOT available")
-            lines.append(f"   {name}: {state} (no separate %, it spends the same pool)")
+            if chatgpt.get("stale"):
+                state = "historical availability only; current state unknown"
+            lines.append(f"   {name}: {state} (no separate % reported)")
     else:
         lines.append(f"🔋 ChatGPT plan: unavailable: {chatgpt.get('error')}")
+    for note in chatgpt.get("notes", []):
+        lines.append(f"   note: {note}")
     return lines
 
 
@@ -241,13 +487,16 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh usage`: read-only remaining room on Claude Max (five-hour, weekly, Fable's own weekly; OAuth usage endpoint, frame fallback) and the ChatGPT plan (weekly, Astra availability; wham/usage with the Codex login). Never refreshes or prints a token; --json for scripts.,
+#   comment=`oc.sh usage`: Claude Max OAuth quota with frame fallback and ChatGPT wham quota with automatic Codex renewal and explicit source/age or stale snapshot; --json and --refresh-codex; never prints tokens or changes OpenCode credentials.,
 # ]
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
+                                 epilog="ChatGPT: auto-renews Codex OAuth (private atomic backup); never changes OpenCode credentials. "
+                                        "Do not run Codex login/refresh concurrently. Failed readings fall back explicitly STALE with age.")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
+    ap.add_argument("--refresh-codex", action="store_true", help="renew Codex OAuth now (normally automatic near expiry)")
     args = ap.parse_args(argv)
-    claude, chatgpt = claude_usage(), chatgpt_usage()
+    claude, chatgpt = claude_usage(), chatgpt_usage(force_refresh=args.refresh_codex)
     frame = None if claude.get("ok") else claude_frame_line()
     if args.json:
         print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}, indent=1))

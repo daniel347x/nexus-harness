@@ -1,6 +1,10 @@
 """Offline only: canned payloads stand in for both usage endpoints; no network, no real credentials."""
 import base64
 import json
+import os
+import stat
+
+import pytest
 
 import oc_usage
 
@@ -52,7 +56,7 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
         return CLAUDE_PAYLOAD if "anthropic" in url else WHAM_PAYLOAD
 
     claude = oc_usage.claude_usage(fetch, claude_path, now=NOW)
-    chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW)
+    chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW, cache_path=None)
     assert [w["label"] for w in claude["windows"]] == ["five-hour", "weekly", "Fable weekly"]
     assert claude["windows"][2]["allowance_percent_of_weekly"] == 50 and not claude["opus_separate"]
     assert chatgpt["windows"] == [{"label": "weekly", "percent": 17, "resets_at": 1792682884}]
@@ -71,8 +75,279 @@ def test_expired_codex_token_is_one_line_and_never_fetched(tmp_path):
         calls.append(url)
         return CLAUDE_PAYLOAD
 
-    chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW)
+    chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW, cache_path=None)
     assert not chatgpt["ok"] and "expired at" in chatgpt["error"] and calls == []
     claude = oc_usage.claude_usage(fetch, claude_path, now=NOW)
     lines = oc_usage.render(claude, chatgpt)
     assert lines[0].startswith("🔋 Claude Max") and lines[-1].startswith("🔋 ChatGPT plan: unavailable")
+
+
+def _codex(tmp_path, exp=NOW - 1):
+    path = tmp_path / "auth.json"
+    data = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "extra_preserved": {"future": True},
+            "tokens": {"id_token": "fake-id", "access_token": _jwt(exp), "refresh_token": "fake-refresh", "account_id": "acct"},
+            "last_refresh": "2026-10-08T12:05:11.840320027Z"}
+    path.write_text(json.dumps(data))
+    return path, data
+
+
+@pytest.mark.parametrize("expiry", [NOW - 60, NOW + 299])
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_renewal_rotates_atomically_preserves_codex_format_and_private_backup(tmp_path, expiry):
+    path, original = _codex(tmp_path, expiry)
+    old_bytes = path.read_bytes()
+    seen = []
+
+    def refresh(token):
+        assert token == "fake-refresh"
+        assert path.read_bytes() == old_bytes
+        assert (tmp_path / "auth.json.usage.bak").read_bytes() == old_bytes
+        seen.append(True)
+        return {"access_token": _jwt(NOW + 864000), "refresh_token": "fake-rotated", "id_token": "fake-new-id"}
+
+    result = oc_usage.chatgpt_usage(lambda u, h: WHAM_PAYLOAD, path, NOW, None, refresh=refresh)
+    assert result["ok"] and seen == [True] and "renewed automatically" in result["notes"][0]
+    auth = json.loads(path.read_text())
+    assert auth["tokens"]["refresh_token"] == "fake-rotated" and auth["tokens"]["id_token"] == "fake-new-id"
+    assert auth["tokens"]["account_id"] == "acct" and auth["extra_preserved"] == original["extra_preserved"]
+    assert auth["auth_mode"] == "chatgpt" and auth["OPENAI_API_KEY"] is None
+    assert oc_usage.datetime.fromisoformat(auth["last_refresh"].replace("Z", "+00:00")).timestamp() == NOW
+    for file in (path, tmp_path / "auth.json.usage.bak", tmp_path / "auth.json.usage.lock"):
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert not (tmp_path / "auth.json.usage-recovery.json").exists()
+    text = json.dumps(result) + "\n".join(oc_usage.render({"ok": False}, result))
+    assert "fake-refresh" not in text and "fake-rotated" not in text and "fake-new-id" not in text
+
+
+def test_valid_login_never_refreshed_or_rewritten(tmp_path):
+    path, _ = _codex(tmp_path, NOW + 3600)
+    raw = path.read_bytes()
+    result = oc_usage.chatgpt_usage(lambda u, h: WHAM_PAYLOAD, path, NOW, None,
+                                   refresh=lambda _: pytest.fail("unexpected refresh"))
+    assert result["ok"] and path.read_bytes() == raw
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_401_refreshes_once_and_retries_with_new_token(tmp_path):
+    path, _ = _codex(tmp_path, NOW + 3600)
+    calls = []
+
+    def fetch(url, headers):
+        calls.append(headers["Authorization"])
+        if len(calls) == 1:
+            raise oc_usage.UsageHTTPError(401)
+        return WHAM_PAYLOAD
+
+    result = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=lambda _: {"access_token": _jwt(NOW + 7200)})
+    assert result["ok"] and len(calls) == 2 and calls[0] != calls[1]
+    assert json.loads(path.read_text())["tokens"]["refresh_token"] == "fake-refresh"  # omitted fields retained
+
+
+def test_repeated_401_does_not_rotate_again(tmp_path):
+    path, _ = _codex(tmp_path)
+    renewals = []
+
+    def refresh(_):
+        renewals.append(True)
+        return {"access_token": _jwt(NOW + 3600)}
+
+    def fetch(*_):
+        raise oc_usage.UsageHTTPError(401)
+
+    result = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=refresh)
+    assert not result["ok"] and renewals == [True]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_uncertain_refresh_then_401_never_reuses_token_in_this_or_later_poll(tmp_path):
+    path, _ = _codex(tmp_path, NOW + 100)
+    calls = []
+
+    def refresh(_):
+        calls.append("refresh")
+        assert (tmp_path / "auth.json.usage-pending.json").exists()  # journal MUST precede OAuth POST
+        raise TimeoutError("fake secret response lost after possible rotation")
+
+    def fetch(*_):
+        calls.append("usage")
+        raise oc_usage.UsageHTTPError(401)
+
+    first = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=refresh)
+    second = oc_usage.chatgpt_usage(fetch, path, NOW + 1, None, refresh=refresh)
+    assert not first["ok"] and not second["ok"]
+    assert calls.count("refresh") == 1 and "secret" not in json.dumps(first)
+    assert "uncertain" in json.dumps(first) and "blocked" in json.dumps(second)
+    # A real external login replaces the credential pair and makes the old journal irrelevant.
+    auth = json.loads(path.read_text())
+    auth["tokens"]["refresh_token"] = "fake-new-login"
+    path.write_text(json.dumps(auth))
+    good = oc_usage.chatgpt_usage(lambda *a: WHAM_PAYLOAD, path, NOW + 2, None,
+                                 refresh=lambda _: {"access_token": _jwt(NOW + 3600)})
+    assert good["ok"] and not (tmp_path / "auth.json.usage-pending.json").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_definite_refresh_rejection_does_not_leave_uncertain_rotation_guard(tmp_path):
+    path, _ = _codex(tmp_path)
+
+    def refresh(_):
+        raise oc_usage.UsageHTTPError(400, "invalid_grant")
+
+    result = oc_usage.chatgpt_usage(lambda *a: pytest.fail("expired token"), path, NOW, None, refresh=refresh)
+    assert not result["ok"] and not (tmp_path / "auth.json.usage-pending.json").exists()
+
+
+@pytest.mark.parametrize("expiry,works", [(NOW + 100, True), (NOW - 1, False)])
+def test_failed_renewal_keeps_file_and_only_tries_unexpired_access(tmp_path, expiry, works):
+    path, _ = _codex(tmp_path, expiry)
+    raw = path.read_bytes()
+    calls = []
+
+    def refresh(_):
+        raise ValueError("a secret must not escape")
+
+    def fetch(*_):
+        calls.append(True)
+        return WHAM_PAYLOAD
+
+    result = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=refresh)
+    assert result["ok"] is works and bool(calls) is works and path.read_bytes() == raw
+    assert "secret" not in json.dumps(result)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_concurrent_cli_change_never_overwritten_and_rotated_tokens_recoverable(tmp_path):
+    path, _ = _codex(tmp_path)
+    concurrent = {"auth_mode": "chatgpt", "tokens": {"account_id": "other", "access_token": "fake-other"}}
+
+    def refresh(_):
+        path.write_text(json.dumps(concurrent))
+        return {"access_token": _jwt(NOW + 3600), "refresh_token": "fake-rotated"}
+
+    result = oc_usage.chatgpt_usage(lambda *a: pytest.fail("must not fetch"), path, NOW, None, refresh=refresh)
+    assert not result["ok"] and json.loads(path.read_text()) == concurrent
+    recovery = tmp_path / "auth.json.usage-recovery.json"
+    assert json.loads(recovery.read_text())["tokens"]["refresh_token"] == "fake-rotated"
+    assert stat.S_IMODE(recovery.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="credential renewal runs in WSL/POSIX")
+def test_replace_failure_retains_recovery_and_does_not_rotate_again(tmp_path, monkeypatch):
+    path, _ = _codex(tmp_path)
+    raw = path.read_bytes()
+    atomic = oc_usage._atomic_private
+    renewals = []
+
+    def write(file, data):
+        if file == path:
+            raise OSError("fake write failure")
+        atomic(file, data)
+
+    def refresh(_):
+        renewals.append(True)
+        return {"access_token": _jwt(NOW + 3600), "refresh_token": "fake-rotated"}
+
+    monkeypatch.setattr(oc_usage, "_atomic_private", write)
+    first = oc_usage.chatgpt_usage(lambda *a: pytest.fail("must not fetch"), path, NOW, None, refresh=refresh)
+    second = oc_usage.chatgpt_usage(lambda *a: pytest.fail("must not fetch"), path, NOW, None, refresh=refresh)
+    assert not first["ok"] and not second["ok"] and renewals == [True]
+    assert path.read_bytes() == raw and "recovery file" in first["error"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX flock and fork")
+def test_simultaneous_usage_readers_only_rotate_once(tmp_path):
+    import multiprocessing
+    import time
+    path, _ = _codex(tmp_path)
+    ctx = multiprocessing.get_context("fork")
+    ready, start, results = ctx.Queue(), ctx.Event(), ctx.Queue()
+    marker = tmp_path / "renewals"
+
+    def run():
+        def refresh(_):
+            with marker.open("a") as f:
+                f.write("renewed\n")
+            time.sleep(0.2)
+            return {"access_token": _jwt(NOW + 3600), "refresh_token": "fake-rotated"}
+        ready.put(True)
+        start.wait(5)
+        result = oc_usage.chatgpt_usage(lambda *a: WHAM_PAYLOAD, path, NOW, None, refresh=refresh)
+        results.put(result["ok"])
+
+    children = [ctx.Process(target=run) for _ in range(2)]
+    try:
+        for child in children:
+            child.start()
+        for _ in children:
+            ready.get(timeout=5)
+        start.set()
+        assert [results.get(timeout=10) for _ in children] == [True, True]
+        for child in children:
+            child.join(5)
+            assert child.exitcode == 0
+        assert marker.read_text() == "renewed\n"
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.terminate()
+                child.join(5)
+
+
+def test_cached_reading_is_always_stale_after_failure_even_across_reset(tmp_path):
+    path, _ = _codex(tmp_path, NOW + 864000)
+    cache = tmp_path / "usage.json"
+    good = oc_usage.chatgpt_usage(lambda *a: WHAM_PAYLOAD, path, NOW, cache)
+    assert good["ok"] and good["age_seconds"] == 0
+    path.unlink()  # missing login is a fallback note, not loss of the last known reading
+    failed = oc_usage.chatgpt_usage(lambda *a: pytest.fail("no login"), path, NOW + 604800, cache)
+    assert not failed["ok"] and failed["stale"] and failed["age_seconds"] == 604800
+    text = "\n".join(oc_usage.render({"ok": False}, failed))
+    assert "STALE" in text and "NOT current quota" in text and "168.0h old" in text
+    assert "available now" not in text and "recorded reset" in text and "17%" in text
+
+
+def test_cache_for_different_account_not_displayed(tmp_path):
+    path, _ = _codex(tmp_path, NOW + 3600)
+    cache = tmp_path / "usage.json"
+    oc_usage.chatgpt_usage(lambda *a: WHAM_PAYLOAD, path, NOW, cache)
+    auth = json.loads(path.read_text())
+    auth["tokens"]["account_id"] = "other"
+    path.write_text(json.dumps(auth))
+
+    def fail(*_):
+        raise oc_usage.UsageHTTPError(503)
+
+    failed = oc_usage.chatgpt_usage(fail, path, NOW, cache)
+    assert not failed["ok"] and not failed.get("windows") and "different Codex account" in failed["notes"][0]
+
+
+@pytest.mark.parametrize("data", [{}, {"rate_limit": {}}, {"rate_limit": {"primary_window": {"used_percent": "bad"}}}])
+def test_changed_endpoint_shape_is_not_success(tmp_path, data):
+    path, _ = _codex(tmp_path, NOW + 3600)
+    result = oc_usage.chatgpt_usage(lambda *a: data, path, NOW, None)
+    assert not result["ok"]
+
+
+def test_secret_http_error_body_never_printed(monkeypatch):
+    import io
+    import urllib.error
+
+    class Opener:
+        def open(self, req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 401, "oops", {},
+                                         io.BytesIO(b'{"error":{"message":"secret-token", "code":"secret-token"}}'))
+
+    monkeypatch.setattr(oc_usage.urllib.request, "build_opener", lambda *a: Opener())
+    with pytest.raises(oc_usage.UsageHTTPError) as caught:
+        oc_usage.http_json("https://example.invalid", {"Authorization": "Bearer secret-token"})
+    assert str(caught.value) == "HTTP 401"
+
+
+def test_refresh_uses_codex_json_grant_not_opencode_credentials(monkeypatch):
+    seen = []
+    monkeypatch.setattr(oc_usage, "_request_json", lambda *args: seen.append(args) or {"access_token": "fake"})
+    oc_usage.refresh_codex_token("fake-refresh")
+    url, headers, body = seen[0]
+    assert url == "https://auth.openai.com/oauth/token" and headers["Content-Type"] == "application/json"
+    assert body == {"client_id": oc_usage.CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": "fake-refresh"}
