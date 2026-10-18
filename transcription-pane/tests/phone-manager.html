@@ -3,7 +3,7 @@
 <iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
 <script>
 (async()=>{
-  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
@@ -17,11 +17,14 @@
       capabilities:{nativeInput:lifecycle==='live',controls:lifecycle==='live',reconnect:true}});
     const A=row(uuidA,'Newest Manager','2026-10-18T10:00:00Z'),B=row(uuidB,'Sleeping Manager','2026-10-17T10:00:00Z','sleeping');
     const event=(seq,kind,text,extra={})=>({seq,kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],partial:false,...extra});
+    const call=(name,input)=>({block:1,id:'id-'+name,name,callRef:'call-'+name,inputBytes:JSON.stringify({command:input}).length,
+      previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:input.length,
+        jsonCharacters:JSON.stringify(input).length,head:input,tail:input}]]}},outputBytes:null,status:'pending-or-missing'});
     window.phoneFixture={store:new Map(),storage:[],requests:[],posts:[],controls:[],reconnects:[],contexts:[],providers:[],errors:[],
       A,B,rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
       now:Date.now(),mode:'ack',receiptMode:'null',receipts:new Map(),providerMode:'ok',hold:false,live:{native_session_state:'idle',primary_turn_open:false},
       events:[event(10,'user','Please show **the plan**.'),event(11,'assistant','| Work | State |\n| --- | --- |\n| Phone | Ready |\n\n<script>bad()<\/script>'),
-        event(12,'assistant','TOOL_SECRET',{calls:[{name:'secret-tool',input:'TOOL_INPUT'}],thinking:[{text:'THINKING_SECRET'}]}),
+        event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],thinking:[{text:'THINKING_SECRET'}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET')],eventQueue:[],failStorage:null};
     const mock=`
       const fixture=parent.phoneFixture;
@@ -104,13 +107,23 @@
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
     el('managers').children[0].click();await until(()=>el('messages').querySelector('table'));
     check('one tap renders real user/assistant Markdown and table, no tools/thinking/task/results',el('messages').querySelector('strong')&&el('messages').querySelector('table')&&
-      !/TOOL_SECRET|TOOL_INPUT|THINKING_SECRET|TASK_SECRET|RESULT_SECRET/.test(el('messages').textContent)&&!el('messages').querySelector('script'));
+      !/TOOL_SECRET|TOOL_INPUT|secret-tool|THINKING_SECRET|TASK_SECRET|RESULT_SECRET/.test(el('messages').textContent)&&!el('messages').querySelector('script'));
+    const mixed=[...el('messages').querySelectorAll('article')].find(n=>n.textContent.includes('Manager prose'));
+    // Accumulate both new regression checks so the baseline run exposes both failures.
+    record('mixed assistant prose renders Markdown without its call name or input',mixed?.querySelector('strong')?.textContent==='Manager prose'&&
+      !/TOOL_SECRET|TOOL_INPUT|secret-tool/.test(el('messages').textContent));
     check('reading does not wake or mutate a Manager',phoneFixture.posts.length===0&&phoneFixture.reconnects.length===0&&phoneFixture.controls.length===0);
     const partial=event(20,'assistant','streaming **start',{partial:true});
     phoneFixture.eventQueue.push({events:[partial]});await api.readChat();const article=el('messages').lastElementChild;
-    phoneFixture.eventQueue.push({events:[],eventUpdates:[{...partial,recordRef:'new-reference',partial:false,text:'Completed **answer**.'}]});await api.readChat();
-    check('eventUpdates and partial-to-final replace the same row with Markdown',el('messages').lastElementChild===article&&article.querySelector('strong')?.textContent==='answer'&&el('messages').querySelectorAll('article').length===3);
-    phoneFixture.eventQueue.push({events:[event(200,'assistant','ONLY_TOOL_TAIL',{calls:[{name:'tool'}]})]},
+    const withCall={...partial,calls:[call('stream-tool','STREAM_TOOL_SECRET STREAM_TOOL_INPUT')]};
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[withCall]});await api.readChat();
+    record('partial prose stays in the same plain-text row when its record gains a call',article.isConnected&&el('messages').lastElementChild===article&&
+      article.querySelector('.m-prose')?.dataset.partial==='true'&&article.querySelector('.m-prose')?.textContent===partial.text&&!article.querySelector('strong')&&
+      el('messages').querySelectorAll('article').length===4&&!/STREAM_TOOL_SECRET|STREAM_TOOL_INPUT|stream-tool/.test(el('messages').textContent));
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[{...withCall,recordRef:'new-reference',partial:false,text:'Completed **answer**.'}]});await api.readChat();
+    check('eventUpdates and partial-to-final replace the same row with Markdown',el('messages').lastElementChild===article&&article.querySelector('strong')?.textContent==='answer'&&el('messages').querySelectorAll('article').length===4);
+    check('final prose still omits the retained call name and input',!/STREAM_TOOL_SECRET|STREAM_TOOL_INPUT|stream-tool/.test(el('messages').textContent));
+    phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]},
       {events:[event(198,'user','Earlier latest question.'),event(199,'assistant','Earlier latest **answer**.')],hasMore:true,nextCursor:'already-seen-tail'});
     await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('Earlier latest answer.'));
     check('tool-only cold tail seeks preceding latest prose without rescanning the seen tail',phoneFixture.requests.some(([u])=>u.includes('fromSeq=100'))&&

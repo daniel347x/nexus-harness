@@ -176,7 +176,7 @@ const phoneManager = (() => {
   }
   function prose(event) {
     return typeof event.text === 'string' && !!event.text.trim() &&
-      (event.kind === 'user' || (event.kind === 'assistant' && !event.calls?.length));
+      (event.kind === 'user' || event.kind === 'assistant');
   }
   function applyEvents(chat, events) {
     for (const event of events) {
