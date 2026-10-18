@@ -417,10 +417,11 @@ def socket_title_hint(name: str, agent: str | None) -> str:
 #   kind=ast,
 #   comment=The shared start-time title tail: program workers keep socket first then their own dispatch role and remediation context before the existing detail; quick notes may supply session_role. Helpers and non-program starts retain the name-only policy. Display reads never refuse a launch or rename an existing session.,
 # ]
-def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False) -> str:
+def socket_title(socket: str, title: str | None, *, agent: str | None, program_worker: bool = False,
+                 quick: bool = False) -> str:
     """Program socket → own role/context → old detail; helpers/non-program titles keep their old policy."""
     if program_worker:
-        return program_socket_title(socket, title, agent=agent)
+        return program_socket_title(socket, title, agent=agent, quick=quick)
     if title is not None:
         return title or socket
     try:
@@ -505,7 +506,7 @@ def program_title_source(socket: str) -> tuple[str, str, str]:
     return name, "\n".join(lines[index + 1:]), ancestors
 
 
-def program_socket_title(socket: str, title: str | None, *, agent: str | None) -> str:
+def program_socket_title(socket: str, title: str | None, *, agent: str | None, quick: bool = False) -> str:
     """Never suppress socket/role with --title; lookup failure is visible and never blocks existing calls."""
     name, note, ancestors = "", "", ""
     failed = False
@@ -516,9 +517,10 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None) -
         print(f"⚠️  socket title lookup for {socket} failed ({type(e).__name__}); role unknown", flush=True)
     role = title_role(name, note)
     if not role:
-        role = "WORKER (ROLE UNKNOWN)"
-        if not failed:
-            print(f"⚠️  socket title role for {socket} unknown; add session_role to a quick prompt", flush=True)
+        # A quick job with no declared role is simply a quick worker; a dispatched worker without one is unusual.
+        role = "QUICK" if quick else "WORKER"
+        if not failed and not quick:
+            print(f"⚠️  socket title role for {socket} unknown; its dispatch names no role", flush=True)
     if title_in_chain(ancestors) or role == "FOCUSED AUDITOR":
         role = f"REMEDIATION · {role}"
     detail = (title or "") if title is not None else socket_title_hint(name, agent)
@@ -1016,7 +1018,7 @@ def start_quick(*, agent: str, socket: str, program: str | None = None, title: s
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {'helper' if helper else 'worker'} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True)}".strip()
     meta = {"kind": kind, "quick": True, "program": program, "socket": socket, "agent": agent,
             "model": model_str, "manager_session": manager_session()}
     if variant:
@@ -1111,7 +1113,7 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
     numbered = seat_number(program, cond, conductor_n)
     kind = "helper" if helper else "seat"
     who = "helper" if helper else "worker"
-    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper)}".strip()
+    full_title = f"{title_prefix(program, numbered)} ▸ ⚡ quick {who} · {socket_title(socket, title, agent=agent, program_worker=bool(program) and not helper, quick=True)}".strip()
     labels = {"title": full_title, "kind": kind, "quick": True, "manager_session": manager_session(),
               "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if parent_seat:
@@ -1220,7 +1222,7 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     cond = conductor_of(program) if lookup_conductor else None
     numbered = seat_number(program, cond, conductor_n)
     prefix = title_prefix(program, numbered) or f"Manager-Session-{manager_session()}"   # no program: the Manager forking itself
-    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program))}"
+    full_title = f"{prefix} ▸ ⚡ quick fork worker · {socket_title(socket, title, agent=src.get('agent'), program_worker=bool(program), quick=True)}"
     src_model = model_ref_str(src.get("model"))
     meta = {"kind": "seat", "quick": True, "fork": True, "program": program, "socket": socket, "forked_from": source,
             "before": before, "agent": src.get("agent") or "", "model": model or src_model,

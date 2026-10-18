@@ -162,7 +162,7 @@ def test_failed_or_empty_socket_names_warn_once_and_still_start_with_the_old_tit
     if "helper" not in path:
         runtime["monkeypatch"].setattr(oc_seat, "program_title_source", lambda s: (_ for _ in ()).throw(ValueError("unavailable")))
     start_path(runtime, path)
-    role = "" if "helper" in path else " · WORKER (ROLE UNKNOWN)"
+    role = "" if "helper" in path else (" · QUICK" if path.startswith("quick") else " · WORKER")
     assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET]{role}"]
     assert runtime["reads"] == (["[ap:SOCKET]"] if "helper" in path else [])
     warnings = [line for line in capsys.readouterr().out.splitlines() if "socket title lookup" in line]
@@ -332,8 +332,16 @@ def test_unknown_quick_role_is_honest_explicit_detail_survives_and_socket_is_onc
     runtime["note"] = "Your untyped custom task"
     runtime["name"] = "ordinary job"
     start_path(runtime, "quick", title="[ap:SOCKET] · keep every word @42")
-    assert runtime["titles"][0].endswith("[ap:SOCKET] · WORKER (ROLE UNKNOWN) · keep every word @42")
+    assert runtime["titles"][0].endswith("[ap:SOCKET] · QUICK · keep every word @42")
     assert runtime["titles"][0].count("[ap:SOCKET]") == 1
+    assert "role for [ap:SOCKET] unknown" not in capsys.readouterr().out   # a quick job with no role is normal
+
+
+def test_unknown_dispatched_role_says_worker_and_warns(runtime, capsys):
+    runtime["note"] = "Your untyped custom task"
+    runtime["name"] = "ordinary job"
+    start_path(runtime, "dispatch")
+    assert "[ap:SOCKET] · WORKER" in runtime["titles"][0]
     assert "role for [ap:SOCKET] unknown" in capsys.readouterr().out
 
 

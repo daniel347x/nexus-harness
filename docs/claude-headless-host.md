@@ -553,7 +553,7 @@ or write grant. A SPEC_AUTHOR's strictness-pass socket says `STRICTNESS`; a Tool
 ancestor adds `REMEDIATION` (also implied by FOCUSED_AUDITOR), including for split findings and
 adjudication. Role alone cannot distinguish a first implementer from a remediation implementer.
 No parallel role roster is stored in the scripts. Legacy named role/Prompt/stage-0 socket shapes
-are fallbacks; no usable role says `WORKER (ROLE UNKNOWN)` with a warning, never a guessed role.
+are fallbacks; no usable role says `QUICK` for a quick worker (normal: a quick job need declare no role) or `WORKER` with a warning for a dispatched one, never a guessed role.
 Automatic detail is the existing socket-name hint (twelve words, 120 characters for the task
 phrase); `--title` supplies verbatim detail but cannot remove the socket/role, even when empty.
 Two read-only calls at start share one Workflowy connection: a guarded 80-line socket read
