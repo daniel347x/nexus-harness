@@ -16,3 +16,12 @@ def _no_claude_host_socket(tmp_path_factory):
 def _no_live_claude_host(_no_claude_host_socket, monkeypatch):
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", _no_claude_host_socket)
     monkeypatch.delenv("OC_CLAUDE_BACKEND", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_doorbell_registry(tmp_path, monkeypatch):
+    """No test may read the calling session's identity or write the live doorbell registry (oc_doorbell): a test run
+    from a Manager's own shell would otherwise register (or close) that Manager's doorbells."""
+    for name in ("CC_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID", "CLAUDE_PID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OC_DOORBELL_DIR", str(tmp_path / "doorbells"))

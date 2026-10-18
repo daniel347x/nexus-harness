@@ -11,7 +11,8 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
              below bound only how long this script watches, and an unready seat is reported, never killed.
   status     the computed phase of one session: starting · running · recovering · done · attention · unknown
   wait       0 done (prints the result) · 2 still running (call again) · 4 needs attention (an escalation, a failed
-             recovery, an input that never completed) · 5 UNKNOWN (ownership or the host unreachable; never "done").
+             recovery, an input that never completed) · 5 UNKNOWN (ownership or the host unreachable; never "done") ·
+             9 a Manager's doorbell handed over to a newer Manager (through oc_seat wait; oc_doorbell.py).
              Surfaces pending escalations, a scheduled recovery (e.g. Max quota exhausted, resets 14:00) and the quota.
   info       everything about one session: labels, model, context (previous completed call), quota, last result
   follow-up  one more message to an IDLE seat (host Send is idle-only): context check first (exit 3 at/past target),
@@ -40,7 +41,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
-                        EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
+                        EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
                         claude_launch_choice,
                         connect, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
@@ -670,6 +671,13 @@ def _one_result_lines(result: dict | None, tail: int) -> list[str]:
     return lines
 
 
+def exact_id(handle: str, host: HostConnection | None = None) -> str:
+    """The exact `cc-<uuid>` `wait` observes: a canonical id as given (no host call), else the cc- router's match."""
+    h = (handle or "").strip().strip("`'\"")
+    body = (h[3:] if h.startswith("cc-") else h).lower()
+    return "cc-" + body if _CANONICAL.fullmatch(body) else _resolve(handle, host)[1]
+
+
 def _quota(host: HostConnection) -> str:
     try:
         return quota_line(quota_snapshot(host.call("list")))
@@ -681,12 +689,14 @@ def _quota(host: HostConnection) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…`: 0 done (result text, escalations, quota) · 2 still running · 4 needs attention · 5 UNKNOWN (ownership/host lost; never done); prints recovery/quota lines as the phase changes.,
+#   comment=`wait cc-…`: 0 done (result text, escalations, quota) · 2 still running · 4 needs attention · 5 UNKNOWN (ownership/host lost; never done) · 9 a Manager's doorbell handed over (the superseded check, first on every lap); prints recovery/quota lines as the phase changes.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
-         poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> int:
+         poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
+         superseded: Callable[[], str | None] | None = None) -> int:
     """Observe until done / attention, or until max_s; exit codes as above. A host that cannot be reached is UNKNOWN,
-    observed again until max_s (a restarting host reconciles its records), never "done"."""
+    observed again until max_s (a restarting host reconciles its records), never "done". `superseded` (a Manager's
+    doorbell, oc_doorbell) returns the handed-over line once a newer Manager has taken it: printed, exit 9."""
     h = (execution_id or "").strip().strip("`'\"")
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
@@ -695,6 +705,10 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         host, eid = _resolve(execution_id, host)
     t0, seen = clock(), None
     while True:
+        gone = superseded() if superseded else None
+        if gone:
+            out(gone)
+            return EXIT_HANDED_OVER
         record = None
         try:
             host = host or connect(require_seats=False)

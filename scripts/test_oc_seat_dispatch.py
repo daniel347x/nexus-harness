@@ -280,7 +280,7 @@ def test_wait_on_a_fresh_opencode_seat_makes_no_cache_claim(monkeypatch):
             "content": [{"type": "text", "text": "SEAT DONE"}]}
     session = {"id": "ses_f", "metadata": {"kind": "seat", "fresh": True}, "time": {"created": 0}}
     monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "run_ended", lambda sid: (True, [turn]))
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("done", [turn], ""))
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     monkeypatch.setattr(oc_seat, "oc_request", lambda method, path, *a: (200, session))
     monkeypatch.setattr(oc_seat, "split_session_turns", lambda s, msgs: (msgs, []))

@@ -72,7 +72,7 @@ class PartitionTests(unittest.TestCase):
 class WaitTests(unittest.TestCase):
     def run_wait(self, s, msgs, prefix=None):
         out = io.StringIO()
-        with patch.object(S, "run_ended", return_value=(True, msgs)), \
+        with patch.object(S, "wait_phase", return_value=("done", msgs, "")), \
              patch.object(S, "oc_request", return_value=(200, s)), patch.object(S.time, "sleep"), \
              patch.object(S, "prefix_of", return_value=prefix) as pre, contextlib.redirect_stdout(out):
             self.assertEqual(S.do_wait(s["id"], 1), 0)
@@ -110,7 +110,7 @@ class WaitTests(unittest.TestCase):
 
     def test_unavailable_metadata_does_not_claim_cost(self):
         out = io.StringIO()
-        with patch.object(S, "run_ended", return_value=(True, [turn(210, .01)])), \
+        with patch.object(S, "wait_phase", return_value=("done", [turn(210, .01)], "")), \
              patch.object(S.time, "sleep"), patch.object(S, "oc_request", return_value=(500, {})), \
              contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             S.do_wait("ses_test", 1)

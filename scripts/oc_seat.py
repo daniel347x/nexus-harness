@@ -50,8 +50,13 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
   socket  "[ap:S]"                                         → every session ever started on that socket, busy or idle, newest
                                                              first, OpenCode and Claude (a resumed quick-program
                                                              Conductor's reconciliation)
-  wait    SID [--max 540]                                  → exit 0 done · 2 still running (call again); for a cc- id also
-                                                             4 needs attention · 5 UNKNOWN (never done)
+  wait    SID [--max 540] [--keep-others] [--force]        → exit 0 done · 2 still running (call again) · 5 UNKNOWN (the
+                                                             server or host cannot be read; never done) · 1 no such session;
+                                                             for a cc- id also 4 needs attention. A MANAGER's waiter (told by
+                                                             its process ancestry, oc_doorbell.py) closes an earlier Manager
+                                                             Session's waiter on the same target, which exits 9 HANDED OVER
+                                                             (--keep-others: leave it); an earlier Manager is refused, 9
+                                                             (--force: arm anyway). Every other caller: unchanged
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
           [--model anthropic/M]                            (cc-… only: switch the same conversation's model first)
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
@@ -119,9 +124,10 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, catalog_window
                        oc_status, parse_model_ref, profile_target, quick_policy, resolve_sid, split_session_turns)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
-from oc_client import oc_get, oc_models  # noqa: E402
+from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
+import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -1614,33 +1620,67 @@ def outcome_of(msgs: list[dict]) -> str:
     return str(o.get("type") or o) if isinstance(o, dict) else str(o)
 
 
+def wait_phase(sid: str) -> tuple[str, list[dict], str]:
+    """One lap of `wait` on an OpenCode session → (phase, messages, reason): `done` (oc_pack.run_ended: not running,
+    inbox empty, the newest message the server's idle marker) · `running` · `unknown` (the server could not be read: a
+    restart, an outage) · `gone` (the server says the session does not exist: deleted)."""
+    try:
+        active = oc_get("/api/session/active", timeout=20) or {}
+        if sid in (active if isinstance(active, dict) else {}) or oc_inbox(sid):
+            return "running", [], ""
+        msgs = oc_messages(sid)
+    except OpenCodeError as e:
+        if e.status == 404:
+            return "gone", [], "the OpenCode server no longer has this session (deleted?); nothing more will happen there"
+        return "unknown", [], f"the OpenCode server answered {e.status} {e.tag}"
+    except Exception as e:  # noqa: BLE001  — unreachable, timed out, refused: a restart or an outage
+        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
+        return "unknown", [], f"the OpenCode server is unreachable ({why})"
+    return ("done" if msgs and msg_type(msgs[-1]) == "idle" else "running"), msgs, ""
+
+
 # @beacon[
 #   id=oc-seat@do_wait,
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat wait`: poll to idle · reports the payload proxy's 429 backoff while busy and the APIError a seat ended on · new turns and cost from the OpenCode API (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
+#   comment=`oc_seat wait ses_…`: poll to idle (0) · 2 still running · 5 UNKNOWN when the server cannot be read at --max (never done) · 1 the session is gone · 9 a Manager's doorbell handed over · reports the payload proxy's 429 backoff while busy and the APIError a seat ended on · new turns and cost (copied history excluded) · cache HIT/MISS of the first turn vs the parked prefix.,
 # ]
-def do_wait(sid: str, max_s: int, after: int = 0) -> int:
+def do_wait(sid: str, max_s: int, after: int = 0, superseded=None) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns and cost are reported, and the fork cache check is not repeated.
-    While busy, prints the proxy's retry state whenever it changes (a seat in 429 backoff is not hung)."""
+    While busy, prints the proxy's retry state whenever it changes (a seat in 429 backoff is not hung). The exit codes
+    are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
+    again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait."""
     t0 = time.time()
     time.sleep(3)
-    seen = None
+    seen, said = None, None
     while True:
-        done, msgs = run_ended(sid)
+        gone = superseded() if superseded else None
+        if gone:
+            print(gone, flush=True)
+            return oc_backend.EXIT_HANDED_OVER
+        phase, msgs, reason = wait_phase(sid)
+        if phase == "gone":
+            raise SystemExit(f"❌ {sid}: {reason}")
+        if phase == "unknown" and reason != said:
+            print(f"❓ {sid} unknown: {reason}", flush=True)
+        said = reason if phase == "unknown" else None
         rs = proxy_retry_state(sid)
         key = (rs or {}).get("phase"), (rs or {}).get("attempt")
         if rs and key != seen and (rs.get("phase") == "backoff" or (rs.get("updated") or 0) >= t0 - 60):
             print(fmt_retry_state(rs), flush=True)
             seen = key
-        if done:
+        if phase == "done":
             break
         if time.time() - t0 > max_s:
             if rs and rs.get("phase") == "backoff":
                 print(fmt_retry_state(rs))
-            print(f"⏳ {sid} still running after {max_s}s — call `oc_seat wait {sid} --max {max_s}` again")
+            if phase == "unknown":
+                print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
+                      f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
+                return oc_backend.EXIT_UNKNOWN
+            print(f"⏳ {sid} still running after {max_s}s — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
             return 2
         time.sleep(5)
     api_err = last_api_error(msgs)
@@ -1693,10 +1733,34 @@ def wait_any(sid: str, max_s: int) -> int:
     return do_wait(sid, max_s)
 
 
+# @beacon[
+#   id=oc-seat@cmd_wait,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat wait SID [--max] [--keep-others] [--force]`: one doorbell for either backend. A Manager caller (oc_doorbell.identify_caller) registers its waiter: it closes earlier Managers' waiters on the target, is refused (9) under a newer Manager's claim, and exits 9 when handed over; every other caller waits exactly as before.,
+# ]
 def cmd_wait(a) -> int:
-    if oc_backend.is_claude_handle(a.sid):
-        return wait_any(a.sid, a.max)
-    return do_wait(resolve_sid(a.sid), a.max)
+    claude = oc_backend.is_claude_handle(a.sid)
+    sid = a.sid if claude else resolve_sid(a.sid)
+    caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
+    if note:
+        print(note, flush=True)
+    bell = None
+    if caller:
+        bell = oc_doorbell.arm(oc_claude.exact_id(sid) if claude else sid, caller,
+                               keep_others=a.keep_others, force=a.force)
+        for line in bell.lines:
+            print(line, flush=True)
+        if bell.refused:
+            return oc_backend.EXIT_HANDED_OVER
+    try:
+        if claude:
+            with claude_hints():
+                return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None)
+        return do_wait(sid, a.max, superseded=bell.handed_over if bell else None)
+    finally:
+        if bell:
+            bell.disarm()
 
 
 # @beacon[
@@ -1997,9 +2061,14 @@ def main() -> int:
     d.set_defaults(fn=cmd_dispatch)
     so = sub.add_parser("socket", help="every session ever started on one socket, busy or idle, newest first")
     so.add_argument("socket"); so.set_defaults(fn=cmd_socket)
-    w = sub.add_parser("wait", help="wait for a session (ses_… or cc-…): 0 done · 2 still running; a cc- id also "
-                       "4 needs attention · 5 UNKNOWN (never done)")
-    w.add_argument("sid"); w.add_argument("--max", type=int, default=540); w.set_defaults(fn=cmd_wait)
+    w = sub.add_parser("wait", help="wait for a session (ses_… or cc-…): 0 done · 2 still running · 5 UNKNOWN (never "
+                       "done) · 9 a Manager's doorbell handed over; a cc- id also 4 needs attention")
+    w.add_argument("sid"); w.add_argument("--max", type=int, default=540)
+    w.add_argument("--keep-others", action="store_true", help="a Manager's waiter: leave earlier Manager Sessions' "
+                   "doorbells on this target running (default: close them)")
+    w.add_argument("--force", action="store_true", help="a Manager's waiter: arm even though a newer Manager Session "
+                   "holds this doorbell (default: refused, exit 9)")
+    w.set_defaults(fn=cmd_wait)
     i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
                        "use instead of raw curl on /api/session/…")
     i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500); i.set_defaults(fn=cmd_info)

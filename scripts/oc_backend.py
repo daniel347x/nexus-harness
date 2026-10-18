@@ -29,7 +29,8 @@ OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
 
 EXIT CODES (shared with oc_claude): 0 done · 1 error · 2 still running (call again) · 3 follow-up refused at/past the
 seat's context target · 4 needs attention (an escalation, a failed recovery, a launch that never became ready) ·
-5 UNKNOWN (ownership or the host unreachable: never "done") · 6 Max quota high · 7 seat cap reached · 8 no Claude host.
+5 UNKNOWN (ownership or the host unreachable: never "done") · 6 Max quota high · 7 seat cap reached · 8 no Claude host ·
+9 a Manager's doorbell handed over to a newer Manager (oc_doorbell; `wait` only, either backend).
 """
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ HOST_START = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 
 EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
 EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_QUOTA, EXIT_CAP, EXIT_NO_HOST = 4, 5, 6, 7, 8
+EXIT_HANDED_OVER = 9   # a Manager's doorbell closed by (or refused for) a newer Manager conversation: oc_doorbell
 
 DEFAULTS = {"claude_quota_five_hour": 0.80, "claude_quota_seven_day": 0.97, "claude_max_seats": 5}
 THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
