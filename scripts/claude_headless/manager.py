@@ -72,7 +72,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   first half) or a top-level quick seat (its second half). For a native child, use the **Agent** tool with
   `subagent_type: "manager-quick"`, your socket in `prompt`, a short `description`, and
   `run_in_background: true` when the conversation should go on. Do not wait in foreground
-  merely to collect it: native task completion notifications are your doorbell. Read its socket's
+  merely to collect it: native task completion notifications are your doorbell. A later Manager
+  Session rings its own on the child by its socket (`oc.sh seat wait --socket "[ap:JOB]" --max
+  3000`). Read its socket's
   `## Result`; a completed task is not task acceptance. It inherits your current model unless
   you explicitly override `model` on the call. Thinking effort is chosen by agent type, not on
   the call: `manager-quick` uses the session default, and `manager-quick-medium`,
@@ -84,7 +86,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   (`oc.sh seat quick --agent quick-opus55-‹level› --socket "[ap:JOB]" --no-wait` prints a `cc-…`
   id; `quick-fable51-‹level›` for Fable 5.1) or OpenCode (`quick-sol61-…`, a `ses_…` id); collect it with a background
   `oc.sh seat wait ‹id› --max 3000` (Bash `run_in_background: true`, `timeout: 3600000`; 2 still
-  running: start it again; 4 needs attention (`cc-…` only) and 5 UNKNOWN, never done; 9 handed over
+  running: start it again; 4 needs attention (`cc-…` or `--socket`) and 5 UNKNOWN, never done; 9 handed over
   to a newer Manager Session: write nothing about it and stop). Such a
   doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
