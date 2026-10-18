@@ -23,6 +23,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
+from email.header import decode_header, make_header
+import ipaddress
 import json
 import mimetypes
 import os
@@ -154,6 +157,56 @@ def strict_json(raw):
         raise ValueError("non-finite JSON number")
 
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+@dataclass(frozen=True)
+class RemoteOriginPolicy:
+    origin: str
+    authority: str
+    login: str
+
+
+# @beacon[
+#   id=opc-pane@load_remote_policy,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Startup-only opt-in for one HTTPS Serve origin and exact Tailscale login; absent or empty configuration is OFF, and invalid configuration diagnoses once without preventing loopback startup.,
+# ]
+def load_remote_policy(path=None):
+    """Resolve the WSL pane account's optional remote policy, never write configuration."""
+    path = pathlib.Path(path) if path is not None else pathlib.Path.home() / ".config/opencode-companion/pane-remote.json"
+    try:
+        config = strict_json(path.read_text(encoding="utf-8").strip() or "{}")
+        if config == {}:
+            return None
+        if (not isinstance(config, dict) or not isinstance(config.get("origin"), str) or
+                not isinstance(config.get("login"), str) or not config["origin"] or not config["login"]):
+            raise ValueError("expected an object with nonempty origin and login strings")
+        origin = config["origin"]
+        if any(c.isspace() or ord(c) < 32 for c in origin) or any(c in origin for c in "\\?#"):
+            raise ValueError("origin must be an HTTPS origin, without whitespace, query or fragment")
+        parsed = urlsplit(origin)
+        host, port = parsed.hostname, parsed.port
+        if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None or
+                parsed.path not in ("", "/") or parsed.netloc.endswith(":")):
+            raise ValueError("origin must be HTTPS with a hostname and optional port, not credentials or a path")
+        if ":" in host:
+            ipaddress.IPv6Address(host)
+            if not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+                raise ValueError("origin has an invalid IPv6 authority")
+            authority = "[" + host + "]"
+        else:
+            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?", host):
+                raise ValueError("origin has an invalid hostname")
+            authority = host
+        if port is not None and port != 443:
+            authority += ":" + str(port)
+        return RemoteOriginPolicy("https://" + authority, authority, config["login"])
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"pane remote access OFF: {path}: {error}", file=sys.stderr, flush=True)
+        return None
 
 
 def safe_segment(value):
@@ -705,7 +758,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel preserves OpenCode and contained history while strictly guarding registered Manager native Send/receipts/controls.,
+#   comment=Pane HTTP funnel preserves OpenCode and contained history; one shared origin decision keeps loopback unchanged and permits an opt-in HTTPS Serve identity for guarded Manager routes and host-only Manager inventory.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -810,16 +863,38 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as e:
             return self._json(e.code, envelope(status=e.status, error=str(e)))
 
+    # @beacon[
+    #   id=opc-pane@Handler._claude_origin,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The shared guarded-route decision: unchanged actual-port loopback rules, or exactly one configured HTTPS authority/origin with one exact Serve login and the same fetch-site/header rules; forwarded headers grant nothing.,
+    # ]
     def _claude_origin(self):
         port = self.server.server_address[1]
         hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
         host = self.headers.get("Host")
         origin = self.headers.get("Origin")
-        if (host not in hosts or len(self.headers.get_all("Host", [])) != 1 or
-                origin not in (None, "http://" + host) or
+        if host in hosts:
+            if (len(self.headers.get_all("Host", [])) != 1 or
+                    origin not in (None, "http://" + host) or
+                    len(self.headers.get_all("Origin", [])) > 1 or
+                    self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+                raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
+            return
+        policy = getattr(self.server, "remote_origin_policy", None)
+        login = self.headers.get("Tailscale-User-Login")
+        if login is not None:
+            try:
+                # Serve uses RFC 2047 MIME encoding for non-ASCII identity values.
+                login = str(make_header(decode_header(login)))
+            except (LookupError, UnicodeError, ValueError):
+                login = None
+        if (policy is None or host != policy.authority or len(self.headers.get_all("Host", [])) != 1 or
+                origin not in (None, policy.origin) or
                 len(self.headers.get_all("Origin", [])) > 1 or
-                self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
-            raise ReaderError(403, "origin", "fixed loopback same-origin pane only")
+                self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none") or
+                len(self.headers.get_all("Tailscale-User-Login", [])) != 1 or login != policy.login):
+            raise ReaderError(403, "origin", "configured same-origin pane only")
 
     def _claude_summary_updates(self, reader, args, result):
         """Append may complete an older visible call. Echo reader-owned metadata only.
@@ -880,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only Claude history route")
             schemas = {
-                "/api/claude/sessions": {"cursor", "storeRef", "workspace"},
+                "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
@@ -893,6 +968,8 @@ class Handler(BaseHTTPRequestHandler):
                 if set(q) - schemas[path] or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                     raise ValueError("unknown/duplicate/empty field")
                 args = {k: v[0] for k, v in q.items()}
+                if "role" in args and args["role"] != "Manager":
+                    raise ValueError("unsupported role")
                 for key in ("targetRevision", "budgetBytes", "fromSeq"):
                     if key in args:
                         if not re.fullmatch(r"[0-9]{1,16}", args[key]):
@@ -1308,6 +1385,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    httpd.remote_origin_policy = load_remote_policy()
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()

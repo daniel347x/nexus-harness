@@ -1,0 +1,243 @@
+"""Actual-wire Serve headers through the shared Handler guard; only inert host writes."""
+import contextlib
+from email.header import Header
+import http.client
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+from claude_live import ClaudeFacade
+from claude_reader import ClaudeReader
+from test_claude_manager import ManagerHost
+from test_claude_live import EX
+
+ORIGIN = 'https://pane.example.ts.net'
+AUTHORITY = 'pane.example.ts.net'
+LOGIN = 'dan@example.test'  # Fixture only, never Dan's configuration.
+
+
+class PhoneHost(ManagerHost):
+    def call(self, method, **params):
+        if method == 'get_settings':
+            self.calls.append((method, params))
+            return {'state': 'applied', 'applied': True, 'model': 'claude-opus-5-5', 'effort': 'high',
+                    'blocks_send': False, 'gate': {'blocked': False}, 'generation': params['generation']}
+        return super().call(method, **params)
+
+
+class PhoneRemoteTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.config = Path(self.temp.name) / 'pane-remote.json'
+        self.host = PhoneHost()
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.claude_reader = self.reader
+        self.port = self.httpd.server_address[1]
+        self.identity = {'targetRef': self.reader._ref('target', (EX, 1)), 'executionId': EX, 'generation': 1}
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+        self.temp.cleanup()
+
+    def enable(self, origin=ORIGIN, login=LOGIN):
+        self.config.write_text(json.dumps({'origin': origin, 'login': login}), encoding='utf-8')
+        policy = server.load_remote_policy(self.config)
+        self.assertIsNotNone(policy)
+        self.httpd.remote_origin_policy = policy
+        return policy
+
+    def headers(self, *, origin=ORIGIN, host=AUTHORITY, login=LOGIN, site=None):
+        return ([("Host", host)] if host is not None else []) + (
+            [("Origin", origin)] if origin is not None else []) + (
+            [("Tailscale-User-Login", login)] if login is not None else []) + (
+            [("Sec-Fetch-Site", site)] if site is not None else [])
+
+    def request(self, route, headers, method='GET', data=None):
+        # No header dict: duplicate fields must arrive as separate fields on the wire.
+        raw = json.dumps(data).encode() if data is not None else None
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        connection.putrequest(method, route, skip_host=True)
+        for name, value in headers:
+            connection.putheader(name, value)
+        if raw is not None:
+            connection.putheader('Content-Type', 'application/json')
+            connection.putheader('Content-Length', str(len(raw)))
+        connection.endheaders(raw)
+        response = connection.getresponse()
+        payload = response.read()
+        result = (response.status, dict(response.getheaders()),
+                  json.loads(payload) if 'application/json' in response.getheader('Content-Type', '') else payload)
+        connection.close()
+        return result
+
+    def operations(self):
+        return [('/api/claude/sessions?role=Manager', 'GET', None),
+                ('/api/claude/control', 'POST', {'schemaVersion': 1, 'backend': 'claude', **self.identity,
+                    'requestId': str(uuid.uuid4()), 'operation': 'get_settings'}),
+                ('/api/claude/send', 'POST', {'schemaVersion': 1, 'backend': 'claude', **self.identity,
+                    'messageUuid': str(uuid.uuid4()), 'original': '  phone original 雪\n', 'submitted': 'phone text 雪'})]
+
+    def assert_refused(self, headers):
+        for route, method, body in self.operations():
+            with self.subTest(route=route):
+                before_calls, before_writes = len(self.host.calls), len(self.host.writes)
+                code, response_headers, result = self.request(route, headers, method, body)
+                self.assertEqual(code, 403, result)
+                self.assertEqual(result['status'], 'origin')
+                self.assertNotIn('Access-Control-Allow-Origin', response_headers)
+                self.assertEqual(len(self.host.calls), before_calls, 'refusal reached the host')
+                self.assertEqual(len(self.host.writes), before_writes, 'refusal mutated the host')
+
+    def test_configured_origin_list_recheck_and_send_pass_for_each_allowed_fetch_site(self):
+        self.enable()
+        for site in (None, 'same-origin', 'none'):
+            self.host.record['pending_message_uuids'] = []
+            with self.subTest(site=site):
+                for route, method, body in self.operations():
+                    code, response_headers, result = self.request(route, self.headers(site=site), method, body)
+                    self.assertEqual(code, 200, result)
+                    self.assertNotIn('Access-Control-Allow-Origin', response_headers)
+                    if method == 'GET':
+                        self.assertEqual([(r['source'], r['role']) for r in result['sessions']], [('host', 'Manager')])
+                    elif route.endswith('control'):
+                        self.assertTrue(result['settingsReadback']['applied'])
+                    else:
+                        self.assertTrue(result['receipt']['accepted'])
+        self.assertEqual(sum(m == 'get_settings' for m, _ in self.host.calls), 3)
+        self.assertEqual(sum(m == 'send' for m, _ in self.host.calls), 3)
+        self.assertEqual(len(self.host.writes), 3)
+
+    def test_navigation_without_origin_and_shared_activity_caller_pass(self):
+        self.enable()
+        for site in (None, 'same-origin', 'none'):
+            with self.subTest(site=site):
+                headers = self.headers(origin=None, site=site)
+                code, _, html = self.request('/sessions', headers)
+                self.assertEqual(code, 200)
+                self.assertIn(b'<html', html)
+                self.assertEqual(self.request('/api/claude/sessions?role=Manager', headers)[0], 200)
+                self.assertEqual(self.request('/api/pane-quiet', headers)[0], 200)
+
+    def test_off_by_default_absent_empty_and_invalid_config_refuse_without_upstream(self):
+        # An ephemeral server with no injected attribute has the same OFF default.
+        self.assertFalse(hasattr(self.httpd, 'remote_origin_policy'))
+        self.assert_refused(self.headers())
+        with patch.object(Path, 'home', return_value=Path(self.temp.name)):
+            self.assertIsNone(server.load_remote_policy())  # absent default location
+        for text in ('', '  \n', '{}'):
+            self.config.write_text(text, encoding='utf-8')
+            self.httpd.remote_origin_policy = server.load_remote_policy(self.config)
+            self.assertIsNone(self.httpd.remote_origin_policy)
+            self.assert_refused(self.headers())
+        invalid = ['not json', '[]', 'null', '{"origin": "' + ORIGIN + '"}',
+                   json.dumps({'login': LOGIN}), json.dumps({'origin': ORIGIN, 'login': ''}),
+                   json.dumps({'origin': ORIGIN, 'login': 3}),
+                   *[json.dumps({'origin': origin, 'login': LOGIN}) for origin in
+                     ('http://pane.example.ts.net', ORIGIN + '/path', ORIGIN + '?q=1', ORIGIN + '#f',
+                      'https://user@pane.example.ts.net', 'https://pane.example.ts.net:bad',
+                      'https://', ' https://pane.example.ts.net')]]
+        for text in invalid:
+            with self.subTest(config=text):
+                self.config.write_text(text, encoding='utf-8')
+                diagnostic = io.StringIO()
+                with contextlib.redirect_stderr(diagnostic):
+                    self.httpd.remote_origin_policy = server.load_remote_policy(self.config)
+                self.assertIsNone(self.httpd.remote_origin_policy)
+                self.assertEqual(len(diagnostic.getvalue().splitlines()), 1)
+                self.assertIn('pane remote access OFF:', diagnostic.getvalue())
+                self.assert_refused(self.headers())
+                self.assertEqual(self.request('/api/claude/sessions', [('Host', f'localhost:{self.port}')])[0], 200)
+        with patch.object(Path, 'read_text', side_effect=PermissionError('fixture unreadable')):
+            diagnostic = io.StringIO()
+            with contextlib.redirect_stderr(diagnostic):
+                self.httpd.remote_origin_policy = server.load_remote_policy(self.config)
+            self.assertIn('fixture unreadable', diagnostic.getvalue())
+        self.assert_refused(self.headers())
+
+    def test_every_foreign_missing_and_duplicated_header_is_refused_without_upstream(self):
+        self.enable()
+        cases = {
+            'missing Host': self.headers(host=None),
+            'foreign Host': self.headers(host='foreign.example.ts.net'),
+            'duplicate Host': self.headers() + [('Host', AUTHORITY)],
+            'loopback then remote Host': [('Host', f'localhost:{self.port}')] + self.headers(),
+            'foreign Origin': self.headers(origin='https://foreign.example.ts.net'),
+            'http Origin': self.headers(origin='http://' + AUTHORITY),
+            'duplicate Origin': self.headers() + [('Origin', ORIGIN)],
+            'missing identity': self.headers(login=None),
+            'wrong identity': self.headers(login='someone-else@example.test'),
+            'identity case mismatch': self.headers(login=LOGIN.upper()),
+            'identity is only a suffix': self.headers(login='prefix-' + LOGIN),
+            'duplicate identity': self.headers() + [('Tailscale-User-Login', LOGIN)],
+            'cross-site': self.headers(site='cross-site'),
+            'same-site': self.headers(site='same-site'),
+            'navigation cross-site': self.headers(origin=None, site='cross-site'),
+            'forwarded headers alone': [('Host', 'foreign.invalid'), ('X-Forwarded-Host', AUTHORITY),
+                                       ('X-Forwarded-Proto', 'https'), ('Tailscale-User-Login', LOGIN)],
+        }
+        for name, headers in cases.items():
+            with self.subTest(case=name):
+                self.assert_refused(headers)
+
+    def test_loopback_spellings_keep_their_existing_decision_with_remote_on(self):
+        self.enable()
+        for hostname in ('127.0.0.1', 'localhost'):
+            host = f'{hostname}:{self.port}'
+            for origin in (None, 'http://' + host):
+                for site in (None, 'same-origin', 'none'):
+                    with self.subTest(host=host, origin=origin, site=site):
+                        # Even duplicate/foreign identities do not alter the loopback branch.
+                        headers = self.headers(host=host, origin=origin, login='foreign', site=site)
+                        headers += [('Tailscale-User-Login', 'also foreign')]
+                        self.assertEqual(self.request('/api/claude/sessions', headers)[0], 200)
+            for headers in (self.headers(host=host, origin='https://' + host),
+                            self.headers(host=host, origin=ORIGIN),
+                            self.headers(host=host, origin=None, site='cross-site'),
+                            self.headers(host=host, origin=None, site='same-site'),
+                            self.headers(host=host, origin=None) + [('Host', host)],
+                            self.headers(host=host, origin='http://' + host) + [('Origin', 'http://' + host)]):
+                self.assert_refused(headers)
+
+    def test_policy_canonicalization_exact_origin_port_and_mime_login(self):
+        policy = self.enable('HTTPS://PANE.Example.TS.NET:443/')
+        self.assertEqual((policy.origin, policy.authority), (ORIGIN, AUTHORITY))
+        self.assertEqual(self.request('/api/claude/sessions?role=Manager', self.headers())[0], 200)
+        self.assert_refused(self.headers(origin=ORIGIN + '/'))  # incoming Origin is exact serialized form
+        self.assert_refused(self.headers(origin='https://PANE.example.ts.net'))
+        self.enable(ORIGIN + ':8443/', login='dán@example.test')
+        headers = self.headers(host=AUTHORITY + ':8443', origin=ORIGIN + ':8443',
+                               login=Header('dán@example.test', 'utf-8').encode())
+        self.assertEqual(self.request('/api/claude/sessions?role=Manager', headers)[0], 200)
+        self.assert_refused(self.headers())
+        # Loading is startup-only: changing the file does not change this server's injected policy.
+        self.config.write_text('{}', encoding='utf-8')
+        self.assertEqual(self.request('/api/claude/sessions?role=Manager', headers)[0], 200)
+
+    def test_main_attaches_policy_once_without_changing_loopback_bind(self):
+        policy = self.enable()
+        with patch.object(server, 'ThreadingHTTPServer') as server_factory:
+            with patch.object(server, 'load_remote_policy', return_value=policy) as load:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(server.main(), 0)
+                load.assert_called_once_with()
+            server_factory.assert_called_once_with(('127.0.0.1', 9911), server.Handler)
+            self.assertIs(server_factory.return_value.remote_origin_policy, policy)
+            server_factory.return_value.serve_forever.assert_called_once_with()
+
+
+if __name__ == '__main__':
+    unittest.main()

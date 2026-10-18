@@ -1107,6 +1107,86 @@ accepts same-origin pane JSON only and does not expose a general browser-control
 CodeNomad, restart the pane server with `start.sh restart` (it waits until no Send/Refine is in flight), and
 reload the pane. No OpenCode/proxy restart is needed.
 
+### Remote Claude access through Tailscale Serve (optional; OFF by default)
+
+The pane still binds only to `127.0.0.1:9911`. To reach its existing guarded Claude APIs and
+`/sessions` page from your own phone, use **HTTPS Tailscale Serve, not Funnel**. This is a
+server access setting, not a new phone UI or a login page. Loopback clients work exactly as
+before, without a Tailscale identity. Nothing installs Tailscale or restarts services automatically.
+
+1. **Windows PC and iPhone:** install Tailscale, sign into the same account/tailnet and turn on
+   the phone's Tailscale connection. In the Tailscale admin console, keep MagicDNS ON and enable
+   HTTPS certificates. On the admin console's **Users** page, copy **your exact full login**
+   (usually the account email, including its domain and original case). Do not use a display name
+   or a shortened `tailscale status` label such as `dan@`: the comparison is exact.
+2. **On Windows, in PowerShell/Windows Terminal:**
+
+   ```powershell
+   tailscale serve --bg http://127.0.0.1:9911
+   tailscale serve status
+   ```
+
+   Copy the exact `https://<pc>.<tailnet>.ts.net` origin shown by status, not an HTTP URL or
+   bare tailnet IP. Serve reaches the existing WSL localhost pane through Windows localhost
+   forwarding and preserves that external Host.
+3. **In the WSL account running the pane:** replace both placeholders below with the origin
+   from step 2 and the full login from step 1, then create the setting:
+
+   ```bash
+   mkdir -p "$HOME/.config/opencode-companion"
+   cat > "$HOME/.config/opencode-companion/pane-remote.json" <<'JSON'
+   {"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>"}
+   JSON
+   ```
+
+   No API key goes in this file. An absent file, empty file or `{}` means OFF. One valid
+   nonempty `origin` + `login` enables one HTTPS origin; this is not a list. The origin may
+   have an explicit port, but no credentials, URL path, query or fragment (a trailing `/`
+   is normalized away, as are host/scheme case and HTTPS's default port). Invalid, partial
+   or unreadable configuration leaves remote access OFF with a startup-log diagnostic;
+   loopback still starts.
+4. **Dan or his Manager activates it with the existing guarded pane restart, in WSL:**
+
+   ```bash
+   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
+   ```
+
+   It waits for the quiet conditions described above; from a Manager's own turn, run it in
+   the background so it can proceed after that turn ends. No Claude host or OpenCode restart.
+   The policy is read once at server startup: editing the file alone does not change the
+   running server. Reload pages for changed browser code. This supplies access for the phone
+   page (a separate UI change); it does not make the PC's OpenCode or tool-preview paths remote-capable.
+
+On the configured remote authority only, every guarded request needs exactly one
+`Tailscale-User-Login` equal to the configured login. Serve strips client-supplied identity
+headers and supplies this header; no browser form or extra token is needed. Origin, when
+present, must exactly equal the serialized HTTPS origin; page navigations may omit it.
+Foreign/duplicate Host or Origin, missing/wrong/duplicate identity, and `cross-site` or
+`same-site` fetches are refused. `Sec-Fetch-Site` may be absent, `same-origin` or `none`.
+Forwarded headers alone authorize nothing; this adds no cross-origin CORS grant.
+
+**Turn guarded remote access OFF:** in that WSL account, rename/remove the setting, then
+Dan or his Manager runs the same guarded restart:
+
+```bash
+mv "$HOME/.config/opencode-companion/pane-remote.json" "$HOME/.config/opencode-companion/pane-remote.json.disabled"
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
+```
+
+To stop this specific Serve mapping too, in Windows (append `off` with the original flags;
+do not reset unrelated mappings):
+
+```powershell
+tailscale serve --bg http://127.0.0.1:9911 off
+tailscale serve status
+```
+
+**Existing proxy caveat:** `/oc/*` already proxies to OpenCode with its server-side Basic auth
+and **has no origin gate**. Serve exposes that pre-existing route to the tailnet even while
+`pane-remote.json` is OFF. Generic static files also keep their existing policy. The new switch
+is not an all-path firewall; stopping the Serve mapping removes that remote mapping. A separate
+`/oc/*` origin guard is not shipped here. Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
+
 Documentation lives in Workflowy (🐫 CodeNomad DEPLOYMENT AND USAGE INSTRUCTIONS Dock).
 
 ## Checks

@@ -285,7 +285,7 @@ def reader_operation(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Durable block-scoped streaming and native task progress beside independent parent-labelled child transcripts; exact-generation registered Managers alone Send and control, while an ended session keeps only archived Refine/revalidation authority.,
+#   comment=Durable streaming beside independent child transcripts; exact-generation registered Managers alone Send and control, ended sessions retain archived Refine authority, and optional Manager inventory is host-only and newest-created across lifecycle.,
 # ]
 class ClaudeFacade:
     def __init__(self, history, host_client=None, *, command_client=None,
@@ -740,18 +740,31 @@ class ClaudeFacade:
             raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
         return records
 
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade.sessions,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Snapshot inventory: preserve the unfiltered live-first host/native scan; role=Manager filters exact host roles before paging, newest-created across lifecycle, binds continuations and never falls back to native history or hides host failure.,
+    # ]
     @reader_operation
-    def sessions(self, cursor=None, storeRef=None, workspace=None):
-        """Page the inventory; its first page carries the host's current list-window setting.
+    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None):
+        """Page host/native inventory, or only registered Managers newest-created first.
 
+        Manager mode never scans native rows and propagates host failures. Cursors bind
+        the selected mode without changing the unfiltered cursor representation.
         Read health once per fresh host inventory, not per member or continuation. An older
         host, malformed setting or health outage leaves name fading off, never blocks rows.
         """
+        if role not in (None, 'Manager'):
+            raise ReaderError(400, 'schema', 'unsupported inventory role')
+        filters = (storeRef, workspace) if role is None else (storeRef, workspace, role)
         list_window_days = None
         with self.lock:
+            if role is not None and cursor and cursor not in self.handles:
+                raise ReaderError(409, 'stale', 'unknown Manager inventory cursor; reload it')
             if cursor in self.handles:
-                stage, native_cursor, position, snapshot, filters = self._get_live(cursor, 'inventory')
-                if filters != (storeRef, workspace):
+                stage, native_cursor, position, snapshot, cursor_filters = self._get_live(cursor, 'inventory')
+                if cursor_filters != filters:
                     raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
                 records = self.inventories.get(snapshot)
                 if records is None:
@@ -772,14 +785,22 @@ class ClaudeFacade:
                                 list_window_days = window
                         except ReaderError:
                             pass  # Cosmetic metadata must not refuse an otherwise readable list.
-                        # Live ready writable Managers lead the inventory (newest first), and an
-                        # ended Manager names its newest ready same-cwd replacement as metadata.
+                        # Filter exact registry roles before pagination, never display labels.
                         # No record-count cap: the host's own transport bound is the limit.
+                        if role is not None:
+                            records = [r for r in records if r.get('role') == role]
                         self._learn_windows(records)
-                        records = self._order_records(records)
+                        if role is None:
+                            records = self._order_records(records)  # unchanged live-first sidebar
+                        else:
+                            for record in records:
+                                record['createdAt'] = self._record_created(record)
+                            records.sort(key=lambda r: r['createdAt'], reverse=True)
                         successors = self._successors(records)
                         records = [self._inventory_record(r, successors.get(r.get('execution_id'))) for r in records]
                     except ReaderError as error:
+                        if role is not None:
+                            raise  # A host outage is not an empty or native Manager list.
                         native = self.history.sessions(storeRef=storeRef, workspace=workspace)
                         for row in native['sessions']:
                             row.update(role=row.get('role', 'history'), executionId=None, generation=None,
@@ -830,13 +851,13 @@ class ClaudeFacade:
                     if record.get('reconnectBlocked'):
                         row['reconnectBlocked'] = record['reconnectBlocked']
                     rows.append(row)
-                more = end < len(records) or storeRef != self.store_ref
+                more = end < len(records) or (role is None and storeRef != self.store_ref)
                 next_stage = 'host' if end < len(records) else 'native'
                 return envelope(sessions=rows, diagnostics=[], hasMore=more,
                     nextCursor=self._inventory_cursor((next_stage, None, end), snapshot, records,
-                                                      (storeRef, workspace)) if more else None,
+                                                      filters) if more else None,
                     status='discovering' if more else 'complete', listWindowDays=list_window_days)
-            if storeRef == self.store_ref:
+            if role is not None or storeRef == self.store_ref:
                 return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='complete',
                                 listWindowDays=list_window_days)
             native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
@@ -906,12 +927,15 @@ class ClaudeFacade:
                 native['listWindowDays'] = list_window_days
             if native['hasMore']:
                 native['nextCursor'] = self._inventory_cursor(('native', native['nextCursor'], 0), snapshot,
-                                                              records, (storeRef, workspace))
+                                                              records, filters)
             return native
 
     def _inventory_cursor(self, position, snapshot, records, filters):
         """A continuation over one inventory snapshot, held by token: hashing every record into
-        each cursor's identity made a long list quadratic. A few concurrent readers fit."""
+        each cursor's identity made a long list quadratic. A few concurrent readers fit.
+
+        Filters keep the legacy (storeRef, workspace) pair, with role appended only for
+        Manager-only scans; a continuation cannot cross from one mode into the other."""
         self.inventories[snapshot] = records
         self.inventories.move_to_end(snapshot)
         while len(self.inventories) > 8:
