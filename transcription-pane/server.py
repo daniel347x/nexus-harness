@@ -757,7 +757,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel preserves OpenCode and contained history; one shared origin decision keeps loopback unchanged and permits an opt-in HTTPS Serve identity for guarded Manager routes and host-only Manager inventory.,
+#   comment=Pane HTTP funnel preserves OpenCode and contained history; the shared origin policy also serves phone previews and read-only existing call snapshots without changing the desktop inspector mailbox.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -959,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
+                "/api/claude/tool-record": {"callRef", "fileEpoch"},
             }
             if path not in schemas:
                 raise ReaderError(404, "missing", "unknown Claude route")
@@ -979,7 +980,8 @@ class Handler(BaseHTTPRequestHandler):
             reader = getattr(self.server, "claude_reader", _claude_reader)
             method = {"/api/claude/sessions": reader.sessions, "/api/claude/events": reader.events,
                       "/api/claude/subagents": reader.subagents,
-                      "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact}[path]
+                      "/api/claude/context": reader.context, "/api/claude/artifact": reader.artifact,
+                      "/api/claude/tool-record": reader.snapshot}[path]
             try:
                 result = method(**args)
                 if path in ("/api/claude/sessions", "/api/claude/subagents") and isinstance(result.get("sessions"), list):
@@ -1030,7 +1032,12 @@ class Handler(BaseHTTPRequestHandler):
             except TypeError as e:
                 raise ReaderError(400, "schema", "required Claude query fields missing") from e
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if len(body) > TOOL_PART_LIMIT:
+            # Same selected-snapshot wire allowance as the desktop /api/tool-record:
+            # JSON escaping can expand the reader's existing 8 MiB stored-text bound.
+            response_limit = TOOL_UPSTREAM_LIMIT if path == "/api/claude/tool-record" else TOOL_PART_LIMIT
+            if len(body) > response_limit:
+                if path == "/api/claude/tool-record":
+                    raise ReaderError(413, "response-limit", "native selected response exceeds 16 MiB; not cropped")
                 raise ReaderError(413, "response-limit", "Claude response exceeds 8 MiB; not cropped")
             return self._send(200, body)
         except ReaderError as e:
@@ -1350,8 +1357,11 @@ class Handler(BaseHTTPRequestHandler):
             elif rel in ("m", "m/"):
                 rel = "m.html"  # fixed phone page through the same Claude origin policy
         if rel in ("tool-record-text.js", "tool-preview-core.js"):
-            if rel == "tool-preview-core.js" and not self._loopback_same_origin():
-                return self._json(403, {"error": "fixed loopback same-origin preview core only"})
+            if rel == "tool-preview-core.js":
+                try:
+                    self._claude_origin()  # Same opt-in Serve policy as /m; no cross-origin grant.
+                except ReaderError as e:
+                    return self._json(e.code, envelope(status=e.status, error=str(e)))
             # One maintained browser snapshot/counting implementation, also packaged
             # with the extension, plus the one pure preview core. Fixed paths only;
             # no general outside-static access.

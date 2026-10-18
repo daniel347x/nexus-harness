@@ -11,6 +11,7 @@ import threading
 import unittest
 import uuid
 from http.server import ThreadingHTTPServer
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -153,6 +154,81 @@ class PhoneRemoteTests(unittest.TestCase):
                 self.assertNotIn('Access-Control-Allow-Origin', headers)
                 self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
         self.assertEqual(self.host.writes, [])
+
+    def test_phone_preview_uses_the_same_remote_policy_and_exact_shared_file(self):
+        route = '/tool-preview-core.js'
+        core = Path(__file__).resolve().parents[2] / 'chrome-extension/codenomad-session-watcher/tool-preview-core.js'
+        self.assertEqual(self.request(route, self.headers())[0], 403)
+        self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[2], core.read_bytes())
+        self.enable()
+        code, headers, script = self.request(route, self.headers(site='same-origin'))
+        self.assertEqual(code, 200)
+        self.assertEqual(script, core.read_bytes())
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        for request_headers in (self.headers(login=None), self.headers(login='wrong'),
+                                self.headers(origin='https://foreign.invalid'), self.headers(site='cross-site'),
+                                self.headers(site='same-site'), self.headers() + [('Host', AUTHORITY)],
+                                self.headers() + [('Origin', ORIGIN)], self.headers() + [('Tailscale-User-Login', LOGIN)]):
+            with self.subTest(headers=request_headers):
+                self.assertEqual(self.request(route, request_headers)[0], 403)
+        self.assertEqual(self.request(route, self.headers(), 'POST')[0], 405)
+        self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(self.host.writes, [])
+
+    def test_phone_tool_read_reuses_exact_reader_snapshot_without_touching_desktop_mailbox(self):
+        self.enable()
+        inp = {'command': 'echo 雪', 'n': 9007199254740993, 'flag': False}
+        out = 'Stored tool output 雪\n<script>literal, not markup</script>'
+        self.host.frame('assistant', [{'type': 'tool_use', 'id': 'phone-tool', 'name': 'Bash', 'input': inp}], 'tool-record')
+        self.host.frame('user', [{'type': 'tool_result', 'tool_use_id': 'phone-tool', 'content': out}], 'result-record')
+        code, _, inventory = self.request('/api/claude/sessions?role=Manager', self.headers())
+        self.assertEqual(code, 200)
+        row = inventory['sessions'][0]
+        code, _, page = self.request('/api/claude/events?' + urlencode({'sessionRef': row['sessionRef'],
+            'scopeRef': row['scopes'][0]['scopeRef']}), self.headers())
+        self.assertEqual(code, 200)
+        call = next(c for event in page['events'] for c in event['calls'])
+        args = {'callRef': call['callRef'], 'fileEpoch': page['fileEpoch']}
+        expected = self.reader.snapshot(**args)
+        route = '/api/claude/tool-record?' + urlencode(args)
+        mailbox = server.ToolMailbox()
+        with patch.object(server, '_tools', mailbox):
+            before = mailbox.snapshot()
+            code, headers, snapshot = self.request(route, self.headers())
+            self.assertEqual(code, 200)
+            self.assertEqual(snapshot, expected)
+            self.assertEqual(json.loads(snapshot['input']), inp)
+            self.assertIn('9007199254740993', snapshot['input'])
+            self.assertEqual(snapshot['output'], out)
+            self.assertEqual(mailbox.snapshot(), before)
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+        self.assertEqual(self.host.writes, [])
+        self.assertFalse(any(method in ('send', 'begin_control', 'reconnect') for method, _ in self.host.calls))
+        for fields in ({'callRef': call['callRef'], 'fileEpoch': 'foreign-epoch'},
+                       {'callRef': 'unknown-call', 'fileEpoch': page['fileEpoch']},
+                       {'fileEpoch': page['fileEpoch']}, {**args, 'arbitrary': 'field'}):
+            with self.subTest(fields=fields):
+                self.assertIn(self.request('/api/claude/tool-record?' + urlencode(fields), self.headers())[0], (400, 409))
+        with patch.object(self.reader, 'snapshot', side_effect=AssertionError('refusal must precede reader')):
+            for headers in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                            self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
+                            self.headers() + [('Tailscale-User-Login', LOGIN)], self.headers() + [('Host', AUTHORITY)]):
+                self.assertEqual(self.request(route, headers)[0], 403)
+            self.httpd.remote_origin_policy = None
+            self.assertEqual(self.request(route, self.headers())[0], 403)
+        self.enable()
+        self.assertEqual(self.request(route, self.headers(), 'POST')[0], 405)
+        self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+
+    def test_phone_tool_wire_allowance_matches_desktop_for_escaped_stored_text(self):
+        self.enable()
+        route = '/api/claude/tool-record?callRef=fixture&fileEpoch=fixture'
+        snapshot = {'schemaVersion': 1, 'backend': 'claude', 'callRef': 'fixture', 'fileEpoch': 'fixture',
+                    'input': '"' * (5 * 1024 * 1024), 'output': '', 'status': 'stored'}
+        with patch.object(self.reader, 'snapshot', return_value=snapshot):
+            code, _, result = self.request(route, self.headers())
+            self.assertEqual(code, 200)
+            self.assertEqual(result, snapshot)  # >8 MiB on the wire, <8 MiB of stored text.
 
     def test_off_by_default_absent_empty_and_invalid_config_refuse_without_upstream(self):
         # An ephemeral server with no injected attribute has the same OFF default.

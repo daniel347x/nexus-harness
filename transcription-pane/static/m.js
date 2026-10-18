@@ -183,32 +183,133 @@ const phoneManager = (() => {
     return typeof event.text === 'string' && !!event.text.trim() &&
       (event.kind === 'user' || event.kind === 'assistant');
   }
-  function applyEvents(chat, events) {
-    for (const event of events) {
+  function element(tag, text, className) {
+    const node=document.createElement(tag);
+    if (text !== undefined) node.textContent=text;
+    if (className) node.className=className;
+    return node;
+  }
+  function text(node, value) { if (node.textContent !== value) node.textContent=value; }
+  function place(container, nodes) {
+    let next=container.firstChild;
+    for (const node of nodes) {
+      if (node !== next) container.insertBefore(node,next);
+      next=node.nextSibling;
+    }
+  }
+  // @beacon[
+  //   id=opc-pane@phoneReadTool,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=An opened phone disclosure reads the desktop reader's exact callRef/fileEpoch snapshot without selecting its global inspector; open live calls refresh until settled and stale replies cannot cross conversations.,
+  // ]
+  async function phoneReadTool(chat, call) {
+    if (state.chat !== chat || call.busy || !call.node.open) return;
+    const callRef=call.data.callRef, fileEpoch=chat.fileEpoch;
+    call.busy=true; call.refresh=false; text(call.status,'Reading stored input/output…');
+    try {
+      const snapshot=await request('/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch}));
+      if (state.chat !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
+      if (snapshot.callRef !== callRef || snapshot.fileEpoch !== fileEpoch) throw new Error('Tool snapshot identity changed');
+      for (const kind of ['input','output']) {
+        const value=snapshot[kind];
+        text(call[kind],typeof value === 'string' ? value : 'Not available · '+(snapshot[kind+'Availability'] || 'unknown'));
+      }
+      call.snapshot=snapshot;
+      text(call.status,(snapshot.inputFinal === false ? 'Streaming input · ' : '')+(snapshot.status || 'status unknown'));
+      call.status.dataset.error='false';
+    } catch (e) {
+      if (state.chat !== chat || call.data.callRef !== callRef) return;
+      text(call.status,'Tool read unavailable: '+e.message+' · tap Refresh to retry.'); call.status.dataset.error='true';
+    } finally { call.busy=false; }
+  }
+  function toolViews(chat, row, event) {
+    const calls=new Map();
+    for (const data of event.calls || []) {
+      const key=JSON.stringify([data.block,data.id]);
+      let call=row.calls.get(key);
+      if (!call) {
+        const node=element('details',undefined,'m-tool'), summary=element('summary'), label=element('span'), preview=element('span',undefined,'m-tool-preview');
+        const body=element('div',undefined,'m-tool-body'), status=element('div',undefined,'m-tool-status');
+        const input=element('pre','Not read yet'), output=element('pre','Not read yet'), refresh=element('button','Refresh'); refresh.type='button';
+        summary.append(label,preview); body.append(status,element('h3','Input (stored)'),input,element('h3','Output (stored)'),output,refresh); node.append(summary,body);
+        call={node,label,preview,status,input,output};
+        node.addEventListener('toggle',()=>{if (node.open) phoneReadTool(chat,call);});
+        refresh.addEventListener('click',()=>phoneReadTool(chat,call));
+      }
+      if (call.data?.callRef !== data.callRef || call.data?.status !== data.status || call.data?.outputBytes !== data.outputBytes) call.refresh=true;
+      call.data=data;
+      text(call.label,(data.name || 'Tool')+' · '+(data.status || 'unknown'));
+      const signature=JSON.stringify([data.name,data.previewData]);
+      if (signature !== call.previewSignature) {
+        text(call.preview,opcToolPreview.preview(data.previewData,data.name,{descriptor:true})); call.previewSignature=signature;
+      }
+      calls.set(key,call);
+    }
+    for (const [key,call] of row.calls) if (!calls.has(key)) call.node.remove();
+    row.calls=calls;
+    const thinking=new Map(), notes={omitted:'omitted',redacted:'redacted','body-limit':'too large to show · body-limit'};
+    for (const data of event.thinking || []) {
+      const key=data.blockIndex;
+      let block=row.thinking.get(key);
+      if (!block) {
+        const node=element('details',undefined,'m-thinking'), summary=element('summary'), body=element('pre');
+        node.append(summary,body); block={node,summary,body};
+      }
+      const stored=data.availability === 'stored' && typeof data.text === 'string';
+      text(block.summary,'Thinking summary'+(stored ? data.streaming ? ' · streaming' : '' : ' · '+(notes[data.availability] || 'availability unknown')));
+      text(block.body,stored ? data.text : 'Summary '+(notes[data.availability] || 'availability unknown')+'.');
+      thinking.set(key,block);
+    }
+    for (const [key,block] of row.thinking) if (!thinking.has(key)) block.node.remove();
+    row.thinking=thinking;
+    place(row.node,[row.role,...[...thinking.values()].map(b=>b.node),row.body,...[...calls.values()].map(c=>c.node)]);
+  }
+  function applyEvents(chat, events, summaries=[]) {
+    for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
       const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
-      if (!prose(event)) { if (row) { row.node.remove(); chat.rows.delete(row.key); } continue; }
+      const visible=['user','assistant'].includes(event.kind) && (prose(event) || event.calls?.length || event.thinking?.length);
+      if (!visible) { if (row) { row.node.remove(); chat.rows.delete(row.key); } continue; }
       if (!row) {
         const node=document.createElement('article'), role=document.createElement('div'), body=document.createElement('div');
-        role.className='m-role'; body.className='m-prose'; node.append(role,body); row={key,node,role,body}; chat.rows.set(key,row);
+        role.className='m-role'; body.className='m-prose'; node.append(role,body); row={key,node,role,body,calls:new Map(),thinking:new Map()}; chat.rows.set(key,row);
       }
       row.event=event; row.role.textContent=event.kind === 'user' ? 'You' : 'Manager';
+      row.node.className=event.kind === 'user' ? 'm-user' : 'm-assistant'; row.body.hidden=!prose(event);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
-        if (event.partial) row.body.textContent=event.text; else opcMessageMarkdown.render(row.body,event.text,true);
+        const source=typeof event.text === 'string' ? event.text : '';
+        if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,true);
         row.text=event.text; row.partial=!!event.partial;
       }
+      toolViews(chat,row,event);
     }
+    // The desktop reader can finish an older call through metadata alone; never
+    // fetch a collapsed body just to update its status or argument preview.
+    const changed=new Set();
+    for (const update of summaries) {
+      if (Array.isArray(update.calls)) continue;
+      const row=[...chat.rows.values()].find(row=>row.event.recordRef === update.recordRef);
+      if (!row) continue;
+      row.event={...row.event,calls:(row.event.calls || []).map(call=>call.id === update.id && call.block === update.block ? {...call,...update} : call)};
+      changed.add(row);
+    }
+    for (const row of changed) toolViews(chat,row,row.event);
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
-    // Recent prose only: tool storms do not evict the latest readable exchange.
-    for (const row of ordered.slice(0,-80)) { row.node.remove(); chat.rows.delete(row.key); }
-    for (const row of ordered.slice(-80)) $('messages').append(row.node);
+    // Keep the existing recent-prose window, including the tools between its turns.
+    // A tool-only tail must not evict the latest readable exchange.
+    const cutoff=ordered.filter(row=>prose(row.event)).at(-80)?.event.seq;
+    for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
+    place($('messages'),ordered.filter(row=>chat.rows.has(row.key)).map(row=>row.node));
+    for (const row of chat.rows.values()) for (const call of row.calls.values())
+      if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads exact-execution tail/delta/continuations and seeks preceding prose behind tool-only tails; keyed replacements render final Markdown without tools or thinking and preserve ordinary paused scroll, with same-execution stale recovery.,
+  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows retain disclosures and paused scroll, summary-only tool completions and same-execution stale recovery.,
   // ]
   async function phoneReadChat() {
     const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef) return;
@@ -230,7 +331,7 @@ const phoneManager = (() => {
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore ? data.nextCursor : null;
       const scroll=$('conversation'), top=scroll.scrollTop;
-      applyEvents(chat,[...data.events,...(data.eventUpdates || [])]);
+      applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
       const previousLo=chat.lo;
       if (positions.length) chat.lo=Math.min(chat.lo ?? Infinity,...positions);
@@ -238,7 +339,7 @@ const phoneManager = (() => {
       if (chat.earlierEnd !== null && positions.length && Math.max(...positions) >= chat.earlierEnd-1) {
         chat.next=null; chat.earlierEnd=null;
       }
-      const kinds=new Set([...chat.rows.values()].map(r=>r.event.kind));
+      const kinds=new Set([...chat.rows.values()].filter(r=>prose(r.event)).map(r=>r.event.kind));
       chat.seek=!(kinds.has('user') && kinds.has('assistant')) && (chat.lo === null || chat.lo > 0) &&
         !(chat.lo === null && !data.hasMore && data.status === 'complete');
       chat.loaded=true;
@@ -423,9 +524,10 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send validates host state, reconnects sleeping Managers and steers busy own turns; full original/identity/revision/UUID is saved and read back before exactly one POST, with all uncertain outcomes query-only and same-execution holds releasable.,
+  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable.,
   // ]
   async function phoneSend() {
+    $('draft').classList.remove('m-refined');
     if (state.sending) return;
     let t=state.target;
     if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
@@ -500,12 +602,17 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Whole-box browser Refine retains the full original and checks the selected main Manager context, then delegates assembly/dictionary/provider completion to opcRefineCore with Cancel but no deadline; only complete unchanged-input output applies.,
+  //   comment=Selection-or-whole-box Refine retains the full original and Manager context, delegates history/draft/dictionary assembly and provider completion to opcRefineCore, then splices complete unchanged-input output and lights the editor.,
   // ]
   async function phoneRefine() {
+    $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return; }
-    const original=$('draft').value, t=state.target, selection=state.selectionRevision;
+    const box=$('draft'), original=box.value, t=state.target, selection=state.selectionRevision;
     if (!original.trim()) return notice('Nothing to Refine.');
+    const usingSelection=box.selectionEnd > box.selectionStart;
+    const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
+    const transcription=original.slice(start,end);
+    if (!transcription.trim()) return notice('The selection is empty; text kept.');
     if (!registered(t)) return notice('Choose a Manager for its conversation context; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
     if (!apiKey) { $('setup').open=true; $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
@@ -518,16 +625,19 @@ const phoneManager = (() => {
           ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main'))
         throw new Error('Selected Manager context mismatch; text kept');
       if (controller.signal.aborted) throw new Error('Refine cancelled');
-      if (state.selected !== t.executionId || selection !== state.selectionRevision || $('draft').value !== original) throw new Error('Manager or text changed; Refine not applied');
-      const requestText=opcRefineCore.buildRequest({transcription:original,history:ctx.text,dictionaryTerms:dictionary(),parts:parts()});
+      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
+      const requestText=opcRefineCore.buildRequest({transcription,history:ctx.text,dictionaryTerms:dictionary(),parts:parts(),
+        draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : ''});
       notice('Refining with this Manager’s context and your dictionary…'+(backupNote ? ' '+backupNote : ''));
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking:setting('refine_think_level','medium'),
         system:requestText.system,user:requestText.user,signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      if (state.selected !== t.executionId || selection !== state.selectionRevision || $('draft').value !== original)
+      if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original)
         return notice('Refine completed, but the Manager or text changed; your text was kept.');
-      $('draft').value=result.text.replace(/\s+$/,''); changedDraft();
-      notice('Refined. Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
+      const cleaned=result.text.replace(/\s+$/,'');
+      box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
+      box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
+      notice((usingSelection ? 'Refined selection.' : 'Refined.')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
     finally { state.refineAbort=null; $('refine').textContent='Refine'; }
   }
@@ -558,11 +668,31 @@ const phoneManager = (() => {
       await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
   }
+  function wirePasteSelection() {
+    const box=$('draft'); let paste=null;
+    const capture=()=>{paste={value:box.value,start:box.selectionStart,end:box.selectionEnd};};
+    box.addEventListener('paste',capture);
+    box.addEventListener('beforeinput',event=>{
+      if (event.inputType === 'insertFromPaste') { if (!paste) capture(); }
+      else paste=null;
+    });
+    box.addEventListener('input',()=>{
+      changedDraft();
+      const before=paste; paste=null; if (!before) return;
+      // Let the browser perform its native paste (including undo and newline normalization).
+      // The length delta excludes the replaced selection, so repeated text is unambiguous.
+      const value=box.value, end=value.length-(before.value.length-before.end), revision=state.draftRevision;
+      if (end < before.start || value.slice(0,before.start) !== before.value.slice(0,before.start) || value.slice(end) !== before.value.slice(before.end)) return;
+      setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
+    });
+    // A touch on Refine must not discard Safari's textarea range before its click.
+    $('refine').addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+  }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the independent phone page immediately without setup, restores only its namespaced draft/selection/recovery/UUID records, wires the three actions and refreshes reads on visibility return.,
+  //   comment=Starts the independent phone page without setup, restores only its namespaced draft/selection/recovery/UUID records, selects native pasted passages and wires three actions plus visibility refresh.,
   // ]
   async function phoneStart() {
     try {
@@ -571,7 +701,7 @@ const phoneManager = (() => {
       $('original').value=read(KEYS.original) || '';
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
     restoreJournals(); showSetup();
-    $('draft').addEventListener('input',changedDraft);
+    wirePasteSelection();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend); $('recheck').addEventListener('click',phoneRecheck);
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));

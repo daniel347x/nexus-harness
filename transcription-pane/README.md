@@ -1197,8 +1197,9 @@ Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
 
 ### Phone Manager page `/m`
 
-**Activation has not been performed by this implementation.** After Dan or his Manager does
-the guarded restart in the remote-access steps above, open **`https://<pc>.<tailnet>.ts.net/m`**
+**This update needs a guarded pane-server restart, then a phone page reload; neither was
+performed by this implementation.** After Dan or his Manager does the guarded restart in the
+remote-access steps above, open **`https://<pc>.<tailnet>.ts.net/m`**
 on the iPhone with Tailscale connected. Use the exact HTTPS origin from `tailscale serve status`,
 not a bare tailnet IP over HTTP (Send needs a secure browser UUID). `/m/` works too.
 Optionally choose Safari **Share → Add to Home Screen**. Enter/import Refine settings where
@@ -1207,16 +1208,37 @@ need its own import. Do not clear site data to troubleshoot a Send.
 
 The page immediately lists **Claude Code host-registered Managers only**, live or sleeping,
 newest created first, and keeps refreshing. Tap one to read its latest user/assistant prose,
-rendered as Markdown, including tables. Tool calls/results and thinking are omitted. Reading
-never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
-It is not the desktop pane: no tool inspector, context View, native model controls, New Manager,
+rendered as Markdown, including tables. Manager messages use the desktop viewer's red palette
+(`#ff6b61` accent); yours use its green (`#3fcf7a`). Each tool call is a compact, initially
+collapsed disclosure with the desktop's shared argument preview. Tap it to read the exact stored
+input and output as selectable, wrapped plain text in small scrollers; **Refresh** rereads that
+call, and an open live call updates until settled. Closing it stops those reads. Thinking summaries
+are separate, initially collapsed disclosures, including streaming summaries; omitted/redacted
+summaries stay labeled, never reconstructed. Opening either view preserves its state on polling.
+Neither tool bodies nor thinking enter Refine context. Task/result carrier rows are not duplicate replies.
+
+The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
+as `/m`**, including the configured Serve origin (no inline fork). Read-only
+**`GET /api/claude/tool-record?callRef=…&fileEpoch=…`** delegates directly to the desktop's existing
+reader snapshot method, with its same witness checks and response bounds. It does not select or
+replace the PC's held inspector, and no collapsed tool fetches a body. The existing `/oc/*` guard
+and all phone/Claude origin refusals are unchanged.
+
+Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
+It is not the desktop pane: no full held-tool inspector, context View, native model controls, New Manager,
 push notifications or offline/service-worker mode.
 
 Dictate/type in the box, then use the three normal buttons:
 
-- **Refine** cleans the whole box using that Manager's own main conversation (50 KiB), your
-  dictionary and the shared browser Refine engine. It uses the default prompts, or imported
+- **Refine** cleans the selected passage, or the whole box when nothing is selected, using that
+  Manager's own main conversation (50 KiB), your dictionary and the shared browser Refine engine.
+  It uses the default prompts, or imported
   prompt-part overrides with the PC's placeholder fallback rule; there is no phone prompt editor.
+  **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
+  replacement, so the next Refine acts only on it. The surrounding unsent draft is read-only
+  `<draft-before>` / `<draft-after>` context, and only the selection is replaced. The refined
+  passage stays selected, as on the desktop. A subtle green ring around the editor signals that
+  Refine updated it; tapping Refine again or Send clears the ring.
   **Last original** holds the full untrimmed original as selectable read-only text for recovery.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   Cancel uses the same button while running; no phone inference deadline or message-length cap.
