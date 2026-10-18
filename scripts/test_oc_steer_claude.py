@@ -450,7 +450,7 @@ def test_the_claude_host_and_the_quota_guard(tmp_path, monkeypatch):
         return r, out.getvalue()
     r, out = checked()
     assert r.fail == 0 and "✅ Claude host" in out and "✅ Max quota guard admits a launch" in out
-    frame = {"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": .9, "resetsAt": 4_000_000_000}}}
+    frame = {"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": .98, "resetsAt": 4_000_000_000}}}
     host.records[eid_of(3)] = live(3, last_rate_limit_info=frame, last_rate_limit_cursor="id:4")
     r, out = checked()
     assert r.fail == 1 and "❌ Max quota guard" in out and "seven-day" in out
