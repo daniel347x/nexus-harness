@@ -125,6 +125,25 @@
     const ocFree=()=>ocOf('an OpenCode worker outside any program');
     const ocFreeHelperRow=()=>ocOf('under the OpenCode worker');
     const click=async(node,done)=>{node.click();await until(done);};
+    // A real iPhone tap as WebKit delivers it: touch pointer events on the finger's node, then (a touch
+    // pointer cannot hover) pointerout and a non-bubbling pointerleave on every ancestor after the lift.
+    // WebKit commits the click only if the node responding to clicks at that point is still the one
+    // the tap started on; a row rebuilt in between gets no click at all (Dan's iPhone, round 3).
+    const touchTap=async node=>{
+      node.scrollIntoView({block:'center'});await sleep(0);
+      const r=node.getBoundingClientRect(),x=r.left+Math.min(r.width/2,60),y=r.top+Math.min(r.height/2,12);
+      const responder=n=>{for(let at=n;at;at=at.parentElement)if(at.onclick||at.tagName==='BUTTON')return at;return null;};
+      const start=d.elementFromPoint(x,y),tapped=responder(start),chain=[];
+      for(let at=start;at;at=at.parentElement)chain.push(at);
+      const pointer=(type,target,bubbles=true)=>target.dispatchEvent(new w.PointerEvent(type,{pointerType:'touch',pointerId:7,isPrimary:true,bubbles,cancelable:true,clientX:x,clientY:y}));
+      pointer('pointerover',start);for(const at of [...chain].reverse())pointer('pointerenter',at,false);
+      pointer('pointerdown',start);start.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
+      pointer('pointerup',start);pointer('pointerout',start);for(const at of chain)pointer('pointerleave',at,false);
+      start.dispatchEvent(new w.Event('touchend',{bubbles:true}));await sleep(0);
+      if(!tapped || !tapped.isConnected || responder(d.elementFromPoint(x,y))!==tapped)return false;
+      tapped.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));
+      return true;
+    };
 
     check('the actual phone page is the desktop sidebar in read-only mode: phone body, no conversation markup, assets in production order',
       html.includes('<h1 class="phone-sr">Programs and sessions')&&html.includes('class="phone-programs"')&&html.includes('data-view="programs"')&&
@@ -263,6 +282,20 @@
     await click(head(),()=>head().getAttribute('aria-expanded')==='false'&&!itemOf('-001'));
     await click(head(),()=>!!itemOf('quiet leaf under the quiet branch'));
     check('the program-name row (not itself a session) opens and closes the same way, inner states kept',head().getAttribute('aria-expanded')==='true'&&!!itemOf('a nested worker'));
+    check('a real touch tap on the program-name row is delivered (the row under the finger survives the touch pointer leaving)',await touchTap(head()));
+    await until(()=>head().getAttribute('aria-expanded')==='false'&&!itemOf('-001'));
+    check('a second real touch tap reopens it',await touchTap(head()));
+    await until(()=>!!itemOf('quiet leaf under the quiet branch'));
+    check('a real touch tap on a session row with sessions under it closes them',await touchTap(rowOf('a nested worker')));
+    await until(()=>!itemOf('waits on its Conductor')&&!ocHelperRow());
+    check('and a real touch tap on that row opens them again',await touchTap(rowOf('a nested worker')));
+    await until(()=>!!itemOf('waits on its Conductor')&&!!ocHelperRow());
+    check('a real touch tap on a section heading folds and unfolds it',await touchTap(groupOf('Other').querySelector('h3'))&&
+      await until(()=>groupOf('Other').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false')!==false&&
+      await touchTap(groupOf('Other').querySelector('h3'))&&await until(()=>groupOf('Other').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='true')!==false);
+    const style=n=>w.getComputedStyle(n);
+    check('a double tap cannot select row text: rows, program names and headings are non-selectable and tap-optimised',
+      [rowOf('a nested worker'),head(),groupOf('Other').querySelector('h3')].every(n=>(style(n).webkitUserSelect || style(n).userSelect)==='none'&&style(n).touchAction==='manipulation'));
 
     const fold=()=>groupOf('Running now').querySelector('.program-fold');
     await click(fold(),()=>!itemOf('quiet leaf under the quiet branch'));
@@ -276,7 +309,7 @@
       !$('sessions-collapse')&&!$('sessions-expand')&&cycle.textContent==='Collapse'&&cycle.dataset.next==='collapse');
     await click(manager(),()=>manager().getAttribute('aria-expanded')==='false');
     await click(manager(),()=>!!itemOf('Read the archive folder'));
-    await click(cycle,()=>cycle.textContent==='Show running');
+    check('a real touch tap reaches the two-tap control',await touchTap(cycle));await until(()=>cycle.textContent==='Show running');
     check('first tap: every top-level row closes (the program, the freestanding tree, the Manager’s native list) and the home sections fold; Running now stays open',
       section('Running now')==='true'&&section('Quick programs')==='false'&&section('Manager Sessions')==='false'&&
       section('Quick workers and helpers')==='false'&&section('Other')==='false'&&head().getAttribute('aria-expanded')==='false'&&!itemOf('a nested worker')&&
@@ -285,7 +318,7 @@
     await click(head(),()=>!!itemOf('quiet leaf under the quiet branch'));
     check('opening the program by hand after the collapse restores its previous expanded state',
       !!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away'));
-    await click(cycle,()=>cycle.textContent==='Collapse');
+    check('the second real touch tap reaches it too',await touchTap(cycle));await until(()=>cycle.textContent==='Collapse');
     check('second tap: only what is busy or waiting opens — the busy Conductor, the waiting helper and the busy OpenCode helper — and the quiet branch closes',
       head().getAttribute('aria-expanded')==='true'&&!!itemOf('-001')&&!!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&
       !!itemOf('quiet branch that folds away')&&!itemOf('quiet leaf under the quiet branch')&&

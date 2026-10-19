@@ -62,8 +62,11 @@ test('T2.7: sidebar markup pins above its own scroll container and program heads
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/);
   assert.match(css,/\.program > \.program-head:not\(:hover\) \{ background:var\(--bg\); \}/);
   assert.match(css,/\.program-head:hover \{ background:var\(--side-item-hover\); \}/);
-  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerenter',\(\)=>setSidebarHover\(true\)\)/);
-  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerleave',\(\)=>setSidebarHover\(false\)\)/);
+  // The desktop holds placements for every pointer; the phone (sidebar-only) for a mouse only, since
+  // a touch lift is a pointerleave whose rebuild swallowed iOS taps.
+  assert.match(source,/const hover=on=>event=>\{if\(!sidebarOnly \|\| event\?\.pointerType==='mouse'\)setSidebarHover\(on\);\};/);
+  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerenter',hover\(true\)\)/);
+  assert.match(source,/\$\('sessions-scroll'\)\?\.addEventListener\?\.\('pointerleave',hover\(false\)\)/);
 });
 test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons and descendants have no inner scroll region',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8'),css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');

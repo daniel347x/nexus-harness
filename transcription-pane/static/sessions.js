@@ -500,7 +500,7 @@
     //   id=opc-pane@setSidebarHover,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Holds running placements while the pointer is inside the list; leaving immediately rebuilds from current activity without the hold.,
+    //   comment=Holds running placements while the pointer is inside the list; leaving immediately rebuilds from current activity without the hold. The phone page wires it for a mouse only (a touch lift is a pointerleave, and that rebuild swallowed iOS taps).,
     // ]
     function setSidebarHover(on) { state.sidebarHover=!!on;if(!on)inventory(); }
     function childButton(row,parent) {
@@ -2639,8 +2639,11 @@
       });
     }
     function wire() {
-      $('sessions-scroll')?.addEventListener?.('pointerenter',()=>setSidebarHover(true));
-      $('sessions-scroll')?.addEventListener?.('pointerleave',()=>setSidebarHover(false));
+      // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
+      // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
+      const hover=on=>event=>{if(!sidebarOnly || event?.pointerType==='mouse')setSidebarHover(on);};
+      $('sessions-scroll')?.addEventListener?.('pointerenter',hover(true));
+      $('sessions-scroll')?.addEventListener?.('pointerleave',hover(false));
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};

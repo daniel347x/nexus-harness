@@ -1252,7 +1252,9 @@ the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js`
 mode, not a copied program renderer: no conversation, targeting, rename, launch or CodeNomad
 focus actions are wired there. Only local display fold/filter choices change. On the phone a tap
 anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
-them; reopening restores each inner row's own saved open state. A Claude row with no tree under
+them; reopening restores each inner row's own saved open state. Rows are tap targets, not
+selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
+touch lift is a pointer leaving, and rebuilding the list then swallowed the tap). A Claude row with no tree under
 it toggles its native subagents; an OpenCode row with sessions under it keeps its glance on a
 small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞: **Collapse** closes every top-level
 row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
@@ -1387,7 +1389,9 @@ recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditiona
 read-only Re-check, the three maximize views and the Context view (the sliding view row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
-inert reads, including row taps with saved inner states and the two-tap Collapse / Show running.
+inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
+also as replayed iPhone touch taps (touch pointer events, then the pointer leaving every ancestor,
+with the click delivered only if the tapped row is still the one under the finger).
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
 configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
