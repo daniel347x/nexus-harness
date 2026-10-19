@@ -204,10 +204,10 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
         result = B.quota_guard(None, role=role, settings=S(**env), records=[rec(1, info=info, cursor="id:1")],
                                now=NOW, out=lines.append)
         return result, lines
-    result, lines = guard(frame(.79, .84))
-    assert result["busy_seats"] == 0 and lines[0].startswith("🔋 Max quota: five-hour 79%")
+    result, lines = guard(frame(.94, .84))
+    assert result["busy_seats"] == 0 and lines[0].startswith("🔋 Max quota: five-hour 94%")
     with pytest.raises(SeatError) as e:
-        guard(frame(.80, .1))
+        guard(frame(.95, .1))
     assert e.value.exit_code == B.EXIT_QUOTA and "fallback" in str(e.value) and "five-hour" in str(e.value)
     with pytest.raises(SeatError) as e:
         guard(frame(.1, .97), role="conductor")
@@ -215,7 +215,7 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
     with pytest.raises(SeatError) as e:
         guard(frame(.6, .1), OC_CLAUDE_QUOTA_FIVE_HOUR="0.5")
     assert e.value.exit_code == B.EXIT_QUOTA
-    guard(frame(.95, .1, reset5=NOW - 10))                                   # that window has reset since
+    guard(frame(.99, .1, reset5=NOW - 10))                                 # that window has reset since
     with pytest.raises(SeatError) as e:
         guard(frame(.3, .1, status="rejected"))
     assert e.value.exit_code == B.EXIT_QUOTA and "exhausted" in str(e.value)
@@ -243,7 +243,7 @@ def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
 
 
 def test_settings_validation():
-    assert S() == {"claude_quota_five_hour": .8, "claude_quota_seven_day": .97, "claude_max_seats": 5,
+    assert S() == {"claude_quota_five_hour": .95, "claude_quota_seven_day": .97, "claude_max_seats": 5,
                    "claude_backend": "claude", "claude_backend_source": None}
     assert S({"claude_quota_seven_day": .9})["claude_quota_seven_day"] == .9
     for bad in ({"claude_quota_five_hour": 0}, {"claude_quota_five_hour": 1.5}, {"claude_max_seats": -1},

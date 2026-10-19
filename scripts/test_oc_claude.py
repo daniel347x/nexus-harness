@@ -336,7 +336,7 @@ def test_context_of_reports_the_reading_or_unknown(tmp_path):
 
 
 def test_start_refuses_before_any_launch(tmp_path):
-    frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .9, "resetsAt": time.time() + 999}}}
+    frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .97, "resetsAt": time.time() + 999}}}
     host = FakeHost(tmp_path, live(9, last_rate_limit_info=frame, last_rate_limit_cursor="id:3"))
     with pytest.raises(SeatError) as e:
         start(host, tmp_path, out=lambda _: None)
