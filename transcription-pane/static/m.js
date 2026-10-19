@@ -1394,13 +1394,13 @@ const phoneManager = (() => {
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
     // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','draft-max','more','refine-view']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    for (const action of ['paste','refine','draft-max','more','refine-view','teams']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1420,6 +1420,7 @@ const phoneManager = (() => {
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
+    $('teams').addEventListener('click',()=>setMoreMenu(false));  // teams-break.js opens its popover
     $('rv-close').addEventListener('click',closeRefineView);
     $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
     $('new-close').addEventListener('click',()=>setNewForm(false));

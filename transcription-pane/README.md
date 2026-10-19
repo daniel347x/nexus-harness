@@ -819,6 +819,34 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
+## Teams message breaks (Ctrl+M)
+
+Ported from the TypingMind widget, for marking pasted or dictated Teams messages before Refine and Send.
+**Ctrl+M** in the box (or **🗨 Teams break** under it; on the phone page, ⋯ → **Teams message break**) opens a
+small popover over the box with the speaker already chosen; **Enter** inserts, at the cursor:
+
+    ===MESSAGE_BREAK===
+    Speaker: ‹name›
+    Date: ‹date›
+    Comment: ‹one line›          (only with a comment; several lines: "Comment:", then each line indented four spaces)
+    ===END_BREAK===
+
+No newline is added before or after it; the cursor lands just after it, and Ctrl+Z takes it back. With two
+active speakers the popover preselects the one **not** used last, so a two-person thread is Ctrl+M, Enter each
+time; with three or more, the first whose name contains "dan". **1–9** or the arrows pick another speaker,
+**Ctrl+Enter** inserts from the comment (plain Enter is a new line there), **Esc**/Cancel closes without
+inserting; while the popover is open no key reaches Send or Refine. The comment always starts empty; the date
+persists (today when unset). **Speakers** (in the popover, open by itself while none is active): ten slots, each
+a checkbox (active in this thread) and a dropdown of known names with **＋ Add new…**; × deletes a known name.
+Settings are browser-local under the widget's key names (`teams_message_speakers`, `teams_message_active_speakers`,
+`teams_message_date`, `teams_message_last_speaker_index`, `teams_message_known_speakers`), per origin (the phone
+over Tailscale keeps its own), and are not part of ⚙ Import settings. Refine's default system prompt keeps these
+blocks verbatim; a saved system-prompt override needs **Restore default** (or the same rule) to get it.
+
+`static/teams-break.js` / `teams-break.css` are self-contained: they attach to any `data-teams-break` box and
+`data-teams-break-for="‹box id›"` opener, and insert as the box's ordinary input, so the page's own draft
+saving runs. Activation: a page reload.
+
 ## Which session
 
 The **CodeNomad Session Watcher** extension (`../chrome-extension/codenomad-session-watcher/`) reports which
@@ -1513,7 +1541,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all fourteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all fifteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1521,7 +1549,9 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other twelve retained suites keep their existing virtual-time runner. `phone-manager.html`
+the other fourteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
+inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown

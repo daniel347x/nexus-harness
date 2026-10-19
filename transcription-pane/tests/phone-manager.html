@@ -471,9 +471,9 @@
     phoneFixture.longContext=true;edit('Draft before.\n\nSELECTED passage\n\nDraft after.');box.focus();box.setSelectionRange(15,31);
     const touchDown=id=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el(id).dispatchEvent(e);return e.defaultPrevented;};
     const moreKept=touchDown('more');el('more').click();
-    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings',moreKept&&d.activeElement===box&&
+    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings, Teams message break',moreKept&&d.activeElement===box&&
       box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
-      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck'&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck|m-teams'&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
     const rv=sel=>d.querySelector('#m-rv-body '+sel);
