@@ -34,6 +34,12 @@ Program Conductor Toolkit. **Canonical documentation lives in Workflowy:** the O
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed
   per record or process, or keep working with a visible warning.
 
+## Mealplan dashboard tunnel (Windows)
+
+`scripts/windows/mealplan_tunnel.ps1 -Install` registers/starts the hidden per-user `mealplan-dashboard-tunnel` task at logon; it reconnects SSH forwards 8501/8503 three seconds after exit, leaving occupied ports alone.
+PowerShell: `Stop-ScheduledTask -TaskName mealplan-dashboard-tunnel` / `Start-ScheduledTask -TaskName mealplan-dashboard-tunnel`; logs: `%LOCALAPPDATA%\opencode-companion\mealplan-tunnel\tunnel.log` (256 KiB rotation, one backup).
+Phone/iPad over Tailscale: `https://workstation1.tailnet42a.ts.net:8501` or `:8503`; existing Tailscale Serve and LAN firewall settings are unchanged.
+
 ## Unattended execution readiness
 
 The separate native Claude transport foundation is `scripts/claude_host.sh` / `claude_host.py`:
