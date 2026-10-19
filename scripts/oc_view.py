@@ -737,7 +737,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable.,
+#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable. A named program's compact view ends with its newest implementer telemetry rows (oc_telemetry.view_lines).,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget."""
