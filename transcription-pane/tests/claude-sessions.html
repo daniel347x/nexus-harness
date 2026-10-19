@@ -162,8 +162,9 @@
     const depth=n=>n.getBoundingClientRect().left;
     check('round 7: nested by indentation: Conductor → its quick worker → that worker\'s OpenCode helper',depth(names[0])<depth(names[1])&&depth(names[1])<depth(names[2]));
     w.fixture.glance=0;const oldFetch=w.fetch;w.fetch=async(url,opts)=>String(url).startsWith('/api/opencode/glance')?(w.fixture.glance++,new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',id:'ses_glance0001',busy:false,outcome:'succeeded',messages:[{role:'assistant',time:2006,chars:9,text:'all done.'}]}))):oldFetch(url,opts);
-    program.querySelector('.oc-item .session-open').click();await sleep(80);
-    check('round 7: clicking an OpenCode row opens a glance under it and never changes the conversation view',
+    // U2: the desktop row itself opens the conversation; its 💬 chip alone is the glance.
+    program.querySelector('.oc-item .oc-glance-chip').click();await sleep(80);
+    check('round 7: an OpenCode row\'s 💬 chip opens a glance under it and never changes the conversation view',
       d.querySelector('.oc-glance')?.textContent.includes('all done.')&&d.querySelector('.oc-glance').textContent.includes('ses_glance0001')&&w.fixture.glance===1&&api.state.session===selectedBefore&&api.state.generation===generationBefore);
     // ---- round 8: Open in CodeNomad on the glance (real markup): one request with the session's folder, then its state
     const focusPosts=[];const glanceFetch=w.fetch;w.fetch=async(url,opts)=>{if(String(url)==='/api/focus-request'){const b=opts?.body?JSON.parse(opts.body):null;if(b)focusPosts.push(b);
