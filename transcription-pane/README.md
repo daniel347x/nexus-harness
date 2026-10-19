@@ -757,6 +757,16 @@ current behavior only.
   is never touched; the new one becomes the Send target when ready (Dan picking another target
   first wins) and the right pane shows it. A reload keeps watching for it. Names live in
   `~/.local/state/opencode-companion/transcription-pane/session-names.json` (display only).
+* **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
+  never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
+  view shows (Claude five-hour `5h`, `wk`, `Fable`; every ChatGPT window), each a pie, short label and
+  the share **used**, turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
+  theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
+  availability). No reading, a failed provider, a missing figure or a window that reset after the
+  reading is a grey `?`, never zero; a reading over 5 minutes old or ChatGPT's own stale snapshot
+  stays visible, dimmed. It polls the same cached `GET /api/usage` every 60 s while the page is
+  visible (5 s while the server refreshes, 20 s after a failure); a click asks `refresh=1`, still
+  bounded by the server. Narrow lists drop the provider words, then the window names.
 * **Re-check settings** asks Claude Code for the applied model/thinking (one read-only
   `get_settings`): a matching readback clears a stale settings hold; nothing is set or sent.
   Apply model/thinking can also supersede an uncertain setter or one from an ended process.
