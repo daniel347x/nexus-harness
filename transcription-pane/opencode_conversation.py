@@ -399,7 +399,7 @@ class OpenCodeConversation:
                 raise ValueError("raw transport required")
             self.stats["rawBytes"] += len(raw)
             if len(raw) > self.upstream_limit:
-                raise ReaderError(413, "response-limit", "OpenCode response exceeds read byte bound; not cropped")
+                raise ReaderError(413, "response-limit", f"OpenCode response exceeds {self.upstream_limit} byte read bound; not cropped")
             text = raw.decode("utf-8")
             def invalid_constant(value):
                 raise ValueError("non-finite JSON")
@@ -442,7 +442,7 @@ class OpenCodeConversation:
             result.extend(page)
             retained += sum(len(s.wire.encode("utf-8")) for s in page)
             if retained > self.session_limit:
-                raise ReaderError(413, "session-limit", "OpenCode session exceeds retained byte bound; not cropped")
+                raise ReaderError(413, "session-limit", f"OpenCode session exceeds {self.session_limit} retained bytes; not cropped")
             nxt = cursors.get("next")
             if overlap is not None and any(s.data["id"] in overlap for s in page):
                 break
@@ -478,7 +478,7 @@ class OpenCodeConversation:
         # not just their wire and browser projection. No middle-record eviction.
         retained = raw_bytes + meta_bytes + sum(len(encoded(m.data)) for m in messages) + sum(len(encoded(row)) for row in rows)
         if retained > self.session_limit or retained > self.cache_limit:
-            raise ReaderError(413, "session-limit", "OpenCode session exceeds retained wire-plus-projection byte bound; not cropped")
+            raise ReaderError(413, "session-limit", f"OpenCode session exceeds {min(self.session_limit, self.cache_limit)} retained wire-plus-projection bytes; not cropped")
         revision = old.revision + 1 if same and rows != old.rows else old.revision if same else 1
         stamps = [old.stamps[i] if same and i < len(old.rows) and old.rows[i] == row else revision for i, row in enumerate(rows)]
         return Index(session, messages, rows, stamps, epoch, revision, retained, raw_bytes, busy), changed
@@ -592,7 +592,7 @@ class OpenCodeConversation:
                 return len(encoded(self._envelope(id, index, [], [], boundary, delta))) + update_bytes
             if overhead(start) > self.response_limit:
                 raise ReaderError(409 if updates else 413, "reload-required" if updates else "response-limit",
-                                  "OpenCode response byte bound exceeded; not cropped; resync by position")
+                                  f"OpenCode response exceeds {self.response_limit} bytes; not cropped; resync by position")
             selected, used = [], 0
             candidates = reversed(index.rows[max(0, start - PAGE_ROWS):start]) if position is None else iter(index.rows[start:start + PAGE_ROWS])
             for row in candidates:
@@ -608,10 +608,10 @@ class OpenCodeConversation:
             else:
                 boundary = start + len(selected)
             if not selected and not updates and start < len(index.rows) or position is None and index.rows and not selected:
-                raise ReaderError(413, "response-limit", "OpenCode row/envelope exceeds response byte bound; not cropped")
+                raise ReaderError(413, "response-limit", f"OpenCode row/envelope exceeds {self.response_limit} response bytes; not cropped")
             result = self._envelope(id, index, selected, updates, boundary, delta)
             if len(encoded(result)) > self.response_limit:
-                raise ReaderError(409 if updates else 413, "reload-required" if updates else "response-limit", "OpenCode response byte bound exceeded; not cropped")
+                raise ReaderError(409 if updates else 413, "reload-required" if updates else "response-limit", f"OpenCode response exceeds {self.response_limit} bytes; not cropped")
             return copy.deepcopy(result)
 
     # @beacon[

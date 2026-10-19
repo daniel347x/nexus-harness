@@ -404,6 +404,7 @@ class PagingTests(unittest.TestCase):
             reader = oc.OpenCodeConversation(Wire([message(0, text="x" * 3000)]).request, **{limit:value})
             with self.assertRaises(oc.ReaderError) as e: reader.events(id=SID)
             self.assertEqual(e.exception.status, status); self.assertIn("not cropped", str(e.exception)); self.assertFalse(reader.cache)
+            self.assertIn(str(value),str(e.exception))
 
     def test_failure_never_publishes_prefix_or_erases_last_complete_cache(self):
         page = self.setup_reader([message(i) for i in range(150)])
