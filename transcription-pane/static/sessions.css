@@ -229,6 +229,15 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .session-twin[aria-pressed=true] { opacity:1; outline:1px solid var(--side-selected-outline); }
 .session-item .session-name { color:var(--side-label); font-weight:600; }
 .session-item .session-meta { display:block; color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* With its first/latest-turn times the status line may wrap, but only between its parts: the status, its
+   models and each half of its times are one unit (a status too long for the list keeps its ellipsis), so
+   a narrow list moves the times down instead of cutting the models or a time. */
+.session-item .session-meta.meta-times { white-space:normal; text-overflow:clip; }
+.session-meta.meta-times > .meta-status,.session-meta.meta-times > .session-models { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
+.session-meta.meta-times > .meta-status,.session-meta.meta-times > .session-models { white-space:pre; } /* each keeps its leading space */
+.session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
+.session-times > .times-part { white-space:nowrap; }
+.child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
 .child-list > button.active { background:var(--running-bg); }

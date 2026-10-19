@@ -305,11 +305,18 @@ title (without the scripts' `[ap:CORE]-001 ▸ ⚡ quick worker ·` prefix) and,
 recorded, e.g. `(Opus 5.5 · high)` or `(Opus 5.5, Fable 5.1 · medium, high)` (up to three models, else
 `multiple models`; levels only when every turn recorded one), from `turnFacts`: the server's incremental read of that
 session's own native transcript (`ClaudeReader.turn_ledger`, 32 MiB per request), shown only once read to its end.
-Hovering any row (Claude rows, native subagents, OpenCode rows) shows its first and last turn in Eastern time,
+Every row (Claude rows, native subagents, OpenCode rows; desktop and phone Programs) also shows its first and
+latest turn as a second parenthetical right of the models (an OpenCode row: right of its status; a subagent: its own
+line), `(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)`, 24-hour Eastern time (DST-correct). It wraps
+only between its two halves, so a narrow list moves it down rather than cutting the models or a time; an end not
+known yet reads `—`, and nothing is shown while neither is known.
+Hovering any row shows the same two times on two lines,
 with `First: Thu Oct 15, 7:02 PM ET` on line 1 and `Last: Thu Oct 15, 9:48 PM ET` on line 2, before all the existing details (DST-correct; a past year is named). A turn is
 any own user or assistant record (prompt, answer, tool call or result). Claude rows take them from the same ledger
-(`turnFacts.firstAt`/`lastAt`); OpenCode rows read `/api/opencode/turns` on first hover, kept while the row's
-updated/idle stamps stand. An end not recorded, not read yet, or behind an unreadable record says `unknown`.
+(`turnFacts.firstAt`/`lastAt`, already in the inventory: no extra read); OpenCode rows read `/api/opencode/turns`
+once when the row is first drawn (at most three reads at a time; only rows on the page, so closed programs and
+unpaged rows read nothing), kept while the row's updated/idle stamps stand (a busy row re-reads after 10 s, a failed
+read after 30 s). An end not recorded, not read yet, or behind an unreadable record says `unknown`.
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages

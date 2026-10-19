@@ -984,6 +984,35 @@ test('Dan: hovering a Claude row shows its first and last turn in Eastern time; 
   g.setNow(Date.parse('2026-10-16T02:00:00Z'));await g.api.browse(parent);g.api.state.childNextPoll=0;await g.api.poll();
    assert.match(g.el('subagents-list').children[0].title,/^First: Sat Jul 4, 7:02 PM ET\nLast: Sat Jul 4, 7:09 PM ET\n/);
 });
+test('Dan: every Claude row shows its first and latest turn right of its models, YYYY-MM-DD HH:MM ET; an end not read yet is —, nothing known shows nothing',async()=>{
+  const facts=(firstAt,lastAt,status='complete')=>({status,records:4,models:['claude-opus-5-5'],levels:['high'],modelsComplete:status==='complete',levelsComplete:status==='complete',
+    ...(firstAt?{firstAt}:{}),...(lastAt?{lastAt}:{})});
+  const rows=[{...host,sessionRef:'m1',uuid:'u1',executionId:'cc-u1',displayRole:'manager',sessionLabel:'Manager-Session-185',createdAt:9,turnFacts:facts(at('2026-10-09T01:14:00Z'),at('2026-10-19T03:52:40Z'))},
+    {...host,sessionRef:'m2',uuid:'u2',executionId:'cc-u2',displayRole:'manager',sessionLabel:'Manager-Session-184',createdAt:8,turnFacts:facts(at('2026-10-15T20:00:00Z'),null,'scanning')},
+    {...host,sessionRef:'m3',uuid:'u3',executionId:'cc-u3',displayRole:'manager',sessionLabel:'Manager-Session-183',createdAt:7},
+    {...host,sessionRef:'m4',uuid:'u4',executionId:'cc-u4',displayRole:'manager',sessionLabel:'Manager-Session-182',createdAt:6,turnFacts:facts(at('2026-01-01T04:05:00Z'),at('2026-01-01T05:10:00Z'))}];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  f.setNow(Date.parse('2026-10-19T04:00:00Z'));await f.api.list();
+  const meta=label=>find(sidebarItems(f).find(n=>n.textContent.includes(label)),'session-meta').at(-1);
+  const parts=label=>meta(label).children.map(n=>n.className);
+   assert.deepEqual(parts('Manager-Session-185'),['meta-status','session-models',undefined,'session-times'],'status, models, then the times: each its own wrap unit');
+   assert.equal(find(meta('Manager-Session-185'),'session-models')[0].textContent,' (Opus 5.5 · high)');
+   assert.equal(find(meta('Manager-Session-185'),'session-times')[0].textContent,'(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)');   // EDT, the evening across UTC midnight
+   assert.ok(meta('Manager-Session-185').classList.contains('meta-times'));
+   assert.match(find(meta('Manager-Session-185'),'session-times')[0].title,/^First: Thu Oct 8, 9:14 PM ET\nLast: Sun Oct 18, 11:52 PM ET\n/);
+   assert.equal(find(meta('Manager-Session-184'),'session-times')[0].textContent,'(first 2026-10-15 16:00 ET · last —)');                       // still being read
+   assert.equal(find(meta('Manager-Session-183'),'session-times').length,0);assert.ok(!meta('Manager-Session-183').classList.contains('meta-times'));
+   assert.equal(find(meta('Manager-Session-182'),'session-times')[0].textContent,'(first 2025-12-31 23:05 ET · last 2026-01-01 00:10 ET)');   // EST, 24-hour, across the year
+  // A native subagent's row carries the same parenthetical on its own line under its agent and model.
+  const parent={...host,capabilities:{nativeInput:true,subagents:true}};
+  const kid={...host,source:'native',role:'subagent',parentUuid:host.uuid,sessionRef:'child-a',agentId:'a',agentType:'manager-quick',description:'task a',
+    title:'Manager-Session-185 ▸ manager-quick · task a',capabilities:{nativeInput:false,subagents:true},scopes:[{label:'agent:a',scopeRef:'scope-a'}],turnFacts:facts(at('2026-07-04T23:02:00Z'),at('2026-07-04T23:09:00Z'))};
+  const g=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[kid],hasMore:false,status:'complete'}):undefined);
+  g.setNow(Date.parse('2026-10-16T02:00:00Z'));await g.api.browse(parent);g.api.state.childNextPoll=0;await g.api.poll();
+   const child=g.el('subagents-list').children[0];
+   assert.equal(child.children[1].textContent,'manager-quick · Opus 5.5 · high');
+   assert.equal(child.children[2].textContent,'(first 2026-07-04 19:02 ET · last 2026-07-04 19:09 ET)');
+});
 test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
   const rows=[['2026-03-08T06:59:00Z','2026-03-08T07:00:00Z','Sun Mar 8, 1:59 AM ET','Sun Mar 8, 3:00 AM ET'],     // spring forward: 1:59 EST, then 3:00 EDT
     ['2026-11-01T05:30:00Z','2026-11-01T06:30:00Z','Sun Nov 1, 1:30 AM ET','Sun Nov 1, 1:30 AM ET']]                  // fall back: 1:30 EDT, then 1:30 EST again
@@ -995,15 +1024,19 @@ test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
    assert.equal(hover('Manager-Session-170'),'First: Sun Mar 8, 1:59 AM ET\nLast: Sun Mar 8, 3:00 AM ET');
    assert.equal(hover('Manager-Session-171'),'First: Sun Nov 1, 1:30 AM ET\nLast: Sun Nov 1, 1:30 AM ET');
 });
-test('Dan: an OpenCode row reads its turn times on hover, once, cached while its stamps stand; OpenCode down says unknown',async()=>{
+test('Dan: an OpenCode row reads its turn times once when first drawn, cached while its stamps stand, for its times line and hover; OpenCode down says unknown',async()=>{
   const c=cond(1,'TTTTTT',1),oc=ocRow('turns1',{program:'TTTTTT',kind:'seat',quick:true,conductorN:1,updatedAt:100,idleAt:200,title:'[ap:TTTTTT]-001 ▸ ⚡ quick worker · ask'});
   let answer={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')};
   const f=fixture(sessionsOf(c),{opencode:url=>url.startsWith('/api/opencode/turns?')?answer:ocEnv([oc])});
   f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TTTTTT',true);await f.api.list();await f.api.ocList();
   const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0];
-   assert.match(button().title,/^first turn: unknown \(turn times still being read\)\nlast turn: unknown \(turn times still being read\)\n/);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0,'nothing read before a hover');
-  button().onpointerenter();await f.flush();await f.flush();
+   assert.match(button().title,/^first turn: unknown \(turn times still being read\)\nlast turn: unknown \(turn times still being read\)\n/);
+   assert.equal(find(button(),'session-times').length,0,'no times line before they are read');
+   assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),['/api/opencode/turns?id='+oc.id],'read once, when the row is first drawn');
+  await f.flush();await f.flush();
    assert.match(button().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET\n/);
+   assert.equal(find(button(),'session-times')[0].textContent,'(first 2026-10-15 19:02 ET · last 2026-10-15 21:48 ET)');
+  button().onpointerenter();await f.flush();await f.flush();
   assert.deepEqual(f.ocRequests.filter(u=>u.includes('/turns')),['/api/opencode/turns?id='+oc.id]);
    f.api.inventory();assert.match(button().title,/^First: Thu Oct 15, 7:02 PM ET\nLast: Thu Oct 15, 9:48 PM ET\n/,'a rebuilt row keeps both cached times as its first two lines');
   button().onpointerenter();await f.flush();assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1,'cached while its stamps stand');
@@ -1066,7 +1099,7 @@ test('U9.A3: lazy OpenCode hover has two leading lines before, after and across 
   f.setNow(Date.parse('2026-10-17T16:00:00Z'));f.api.state.lineageOpen.set('p:U9HOOC',true);await f.api.list();await f.api.ocList();
   const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click for a glance under this row; read the whole transcript in CodeNomad.'];
   assert.deepEqual(button().title.split('\n'),['first turn: unknown (turn times still being read)','last turn: unknown (turn times still being read)',...tail]);
-  assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,0);button().onfocus();await f.flush();await f.flush();
+  assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);await f.flush();await f.flush();button().onfocus();await f.flush();await f.flush();
   const expected=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',...tail];assert.deepEqual(button().title.split('\n'),expected);
   f.api.inventory();assert.deepEqual(button().title.split('\n'),expected);assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);
 });

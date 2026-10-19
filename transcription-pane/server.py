@@ -1244,7 +1244,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar's OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows), /api/opencode/glance?id=ses_… (one session's status and last few text messages) and /api/opencode/turns?id=ses_… (its first/last turn times, for the row hover); bounded and validated, OpenCode's password stays server-side.,
+    #   comment=The sidebar's OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows), /api/opencode/glance?id=ses_… (one session's status and last few text messages) and /api/opencode/turns?id=ses_… (its first/last turn times, for the row times line and hover); bounded and validated, OpenCode's password stays server-side.,
     # ]
     def _opencode_route(self, path, query):
         try:

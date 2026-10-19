@@ -363,7 +363,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.turns,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last turn times for the sidebar hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the oldest message's created, the newest message's latest stamp. Read lazily on hover, cached 8 s; unknown stays null.,
+    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the oldest message's created, the newest message's latest stamp. Read once when the row is first drawn, cached 8 s; unknown stays null.,
     # ]
     def turns(self, sid: str) -> dict:
         """The first and last turn times one OpenCode session's messages recorded (epoch seconds, display only)."""

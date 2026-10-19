@@ -336,6 +336,29 @@
       const f=row?.turnFacts;
       return turnTimes(f?.firstAt,f?.lastAt,f?.status==='scanning'?'unknown (transcript still being read)':'unknown');
     }
+    // "2026-10-18 23:52 ET": Eastern (America/New_York, so EDT/EST), 24-hour; unknown → null.
+    function easternStamp(seconds) {
+      if(typeof seconds!=='number' || !Number.isFinite(seconds) || seconds<=0)return null;
+      try {
+        const p={};for(const x of new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(seconds*1000)))p[x.type]=x.value;
+        return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute} ET`;
+      } catch(_) {return null;}
+    }
+    // @beacon[
+    //   id=opc-pane@rowTimes,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The second parenthetical on a session row's status line, right of its models: "(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)", its own first and latest turn in Eastern time; an end not known yet reads "—"; nothing at all while neither is known. Wraps only between its two halves, so a narrow list moves it down instead of cutting the models or a time.,
+    // ]
+    function rowTimes(firstAt,lastAt,hover) {
+      const first=easternStamp(firstAt),last=easternStamp(lastAt);
+      if(!first && !last)return null;
+      // Two unbreakable halves: a row too narrow for the whole wraps between them, never inside a time.
+      const span=element('span',undefined,'session-times');
+      span.append(element('span','(first '+(first || '—')+' ·','times-part'),element('span',' '),element('span','last '+(last || '—')+')','times-part'));
+      span.title=hover+'\nIts own first and latest turn (a prompt, answer, tool call or result), Eastern time';
+      return span;
+    }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
     // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
@@ -514,6 +537,8 @@
       const sub=facts?[desc?base:null,facts.models,levels.join(', ')].filter(Boolean).join(' · '):desc?type:'';
       const button=element(sidebarOnly?'div':'button',undefined,sidebarOnly?'sidebar-child':undefined);button.type='button';button.append(element('span',desc || type,'child-title'));
       if(sub)button.append(element('span',sub,'child-sub'));
+      const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
+      if(times){times.classList.add('child-times');button.append(times);}
       button.title=claudeTurnTimes(row)+'\n'+(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
@@ -907,9 +932,17 @@
       finally {state.focusBusy=false;state.focusNextPoll=Date.now()+FOCUS_POLL_MS;}
       if(changed)inventory();
     }
-    // An OpenCode row's turn times are read on hover (one small server read, cached per session) and
-    // kept while the row's own stamps (updated, idle, busy) stand; a busy row re-reads after 10 s.
+    // An OpenCode row's turn times are read when the row is first drawn (one small server read, at most
+    // three at a time, cached per session) and kept while the row's own stamps (updated, idle, busy)
+    // stand; a busy row re-reads after 10 s. The row's times parenthetical and its hover share them.
     const ocTurnSig=r=>[r.updatedAt,r.idleAt,r.busy===true].join('|');
+    const OC_TURN_SLOTS=3,ocTurnWaiting=[];let ocTurnRunning=0;
+    function ocTurnSlot(task) {
+      return new Promise((resolve,reject)=>{
+        const run=()=>{ocTurnRunning++;task().then(resolve,reject).finally(()=>{ocTurnRunning--;ocTurnWaiting.shift()?.();});};
+        if(ocTurnRunning<OC_TURN_SLOTS)run();else ocTurnWaiting.push(run);
+      });
+    }
     function ocTurnLine(r) {
       const t=state.ocTurns.get(r.id);
       if(!t || t.sig!==ocTurnSig(r))return turnTimes(null,null,'unknown (turn times still being read)');
@@ -919,11 +952,11 @@
     function ocTurns(r) {
       const t=state.ocTurns.get(r.id),sig=ocTurnSig(r);
       if(t?.loading)return t.loading;
-      if(t && t.sig===sig && !t.error && (r.busy!==true || Date.now()-t.at<10000))return Promise.resolve();
+      if(t && t.sig===sig && (t.error?Date.now()-t.at<30000:r.busy!==true || Date.now()-t.at<10000))return Promise.resolve();
       const loading=(async()=>{
         let next;
         try {
-          const data=await json('/api/opencode/turns?'+new URLSearchParams({id:r.id}));
+          const data=await ocTurnSlot(()=>json('/api/opencode/turns?'+new URLSearchParams({id:r.id})));
           if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || data.id!==r.id)throw new Error('invalid OpenCode turn times');
           next=data.status==='complete'?{data,sig,at:Date.now()}:{error:data.error || 'unavailable',sig,at:Date.now()};
         } catch(e) {next={error:e.message,sig,at:Date.now()};}
@@ -942,15 +975,25 @@
       const meta=element('span',undefined,'session-meta');
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
-      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · ')));
+      meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status'));
+      // Its own first and latest turn, right of the status, once read (the same read as the hover).
+      let shown=null;
+      const showTimes=()=>{
+        const t=state.ocTurns.get(r.id),d=t && t.sig===ocTurnSig(r) && !t.error?t.data:null;
+        const times=d?rowTimes(d.firstAt,d.lastAt,ocTurnLine(r)):null;
+        for(const node of shown || [])node.remove();
+        shown=times?[element('span',' '),times]:null;
+        meta.classList.toggle('meta-times',!!times);if(shown)meta.append(...shown);
+      };
+      showTimes();
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
       const how=sidebarOnly && tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Click for a glance under this row; read the whole transcript in CodeNomad.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
-      const hover=()=>void ocTurns(r).then(()=>{button.title=title();});
-      button.onpointerenter=hover;button.onfocus=hover;
+      const hover=()=>void ocTurns(r).then(()=>{button.title=title();showTimes();});
+      button.onpointerenter=hover;button.onfocus=hover;hover();
       button.setAttribute('aria-expanded',String(open));
       button.onclick=()=>void toggleGlance(r.id); // a glance only: the conversation view never changes
       item.append(button);
@@ -1083,10 +1126,13 @@
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         if(node || crumb)meta.append(backendChip('claude'));
-        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb) && !freestanding)));
-        // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)".
+        meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb) && !freestanding),'meta-status'));
+        // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)",
+        // then its own first and latest turn: "(first … ET · last … ET)", each its own wrap unit.
         const facts=factsParts(row.turnFacts);
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
+        const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
+        if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         open.append(meta);
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
@@ -2532,7 +2578,7 @@
       // The model/thinking label is part of the signature: a child is first listed before its
       // transcript records a turn, so without it a running child kept its label-less first render.
       const parent=state.childParent,signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
-        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null];}));
+        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null];}));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++)list.children[i]?.setAttribute('aria-pressed',String(isSelected(state.children[i])));
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
