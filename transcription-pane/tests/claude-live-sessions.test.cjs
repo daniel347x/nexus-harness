@@ -1563,6 +1563,29 @@ const threeBranches=(core,start=400)=>{
   }
   return {rows,conductors,leads,helpers};
 };
+test('desktop ⊟ is a two-state toggle read from what is open: first click closes the tops (inner state kept), second opens only busy or waiting work',async()=>{
+  const core='U3TOGL',quiet='U3QUIE',a=threeBranches(core),b=threeBranches(quiet,700);a.helpers[1].liveState={primary_turn_open:true};
+  const f=fixture(sessionsOf(...a.rows,...b.rows));await f.api.list();
+  const button=f.el('sessions-collapse'),open=key=>f.api.state.lineageOpen.get(key),head=c=>find(programOf(f,c),'program-head')[0];
+  f.api.state.lineageOpen.set('s:'+a.leads[2].executionId,true);f.api.inventory();
+  assert.equal(button.dataset.next,'collapse');assert.match(button.title,/^Close every program and freestanding tree/);
+  assert.equal(head(core).getAttribute('aria-expanded'),'true');assert.equal(head(quiet).getAttribute('aria-expanded'),'true','a quiet live program opens by default');
+  // First click: only the program rows close; what is inside them keeps its state; home sections fold.
+  button.onclick();
+  assert.equal(open('p:'+core),false);assert.equal(open('p:'+quiet),false);assert.equal(open('s:'+a.leads[2].executionId),true,'inner open state is kept');
+  assert.equal(sidebarItems(f).length,0);assert.equal(sidebarGroup(f,'Quick programs').children.length,1);assert.ok(sidebarGroup(f,'Running now').children.length>1,'Running now stays open');
+  assert.equal(button.dataset.next,'running');assert.match(button.title,/^Open only what is busy or waiting/);assert.equal(button.getAttribute('aria-label'),'Show only running work');
+  // Second click: the minimal active subtree of the running program, nothing quiet, only the sections that draw it.
+  button.onclick();
+  assert.equal(open('p:'+core),true);assert.equal(open('p:'+quiet),false);assert.equal(open('s:'+a.conductors[1].executionId),true);
+  assert.equal(open('s:'+a.leads[1].executionId),true);assert.equal(open('s:'+a.leads[2].executionId),false,'a quiet branch folds closed');
+  assert.deepEqual(sidebarItems(f).map(n=>find(n,'session-open')[0].title.match(/UUID (\S+)/)[1]),[a.conductors[0],a.conductors[1],a.leads[1],a.helpers[1],a.conductors[2]].map(r=>r.uuid));
+  assert.equal(sidebarGroup(f,'Quick programs').children.length,1);assert.equal(button.dataset.next,'collapse');
+  // The state is re-derived from what is drawn open, not remembered: hand-closing the only open row arms the second state,
+  // hand-opening one arms the first again, and the phone's cycle flag is never touched.
+  head(core).onclick();assert.equal(button.dataset.next,'running');head(core).onclick();assert.equal(button.dataset.next,'collapse');
+  button.onclick();assert.equal(open('p:'+core),false);assert.equal(open('s:'+a.leads[1].executionId),true);assert.equal(f.api.state.treeCycle,undefined);
+});
 test('T3.1: the program toggle folds to exactly the busy helper path and opens every tree node in one stored write',async()=>{
   const core='U3PATH',{rows,conductors,leads,helpers}=threeBranches(core),storage=memoryStorage();
   helpers[1].liveState={primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});await f.api.list();

@@ -82,7 +82,7 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
 });
 test('U7.3 markup: collapse-all describes home sections and the Running now exception without changing either glyph',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
-  assert.match(html,/<button id="sessions-collapse" class="icon" title="Collapse every program and home section; keep Running now visible" aria-label="Collapse programs and home sections">⊟<\/button>/);
+  assert.match(html,/<button id="sessions-collapse" class="icon" data-next="collapse" title="Close every program and freestanding tree \(what is inside them stays as it was\) and fold the home sections; Running now stays open\. Click again for only what is running" aria-label="Collapse programs and home sections">⊟<\/button>/);
   assert.match(html,/<button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞<\/button>/);
 });
 test('U9.CSS: root meters keep fixed right-aligned cells, continuous fill and age colours; the original program styles remain exact',()=>{

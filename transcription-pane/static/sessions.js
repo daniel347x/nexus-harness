@@ -390,6 +390,8 @@
       return span;
     }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
+    // The desktop ⊟'s first-state tooltip (sessions.html carries the same text before the first render).
+    const COLLAPSE_TITLE='Close every program and freestanding tree (what is inside them stays as it was) and fold the home sections; Running now stays open. Click again for only what is running';
     // The home section of the freestanding forest (quick workers and helpers outside any program, both backends).
     const QUICK_SECTION=Object.freeze({key:'folder:quick-worker',label:'Quick workers and helpers · quick-worker',
       title:'Quick workers a Manager started outside any program, Claude Code and OpenCode, newest first, each helper under its lead (a helper whose lead is not listed sits at section level, with a note); a transcript with no host record is listed here when its working folder is quick-worker.'});
@@ -804,8 +806,8 @@
       flush();return runs;
     }
     function programKeys(p,runs) { return [p.key,...p.members.filter(it=>it.children.length).map(it=>it.key),...runs.map(run=>run.key)]; }
-    // The list's ⊟ closes programs and every known home section, but keeps Running now
-    // open. ⊞ still opens programs/tree nodes/current folds only, never sections.
+    // The list's ⊞ (open) opens programs/tree nodes/current folds only, never sections. Closed, it
+    // shuts every program and known home section but keeps Running now open (⊟ is now foldTree's two-state toggle).
     // Active-only entries keep expander writes in their overlay; its filter is untouched.
     function setAllPrograms(open) {
       const tree=state.tree;if(!tree)return;
@@ -825,37 +827,71 @@
       inventory();
     }
     // @beacon[
-    //   id=opc-pane@cyclePhoneTree,
+    //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The phone Programs view's one two-tap control. First tap: every top-level row closes (programs, freestanding trees, root rows' native lists) with every inner open state kept, and the home sections fold as the desktop ⊟ does (Running now stays open). Second tap: only what is busy or waiting opens, by the desktop's fold-to-active rule (minimalOpen) applied to every program and freestanding tree, and only the sections that draw that work stay open.,
+    //   comment=The shared two-state fold behind the phone's Collapse/Show running and the desktop ⊟. collapse: every top-level row closes (programs, freestanding trees, root rows' native lists) with every inner open state kept, and the home sections fold (Running now stays open). Otherwise only what is busy or waiting opens (minimalOpen over every program and freestanding tree) and only the sections that draw that work stay open. mirror (the phone) also writes overlaid keys to the saved store; the desktop routes each row as its header click would.,
     // ]
-    function cyclePhoneTree() {
+    function foldTree(collapse,mirror) {
       const tree=state.tree;if(!tree)return;
-      if(state.treeCycle!=='collapsed') {
-        const tops=tree.forest.top.filter(it=>it.children.length).map(it=>it.key);
-        setLineageOpen([...tree.programs.map(p=>p.key),...tops],false);
-        for(const p of tree.programs)if(activeOverlay(p))setViewOpen(p.key,false,p);
-        if(tops.length && activeOverlay(tree.forest))setViewOpen(tops,false,tree.forest);
+      // A freestanding node's entry follows its top's placement (Running now or its section), as reveal() does.
+      const forestEntry=it=>mirror?tree.forest:{groupKey:state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key)==='running'?'programs:running':QUICK_SECTION.key};
+      const stored=[],overlaid=[],open=collapse?false:minimalOpen;
+      const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
+      const routeForest=members=>{const by=new Map();for(const it of members){const entry=forestEntry(it);if(!by.has(entry.groupKey))by.set(entry.groupKey,[[],entry]);by.get(entry.groupKey)[0].push(it.key);}for(const [keys,entry] of by.values())route(keys,entry);};
+      if(collapse) {
+        for(const p of tree.programs)route([p.key],p);
+        routeForest(tree.forest.top.filter(it=>it.children.length));
         const inner=new Set([...tree.programs.flatMap(p=>p.members),...tree.forest.members.filter(it=>it.parent)].filter(it=>it.backend==='claude').map(it=>it.row.sessionRef));
         for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
         for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
         if(tree.forest.members.length)state.sections.collapsed.add(QUICK_SECTION.key);
         for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
-        state.treeCycle='collapsed';
       } else {
         for(const p of tree.programs){
-          const runs=conductorRuns(p),keys=programKeys(p,runs);
+          const runs=conductorRuns(p);
           for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);
-          setLineageOpen(keys,minimalOpen);if(activeOverlay(p))setViewOpen(keys,minimalOpen,p);
+          route(programKeys(p,runs),p);
         }
-        const forestKeys=tree.forest.members.filter(it=>it.children.length).map(it=>it.key);
-        if(forestKeys.length){setLineageOpen(forestKeys,minimalOpen);if(activeOverlay(tree.forest))setViewOpen(forestKeys,minimalOpen,tree.forest);}
+        routeForest(tree.forest.members.filter(it=>it.children.length));
         for(const key of state.groupKeys || [])if(state.activeGroups?.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
-        state.treeCycle='running';
       }
+      if(stored.length)setLineageOpen(stored,open);
+      for(const [keys,entry] of overlaid)setViewOpen(keys,open,entry);
       state.sections.collapsed.delete('programs:running');storeSections();
-      inventory();cycleLabel();
+      inventory();
+    }
+    // @beacon[
+    //   id=opc-pane@cyclePhoneTree,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The phone Programs view's one two-tap control, stepped by its remembered state.treeCycle: first tap foldTree's collapse (top-level rows close, inner state kept, home sections fold, Running now stays), second tap its fold-to-active (only busy or waiting work opens, only the sections that draw it).,
+    // ]
+    function cyclePhoneTree() {
+      if(!state.tree)return;
+      const collapse=state.treeCycle!=='collapsed';
+      state.treeCycle=collapse?'collapsed':'running';
+      foldTree(collapse,true);cycleLabel();
+    }
+    // @beacon[
+    //   id=opc-pane@treeExpanded,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The desktop ⊟'s state, read from what is actually drawn open (no remembered flag): any program row or freestanding tree open in a section that is itself open, judged where it is placed (Running now or its home section) by the same viewOpen rule the render uses.,
+    // ]
+    function treeExpanded() {
+      const tree=state.tree;if(!tree)return false;
+      const shown=(key,home)=>{const groupKey=state.placed.get(key)==='running'?'programs:running':home;return state.sections.collapsed.has(groupKey)?null:groupKey;};
+      for(const p of tree.programs){const groupKey=shown(p.key,'programs:'+p.kind);if(groupKey && viewOpen(p.key,p.live || p.active,{...p,groupKey}))return true;}
+      for(const it of tree.forest.top)if(it.children.length){const groupKey=shown(it.key,QUICK_SECTION.key);if(groupKey && viewOpen(it.key,true,{key:it.key,node:it,groupKey}))return true;}
+      return false;
+    }
+    // The desktop ⊟ says what its next click does.
+    function collapseLabel() {
+      const button=$('sessions-collapse');if(!button || sidebarOnly)return;
+      const collapse=treeExpanded();button.dataset.next=collapse?'collapse':'running';
+      button.title=collapse?COLLAPSE_TITLE:'Open only what is busy or waiting: each running program and tree folds to its active and waiting sessions, and only the sections that draw them open';
+      button.setAttribute('aria-label',collapse?'Collapse programs and home sections':'Show only running work');
     }
     function cycleLabel() {
       const button=$('sessions-cycle');if(!button)return;
@@ -1154,11 +1190,11 @@
       // Inside each program group, live programs still lead (programBlock order below).
       const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
-      // The phone's "Show running" opens exactly the sections that draw active work in full
-      // (everything else has a stub at home while Running now shows it).
-      if(sidebarOnly){state.groupKeys=ordered.map(g=>g.key);
-        state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running':
-          g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));}
+      // foldTree's fold-to-active (phone "Show running", desktop ⊟'s second click) opens exactly the
+      // sections that draw active work in full (everything else has a stub at home while Running now shows it).
+      state.groupKeys=ordered.map(g=>g.key);
+      state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running':
+        g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));
       // freestanding: a node outside any program (no program row above it names its Manager Session).
       // tap (phone only): {open,toggle} of the tree under this row; a tap anywhere on the row toggles it.
       function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null}={}) {
@@ -1382,6 +1418,7 @@
       $('sessions-list').replaceChildren(fragment);
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
+      collapseLabel();
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
     }
     // @beacon[
@@ -2967,7 +3004,7 @@
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};
-      if($('sessions-collapse'))$('sessions-collapse').onclick=()=>setAllPrograms(false);
+      if($('sessions-collapse')){$('sessions-collapse').onclick=()=>foldTree(treeExpanded(),false);collapseLabel();}
       if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       sideDivider();
