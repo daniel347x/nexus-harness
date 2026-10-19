@@ -1996,6 +1996,13 @@
       else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
       return parts.join(' · ');
     }
+    // Refresh only an OpenCode button's witness, never its mounted body or disclosure.
+    function bindOpenCodeCall(call,epoch) {
+      const {sessionRef,scopeRef,recordRef,...identity}=call.openCodeIdentity;
+      const key=JSON.stringify([sessionRef,scopeRef,epoch,recordRef,call.block,call.id,identity.callRef]);
+      call.key=key;
+      call.node.onclick=()=>inspect({key,backend:'opencode',...identity,fileEpoch:epoch});
+    }
     function updateRow(row,event,epoch) {
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
       validateThinking(event);
@@ -2082,8 +2089,10 @@
         if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
         else if(typeof c.messageId==='string' && c.messageId && Number.isSafeInteger(c.partIndex) && c.partIndex>=0) {
           // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
-          button.disabled=false;button.onclick=()=>inspect({key,backend:'opencode',sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef,fileEpoch:epoch});
-        } else {button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
+          call.openCodeIdentity={sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef,recordRef:event.recordRef,
+            sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef};
+          button.disabled=false;bindOpenCodeCall(call,epoch);
+        } else {call.openCodeIdentity=null;button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
         // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar.
         const child=oc && typeof c.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(c.childSessionId)?c.childSessionId:null;
         if(child) {
@@ -2432,7 +2441,7 @@
     //   id=opc-pane@reconcileHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: resident rows update in place (selected partial-final text deferred), new rows mount only where placeNew extends the one contiguous run, then trim from an end; preserve pixel anchor and held inspection.,
+    //   comment=Reconcile record and UUID-scope keys without duplicate mounts: refresh resident OpenCode Inspect bindings and deferred epochs even for unchanged JSON without repainting bodies; selected partial-final text stays deferred, new rows extend the contiguous run, then trim from an end; preserve the pixel anchor and never transfer an old-epoch highlight.,
     // ]
     function reconcile(events, mode, epoch, checkpoint=null, from=null) {
       const saved=anchor(), fresh=[];let updated=0;
@@ -2444,6 +2453,12 @@
         validateThinking(event); // refuse before accounting or deferring a new body
         const old=resident(event), identity=eventIdentity(event) || old?.identity || null, key=old?.key || event.recordRef, signature=JSON.stringify(event);
         if(identity && state.identities.has(identity) && state.identities.get(identity)!==key)throw Object.assign(new Error('conflicting event identity; reload/reselect'),{code:409});
+        if(old && isOpenCode(state.session)) {
+          // An index-local epoch can change while the deterministic row JSON stays identical.
+          // Do not migrate accepted/pending/failed keys: only a fresh click accepts the new witness.
+          for(const call of old.calls)if(call.openCodeIdentity)bindOpenCodeCall(call,epoch);
+          if(old.deferred)old.deferred.epoch=epoch;
+        }
         if(old?.signature===signature)continue; // unchanged mounted prose/selection never repainted
         const held=old && (selected(old.node)||removesFocusedTool(old,event)),size=2*bytes(signature)+(held?2*bytes(old.renderedSignature):0);
         const protectedBytes=held?[...state.rows.values()].reduce((sum,r)=>sum+(r!==old&&protectedRow(r)?r.size:0),0):0;

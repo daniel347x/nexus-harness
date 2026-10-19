@@ -377,6 +377,58 @@ test('a pane restart (stale epoch) resyncs the SAME ses_ by position with no Cla
   assert.match(f.el('history-status').textContent,/Resynced after a pane-server restart/);
 });
 
+test('Inspect on unchanged resident OpenCode tools after resync posts the current epoch and accepts the same button, including changed-index and deferred rows',async()=>{
+  for(const scenario of ['stale-epoch','changed-index','deferred']) {
+    const s=fixturePage(),srv=ocServer({[SID]:s}),f=fixture({oc:srv});let selection=null;
+    // Reuse the fixture's DOM/transport with a selectable document; its audit-probe header stays untouched.
+    const Node=f.el('history-events').constructor;
+    f.api=f.ctx.opcClaudeHistory.create({getElementById:f.el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,
+      defaultView:{frameElement:{id:'claude-sessions-frame'},parent:f.parent,location:{origin:f.origin},addEventListener(){}}});
+    s.rows[5].text='Tool context before update';
+    s.rows[5].thinking=[{blockIndex:0,availability:'stored',streaming:false,text:'Held reasoning'}];
+    inspector(f,srv);await f.api.openOpenCode(SID);await f.flush();
+    const row=resident(f)[5],button=row.calls[0].node,prose=row.prose,thinking=row.thinking[0].node;
+    thinking.open=true;f.api.setFollow(false,{byScroll:true});f.el('history-viewport').scrollTop=400;
+    button.onclick();await f.flush();assert.equal(button.classList.contains('accepted'),true);
+    if(scenario==='deferred') {
+      selection={isCollapsed:false,rangeCount:1,anchorNode:prose,focusNode:prose,getRangeAt:()=>({intersectsNode:n=>n===prose})};
+      const changed=clone(s.rows[5]);changed.text='Tool context after update';changed.calls[0].outputBytes++;
+      s.rows[5]=changed;s.updates.push(changed);f.advance();await f.api.poll();await f.flush();
+      assert.ok(row.deferred,'selected replacement waits to repaint');assert.equal(prose.textContent,'Tool context before update');
+    }
+    s.epoch='oc_resynced_'+scenario.replaceAll('-','_');
+    if(scenario==='changed-index')srv.fail={once:true,code:409,status:'changed-index',error:'index rebuilt; resident rows still match'};
+    const from=ocReads(f).length;
+    f.advance();await f.api.poll();await f.flush();
+    for(let i=0;i<5 && f.api.state.resync;i++){f.advance(20000);await f.api.poll();await f.flush();}
+    assert.equal(f.api.state.resync,null,scenario);assert.equal(f.api.state.epoch,s.epoch,scenario);
+    assert.equal(row.calls[0].node,button);assert.equal(row.prose,prose);assert.equal(row.thinking[0].node,thinking);assert.equal(thinking.open,true);
+    assert.equal(f.api.state.follow,false);assert.equal(f.el('history-viewport').scrollTop,400);
+    assert.deepEqual(ocReads(f).slice(from),[{id:SID,fileEpoch:EPOCH,cursor:'d_26'},{id:SID,fromSeq:'0'}],'only the existing poll and positional resync read');
+    assert.match(f.el('history-status').textContent,/Resynced after a pane-server restart/);
+    const heldAfterResync=button.classList.contains('accepted');
+    for(const call of resident(f).flatMap(r=>r.calls)) {
+      const posts=srv.inspects.length;call.node.onclick();await f.flush();
+      assert.equal(srv.inspects[posts]?.fileEpoch,s.epoch,'resynced Inspect must POST the current fileEpoch');
+      assert.equal(srv.inspects.length,posts+1,'one deliberate click, one POST');
+      assert.equal(call.node.classList.contains('accepted'),true,'the same button receives the accepted highlight');
+      assert.equal(call.node.getAttribute('aria-pressed'),'true');assert.equal(f.api.state.accepted.key,call.key);
+      assert.equal(JSON.parse(call.key)[2],s.epoch,'the click/highlight key uses the same epoch');
+    }
+    assert.equal(heldAfterResync,false,'an old-epoch accepted highlight is not transferred to a new witness');
+    if(scenario==='deferred') {
+      assert.equal(row.deferred.epoch,s.epoch,'the deferred repaint cannot restore the discarded epoch');
+      assert.equal(prose.textContent,'Tool context before update','resync did not repaint selected text');
+      assert.equal(selection.anchorNode,prose);selection=null;f.api.flushRepaints();
+      assert.equal(row.deferred,null);assert.equal(row.prose,prose);assert.equal(row.thinking[0].node,thinking);assert.equal(thinking.open,true);
+      assert.equal(prose.textContent,'Tool context after update');assert.equal(row.calls[0].node,button);
+      const posts=srv.inspects.length;button.onclick();await f.flush();
+      assert.equal(srv.inspects[posts]?.fileEpoch,s.epoch,'flushed Inspect must POST the current fileEpoch');
+      assert.equal(button.classList.contains('accepted'),true);
+    }
+  }
+});
+
 test('a changed index reloads the same conversation\'s tail with a neutral notice; a vanished session stays selected and unavailable, never a Manager',async()=>{
   const s={...fixturePage(),rows:rows(40)},srv=ocServer({[SID]:s});
   const manager={sessionRef:'mgr',uuid:'u-mgr',title:'Manager-Session-1',source:'host',role:'Manager',state:'ready',lifecycle:'live',executionId:'cc-mgr',generation:1,
