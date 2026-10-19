@@ -10,7 +10,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, nextList:0, config:new Map()};
+    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -38,6 +38,14 @@ const phoneManager = (() => {
   function changedDraft() {
     state.draftRevision++;
     try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+    fitDraft();
+  }
+  // The box grows with its text up to its CSS cap; the conversation gives up the room.
+  function fitDraft() {
+    const box=$('draft'), scroll=$('conversation'), follow=state.follow;
+    if (state.maximized === 'draft') { box.style.height=''; return; }
+    box.style.height='auto'; box.style.height=(box.scrollHeight+2)+'px';
+    if (follow) scroll.scrollTop=scroll.scrollHeight;
   }
   function retainOriginal(text) {
     $('original').value = text;
@@ -85,25 +93,31 @@ const phoneManager = (() => {
   function guard(witness,text) { if (!unchanged(witness,text)) throw new Error('Manager or text changed; message not sent, draft kept'); }
   const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
 
+  // One line of chips, newest first: a dot for live/sleeping, the full name on hover.
   function renderList() {
     const container=$('managers'), old=new Map([...container.children].map(n=>[n.dataset.executionId,n]));
     for (const row of state.managers) {
       let button=old.get(row.executionId);
       if (!button) {
-        button=document.createElement('button'); button.type='button'; button.className='m-manager'; button.dataset.executionId=row.executionId;
+        button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=row.executionId;
+        button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-name'));
         button.addEventListener('click',()=>selectManager(button.dataset.executionId));
       }
-      button.replaceChildren(document.createTextNode(row.title || row.executionId));
-      const detail=document.createElement('small'); detail.textContent=row.lifecycle === 'sleeping' ? 'sleeping · reconnects on Send' : (row.lifecycle || row.status || 'observing');
-      button.append(detail); button.setAttribute('aria-pressed',String(row.executionId === state.selected)); container.append(button); old.delete(row.executionId);
+      const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
+      button.firstChild.dataset.life=life; text(button.lastChild,name);
+      button.title=name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life);
+      button.setAttribute('aria-pressed',String(row.executionId === state.selected)); container.append(button); old.delete(row.executionId);
     }
     for (const button of old.values()) button.remove();
   }
   function renderState(data) {
     const t=state.target;
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
-    const live=data?.liveState || t?.liveState;
-    $('state').textContent=!t ? '' : (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : t.lifecycle || 'Observing')+
+    const live=data?.liveState || t?.liveState, working=!!t && t.lifecycle !== 'sleeping' && busy(live);
+    $('state').dataset.busy=String(working);
+    $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') :
+      (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
+        t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
     $('send').disabled=state.sending;
@@ -117,7 +131,7 @@ const phoneManager = (() => {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),sessionRef:row.sessionRef,
         scopeRef:(row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef,
         executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false};
-      state.follow=true; $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
+      state.follow=true; $('latest').hidden=true; $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
     }
     renderState();
   }
@@ -126,6 +140,7 @@ const phoneManager = (() => {
     state.selected=executionId; state.selectionRevision++;
     try { write(KEYS.target,executionId); saveDraft(); } catch (e) { notice('Selection/draft only on this page: '+e.message,true); }
     bindManager(row,true); renderList();
+    $('managers').querySelector('[aria-pressed="true"]')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     await Promise.all([phoneReadChat(),observeState()]);
   }
   // @beacon[
@@ -197,96 +212,223 @@ const phoneManager = (() => {
       next=node.nextSibling;
     }
   }
+  const CALL_FLAGS={'not-final-fragment':'streaming',streaming:'streaming','pending-or-missing':'pending',error:'error',ambiguous:'ambiguous'};
+  const PENDING=new Set(['not-final-fragment','streaming','pending-or-missing']);
+  const MAXIMIZE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const RESTORE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  function clockTime(seconds) {
+    if (!Number.isFinite(seconds)) return '';
+    const date=new Date(seconds*1000), today=new Date(Date.now()).toDateString() === date.toDateString();
+    return date.toLocaleString([],today ? {hour:'numeric',minute:'2-digit'} : {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+  }
+  // Copy buttons: selecting text in a small scroller is hard on an iPhone.
+  function copyButton(label, source, title) {
+    const button=element('button',label,'m-copy'); button.type='button'; button.title=title; button.setAttribute('aria-label',title);
+    button.addEventListener('click',async event=>{
+      event.preventDefault(); event.stopPropagation();
+      const value=source(); if (typeof value !== 'string') return;
+      let result='Copied';
+      try { await navigator.clipboard.writeText(value); } catch (_) { result='Copy failed'; }
+      button.textContent=result; clearTimeout(button.timer); button.timer=setTimeout(()=>{button.textContent=label;},1500);
+    });
+    return button;
+  }
+  // A readable view of the input only when it is lossless: the browser's own JSON
+  // round trip must reproduce the stored text exactly (key order, numbers, escapes).
+  function readableFields(raw) {
+    if (typeof raw !== 'string' || raw.length > 1048576) return null;
+    try {
+      const value=JSON.parse(raw);
+      if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== raw) return null;
+      const entries=Object.entries(value);
+      return entries.length ? entries.map(([key,v])=>[key,typeof v === 'string' ? v : JSON.stringify(v,null,2)]) : null;
+    } catch (_) { return null; }
+  }
+  // The desktop's shared argument preview, re-presented as "key: value" pairs when it is a whole object.
+  function previewNodes(data) {
+    const json=opcToolPreview.preview(data.previewData,data.name,{descriptor:true});
+    try {
+      const value=JSON.parse(json);
+      if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length)
+        return Object.entries(value).flatMap(([key,v],i)=>[...(i ? [document.createTextNode('  ·  ')] : []),
+          element('span',key+': ','m-k'),document.createTextNode(typeof v === 'string' ? v : JSON.stringify(v))]);
+    } catch (_) {}
+    return [document.createTextNode(json)];
+  }
+  function sizeLabel(node, prefix, value) {
+    text(node,Number.isSafeInteger(value) ? prefix+' '+opcToolText.size(value) : '');
+    opcToolText.emphasizeToolSize(node,Number.isSafeInteger(value) ? value : null);
+  }
+  function toolNode(chat, call) {
+    const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
+    const name=element('span',undefined,'m-tool-name'), flag=element('span',undefined,'m-tool-flag'), sizes=element('span',undefined,'m-tool-sizes');
+    const preview=element('span',undefined,'m-tool-preview'), inSize=element('span',undefined,'m-size'), outSize=element('span',undefined,'m-size');
+    line.append(name,flag); sizes.append(inSize,outSize); summary.append(line,sizes,preview);
+    const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span','Not read yet','m-tool-status');
+    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,refresh); body.append(top);
+    const io={};
+    for (const kind of ['input','output']) {
+      const head=element('div',undefined,'m-io-head'), size=element('span',undefined,'m-io-size'), view=element('div',undefined,'m-io');
+      head.append(element('span',kind,'m-io-label'),size);
+      let raw=null;
+      if (kind === 'input') {
+        raw=element('button','Raw','m-small'); raw.type='button'; raw.hidden=true; raw.setAttribute('aria-pressed','false');
+        raw.title='Show the exact stored input text'; head.append(raw);
+        raw.addEventListener('click',()=>{call.rawInput=!call.rawInput; paintTool(call);});
+      }
+      const copy=copyButton('Copy',()=>call.snapshot?.[kind],'Copy the exact stored '+kind); copy.className='m-small';
+      head.append(copy); body.append(head,view); io[kind]={size,view,raw,copy,shown:undefined};
+    }
+    node.append(summary,body);
+    Object.assign(call,{node,name,flag,inSize,outSize,preview,status,io});
+    node.addEventListener('toggle',()=>{
+      if (!node.open) return;
+      call.reveal=true; phoneReadTool(chat,call); revealTool(call);
+    });
+    refresh.addEventListener('click',()=>phoneReadTool(chat,call));
+    return call;
+  }
+  // An opened call stays in view and pauses following, so the next poll does not scroll it away.
+  function revealTool(call) {
+    const scroll=$('conversation'), r=call.node.getBoundingClientRect(), c=scroll.getBoundingClientRect();
+    if (r.bottom > c.bottom) scroll.scrollTop+=Math.min(r.bottom-c.bottom+6,r.top-c.top-6);
+    followCheck();
+  }
+  function paintTool(call) {
+    const s=call.snapshot; if (!s) return;
+    for (const kind of ['input','output']) {
+      const io=call.io[kind], value=s[kind], stored=typeof value === 'string';
+      const count=Number.isSafeInteger(s[kind+'Bytes']) ? s[kind+'Bytes'] : stored ? opcToolText.bytes(value) : null;
+      text(io.size,stored ? opcToolText.size(count) : s[kind+'Availability'] || 'unavailable');
+      io.copy.disabled=!stored;
+      const fields=kind === 'input' && stored ? readableFields(value) : null;
+      if (io.raw) { io.raw.hidden=!fields; io.raw.setAttribute('aria-pressed',String(!!call.rawInput)); }
+      const mode=!stored ? 'missing' : fields && !call.rawInput ? 'fields' : 'exact';
+      if (io.shown === value && io.mode === mode) continue;
+      // Never repaint under a text selection Dan is making; the next read catches up.
+      const selection=document.getSelection?.();
+      if (selection && !selection.isCollapsed && io.view.contains(selection.anchorNode)) { call.refresh=true; continue; }
+      if (mode === 'missing') io.view.replaceChildren(element('span','Not available · '+(s[kind+'Availability'] || 'unknown'),'m-io-missing'));
+      else if (mode === 'fields') {
+        const list=element('dl');
+        for (const [key,v] of fields) list.append(element('dt',key),element('dd',v));
+        io.view.replaceChildren(list);
+      } else io.view.replaceChildren(element('pre',value));
+      io.shown=value; io.mode=mode;
+    }
+  }
   // @beacon[
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone disclosure reads the desktop reader's exact callRef/fileEpoch snapshot without selecting its global inspector; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), shows a lossless readable or exact input, the output and copy buttons; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
-    if (state.chat !== chat || call.busy || !call.node.open) return;
+    if (state.chat !== chat || !call.node.open) return;
+    if (call.busy) { call.again=true; return; } // A Refresh tap during a read is never lost.
     const callRef=call.data.callRef, fileEpoch=chat.fileEpoch;
-    call.busy=true; call.refresh=false; text(call.status,'Reading stored input/output…');
+    call.busy=true; call.refresh=false; text(call.status,'Reading stored input and output…'); call.status.dataset.error='false';
     try {
-      const snapshot=await request('/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch}));
+      const snapshot=await request('/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch}),undefined,{budget:30000});
       if (state.chat !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
       if (snapshot.callRef !== callRef || snapshot.fileEpoch !== fileEpoch) throw new Error('Tool snapshot identity changed');
-      for (const kind of ['input','output']) {
-        const value=snapshot[kind];
-        text(call[kind],typeof value === 'string' ? value : 'Not available · '+(snapshot[kind+'Availability'] || 'unknown'));
-      }
-      call.snapshot=snapshot;
-      text(call.status,(snapshot.inputFinal === false ? 'Streaming input · ' : '')+(snapshot.status || 'status unknown'));
+      call.snapshot=snapshot; paintTool(call);
+      const label=snapshot.status === 'stored' ? 'Complete' : CALL_FLAGS[snapshot.status] || snapshot.status || 'status unknown';
+      text(call.status,label+(snapshot.inputFinal === false ? ' · input still streaming' : '')+(snapshot.live && !snapshot.terminal ? ' · updating' : ''));
       call.status.dataset.error='false';
+      if (call.reveal) { call.reveal=false; revealTool(call); }
     } catch (e) {
       if (state.chat !== chat || call.data.callRef !== callRef) return;
       text(call.status,'Tool read unavailable: '+e.message+' · tap Refresh to retry.'); call.status.dataset.error='true';
-    } finally { call.busy=false; }
+    } finally {
+      call.busy=false;
+      if (call.again) { call.again=false; phoneReadTool(chat,call); }
+    }
   }
   function toolViews(chat, row, event) {
     const calls=new Map();
     for (const data of event.calls || []) {
       const key=JSON.stringify([data.block,data.id]);
-      let call=row.calls.get(key);
-      if (!call) {
-        const node=element('details',undefined,'m-tool'), summary=element('summary'), label=element('span'), preview=element('span',undefined,'m-tool-preview');
-        const body=element('div',undefined,'m-tool-body'), status=element('div',undefined,'m-tool-status');
-        const input=element('pre','Not read yet'), output=element('pre','Not read yet'), refresh=element('button','Refresh'); refresh.type='button';
-        summary.append(label,preview); body.append(status,element('h3','Input (stored)'),input,element('h3','Output (stored)'),output,refresh); node.append(summary,body);
-        call={node,label,preview,status,input,output};
-        node.addEventListener('toggle',()=>{if (node.open) phoneReadTool(chat,call);});
-        refresh.addEventListener('click',()=>phoneReadTool(chat,call));
-      }
+      const call=row.calls.get(key) || toolNode(chat,{});
       if (call.data?.callRef !== data.callRef || call.data?.status !== data.status || call.data?.outputBytes !== data.outputBytes) call.refresh=true;
       call.data=data;
-      text(call.label,(data.name || 'Tool')+' · '+(data.status || 'unknown'));
+      text(call.name,data.name || 'Tool');
+      text(call.flag,data.status === 'stored' ? '' : CALL_FLAGS[data.status] || data.status || 'unknown');
+      call.node.classList.toggle('pending',PENDING.has(data.status)); call.node.classList.toggle('failed',data.status === 'error');
+      sizeLabel(call.inSize,'in',data.inputBytes); sizeLabel(call.outSize,'out',data.outputBytes);
       const signature=JSON.stringify([data.name,data.previewData]);
-      if (signature !== call.previewSignature) {
-        text(call.preview,opcToolPreview.preview(data.previewData,data.name,{descriptor:true})); call.previewSignature=signature;
-      }
+      if (signature !== call.previewSignature) { call.preview.replaceChildren(...previewNodes(data)); call.previewSignature=signature; }
       calls.set(key,call);
     }
     for (const [key,call] of row.calls) if (!calls.has(key)) call.node.remove();
     row.calls=calls;
-    const thinking=new Map(), notes={omitted:'omitted',redacted:'redacted','body-limit':'too large to show · body-limit'};
+  }
+  // Thinking summaries Dan can open; blocks with no stored text stay out of the way.
+  function thinkingViews(row, event) {
+    const blocks=new Map();
     for (const data of event.thinking || []) {
-      const key=data.blockIndex;
-      let block=row.thinking.get(key);
+      if (data.availability !== 'stored' || typeof data.text !== 'string' || !data.text) continue;
+      let block=row.thinking.get(data.blockIndex);
       if (!block) {
         const node=element('details',undefined,'m-thinking'), summary=element('summary'), body=element('pre');
         node.append(summary,body); block={node,summary,body};
       }
-      const stored=data.availability === 'stored' && typeof data.text === 'string';
-      text(block.summary,'Thinking summary'+(stored ? data.streaming ? ' · streaming' : '' : ' · '+(notes[data.availability] || 'availability unknown')));
-      text(block.body,stored ? data.text : 'Summary '+(notes[data.availability] || 'availability unknown')+'.');
-      thinking.set(key,block);
+      text(block.summary,'Thinking'+(data.streaming ? ' · streaming' : ''));
+      text(block.body,data.text);
+      blocks.set(data.blockIndex,block);
     }
-    for (const [key,block] of row.thinking) if (!thinking.has(key)) block.node.remove();
-    row.thinking=thinking;
-    place(row.node,[row.role,...[...thinking.values()].map(b=>b.node),row.body,...[...calls.values()].map(c=>c.node)]);
+    for (const [key,block] of row.thinking) if (!blocks.has(key)) block.node.remove();
+    row.thinking=blocks;
+  }
+  function hasThinking(event) {
+    return (event.thinking || []).some(b=>b.availability === 'stored' && typeof b.text === 'string' && !!b.text);
+  }
+  function makeRow(chat, key) {
+    const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
+      time:element('span',undefined,'m-time'),body:element('div',undefined,'m-prose'),calls:new Map(),thinking:new Map()};
+    row.head.append(row.role,row.time,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    chat.rows.set(key,row); return row;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneClassify,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The desktop's turn roles on the phone (same rule as sessions.js classify): your messages green, a final answer (Manager prose with no tool call after it before your next message) red, prose inside a working round dim orange, tool records blue bars, thinking-only records quiet.,
+  // ]
+  function classify(ordered) {
+    let toolsAhead=false;
+    for (let i=ordered.length-1;i>=0;i--) {
+      const row=ordered[i], event=row.event;
+      let kind;
+      if (event.kind === 'user') { kind='m-user'; toolsAhead=false; }
+      else if (row.calls.size) { kind='m-tools'; toolsAhead=true; }
+      else if (prose(event)) kind=!toolsAhead && !event.partial ? 'm-final' : 'm-mid';
+      else kind='m-thinking-row';
+      if (row.kind !== kind) { row.node.className='m-row '+kind; row.kind=kind; }
+      text(row.role,kind === 'm-user' ? 'You' : event.partial ? 'Manager · writing…' : 'Manager');
+      row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
+    }
   }
   function applyEvents(chat, events, summaries=[]) {
     for (const event of [...events,...summaries.filter(update=>Array.isArray(update.calls))]) {
       const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
-      const visible=['user','assistant'].includes(event.kind) && (prose(event) || event.calls?.length || event.thinking?.length);
+      const visible=event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
       if (!visible) { if (row) { row.node.remove(); chat.rows.delete(row.key); } continue; }
-      if (!row) {
-        const node=document.createElement('article'), role=document.createElement('div'), body=document.createElement('div');
-        role.className='m-role'; body.className='m-prose'; node.append(role,body); row={key,node,role,body,calls:new Map(),thinking:new Map()}; chat.rows.set(key,row);
-      }
-      row.event=event; row.role.textContent=event.kind === 'user' ? 'You' : 'Manager';
-      row.node.className=event.kind === 'user' ? 'm-user' : 'm-assistant'; row.body.hidden=!prose(event);
+      row=row || makeRow(chat,key);
+      row.event=event; row.body.hidden=!prose(event);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
         if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,true);
         row.text=event.text; row.partial=!!event.partial;
       }
-      toolViews(chat,row,event);
+      text(row.time,clockTime(event.time));
+      toolViews(chat,row,event); thinkingViews(row,event);
+      place(row.node,[row.head,...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
     }
     // The desktop reader can finish an older call through metadata alone; never
-    // fetch a collapsed body just to update its status or argument preview.
+    // fetch a collapsed body just to update its status or size.
     const changed=new Set();
     for (const update of summaries) {
       if (Array.isArray(update.calls)) continue;
@@ -297,19 +439,25 @@ const phoneManager = (() => {
     }
     for (const row of changed) toolViews(chat,row,row.event);
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
-    // Keep the existing recent-prose window, including the tools between its turns.
+    // Keep the recent-prose window, including the tools between its turns.
     // A tool-only tail must not evict the latest readable exchange.
     const cutoff=ordered.filter(row=>prose(row.event)).at(-80)?.event.seq;
     for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
-    place($('messages'),ordered.filter(row=>chat.rows.has(row.key)).map(row=>row.node));
-    for (const row of chat.rows.values()) for (const call of row.calls.values())
+    const kept=ordered.filter(row=>chat.rows.has(row.key));
+    classify(kept);
+    place($('messages'),kept.map(row=>row.node));
+    for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
+  }
+  function followCheck() {
+    const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
+    $('latest').hidden=state.follow || !state.chat?.rows.size;
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows retain disclosures and paused scroll, summary-only tool completions and same-execution stale recovery.,
+  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery.,
   // ]
   async function phoneReadChat() {
     const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef) return;
@@ -344,6 +492,7 @@ const phoneManager = (() => {
         !(chat.lo === null && !data.hasMore && data.status === 'complete');
       chat.loaded=true;
       if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
+      $('latest').hidden=state.follow || !chat.rows.size;
       notice(chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
@@ -464,7 +613,7 @@ const phoneManager = (() => {
         // Do not clobber changed persisted text from another phone tab either.
         const saved=JSON.parse(read(KEYS.draft) || 'null');
         if (saved?.executionId === state.selected && saved.text === op.original) {
-          saveDraft(''); $('draft').value=''; state.draftRevision++;
+          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
           op.note+=' Unchanged draft cleared; original retained in the journal.';
         } else op.note+=' Stored draft differs; text retained.';
       } else op.note+=' Draft/Manager changed; text retained.';
@@ -616,7 +765,7 @@ const phoneManager = (() => {
     if (!registered(t)) return notice('Choose a Manager for its conversation context; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
     if (!apiKey) { $('setup').open=true; $('key').focus(); return notice('Enter or import your Refine key. Reading and Send need no key.'); }
-    const backupNote=retainOriginal(original), controller=new AbortController(); state.refineAbort=controller; $('refine').textContent='Cancel Refine';
+    const backupNote=retainOriginal(original), controller=new AbortController(); state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
     notice('Reading this Manager’s context…'+(backupNote ? ' '+backupNote : ''));
     try {
       const revision=selection;
@@ -639,7 +788,7 @@ const phoneManager = (() => {
       box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined');
       notice((usingSelection ? 'Refined selection.' : 'Refined.')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : ''));
     } catch (e) { notice((controller.signal.aborted ? 'Refine cancelled; text kept.' : 'Refine failed: '+e.message+' · text kept; tap Refine to retry.'),!controller.signal.aborted); }
-    finally { state.refineAbort=null; $('refine').textContent='Refine'; }
+    finally { state.refineAbort=null; $('refine').textContent='Refine'; $('refine').dataset.busy='false'; }
   }
   // @beacon[
   //   id=opc-pane@phoneRecheck,
@@ -662,11 +811,78 @@ const phoneManager = (() => {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
+      if (state.view === 'programs') { await pollReceipts(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts();
       await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
+  }
+  function showPhoneView(view) {
+    setMaximized(null);
+    state.view=view;
+    $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs';
+    for (const name of ['chat','programs']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
+    if (view === 'programs') {
+      $('draft').blur();
+      const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
+    } else { state.nextList=0; void poll(); }
+  }
+  function updatePhoneViewport() {
+    const viewport=window.visualViewport, style=document.documentElement.style, height=viewport?.height || window.innerHeight;
+    style.setProperty('--m-viewport-height',height+'px');
+    style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
+    document.body.dataset.keyboard=String(window.innerHeight-height > 120);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneMaximize,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Independent text box/chat/programs maximize toggles: the panel takes the visible screen (visualViewport keeps the text box's compact button row above the iPhone keyboard), reusing its mounted DOM; the same button restores the combined view.,
+  // ]
+  function setMaximized(kind) {
+    const previous=state.maximized;
+    if (kind && !previous) state.normalScroll=window.scrollY;
+    state.maximized=kind; document.body.classList.toggle('m-maximized',!!kind); document.body.dataset.maximized=kind || '';
+    const panels={draft:'composer',chat:'chat',programs:'programs'}, names={draft:'text box',chat:'chat',programs:'programs'};
+    for (const name of Object.keys(panels)) {
+      const on=name === kind, button=$(name+'-max'), label=on ? 'Restore the normal view' : 'Maximize '+names[name];
+      $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
+      button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
+    }
+    updatePhoneViewport();
+    // Maximizing never opens the keyboard by itself; tap into the text to type.
+    if (kind && kind !== 'draft') $('draft').blur();
+    fitDraft();
+    requestAnimationFrame(()=>{
+      if (state.follow) { const n=$('conversation'); n.scrollTop=n.scrollHeight; }
+      if (previous && !state.maximized) window.scrollTo(0,state.normalScroll || 0);
+    });
+  }
+  // @beacon[
+  //   id=opc-pane@phonePaste,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
+  // ]
+  async function phonePaste() {
+    const box=$('draft');
+    let pending;
+    try { pending=navigator.clipboard.readText(); } // Must start inside the tap's user activation, before any await.
+    catch (e) { return notice('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
+    const original=box.value, start=box.selectionStart, end=box.selectionEnd;
+    try {
+      const pasted=(await pending).replace(/\r\n?/g,'\n');
+      if (!pasted) return notice('Clipboard is empty.');
+      // If Dan edited while Safari's Paste bubble was up, paste at his current range.
+      const value=box.value, same=value === original, a=same ? start : box.selectionStart, at=same ? end : box.selectionEnd;
+      const before=value.slice(0,at), appending=a !== at || at === value.length;
+      const gap=!appending || !before.trim() || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+      box.setRangeText(gap+pasted,at,at,'end'); box.setSelectionRange(at+gap.length,at+gap.length+pasted.length);
+      changedDraft();
+      if (at === value.length) box.scrollTop=box.scrollHeight;
+      notice('Pasted and selected · Refine cleans just this passage.');
+    } catch (e) { notice('Clipboard paste unavailable: '+e.message+' · use the iPhone’s Paste menu instead; text kept.',true); }
   }
   function wirePasteSelection() {
     const box=$('draft'); let paste=null;
@@ -685,14 +901,14 @@ const phoneManager = (() => {
       if (end < before.start || value.slice(0,before.start) !== before.value.slice(0,before.start) || value.slice(end) !== before.value.slice(before.end)) return;
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
-    // A touch on Refine must not discard Safari's textarea range before its click.
-    $('refine').addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    // A touch on either action must not discard Safari's textarea range before its click.
+    for (const action of ['paste','refine','draft-max']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the independent phone page without setup, restores only its namespaced draft/selection/recovery/UUID records, selects native pasted passages and wires three actions plus visibility refresh.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires four actions, Latest, a lazy read-only desktop program sidebar and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -700,8 +916,13 @@ const phoneManager = (() => {
       const saved=JSON.parse(read(KEYS.draft) || 'null'); if (saved && typeof saved.text === 'string') $('draft').value=saved.text;
       $('original').value=read(KEYS.original) || '';
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
-    restoreJournals(); showSetup();
+    restoreJournals(); showSetup(); fitDraft(); setMaximized(null);
     wirePasteSelection();
+    $('paste').addEventListener('click',phonePaste);
+    for (const view of ['chat','programs']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
+    for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
+    window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
+    window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend); $('recheck').addEventListener('click',phoneRecheck);
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -713,13 +934,14 @@ const phoneManager = (() => {
       catch (e) { notice('Dictionary not saved: '+e.message,true,'setup-status'); }
     });
     $('import').addEventListener('change',importSettings);
-    $('conversation').addEventListener('scroll',()=>{const n=$('conversation');state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;});
+    $('conversation').addEventListener('scroll',followCheck,{passive:true});
+    $('latest').addEventListener('click',()=>{const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();});
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
     setInterval(()=>{if (!document.hidden) poll();},1000);
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,poll,pollReceipts,releaseSend,state};
+    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,poll,pollReceipts,releaseSend,showView:showPhoneView,state};
 })();
 
 phoneManager.start();

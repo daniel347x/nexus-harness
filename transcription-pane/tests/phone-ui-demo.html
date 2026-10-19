@@ -1,0 +1,144 @@
+<!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
+<!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
+     with a realistic Manager conversation. No live request leaves the page.
+     ?shot=chat|tool|thinking|refined|draft-max|chat-max|programs|programs-max -->
+<style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
+<iframe id="phone" title="Phone page"></iframe>
+<!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
+<script>
+(async()=>{
+  const shot=new URLSearchParams(location.search).get('shot')||'chat';
+  const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+  const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
+  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,progHtml,sessionsCss,progCss,sessionsJs]=await Promise.all([
+    read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
+    read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),
+    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js')]);
+  const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
+    .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+  const now=Math.floor(Date.now()/1000);
+  const mock=`
+    const now=${now},env=x=>({schemaVersion:1,backend:'claude',...x});
+    const str=v=>({kind:'string',characters:Array.from(v).length,jsonCharacters:Array.from(JSON.stringify(v)).length,head:Array.from(v).slice(0,128).join(''),tail:Array.from(v).slice(-128).join('')});
+    const preview=entries=>({schemaVersion:1,status:'available',value:{kind:'object',entries:entries.map(([k,v])=>[k,str(v)])}});
+    const store=new Map([['refine_provider','openrouter'],['refine_openrouter_api_key','offline-fixture'],['refine_openrouter_model','fixture/model']]);
+    Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+      getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:async()=>'',writeText:async()=>{}}});
+    const uuid='11111111-1111-4111-8111-111111111111',uuid2='22222222-2222-4222-8222-222222222222';
+    const row=(id,title,createdAt,lifecycle)=>({source:'host',role:'Manager',uuid:id,executionId:'cc-'+id,generation:1,targetRef:'target-'+id,
+      sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}],title,createdAt,lifecycle,
+      capabilities:{nativeInput:lifecycle==='live',controls:lifecycle==='live',reconnect:true}});
+    const A=row(uuid,'Manager-Session-194 · phone page round 2',now-3600,'live'),B=row(uuid2,'Manager-Session-193 · Workflowy curation',now-90000,'sleeping');
+    const call=(id,name,entries,extra={})=>{const input=JSON.stringify(Object.fromEntries(entries));
+      return {block:1,id,name,callRef:'call-'+id,inputBytes:new TextEncoder().encode(input).length,outputBytes:null,status:'stored',previewData:preview(entries),input,...extra};};
+    const calls={
+      grep:call('grep','Bash',[['command',"grep -n -- '--final' transcription-pane/static/sessions.css"],['description','Find the desktop red']],{outputBytes:212,
+        output:"34:  --final-accent:#ff6b61; --final-bg:rgba(255,107,97,.085); --final-border:rgba(255,107,97,.5); --final-label:#ff9a92;\\n361:.history-event.turn-final { background:var(--final-bg); }"}),
+      read:call('read','Read',[['file_path','/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/static/m.css']],{outputBytes:5400,output:'1\\t:root { color-scheme: dark; }\\n2\\t* { box-sizing: border-box; }'}),
+      edit:call('edit','Edit',[['file_path','/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/static/m.css'],
+        ['old_string','.m-assistant {\\n  border-left-color: #c96;\\n}'],['new_string','.m-assistant {\\n  border-left-color: var(--final-accent);\\n  background: var(--final-bg);\\n}'],['replace_all',false]],
+        {outputBytes:96,output:'The file /mnt/e/.../m.css has been updated successfully.'}),
+      tests:call('tests','Bash',[['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir tmp/phone'],['description','Run the phone browser suites']],
+        {outputBytes:180000,output:'{"suite": "phone-manager", "passed": true, "checks": 84}\\n'.repeat(40)}),
+      routes:call('routes','Grep',[['pattern','_claude_origin\\\\(\\\\)'],['path','transcription-pane/server.py'],['output_mode','content']],{status:'error',outputBytes:41,output:'Error: path not found in the fixture'}),
+      live:call('live','Bash',[['command','git diff --stat'],['description','Review the change']],{status:'pending-or-missing',output:null}),
+    };
+    const ev=(seq,kind,text,extra={})=>({seq,kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],thinking:[],partial:false,time:now-1800+seq*20,...extra});
+    const wire=c=>{const {input,output,...rest}=c;return rest;};
+    const events=[
+      ev(1,'user','Can you check why the phone page shows the wrong red, and fix the paste selection while you are there?'),
+      ev(2,'assistant','',{thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'Dan wants the exact desktop palette. The desktop keeps its theme in sessions.css; compare it with m.css before editing anything.'}]}),
+      ev(3,'assistant','I will compare the two stylesheets first.',{calls:[wire(calls.grep),wire(calls.read)]}),
+      ev(4,'user','',{toolResults:2}),
+      ev(5,'assistant','',{calls:[wire(calls.edit)]}),
+      ev(6,'user','',{toolResults:1}),
+      ev(7,'assistant','',{calls:[wire(calls.tests)]}),
+      ev(8,'user','',{toolResults:1}),
+      ev(9,'assistant','## Phone colors fixed\\n\\nManager answers now use the **desktop red** and your messages its **green**:\\n\\n| Role | Accent |\\n| --- | --- |\\n| Manager | \`#ff6b61\` |\\n| You | \`#3fcf7a\` |\\n\\nPasting now selects exactly the pasted passage, so **Refine** cleans just that.'),
+      ev(10,'user','Great. Can I also see the running programs from the phone?'),
+      ev(11,'assistant','Looking at the sidebar routes now.',{calls:[wire(calls.routes),wire(calls.live)]}),
+    ];
+    window.demo={store,A,B,calls,events};
+    window.fetch=async(url,options={})=>{url=String(url);
+      if(url==='https://openrouter.ai/api/v1/chat/completions')return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Please also show the running programs on the phone, read-only, as a second view.'}}]}));
+      const u=new URL(url,'http://phone.fixture/'),q=Object.fromEntries(u.searchParams);let data;
+      if(u.pathname==='/api/claude/sessions')data=env({sessions:[A,B],hasMore:false,status:'complete'});
+      else if(u.pathname==='/api/claude/events'){const t=[A,B].find(t=>t.sessionRef===q.sessionRef);
+        data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:1,fileEpoch:'epoch',
+          events:q.cursor?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
+      else if(u.pathname==='/api/claude/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
+        data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputAvailability:'stored',outputAvailability:c.output===null?'missing':'stored',
+          inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true});}
+      else if(u.pathname==='/api/claude/state'){const t=[A,B].find(t=>t.executionId===q.executionId);
+        data=env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:t.uuid,source:'host',role:'Manager',capabilities:t.capabilities,lifecycle:t.lifecycle,
+          liveState:{native_session_state:'running',primary_turn_open:true}});}
+      else if(u.pathname==='/api/claude/context')data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,text:'[USER] context'});
+      else throw new Error('offline fixture: '+url);
+      return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
+  `;
+  const programsMock=`
+    const now=${now},env=x=>({schemaVersion:1,backend:'claude',...x}),ocv=x=>({schemaVersion:1,backend:'opencode',...x});
+    Object.defineProperty(window,'localStorage',{value:{length:0,key:()=>null,getItem:()=>null,setItem:()=>{},removeItem:()=>{}}});
+    const id=n=>'0000000'+(n%10)+'-0000-4000-8000-00000000000'+Math.floor(n/10);
+    const seat=(n,extra)=>({source:'host',role:'worker',displayRole:'worker',uuid:id(n),executionId:'cc-'+id(n),generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+      scopes:[{scopeRef:'scope-'+n,label:'main'}],title:'Session '+n,createdAt:now-4000+n,lifecycle:'live',capabilities:{},liveState:{},
+      turnFacts:{status:'complete',modelsComplete:true,models:['claude-opus-5-5'],levelsComplete:true,levels:['high'],firstAt:now-4000,lastAt:now-60},...extra});
+    const sessions=[
+      seat(1,{role:'manager',displayRole:'manager',title:'Manager-Session-194 · phone page round 2',capabilities:{nativeInput:true,controls:true,subagents:true},liveState:{primary_turn_open:true}}),
+      seat(2,{role:'manager',displayRole:'manager',title:'Manager-Session-193 · Workflowy curation',lifecycle:'sleeping'}),
+      seat(3,{role:'conductor',displayRole:'conductor',title:'[ap:UED2ON]-003 · ⚡ Phone page round 2',liveState:{primary_turn_open:true},
+        lineage:{program:'UED2ON',kind:'conductor',conductorN:3,quickProgram:true,managerSession:'194',title:'[ap:UED2ON]-003 · ⚡ Phone page round 2'}}),
+      seat(4,{displayRole:'quick-worker',title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · tool and thinking views',liveState:{primary_turn_open:true},
+        lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(3),title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · tool and thinking views'}}),
+      seat(5,{role:'helper',displayRole:'helper',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · browser checks',
+        lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(4),title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · browser checks'},
+        liveState:{primary_turn_open:false,background_tasks:{'t-1':{task_type:'local_bash',tool_input:{command:'python3 run_browser_checks.py',description:'Run the browser suites'}}}}}),
+      seat(6,{role:'conductor',displayRole:'conductor',lifecycle:'ended',createdAt:now-90000,title:'[ap:MCI012]-002 · MCI ledger audit',
+        lineage:{program:'MCI012',kind:'conductor',conductorN:2,managerSession:'190',title:'[ap:MCI012]-002 · MCI ledger audit'}}),
+      seat(7,{displayRole:'quick-worker',lifecycle:'ended',createdAt:now-80000,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep',
+        lineage:{program:null,kind:'seat',quick:true,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep'}}),
+    ];
+    const oc=[{id:'ses_phonehelp1',program:'UED2ON',kind:'helper',quick:true,parentSeat:'cc-'+id(4),conductorN:3,title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · screenshot sweep',
+      busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
+    window.fetch=async url=>{const u=new URL(String(url),'http://phone.fixture/');let data;
+      if(u.pathname==='/api/claude/sessions')data=env({sessions,hasMore:false,status:'complete',listWindowDays:14,diagnostics:[]});
+      else if(u.pathname==='/api/opencode/programs')data=ocv({status:'complete',error:null,sessions:oc});
+      else if(u.pathname==='/api/opencode/turns')data=ocv({status:'complete',id:u.searchParams.get('id'),firstAt:now-500,lastAt:now-5});
+      else if(u.pathname==='/api/claude/subagents')data=env({sessionRef:u.searchParams.get('sessionRef'),sessions:[],hasMore:false,status:'complete'});
+      else throw new Error('offline fixture: '+url);
+      return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
+  `;
+  const frame=document.getElementById('phone');
+  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,defaults,core,app+'\nwindow.demo.api=phoneManager;']);
+  await new Promise(r=>frame.onload=r);
+  const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
+  const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
+  const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok});
+  const api=w.demo.api;
+  await until(()=>el('managers').children.length===2);
+  await api.selectManager(w.demo.A.executionId);
+  check('conversation rendered',await until(()=>el('messages').querySelector('table')));
+  const box=el('draft'),toolNamed=name=>[...d.querySelectorAll('.m-tool')].find(n=>n.textContent.includes(name));
+  const conversation=el('conversation'),reveal=node=>{conversation.scrollTop+=node.getBoundingClientRect().top-conversation.getBoundingClientRect().top-8;conversation.dispatchEvent(new w.Event('scroll'));};
+  box.value='Next I want the programs view to open straight to Running now.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+  if(shot==='tool'){const tool=toolNamed('Edit');tool.querySelector('summary').click();check('tool body read',await until(()=>tool.textContent.includes('new_string')));await sleep(50);reveal(tool);}
+  if(shot==='thinking'){const t=d.querySelector('.m-thinking');t.querySelector('summary').click();await sleep(30);reveal(t);}
+  if(shot==='refined'||shot==='draft-max'){
+    box.value='Dictated earlier and already clean.\n\nplease also show the running programs on the phone read only as a second view';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    box.focus();box.setSelectionRange(36,box.value.length);await api.refine();check('refined',box.classList.contains('m-refined'));
+  }
+  if(shot==='draft-max'){el('draft-max').click();await sleep(30);}
+  if(shot==='chat-max'){el('chat-max').click();await sleep(30);}
+  if(shot.startsWith('programs')){
+    const programs=el('programs-frame');
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[programsMock,records,previews,sessionsJs]);
+    el('view-programs').click();await new Promise(r=>programs.onload=r);
+    check('programs listed',await until(()=>programs.contentDocument.querySelector('.program')));
+    if(shot==='programs-max'){el('programs-max').click();await sleep(30);}
+  }
+  await sleep(200);
+  const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot,checks});document.body.append(report);
+})();
+</script>

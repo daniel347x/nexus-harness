@@ -1,0 +1,26 @@
+/* The same sidebar, with touch-sized controls and wrapping names; no fork of its renderer. */
+.phone-programs { padding: 6px 6px 0; --side-fs: 14px; --tree-indent: 10px; }
+.phone-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* The phone page's frame is the viewport here; its own heading row names the view. */
+body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(100vh - 6px); height: calc(100dvh - 6px); min-height: 0; }
+.phone-programs aside { padding: 0; max-height: none; }
+.phone-programs .side-bar select { font-size: 16px; min-height: 40px; }
+.phone-programs button.icon { min-width: 36px; min-height: 40px; font-size: 20px; }
+.phone-programs .session-item > .session-open { padding: 7px 28px 7px 20px; }
+.phone-programs .session-item .session-name { white-space: normal; flex-wrap: wrap; }
+.phone-programs .session-name > .name-text { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.phone-programs .session-item .session-meta, .phone-programs .session-item .session-note, .phone-programs .session-item .session-crumb { white-space: normal; overflow-wrap: anywhere; }
+.phone-programs .session-copy { opacity: 1; width: 24px; line-height: 30px; }
+.phone-programs .session-toggle, .phone-programs .tree-toggle { min-height: 26px; line-height: 26px; }
+.phone-programs .program-head { padding-block: 7px; min-height: 44px; }
+.phone-programs .program-title { flex-wrap: wrap; gap: 3px; }
+.phone-programs .program-title > .name-text { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+.phone-programs .program-meta { white-space: normal; overflow-wrap: anywhere; }
+.phone-programs .program-meters { margin-left: auto; }
+.phone-programs #sessions-list h3 { white-space: normal; padding-block: 6px; }
+.phone-programs .section-active { padding: 2px 4px; }
+.phone-programs .sidebar-child { padding: 5px 8px; }
+.phone-programs .sidebar-child .child-title, .phone-programs .sidebar-child .child-sub { display: block; overflow-wrap: anywhere; }
+.phone-programs .sidebar-child .child-sub { color: var(--side-meta); font-size: var(--fs-micro); }
+.phone-programs .sidebar-child.active { background: var(--running-bg); }
+.phone-programs .session-twin { cursor: default; white-space: normal; }

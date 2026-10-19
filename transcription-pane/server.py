@@ -757,7 +757,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pane HTTP funnel preserves OpenCode and contained history; the shared origin policy also serves phone previews and read-only existing call snapshots without changing the desktop inspector mailbox.,
+#   comment=Pane HTTP funnel preserves OpenCode and contained history; the shared origin policy serves phone chat/program pages, previews and read-only existing call snapshots without changing the desktop inspector mailbox.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -1347,7 +1347,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "GET":
             return self._json(405, {"error": "method not allowed"})
         rel = self.path.split("?", 1)[0].lstrip("/") or "index.html"
-        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html"):
+        if rel in ("sessions", "sessions.html", "sessions.js", "sessions.css", "m", "m/", "m.html", "m-programs.html"):
             try:
                 self._claude_origin()
             except ReaderError as e:

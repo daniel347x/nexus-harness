@@ -1207,18 +1207,31 @@ you will actually use it: a Home Screen app or another browser may have separate
 need its own import. Do not clear site data to troubleshoot a Send.
 
 The page immediately lists **Claude Code host-registered Managers only**, live or sleeping,
-newest created first, and keeps refreshing. Tap one to read its latest user/assistant prose,
-rendered as Markdown, including tables. Manager messages use the desktop viewer's red palette
-(`#ff6b61` accent); yours use its green (`#3fcf7a`). Each tool call is a compact, initially
-collapsed disclosure with the desktop's shared argument preview. Tap it to read the exact stored
-input and output as selectable, wrapped plain text in small scrollers; **Refresh** rereads that
-call, and an open live call updates until settled. Closing it stops those reads. Thinking summaries
-are separate, initially collapsed disclosures, including streaming summaries; omitted/redacted
-summaries stay labeled, never reconstructed. Opening either view preserves its state on polling.
-Neither tool bodies nor thinking enter Refine context. Task/result carrier rows are not duplicate replies.
+newest created first, and keeps refreshing. It is one screen: **Chat | Programs** at the top, a
+one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
+conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
+conversation filling the middle, and the text box with its four buttons at the bottom. Refine
+setup, Last original and Send receipts are one scroll below.
+
+Tap a chip to read that Manager's latest messages, rendered as Markdown, including tables, in
+the desktop viewer's turn colours (copied exactly from `sessions.css`): your messages green
+(`#3fcf7a`), the Manager's final answer red (`#ff6b61`), Manager prose inside a working round
+(a tool call follows it before your next message) the desktop's dim orange, and each tool call a
+compact gentle-blue bar (amber while pending, red-bordered on error). A bar shows the tool name,
+the shared In/Out stored sizes and the desktop's shared argument preview as `key: value` pairs.
+Tap it to read the stored input and output in small scrollers, each with **Copy** (the exact
+stored text). An input whose JSON round-trips exactly in the browser reads as key/value fields
+with real newlines; **Raw** shows the exact stored text, and any input that would not round-trip
+exactly is always shown raw. **Refresh** rereads the call; an open live call updates until
+settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
+**Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
+and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
+the newest message. Opened views keep their state while polling. Neither tool bodies nor
+thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
-as `/m`**, including the configured Serve origin (no inline fork). Read-only
+as `/m`**, including the configured Serve origin (no inline fork), and the shared size helper
+`/tool-record-text.js`. Read-only
 **`GET /api/claude/tool-record?callRef=…&fileEpoch=…`** delegates directly to the desktop's existing
 reader snapshot method, with its same witness checks and response bounds. It does not select or
 replace the PC's held inspector, and no collapsed tool fetches a body. The existing `/oc/*` guard
@@ -1228,8 +1241,36 @@ Reading never wakes a Manager and needs no key or setup. There is no login, wiza
 It is not the desktop pane: no full held-tool inspector, context View, native model controls, New Manager,
 push notifications or offline/service-worker mode.
 
-Dictate/type in the box, then use the three normal buttons:
+**Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
+Running now, program → Conductors → workers → helpers, freestanding quick-worker trees, role
+filters, fold/expand, busy/waiting states, native-subagent expanders and OpenCode glances.
+The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
+views never changes your Manager or draft. It reads the existing `/api/claude/sessions`,
+`/api/claude/subagents` and `/api/opencode/{programs,glance,turns}` routes, already covered by
+the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
+mode, not a copied program renderer: no conversation, targeting, rename, launch or CodeNomad
+focus actions are wired there. Only local display fold/filter choices change.
 
+Chat, the text box and Programs each have their own **maximize** icon (four outward corners).
+The text box fills the visible phone screen with just its compact button row and status line
+below; the Manager chips, setup and chat stay hidden until you restore. Chat can independently
+fill the screen, as can Programs. The same icon (now four inward corners) returns to the normal
+combined view. Nothing is remounted or cleared, and maximizing never opens the keyboard by
+itself. The maximized text box follows the keyboard-visible viewport, keeping its buttons above
+the iPhone keyboard. Outside maximize, the text box grows with its text up to about a third of
+the screen.
+
+Dictate/type in the box, then use the four normal buttons, **Paste · Refine · Re-check · Send**
+(Send last, away from Refine):
+
+- **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
+  Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
+  passage you just pasted or refined), it never replaces it: the new passage goes right after it
+  as its own paragraph, so a paste → Refine → paste the next thought → Refine loop keeps
+  every refined passage. Safari may show its own small Paste bubble; the page adds no
+  confirmation. A denied clipboard read leaves the text intact and you can still use the
+  iPhone's native Paste menu, which also auto-selects the passage (and, being a normal paste,
+  replaces a selection).
 - **Refine** cleans the selected passage, or the whole box when nothing is selected, using that
   Manager's own main conversation (50 KiB), your dictionary and the shared browser Refine engine.
   It uses the default prompts, or imported
@@ -1237,11 +1278,12 @@ Dictate/type in the box, then use the three normal buttons:
   **Pasting automatically selects exactly the newly pasted text**, including multiline text or a
   replacement, so the next Refine acts only on it. The surrounding unsent draft is read-only
   `<draft-before>` / `<draft-after>` context, and only the selection is replaced. The refined
-  passage stays selected, as on the desktop. A subtle green ring around the editor signals that
-  Refine updated it; tapping Refine again or Send clears the ring.
+  passage stays selected, as on the desktop. A green ring (your colour, with one short glow
+  pulse) around the text box signals that Refine updated it; tapping Refine again or Send clears
+  the ring.
   **Last original** holds the full untrimmed original as selectable read-only text for recovery.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
-  Cancel uses the same button while running; no phone inference deadline or message-length cap.
+  The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Incomplete/failed/cancelled output does not replace text, nor does output arriving after an edit.
 - **Send** needs no Refine key. It reconnects a sleeping Manager on this deliberate press and
   sends once; a Manager busy with its own turn receives a host steer at its next tool step.
@@ -1253,7 +1295,7 @@ Dictate/type in the box, then use the three normal buttons:
   conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send. **Send receipts** retains the outcomes.
-- **Re-check settings** makes one read-only `get_settings` request, even while busy or held on
+- **Re-check** (settings) makes one read-only `get_settings` request, even while busy or held on
   settings, to show the applied model/thinking and clear a matching stale host hold. It sets
   nothing. The status says Send is open, still held (the host's reason), or did not verify.
 
@@ -1261,7 +1303,9 @@ A phone Send appears in the PC's existing polled conversation about a second lat
 view is visible; drafts and keys do not sync between devices. The phone's draft, selection,
 last original and per-message journals use only **`pane_m_v1:*`** keys, separate from the PC
 pane even when `/m` is opened on the same PC origin. Refine's **`refine_*`** settings are
-deliberately compatible. Browser/profile/origin-local storage is not a server backup; quota
+deliberately compatible. The reused Programs sidebar shares only its local display preferences
+(`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar.
+Browser/profile/origin-local storage is not a server backup; quota
 failure prevents an unjournaled Send but keeps its full visible text. Refine can still run if
 its original backup fails, with the original retained on the page and a visible note.
 
@@ -1300,7 +1344,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all eleven `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all twelve `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1308,13 +1352,19 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout
 and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other ten retained suites keep their existing virtual-time runner. `phone-manager.html`
+the other eleven retained suites keep their existing virtual-time runner. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
-host/provider transports. It checks the cold Managers-only list and table, all three real
-buttons, context/dictionary Refine → journaled Send → exact clear, failure/cancel/edit safety,
-uncertain receipt-only recovery/reload, sleeping reconnect, busy steer, settings-unverified,
-conditional release and read-only Re-check. `test_phone_remote.py` covers `/m` and `/m/`
-accepted with the configured Serve headers and refused with remote OFF.
+host/provider transports. It checks the cold Managers-only list and table, the desktop turn
+colours, tool bars (sizes, preview, exact/readable input, Copy, live refresh), thinking, ↓ Latest,
+the growing text box, all four real buttons (Paste placement and selection included), selection
+Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
+recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
+read-only Re-check and the three maximize views. `phone-programs.html` loads the actual
+`/m-programs.html` sidebar with inert reads. `test_phone_remote.py` covers `/m`, `/m/` and
+`/m-programs.html` accepted with the configured Serve headers and refused with remote OFF.
+For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
+--out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool, thinking, a
+refined passage, each maximize view and Programs from the offline fixture `phone-ui-demo.html`.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture

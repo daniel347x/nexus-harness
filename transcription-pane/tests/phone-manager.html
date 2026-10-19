@@ -8,9 +8,9 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,previews]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,previews,records]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -22,16 +22,26 @@
       previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:input.length,
         jsonCharacters:JSON.stringify(input).length,head:input,tail:input}]]}},outputBytes:null,status:'pending-or-missing'});
     window.phoneFixture={store:new Map(),storage:[],requests:[],posts:[],controls:[],reconnects:[],contexts:[],providers:[],errors:[],
-      A,B,toolReads:[],rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
+      A,B,toolReads:[],clipboardReads:0,clipboardText:'',programLoads:[],rows:[B,{...A,executionId:'worker',role:'worker',title:'Not a Manager'},{...A,executionId:'native',source:'native',title:'Native history'},A],
       now:Date.now(),mode:'ack',receiptMode:'null',receipts:new Map(),providerMode:'ok',hold:false,live:{native_session_state:'idle',primary_turn_open:false},
       events:[event(10,'user','Please show **the plan**.'),event(11,'assistant','| Work | State |\n| --- | --- |\n| Phone | Ready |\n\n<script>bad()<\/script>'),
         event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],
-          thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'}]}),
-        event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET')],eventQueue:[],failStorage:null};
+          thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
+        event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[]};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>{
+        fixture.clipboardReads++;
+        if(fixture.clipboardError)return Promise.reject(new Error('fixture clipboard denied'));
+        if(fixture.clipboardDefer)return new Promise(resolve=>fixture.clipboardRelease=resolve);
+        return Promise.resolve(fixture.clipboardText);
+      },writeText:value=>{fixture.clipboardWrites.push(String(value));return Promise.resolve();}}});
       Date.now=()=>fixture.now;
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});fixture.viewport=viewport;
+      const programsFrame=document.getElementById('m-programs-frame');
+      Object.defineProperty(programsFrame,'src',{configurable:true,set(value){fixture.programLoads.push(String(value));this.dataset.requestedSrc=value;this.setAttribute('src','about:blank');}});
       Object.defineProperty(window,'localStorage',{value:{get length(){return fixture.store.size;},key:i=>[...fixture.store.keys()][i]??null,
         getItem:k=>{fixture.storage.push(['get',k]);if(fixture.failStorage?.('get',k))throw new Error('fixture storage read failure');return fixture.store.get(k)??null;},
         setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);if(fixture.failStorage?.('set',k,v))throw new Error('fixture storage write failure');
@@ -105,15 +115,16 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,previews,defaults,core,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,defaults,core,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
-    check('actual production script order and exactly three normal actions',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/m.js')&&
-      [...el('actions').querySelectorAll('button')].map(n=>n.textContent).join('|')==='Refine|Send|Re-check settings');
+    check('actual production script order and four normal actions after Dan added Paste, Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/m.js')&&
+      html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/m.js')&&
+      [...el('actions').querySelectorAll('button')].map(n=>n.textContent).join('|')==='Paste|Refine|Re-check|Send'&&el('recheck').title.startsWith('Re-check settings'));
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
     el('managers').children[0].click();await until(()=>el('messages').querySelector('table'));
@@ -123,27 +134,44 @@
     const mixed=[...el('messages').querySelectorAll('article')].find(n=>n.textContent.includes('Manager prose'));
     record('mixed assistant prose remains separate from its compact shared tool preview',mixed?.querySelector('strong')?.textContent==='Manager prose'&&
       mixed.querySelector('.m-tool-preview')?.textContent.includes('TOOL_INPUT')&&!mixed.querySelector('.m-prose').textContent.includes('TOOL_INPUT'));
-    check('message colors use exact desktop red and green accents, backgrounds and labels ['+[w.getComputedStyle(mixed).borderLeftColor,w.getComputedStyle(mixed).backgroundColor,
-      w.getComputedStyle(el('messages').querySelector('.m-user')).borderLeftColor,w.getComputedStyle(el('messages').querySelector('.m-user .m-role')).color].join('; ')+']',
-      w.getComputedStyle(mixed).borderLeftColor==='rgb(255, 107, 97)'&&w.getComputedStyle(mixed).getPropertyValue('--final-bg').trim()==='rgba(255,107,97,.085)'&&
-      w.getComputedStyle(el('messages').querySelector('.m-user')).borderLeftColor==='rgb(63, 207, 122)'&&
-      w.getComputedStyle(el('messages').querySelector('.m-user .m-role')).color==='rgb(126, 226, 166)');
+    const rowOf=text=>[...el('messages').querySelectorAll('article')].find(n=>n.textContent.includes(text)),style=(n,p)=>w.getComputedStyle(n)[p];
+    const finalRow=rowOf('Final answer after the tools'),midRow=rowOf('| Work |')||rowOf('Phone'),userRow=rowOf('the plan');
+    check('desktop turn roles and exact colors: your messages green, the final answer red, prose inside a working round dim orange, tools blue bars (a pending call amber) ['+
+      [finalRow?.className,midRow?.className,mixed?.className,userRow?.className,style(finalRow,'borderLeftColor'),style(userRow,'borderLeftColor')].join('; ')+']',
+      finalRow.classList.contains('m-final')&&style(finalRow,'borderLeftColor')==='rgb(255, 107, 97)'&&style(finalRow.querySelector('.m-role'),'color')==='rgb(255, 154, 146)'&&
+      w.getComputedStyle(finalRow).getPropertyValue('--final-bg').trim()==='rgba(255,107,97,.085)'&&finalRow.querySelector('.m-role').textContent==='Manager'&&
+      userRow.classList.contains('m-user')&&style(userRow,'borderLeftColor')==='rgb(63, 207, 122)'&&style(userRow.querySelector('.m-role'),'color')==='rgb(126, 226, 166)'&&
+      midRow.classList.contains('m-mid')&&style(midRow,'borderLeftColor')==='rgba(230, 150, 90, 0.55)'&&
+      mixed.classList.contains('m-tools')&&mixed.querySelector('.m-head').hidden&&style(mixed.querySelector('.m-tool'),'borderLeftColor')==='rgb(233, 196, 121)'&&
+      w.getComputedStyle(mixed).getPropertyValue('--tool-accent').trim()==='rgba(120,165,235,.4)'&&
+      style(mixed.querySelector('.m-prose'),'borderLeftColor')==='rgba(230, 150, 90, 0.55)');
+    check('only thinking with stored text gets a disclosure; the state line reads Live · idle',mixed.querySelectorAll('.m-thinking').length===1&&
+      el('state').textContent.startsWith('Live · idle')&&el('state').dataset.busy==='false');
+    finalRow.querySelector('.m-copy').click();await until(()=>phoneFixture.clipboardWrites.length===1);
+    check('a message copy button copies that message’s own Markdown source',phoneFixture.clipboardWrites[0]==='Final **answer** after the tools.');
+    phoneFixture.clipboardWrites.length=0;
+    check('a tool bar shows the name, shared sizes and key: value preview; stored is not shouted',mixed.querySelector('.m-tool-name').textContent==='secret-tool'&&
+      mixed.querySelector('.m-tool-flag').textContent==='pending'&&mixed.querySelector('.m-tool').classList.contains('pending')&&
+      mixed.querySelector('.m-size').textContent.startsWith('in ')&&mixed.querySelector('.m-tool-preview .m-k').textContent==='command: ');
     const tool=mixed.querySelector('.m-tool'),thinking=mixed.querySelector('.m-thinking');
-    tool.querySelector('summary').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='stored');
+    tool.querySelector('summary').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='Complete');
     check('tap reads exact callRef/fileEpoch stored input/output as safe text without desktop mailbox',phoneFixture.toolReads.length===1&&
       phoneFixture.toolReads[0].callRef==='call-secret-tool'&&phoneFixture.toolReads[0].fileEpoch==='epoch'&&
       tool.querySelectorAll('pre')[0].textContent.includes('9007199254740993')&&tool.querySelectorAll('pre')[1].textContent.includes('<img')&&
-      !tool.querySelector('img')&&!phoneFixture.requests.some(([u])=>u.includes('/inspect')||u.startsWith('/api/tool-')));
+      !tool.querySelector('img')&&!phoneFixture.requests.some(([u])=>u.includes('/inspect')||u.startsWith('/api/tool-'))&&
+      tool.querySelector('.m-io-head button[aria-pressed]').hidden);
+    const copies=tool.querySelectorAll('.m-io-head button:not([aria-pressed])');copies[1].click();await until(()=>phoneFixture.clipboardWrites.length===1);
+    check('Copy puts the exact stored output on the clipboard, not the displayed view',phoneFixture.clipboardWrites[0]===tool.querySelectorAll('pre')[1].textContent);
     thinking.querySelector('summary').click();check('thinking expands safe stored summary text, never markup',thinking.open&&thinking.querySelector('pre').textContent.includes('THINKING_SECRET')&&!thinking.querySelector('script'));
     const reads=phoneFixture.toolReads.length;await api.readChat();
     check('unchanged polling retains disclosures and does not refetch settled tools',tool.open&&thinking.open&&phoneFixture.toolReads.length===reads);
-    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='pending-or-missing');
+    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
     phoneFixture.toolLive=false;phoneFixture.toolOutput='Completed output 雪';await api.readChat();await until(()=>tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
     check('only opened live tool refreshes until stored completion, keeping disclosure mounted',mixed.querySelector('.m-tool')===tool&&tool.open&&phoneFixture.toolReads.length===reads+2);
     phoneFixture.toolFailure=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').dataset.error==='true');
     check('tool failure shows retry with last output intact, not a conversation/Send refusal',tool.querySelector('.m-tool-status').textContent.includes('fixture tool read failed')&&tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
     phoneFixture.toolFailure=false;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').dataset.error==='false');
-    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='pending-or-missing');
+    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
     tool.querySelector('summary').click();await sleep(1);const closedReads=phoneFixture.toolReads.length;await api.readChat();
     check('closing a live tool stops its automatic body reads',!tool.open&&phoneFixture.toolReads.length===closedReads);
     phoneFixture.toolLive=false;phoneFixture.eventQueue.push({summaryUpdates:[{recordRef:'record-12',block:1,id:'id-secret-tool',status:'error',outputBytes:28}]});await api.readChat();
@@ -152,7 +180,21 @@
     phoneFixture.toolInput='雪'.repeat(20000);phoneFixture.toolOutput='long-output-line-'.repeat(2000);
     tool.querySelector('summary').click();await until(()=>tool.querySelectorAll('pre')[0].textContent===phoneFixture.toolInput);
     check('large exact input/output wrap inside phone-sized scrollers without cropping or page overflow',tool.querySelectorAll('pre')[1].textContent===phoneFixture.toolOutput&&
-      tool.querySelectorAll('pre')[0].clientHeight<=d.documentElement.clientHeight*.4+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      tool.querySelector('.m-io').clientHeight<=d.documentElement.clientHeight*.42+1&&tool.querySelector('.m-io').scrollHeight>tool.querySelector('.m-io').clientHeight&&
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    const conversation=el('conversation');conversation.scrollTop=0;conversation.dispatchEvent(new w.Event('scroll'));
+    check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
+    el('latest').click();check('↓ Latest returns to the newest message and resumes following',el('latest').hidden&&api.state.follow&&
+      conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
+    phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';tool.querySelector('button').click();
+    await until(()=>tool.querySelector('dl'));
+    check('a losslessly round-tripping input reads as key/value fields with real newlines; Raw shows the exact stored text',
+      [...tool.querySelectorAll('dt')].map(n=>n.textContent).join('|')==='file_path|old_string|new_string|replace_all'&&tool.querySelectorAll('dd')[1].textContent==='a\nb'&&
+      tool.querySelectorAll('dd')[3].textContent==='false'&&!tool.querySelector('.m-io-head button[aria-pressed]').hidden);
+    tool.querySelector('.m-io-head button[aria-pressed]').click();
+    check('Raw toggles to the exact stored input and back',tool.querySelectorAll('pre')[0].textContent===phoneFixture.toolInput&&!tool.querySelector('dl')&&
+      tool.querySelector('.m-io-head button[aria-pressed]').getAttribute('aria-pressed')==='true');
+    tool.querySelector('.m-io-head button[aria-pressed]').click();check('Raw off returns to the fields',!!tool.querySelector('dl'));
     tool.querySelector('summary').click();phoneFixture.toolInput=null;phoneFixture.toolOutput=null;
     phoneFixture.eventQueue.push({eventUpdates:[{...phoneFixture.events[2],thinking:[{blockIndex:0,availability:'stored',streaming:true,text:'Updated thinking summary 雪'}]}]});await api.readChat();
     check('streamed thinking replacement preserves the mounted disclosure and open state',mixed.querySelector('.m-thinking')===thinking&&thinking.open&&
@@ -164,9 +206,9 @@
     phoneFixture.eventQueue.push({events:[],eventUpdates:[withCall]});await api.readChat();
     record('partial prose stays in the same plain-text row when its record gains a call',article.isConnected&&el('messages').lastElementChild===article&&
       article.querySelector('.m-prose')?.dataset.partial==='true'&&article.querySelector('.m-prose')?.textContent===partial.text&&!article.querySelector('strong')&&
-      el('messages').querySelectorAll('article').length===4&&article.querySelector('.m-tool')&&!article.querySelector('.m-tool').open);
+      el('messages').querySelectorAll('article').length===5&&article.querySelector('.m-tool')&&!article.querySelector('.m-tool').open);
     phoneFixture.eventQueue.push({events:[],eventUpdates:[{...withCall,recordRef:'new-reference',partial:false,text:'Completed **answer**.'}]});await api.readChat();
-    check('eventUpdates and partial-to-final replace the same row with Markdown',el('messages').lastElementChild===article&&article.querySelector('strong')?.textContent==='answer'&&el('messages').querySelectorAll('article').length===4);
+    check('eventUpdates and partial-to-final replace the same row with Markdown',el('messages').lastElementChild===article&&article.querySelector('strong')?.textContent==='answer'&&el('messages').querySelectorAll('article').length===5);
     check('final prose keeps tool input in its separate collapsed preview',!article.querySelector('.m-prose').textContent.includes('STREAM_TOOL_INPUT')&&article.querySelector('.m-tool-preview').textContent.includes('STREAM_TOOL_INPUT'));
     phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]},
       {events:[event(198,'user','Earlier latest question.'),event(199,'assistant','Earlier latest **answer**.')],hasMore:true,nextCursor:'already-seen-tail'});
@@ -177,12 +219,47 @@
     oldTool.querySelector('summary').click();await until(()=>phoneFixture.toolRelease);
     await api.selectManager(B.executionId);phoneFixture.toolOutput='OLD_MANAGER_TOOL_RESULT';phoneFixture.toolRelease();await sleep(1);phoneFixture.deferTool=false;
     check('late tool snapshot cannot cross a Manager selection',api.state.target.executionId===B.executionId&&!el('messages').textContent.includes('OLD_MANAGER_TOOL_RESULT')&&
-      !oldTool.querySelectorAll('pre')[1].textContent.includes('OLD_MANAGER_TOOL_RESULT'));
+      !oldTool.querySelectorAll('.m-io')[1].textContent.includes('OLD_MANAGER_TOOL_RESULT'));
     await api.selectManager(A.executionId);
     edit('Draft survives a stale read.');phoneFixture.eventQueue.push({status:'reload-required'});await api.readChat();await api.readChat();
     check('stale read re-lists/reloads same execution without dropping draft or choosing successor',api.state.target.executionId===A.executionId&&box.value==='Draft survives a stale read.'&&!!el('messages').querySelector('table'));
+    const restingHeight=box.getBoundingClientRect().height;edit('a long dictated draft line\n'.repeat(80));const grown=box.getBoundingClientRect().height;
+    check('the text box grows with its text up to its cap, the conversation keeps the rest ['+[restingHeight,grown].map(Math.round).join(' → ')+']',
+      grown>restingHeight+100&&grown<=w.innerHeight*.38+2&&box.scrollHeight>box.clientHeight&&el('conversation').clientHeight>=100);
+    edit('Draft survives a stale read.');check('and shrinks back for a short draft',box.getBoundingClientRect().height<=restingHeight+1);
     check('390px production layout has 16px inputs and no page overflow',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&parseFloat(w.getComputedStyle(box).fontSize)>=16&&
-      html.includes('viewport-fit=cover')&&css.includes('100dvh')&&css.includes('safe-area-inset-bottom'));
+      html.includes('viewport-fit=cover')&&css.includes('100svh')&&css.includes('safe-area-inset-bottom'));
+    check('the Programs sidebar is lazy until its view button is tapped',phoneFixture.programLoads.length===0&&el('programs').hidden&&!el('chat-view').hidden);
+    edit('Maximize keeps this exact draft 雪');box.focus();box.setSelectionRange(9,14);const mountedBox=box,mountedMessages=el('messages');
+    const ranges=[box.selectionStart,box.selectionEnd],beforeViews=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length];
+    el('draft-max').click();
+    check('text maximize fills the screen with the same edit box and compact four-action row, hiding picker/settings/chat',api.state.maximized==='draft'&&
+      box===mountedBox&&box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&el('draft-max').getAttribute('aria-pressed')==='true'&&
+      el('composer').getBoundingClientRect().height>=w.innerHeight-1&&box.clientHeight>w.innerHeight-100&&
+      w.getComputedStyle(el('chat')).display==='none'&&!el('managers').getClientRects().length&&!el('setup').getClientRects().length&&!el('views').getClientRects().length&&
+      d.activeElement===box&&
+      el('actions').querySelectorAll('button').length===4&&el('actions').getBoundingClientRect().bottom<=w.innerHeight);
+    phoneFixture.viewport.height=540;phoneFixture.viewport.offsetTop=20;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));
+    check('the maximized editor and action row follow the keyboard-visible visual viewport',Math.abs(el('composer').getBoundingClientRect().top-20)<=1&&
+      Math.abs(el('composer').getBoundingClientRect().height-540)<=1&&el('actions').getBoundingClientRect().bottom<=560&&box.clientHeight>430);
+    phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.offsetTop=0;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));el('draft-max').click();
+    check('the same minimize icon restores the combined view without changing draft or range',api.state.maximized===null&&box.value==='Maximize keeps this exact draft 雪'&&
+      box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]&&w.getComputedStyle(el('chat')).display!=='none'&&el('setup').getClientRects().length>0);
+    el('chat-max').click();
+    check('chat has its own independent screen-filling maximize and the same mounted conversation',api.state.maximized==='chat'&&el('messages')===mountedMessages&&
+      el('chat').getBoundingClientRect().height>=w.innerHeight-1&&el('conversation').clientHeight>w.innerHeight-150&&w.getComputedStyle(el('composer')).display==='none');
+    el('chat-max').click();check('chat minimize returns to the combined view and keeps the edit box intact',api.state.maximized===null&&box===mountedBox&&box.value==='Maximize keeps this exact draft 雪'&&
+      w.getComputedStyle(el('composer')).display!=='none');
+    el('view-programs').click();
+    check('Programs switches to the same read-only sidebar page without retargeting or losing the draft',api.state.view==='programs'&&el('chat-view').hidden&&!el('programs').hidden&&
+      phoneFixture.programLoads.at(-1)==='/m-programs.html'&&el('view-programs').getAttribute('aria-pressed')==='true'&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
+    el('programs-max').click();
+    check('Programs independently fills the screen with its existing iframe and a restore icon',api.state.maximized==='programs'&&el('programs').getBoundingClientRect().height>=w.innerHeight-1&&
+      el('programs-frame').clientHeight>w.innerHeight-85&&el('programs-max').getAttribute('aria-label')==='Restore the normal view');
+    el('programs-max').click();check('Programs minimize returns to its ordinary view, not to another Manager or tab',api.state.maximized===null&&api.state.view==='programs'&&!el('programs').hidden&&el('chat-view').hidden);
+    el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
+    check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
+      phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
     const mf=JSON.parse(manifest);check('standalone manifest starts at /m without service worker',mf.start_url==='/m'&&mf.scope==='/m'&&mf.display==='standalone'&&!app.includes('serviceWorker'));
     edit('Send needs no Refine key.');await click('send',()=>!api.state.sending&&box.value==='');
     check('actual Send works before any Refine key or setup',phoneFixture.posts.at(-1).body.original==='Send needs no Refine key.'&&!phoneFixture.store.has('refine_openrouter_api_key'));
@@ -240,6 +317,28 @@
     check('paste at the end selects only the new thought, never the earlier draft',box.selectionStart===6&&box.value.slice(box.selectionStart,box.selectionEnd)==='next thought');
     await paste('',0,0,'whole pasted draft');
     check('paste into an empty editor selects the entire new draft',box.selectionStart===0&&box.selectionEnd===box.value.length);
+    edit('before OLD after');box.focus();box.setSelectionRange(7,10);phoneFixture.clipboardText='button 🦊\r\npassage';
+    const clipboardReads=phoneFixture.clipboardReads;el('paste').click();
+    check('Paste button starts exactly one clipboard read synchronously from its click',phoneFixture.clipboardReads===clipboardReads+1);
+    await until(()=>box.value==='before OLD\n\nbutton 🦊\npassage after');
+    check('Paste never replaces a selection: the new passage follows it as its own paragraph and only it is selected',box.selectionStart===12&&
+      box.value.slice(box.selectionStart,box.selectionEnd)==='button 🦊\npassage'&&JSON.parse(phoneFixture.store.get('pane_m_v1:draft')).text===box.value);
+    edit('');box.blur();phoneFixture.clipboardText='first thought';await api.paste();
+    check('Paste into an empty box selects all of it and opens no keyboard (the box is not focused)',box.value==='first thought'&&box.selectionStart===0&&
+      box.selectionEnd===13&&d.activeElement!==box);
+    box.classList.add('m-refined');phoneFixture.clipboardText='second thought';await api.paste();
+    check('the next Paste after a refined (selected) passage appends a paragraph and selects only the new thought',box.value==='first thought\n\nsecond thought'&&
+      box.value.slice(box.selectionStart,box.selectionEnd)==='second thought'&&box.classList.contains('m-refined'));
+    edit('alpha\n');box.setSelectionRange(6,6);phoneFixture.clipboardText='beta';await api.paste();
+    check('a caret after a single newline completes the blank line; a caret mid-text inserts exactly there',box.value==='alpha\n\nbeta');
+    edit('one three');box.setSelectionRange(4,4);phoneFixture.clipboardText='two ';await api.paste();
+    check('mid-text caret paste has no added separator',box.value==='one two three'&&box.value.slice(box.selectionStart,box.selectionEnd)==='two ');
+    edit('before OLD after');
+    phoneFixture.clipboardError=true;const beforeDenied=box.value;await api.paste();phoneFixture.clipboardError=false;
+    check('clipboard denial preserves the draft and leaves the native Paste menu usable',box.value===beforeDenied&&el('status').textContent.includes('Paste menu')&&el('status').dataset.error==='true');
+    phoneFixture.clipboardText='';await api.paste();check('empty clipboard leaves an existing selection and draft untouched',box.value===beforeDenied);
+    phoneFixture.clipboardDefer=true;const waitingPaste=api.paste();edit('edited while clipboard opened');box.setSelectionRange(6,6);phoneFixture.clipboardRelease('new ');await waitingPaste;phoneFixture.clipboardDefer=false;
+    check('a draft edited during the native clipboard prompt gets the paste at its current cursor',box.value==='editednew  while clipboard opened'&&box.value.slice(box.selectionStart,box.selectionEnd)==='new ');
     edit('before whitespace after');box.setSelectionRange(6,7);await api.refine();
     check('tapping Refine again clears its done cue even on an empty selection refusal',!box.classList.contains('m-refined'));
     check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')));
@@ -275,7 +374,7 @@
     phoneFixture.receiptMode='mismatch';await api.pollReceipts();
     check('mismatched receipt never clears or permits resend',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state!=='settled');
     phoneFixture.receiptMode='null';phoneFixture.now+=31000;await api.pollReceipts();
-    const release=el('release').querySelector('a');check('stuck Send gets contextual release, not a fourth normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===3);
+    const release=el('release').querySelector('a');check('stuck Send gets contextual release, not an extra normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===4);
     release.click();check('release preserves text/original and makes no POST/control',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
       api.state.journals.get(uncertain.messageUuid).state==='released'&&phoneFixture.controls.length===0);
     phoneFixture.receiptMode='ack';await api.pollReceipts();
@@ -286,6 +385,7 @@
     edit('Busy steer.');await api.send();
     check('busy own turn uses one steer and durable queued steer clears unchanged box',phoneFixture.posts.at(-1).body.steer===true&&box.value==='');
     check('settings_unverified never stops Send',el('status').textContent.includes('settings unverified'));
+    await api.observeState();check('a working Manager reads Working, with the pulsing dot',el('state').textContent.startsWith('Working')&&el('state').dataset.busy==='true');
     phoneFixture.receiptMode='ack';await api.pollReceipts();phoneFixture.unverified=false;phoneFixture.mode='ack';phoneFixture.live={native_session_state:'running',primary_turn_open:false};
     edit('Background tasks only.');await api.send();check('background tasks alone are not a steer',!phoneFixture.posts.at(-1).body.steer&&box.value==='');
 

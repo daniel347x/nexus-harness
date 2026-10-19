@@ -155,6 +155,61 @@ class PhoneRemoteTests(unittest.TestCase):
                 self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
         self.assertEqual(self.host.writes, [])
 
+    def test_phone_program_page_has_the_same_origin_guard_as_the_chat_page(self):
+        route = '/m-programs.html'
+        self.assertEqual(self.request(route, self.headers())[0], 403)
+        self.assertEqual(self.request(route, [('Host', f'127.0.0.1:{self.port}')])[0], 200)
+        self.enable()
+        code, headers, page = self.request(route, self.headers(origin=None, site='none'))
+        self.assertEqual(code, 200)
+        self.assertIn(b'data-view="programs"', page)
+        self.assertIn(b'src="/sessions.js"', page)
+        self.assertNotIn(b'id="history-target"', page)
+        self.assertNotIn('Access-Control-Allow-Origin', headers)
+        for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                       self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
+                       self.headers() + [('Origin', ORIGIN)], self.headers() + [('Host', AUTHORITY)],
+                       self.headers() + [('Tailscale-User-Login', LOGIN)]):
+            self.assertEqual(self.request(route, fields)[0], 403)
+        self.assertEqual(self.host.writes, [])
+
+    def test_phone_reuses_existing_read_only_opencode_sidebar_routes_with_no_policy_change(self):
+        calls = []
+
+        class SidebarReads:
+            def programs(self):
+                calls.append(('programs', None))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'status': 'complete', 'sessions': []}
+
+            def glance(self, id):
+                calls.append(('glance', id))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'status': 'complete', 'id': id, 'messages': []}
+
+            def turns(self, id):
+                calls.append(('turns', id))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'status': 'complete', 'id': id, 'firstAt': None, 'lastAt': None}
+
+        self.httpd.opencode_programs = SidebarReads()  # Inert; never contact the real OpenCode service.
+        routes = ('/api/opencode/programs', '/api/opencode/glance?id=ses_fixture123', '/api/opencode/turns?id=ses_fixture123')
+        for route in routes:
+            self.assertEqual(self.request(route, self.headers())[0], 403)
+        self.assertEqual(calls, [])
+        self.enable()
+        for route in routes:
+            code, headers, data = self.request(route, self.headers())
+            self.assertEqual(code, 200)
+            self.assertEqual(data['backend'], 'opencode')
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            self.assertEqual(self.request(route, self.headers(), 'POST')[0], 405)
+            self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        before = list(calls)
+        for route in routes:
+            for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                           self.headers(site='same-site'), self.headers(origin='https://foreign.invalid')):
+                self.assertEqual(self.request(route, fields)[0], 403)
+        self.assertEqual(calls, before)
+        self.assertEqual(self.host.writes, [])
+
     def test_phone_preview_uses_the_same_remote_policy_and_exact_shared_file(self):
         route = '/tool-preview-core.js'
         core = Path(__file__).resolve().parents[2] / 'chrome-extension/codenomad-session-watcher/tool-preview-core.js'

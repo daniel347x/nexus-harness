@@ -10,24 +10,47 @@
 </head>
 <body>
   <main id="m-page">
-    <header><h1>Managers</h1><span>Claude Code</span></header>
-    <nav aria-label="Managers"><div id="m-list-status" role="status">Loading Managers…</div><div id="m-managers"></div></nav>
-    <section id="m-chat" aria-label="Conversation">
-      <h2 id="m-title">Choose a Manager</h2>
-      <div id="m-state" role="status"></div>
-      <div id="m-read-status" role="status"></div>
-      <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
-    </section>
-    <section id="m-composer" aria-label="Message">
-      <label for="m-draft">Dictate or type</label>
-      <textarea id="m-draft" rows="4" placeholder="Your message" spellcheck="true"></textarea>
-      <div id="m-actions">
-        <button id="m-refine" type="button">Refine</button>
-        <button id="m-send" type="button">Send</button>
-        <button id="m-recheck" type="button">Re-check settings</button>
+    <div id="m-app">
+      <header id="m-top">
+        <h1 class="m-sr">Managers · Claude Code</h1>
+        <div id="m-views" role="group" aria-label="Phone views">
+          <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
+          <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+        </div>
+      </header>
+      <div id="m-chat-view">
+        <section id="m-chat" aria-labelledby="m-title">
+          <h2 id="m-title" class="m-sr">Choose a Manager</h2>
+          <div class="m-bar">
+            <nav aria-label="Managers"><div id="m-managers"></div></nav>
+            <button id="m-chat-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize chat" title="Maximize chat"></button>
+          </div>
+          <div class="m-lines"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>
+          <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
+          <button id="m-latest" type="button" hidden>↓ Latest</button>
+        </section>
+        <section id="m-composer" aria-label="Message">
+          <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true"></textarea>
+          <div class="m-compose-footer">
+            <div id="m-actions">
+              <button id="m-paste" type="button">Paste</button>
+              <button id="m-refine" type="button">Refine</button>
+              <button id="m-recheck" type="button" title="Re-check settings: read the Manager's applied model and thinking">Re-check</button>
+              <button id="m-send" type="button">Send</button>
+            </div>
+            <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+          </div>
+          <div id="m-status" role="status" aria-live="polite"></div>
+          <div id="m-release"></div>
+        </section>
       </div>
-      <div id="m-status" role="status" aria-live="polite"></div>
-      <div id="m-release"></div>
+      <section id="m-programs" aria-label="Programs and sessions" hidden>
+        <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
+          <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
+        <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
+      </section>
+    </div>
+    <section id="m-extras" aria-label="Refine setup and recovery">
       <details id="m-setup">
         <summary>Refine setup (only Refine needs a key)</summary>
         <p>Saved in this browser. Reading and Send already work. Paste your PC settings below to bring your key, model and dictionary here.</p>
@@ -48,6 +71,7 @@
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>
   <script src="/message-markdown.js"></script>
+  <script src="/tool-record-text.js"></script>
   <script src="/tool-preview-core.js"></script>
   <script src="/refine-defaults.js"></script>
   <script src="/refine-core.js"></script>

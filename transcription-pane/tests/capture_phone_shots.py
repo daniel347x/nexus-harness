@@ -1,0 +1,68 @@
+"""Capture iPhone-sized PNG screenshots of the phone page /m from its offline visual fixture.
+
+Serves the repository on an ephemeral loopback port (fixture files only; no pane server,
+host or credentials) and drives an isolated headless Chrome profile under <repo>/tmp.
+Usage: python3 transcription-pane/tests/capture_phone_shots.py --out tmp/phone-shots
+"""
+import argparse
+import functools
+import http.server
+import json
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+import uuid
+
+SHOTS = ('chat', 'tool', 'thinking', 'refined', 'draft-max', 'chat-max', 'programs', 'programs-max')
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
+    parser.add_argument('--size', default='390,844', help='CSS pixels; an iPhone 15 is about 393x852')
+    parser.add_argument('--scale', default='2')
+    parser.add_argument('--shots', nargs='+', choices=SHOTS, default=SHOTS)
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[2]
+    out = args.out.resolve()
+    out.relative_to(repo / 'tmp')
+    out.mkdir(parents=True, exist_ok=True)
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=str(repo)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    time.sleep(2)  # WSL -> Windows loopback forwarding startup
+    windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+    failed = []
+    try:
+        for shot in args.shots:
+            profile = repo / 'tmp' / ('chrome-phone-shot-' + uuid.uuid4().hex)
+            target = out / ('phone-' + shot + '.png')
+            result = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+                                     '--hide-scrollbars', '--virtual-time-budget=8000', '--window-size=' + args.size,
+                                     '--force-device-scale-factor=' + args.scale,
+                                     '--user-data-dir=' + windows(profile), '--screenshot=' + windows(target), '--dump-dom',
+                                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/phone-ui-demo.html?shot={shot}'],
+                                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+            target.with_suffix('.stderr').write_text(result.stderr, encoding='utf-8')
+            match = re.search(r'<script type="application/json" id="shot-report">([^<]*)</script>', result.stdout)
+            report = json.loads(match[1]) if match else {'shot': shot, 'checks': [{'name': 'fixture completed', 'passed': False}]}
+            report['chromeExit'] = result.returncode
+            target.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+            print(target, target.is_file() and target.stat().st_size, json.dumps(report))
+            if result.returncode or not target.is_file() or any(not check['passed'] for check in report['checks']):
+                failed.append(shot)
+    finally:
+        server.shutdown()
+        server.server_close()
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

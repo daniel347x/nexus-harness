@@ -1,0 +1,308 @@
+<!doctype html><meta charset="utf-8"><title>Actual phone Programs page — inert read-only host</title>
+<style>body{margin:0}iframe{width:390px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone programs page"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async fn=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){/* the iframe may still be parsing */}await sleep(5);}return false;};
+  const fx=window.phonePrograms={requests:[],errors:[],store:new Map(),storage:[],clipboardWrites:[],channels:[],channelPosts:[],
+    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],previewCalls:0,glanceText:'all done.',rows:{}};
+  let w=null,d=null,diagnostics=null;
+  try {
+    const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const read=async u=>(await fetch(new URL(u,base))).text();
+    const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
+    const [html,css,phoneCss,records,previews,js]=await Promise.all([
+      read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('sessions.js')]);
+    const mock=`
+      const fixture=parent.phonePrograms;
+      addEventListener('error',e=>fixture.errors.push('error: '+e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String((e.reason&&e.reason.message)||e.reason)));
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:value=>{fixture.clipboardWrites.push(String(value));return Promise.resolve();}}});
+      window.BroadcastChannel=class{constructor(name){fixture.channels.push(String(name));}postMessage(m){fixture.channelPosts.push(m);}};
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{
+        get length(){return fixture.store.size;},
+        key:i=>[...fixture.store.keys()][i]??null,
+        getItem:k=>{fixture.storage.push(['get',k]);return fixture.store.has(k)?fixture.store.get(k):null;},
+        setItem:(k,v)=>{fixture.storage.push(['set',k,String(v)]);fixture.store.set(k,String(v));},
+        removeItem:k=>{fixture.storage.push(['remove',k]);fixture.store.delete(k);}}});
+      const uuid=n=>'0000000'+n+'-0000-4000-8000-000000000000';
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const ocv=x=>({schemaVersion:1,backend:'opencode',...x});
+      const seat=(n,extra)=>({source:'host',role:'worker',displayRole:'worker',uuid:uuid(n),executionId:'cc-'+uuid(n),generation:1,
+        targetRef:'target-'+n,sessionRef:'session-'+n,scopes:[{scopeRef:'scope-'+n,label:'main'}],title:'Session '+n,createdAt:1000+n,
+        lifecycle:'live',capabilities:{},liveState:{},...extra});
+      const manager=seat(1,{role:'manager',displayRole:'manager',title:'Manager with native subagents',createdAt:1010,
+        capabilities:{nativeInput:true,controls:true,reconnect:true,subagents:true}});
+      const conductor=seat(2,{role:'conductor',displayRole:'conductor',createdAt:1011,liveState:{primary_turn_open:true},
+        title:'[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer',
+        lineage:{program:'TREE01',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'184',entryAction:'start',title:'[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer'},
+        turnFacts:{status:'complete',modelsComplete:true,models:['claude-opus-5-5'],levelsComplete:true,levels:['high'],firstAt:1792300000,lastAt:1792300600}});
+      const worker=seat(3,{displayRole:'quick-worker',createdAt:1012,
+        title:'[ap:TREE01]-001 ▸ ⚡ quick worker · a nested worker whose name is long enough to wrap on a 390px phone',
+        lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ ⚡ quick worker · a nested worker whose name is long enough to wrap on a 390px phone'}});
+      const helper=seat(4,{role:'helper',displayRole:'helper',createdAt:1013,
+        title:'[ap:TREE01]-001 ▸ ⚡ quick helper · waits on its Conductor',
+        lineage:{program:'TREE01',kind:'seat',quick:true,conductorN:1,parentSeat:'cc-'+uuid(3),title:'[ap:TREE01]-001 ▸ ⚡ quick helper · waits on its Conductor'},
+        liveState:{primary_turn_open:false,background_tasks:{'agent-1':{task_type:'local_agent',tool_input:{command:'bash oc_seat.sh wait cc-'+uuid(2)}}}}});
+      const quietBranch=seat(5,{createdAt:1014,title:'[ap:TREE01]-001 ▸ worker · quiet branch that folds away',
+        lineage:{program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(2),title:'[ap:TREE01]-001 ▸ worker · quiet branch that folds away'}});
+      const quietLeaf=seat(6,{role:'helper',displayRole:'helper',createdAt:1015,title:'[ap:TREE01]-001 ▸ helper · quiet leaf under the quiet branch',
+        lineage:{program:'TREE01',kind:'seat',conductorN:1,parentSeat:'cc-'+uuid(5),title:'[ap:TREE01]-001 ▸ helper · quiet leaf under the quiet branch'}});
+      const freeWorker=seat(7,{displayRole:'quick-worker',createdAt:1016,capabilities:{subagents:true},
+        title:'[ap:FREE01]-001 ▸ ⚡ quick worker · freestanding, outside any program',
+        lineage:{program:null,kind:'seat',quick:true,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · freestanding, outside any program'},
+        liveState:{primary_turn_open:false,background_tasks:{'task-7':{task_type:'local_bash',tool_input:{command:'ls -la /mnt/e/archive',description:'List the archive folder'}}}}});
+      const freeHelper=seat(8,{role:'helper',displayRole:'helper',createdAt:1017,title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the freestanding worker',
+        lineage:{program:null,kind:'seat',quick:true,parentSeat:'cc-'+uuid(7),title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the freestanding worker'}});
+      const twin={source:'windows-history',role:'history',uuid:uuid(7),sessionRef:'session-twin',scopes:[{scopeRef:'scope-twin',label:'main'}],
+        title:'Native transcript of the freestanding worker',createdAt:1005,cwd:'unknown',status:'stored'};
+      const history={source:'windows-history',role:'history',uuid:uuid(9),sessionRef:'session-history',scopes:[{scopeRef:'scope-history',label:'main'}],
+        title:'An old transcript with no host record',createdAt:1004,cwd:'/mnt/e/repos/quick-worker/transcripts',status:'stored'};
+      const child1={source:'host',role:'subagent',uuid:uuid(10),sessionRef:'session-sub1',parentUuid:uuid(1),agentId:'agent-a',agentType:'researcher',
+        description:'Read the archive folder',scopes:[{scopeRef:'scope-sub1',label:'main'}],title:'Session 10',createdAt:1018,lifecycle:'live'};
+      const child2={source:'host',role:'subagent',uuid:uuid(11),sessionRef:'session-sub2',parentUuid:uuid(1),agentId:'agent-b',agentType:'writer',
+        description:'Draft the summary',scopes:[{scopeRef:'scope-sub2',label:'main'}],title:'Session 11',createdAt:1019,lifecycle:'live'};
+      const runningChild={source:'host',role:'subagent',uuid:uuid(12),sessionRef:'session-sub3',parentUuid:uuid(4),agentId:'agent-1',agentType:'researcher',
+        description:'Counting the waiting tasks',scopes:[{scopeRef:'scope-sub3',label:'main'}],title:'Session 12',createdAt:1020,lifecycle:'live'};
+      const ocHelper={id:'ses_treehelp1',program:'TREE01',kind:'helper',quick:true,parentSeat:'cc-'+uuid(3),conductorN:1,
+        title:'[ap:TREE01]-001 ▸ ⚡ quick helper · an OpenCode row under the program worker',busy:true,outcome:null,agent:'build',
+        model:'openrouter/anthropic/claude-opus-5-5',cost:0.12,createdAt:1021,updatedAt:1792301000,idleAt:null,
+        directory:'/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker'};
+      const ocFreeWorker={id:'ses_freeqw01',program:null,kind:'worker',quick:true,
+        title:'[ap:FREE01]-001 ▸ ⚡ quick worker · an OpenCode worker outside any program',busy:false,outcome:'succeeded',agent:'build',
+        model:'openrouter/x/flash',cost:0.002,createdAt:1022,updatedAt:1792302000,idleAt:1792302000,
+        directory:'/mnt/e/__daniel347x/__Dan_Root/__repos/quick-worker'};
+      const ocFreeHelper={id:'ses_freehp01',program:null,kind:'helper',quick:true,parentSeat:'ses_freeqw01',
+        title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the OpenCode worker',busy:false,agent:'build',createdAt:1023,updatedAt:1792302100,idleAt:1792302100};
+      fixture.rows={manager:manager,conductor:conductor,freeWorker:freeWorker,ocHelper:ocHelper,ocFreeWorker:ocFreeWorker,ocFreeHelper:ocFreeHelper};
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);let data=null;
+        if(u.pathname==='/api/claude/sessions'){
+          fixture.sessionPages.push(q.cursor||'');
+          if(q.cursor){
+            if(q.cursor!=='phone-programs-2')throw new Error('unexpected inventory cursor '+q.cursor);
+            data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
+          }else data=env({sessions:[manager,conductor,worker,helper],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
+        }else if(u.pathname==='/api/opencode/programs'){
+          fixture.ocReads++;data=ocv({status:'complete',error:null,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
+        }else if(u.pathname==='/api/opencode/glance'){
+          fixture.glanceReads.push(q.id);
+          const row=[ocHelper,ocFreeWorker,ocFreeHelper].find(r=>r.id===q.id)||{};
+          data=ocv({status:'complete',id:q.id,busy:row.busy===true,outcome:row.outcome||null,agent:row.agent||null,model:row.model||null,cost:row.cost||null,
+            idleAt:row.idleAt||null,messages:[{role:'user',time:1792302000,chars:5,text:'go on'},
+              {role:'assistant',time:1792302100,chars:fixture.glanceText.length,text:fixture.glanceText}]});
+        }else if(u.pathname==='/api/opencode/turns'){
+          fixture.turnReads.push(q.id);data=ocv({status:'complete',id:q.id,firstAt:1792300000,lastAt:1792302000});
+        }else if(u.pathname==='/api/claude/subagents'){
+          fixture.subagentReads.push([q.sessionRef,options.method||'GET']);
+          data=q.sessionRef==='session-1'?env({sessionRef:q.sessionRef,sessions:[child1,child2],hasMore:false,status:'complete'})
+            :env({sessionRef:q.sessionRef,sessions:[runningChild],hasMore:false,status:'complete'});
+        }else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const spy='const actualPreview=window.opcToolPreview;window.opcToolPreview=Object.freeze({...actualPreview,preview:(...args)=>{parent.phonePrograms.previewCalls++;return actualPreview.preview(...args);}});';
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style></head>')
+      .replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[mock,records,previews,spy,js].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    w=frame.contentWindow;d=w.document;
+    const $=id=>d.getElementById(id);
+    const groups=()=>[...d.querySelectorAll('#sessions-list > .session-group')];
+    const headingText=g=>{const h=g.querySelector('h3');return [h.children[1].textContent,h.children[2].textContent].join('');};
+    const groupLabels=()=>groups().map(headingText).join('|');
+    const groupOf=text=>groups().find(g=>g.querySelector('h3').textContent.includes(text));
+    const itemOf=text=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes(text));
+    const kidsOf=text=>[...d.querySelectorAll('#sessions-list .sidebar-child')].find(n=>n.textContent.includes(text));
+    const ocOf=text=>[...d.querySelectorAll('#sessions-list .oc-item')].find(n=>n.textContent.includes(text));
+    const ocHelperRow=()=>ocOf('an OpenCode row under the program worker');
+    const ocFree=()=>ocOf('an OpenCode worker outside any program');
+    const ocFreeHelperRow=()=>ocOf('under the OpenCode worker');
+    const click=async(node,done)=>{node.click();await until(done);};
+
+    check('the actual phone page is the desktop sidebar in read-only mode: phone body, no conversation markup, assets in production order',
+      html.includes('<h1 class="phone-sr">Programs and sessions')&&html.includes('class="phone-programs"')&&html.includes('data-view="programs"')&&
+      html.indexOf('/sessions.css')<html.indexOf('/m-programs.css')&&html.indexOf('/tool-record-text.js')<html.indexOf('/tool-preview-core.js')&&
+      html.indexOf('/tool-preview-core.js')<html.indexOf('/sessions.js')&&
+      !d.getElementById('history-events')&&!d.getElementById('history-target')&&!d.getElementById('subagents-list')&&
+      typeof w.opcToolPreview?.preview==='function'&&typeof w.opcToolText?.size==='function');
+
+    check('the cold read is the whole paginated Claude inventory with the OpenCode list beside it, nothing selected',
+      await until(()=>$('sessions-status').textContent.includes('whole inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
+      fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&fx.requests[0][0]==='/api/claude/sessions'&&fx.requests[0][1]==='GET'&&fx.ocReads>=1&&
+      $('sessions-status').textContent.includes('complete · 11 sessions · the whole inventory (2 server pages)')&&
+      $('sessions-filter-status').textContent==='12 shown · 12 listed · 11 in the whole inventory · OpenCode: 3 sessions'&&
+      $('sessions-pinned').hidden&&$('sessions-notice').hidden);
+
+    check('Running now leads with the busy program; the quiet work keeps its home sections in the desktop order',
+      groupLabels()==='Running now · 1 program · 2 sessions|Manager Sessions · 1|Quick programs · 1 program|Quick workers and helpers · quick-worker · 4|Other · 1');
+
+    const program=groupOf('Running now').querySelector('.program');
+    check('the program row names its Conductor, core, Manager Session and size, and stays open while anything in it is active',
+      program.querySelector('.program-title .name-text').textContent==='Phone programs: one sidebar renderer'&&
+      program.querySelector('.program-meta').textContent==='[ap:TREE01] · from Manager-Session-184 · 6 sessions'&&
+      program.querySelector('.program-head').getAttribute('aria-expanded')==='true'&&
+      program.classList.contains('live')&&program.classList.contains('active-program')&&program.querySelector('.program-fold').textContent==='⊟');
+
+    const left=n=>n.getBoundingClientRect().left,text=program.textContent;
+    check('the tree nests Conductor → quick worker → its helper and the OpenCode helper, each level indented and in creation order',
+      !!itemOf('-001')&&!!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&
+      text.indexOf('a nested worker')<text.indexOf('waits on its Conductor')&&text.indexOf('waits on its Conductor')<text.indexOf('an OpenCode row under the program worker')&&
+      text.indexOf('an OpenCode row under the program worker')<text.indexOf('quiet branch that folds away')&&text.indexOf('quiet branch that folds away')<text.indexOf('quiet leaf under the quiet branch')&&
+      left(itemOf('-001'))+4<left(itemOf('a nested worker'))&&left(itemOf('a nested worker'))+4<left(itemOf('waits on its Conductor'))&&
+      Math.abs(left(ocHelperRow())-left(itemOf('waits on its Conductor')))<=1&&
+      itemOf('-001').querySelector('.role-word').textContent==='Conductor:'&&itemOf('a nested worker').querySelector('.role-word').textContent==='Quick worker:'&&
+      ocHelperRow().querySelector('.role-word').textContent==='Helper:'&&itemOf('-001').querySelector('.session-models').textContent.includes('Opus 5.5 · high'));
+
+    check('busy is the host’s own open turn; waiting is a closed turn with a background task, and the recogniser names the session it waits on',
+      itemOf('-001').classList.contains('active')&&!itemOf('-001').querySelector('.waiting-flag')&&
+      !itemOf('waits on its Conductor').classList.contains('active')&&
+      itemOf('waits on its Conductor').querySelector('.waiting-flag').textContent==='🔔 Doorbell'&&
+      /waits on ⚡ Phone programs: one sidebar renderer · Conductor · \[ap:TREE01\] · socket not recorded/.test(itemOf('waits on its Conductor').querySelector('.waiting-flag').title)&&
+      itemOf('waits on its Conductor').querySelector('.waiting-flag').title.includes('its turn is closed; it is woken when one of its 1 background task completes.')&&
+      !itemOf('Manager with native subagents').classList.contains('active')&&!itemOf('Manager with native subagents').querySelector('.waiting-flag'));
+
+    check('a freestanding quick worker waits with the shared tool preview, and the preview consumer is the packaged one',
+      itemOf('freestanding, outside any program').querySelector('.waiting-flag').textContent==='waiting'&&
+      itemOf('freestanding, outside any program').querySelector('.waiting-flag').title.includes('"List the archive folder"')&&fx.previewCalls>=1);
+
+    check('OpenCode rows carry the chip and their host state; only the busy one is marked active',
+      ocHelperRow().classList.contains('active')&&ocHelperRow().querySelector('.session-meta').textContent.startsWith('OpenCode busy')&&
+      !ocFree().classList.contains('active')&&ocFree().querySelector('.session-meta').textContent==='OpenCode idle · succeeded · flash · $0.002'&&
+      ocFreeHelperRow().querySelector('.session-crumb')===null&&ocHelperRow().querySelector('.session-note')===null);
+
+    await click(ocFree().querySelector('.session-open'),()=>ocFree().querySelector('.session-open')?.getAttribute('aria-expanded')==='true'&&ocFree().querySelector('.glance-msg[data-role=assistant] .glance-text')?.textContent==='all done.');
+    check('one tap opens the OpenCode glance under its row: state, messages, id and copy — and no Open in CodeNomad is offered here',
+      ocFree().querySelector('.session-open')?.getAttribute('aria-expanded')==='true'&&ocFree().classList.contains('glancing')&&
+      ocFree().querySelector('.glance-id')?.textContent==='ses_freeqw01'&&ocFree().querySelector('.glance-head')?.textContent.startsWith('idle · outcome succeeded · build · flash · $0.002')&&
+      ocFree().querySelector('.glance-msg[data-role=assistant] .glance-text')?.textContent==='all done.'&&ocFree().querySelector('.glance-msg[data-role=user] .glance-text')?.textContent==='go on'&&
+      !ocFree().querySelector('.glance-focus')&&!ocFree().querySelector('.focus-open')&&!d.querySelector('.focus-open')&&!d.querySelector('.glance-focus')&&
+      fx.glanceReads.join('|')==='ses_freeqw01'&&fx.turnReads.every(id=>['ses_freeqw01','ses_treehelp1','ses_freehp01'].includes(id)));
+
+    fx.glanceText='a second, deliberate look.';
+    await click(ocFree().querySelector('.glance-foot button.link'),()=>ocFree().querySelector('.glance-msg[data-role=assistant] .glance-text')?.textContent==='a second, deliberate look.');
+    check('the glance refresh re-reads only that OpenCode session and never touches the conversation view',
+      fx.glanceReads.length===2&&fx.glanceReads[1]==='ses_freeqw01'&&ocFree().querySelector('.glance-msg[data-role=assistant] .glance-text')?.textContent==='a second, deliberate look.'&&fx.requests.every(([,method])=>method==='GET'));
+
+    await click(ocFree().querySelector('.session-open'),()=>!ocFree().querySelector('.oc-glance'));
+    check('tapping the row again closes the glance and leaves the read-only list in place',ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!ocFree().classList.contains('glancing'));
+
+    const before=fx.requests.length;
+    itemOf('Manager with native subagents').querySelector('.session-open').click();await sleep(30);
+    check('tapping a Claude row is static text: no conversation read, no rename control, no target — only its copy control',
+      fx.requests.length===before&&!d.querySelector('.session-rename')&&
+      itemOf('Manager with native subagents').querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
+    itemOf('Manager with native subagents').querySelector('.session-copy').click();await sleep(10);
+    check('the copy control copies the UUID through the inert clipboard and makes no other request',
+      fx.clipboardWrites.length===1&&fx.clipboardWrites[0]===fx.rows.manager.uuid&&fx.requests.length===before);
+
+    const reads=fx.subagentReads.length;
+    await click(itemOf('Manager with native subagents').querySelector('.session-toggle'),()=>fx.subagentReads.length===reads+1&&!!itemOf('Read the archive folder'));
+    check('the expand control reads that session’s native subagents once, as inert read-only child rows',
+      fx.subagentReads[reads][0]==='session-1'&&fx.subagentReads[reads][1]==='GET'&&
+      [...d.querySelectorAll('#sessions-list .sidebar-child')].map(n=>n.tagName).join(',')==='DIV,DIV'&&
+      [...d.querySelectorAll('#sessions-list .sidebar-child')].every(n=>!n.onclick&&!n.onkeydown)&&
+      itemOf('Manager with native subagents').querySelector('.session-toggle').getAttribute('aria-expanded')==='true');
+
+    await click(itemOf('waits on its Conductor').querySelector('.session-toggle'),()=>!!kidsOf('Counting the waiting tasks'));
+    check('a native subagent the host reports running is marked active under its helper, still view-only',
+      kidsOf('Counting the waiting tasks').classList.contains('active')&&kidsOf('Counting the waiting tasks').title.includes('running now')&&
+      [...d.querySelectorAll('#sessions-list .sidebar-child')].every(n=>!n.onclick&&!n.onkeydown));
+
+    const select=$('sessions-role');
+    select.value='quick-worker';select.dispatchEvent(new w.Event('change'));
+    await until(()=>$('sessions-filter-status').textContent.startsWith('3 shown'));
+    check('the role filter re-homes the tree as flat breadcrumb rows, marks the active program and keeps OpenCode rows',
+      $('sessions-filter-status').textContent==='3 shown · 3 match the filter · 11 in the whole inventory · OpenCode: 3 sessions'&&
+      groupLabels()==='Running now · 1|Quick workers and helpers · quick-worker · 2'&&[...d.querySelectorAll('#sessions-list .session-item')].length===3&&
+      itemOf('a nested worker').querySelector('.session-crumb').textContent==='[ap:TREE01] ▸ -001 ▸'&&itemOf('a nested worker').classList.contains('in-active-program')&&
+      ocFree().querySelector('.session-crumb').textContent==='Quick workers ▸');
+
+    select.value='all';select.dispatchEvent(new w.Event('change'));
+    await until(()=>$('sessions-filter-status').textContent.startsWith('12 shown'));
+    check('clearing the filter restores every group over the full tree',
+      groupLabels().startsWith('Running now · 1 program · 2 sessions|Manager Sessions · 1|')&&!!itemOf('-001'));
+
+    const fold=()=>groupOf('Running now').querySelector('.program-fold');
+    await click(fold(),()=>!itemOf('quiet leaf under the quiet branch'));
+    check('fold-to-active keeps every busy/waiting row and hides only the quiet branch, and the control then offers to open everything',
+      !itemOf('quiet leaf under the quiet branch')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet branch that folds away')&&fold().textContent==='⊞');
+    await click(fold(),()=>!!itemOf('quiet leaf under the quiet branch'));
+    check('opening everything brings the quiet branch back',fold().textContent==='⊟'&&!!itemOf('a nested worker')&&!!itemOf('quiet leaf under the quiet branch'));
+
+    await click($('sessions-collapse'),()=>groupOf('Quick programs').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false');
+    check('⊟ closes the home sections and the programs but keeps Running now open, its program row folded',
+      groupOf('Running now').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='true'&&
+      groupOf('Quick programs').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false'&&
+      groupOf('Manager Sessions').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false'&&
+      groupOf('Quick workers and helpers').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false'&&
+      groupOf('Running now').querySelector('.program-head').getAttribute('aria-expanded')==='false'&&!itemOf('a nested worker'));
+
+    await click($('sessions-expand'),()=>groupOf('Running now').querySelector('.program-head').getAttribute('aria-expanded')==='true');
+    check('⊞ reopens the tree under Running now but never forces a home section back open',
+      groupOf('Quick programs').querySelector('h3 .section-toggle').getAttribute('aria-expanded')==='false'&&
+      !!itemOf('a nested worker')&&!!itemOf('quiet branch that folds away')&&groupOf('Quick programs').querySelector('.session-stub')===null);
+
+    fx.rows.ocFreeWorker.busy=true;
+    const listPages=fx.sessionPages.length,ocReads=fx.ocReads;
+    await click($('sessions-refresh'),()=>fx.sessionPages.length>=listPages+2&&fx.ocReads>=ocReads+1&&ocFree()?.classList.contains('active'));
+    check('⟳ re-reads the whole list and the OpenCode rows and shows the host’s new busy state',
+      fx.sessionPages.length>=listPages+2&&fx.ocReads>=ocReads+1&&ocFree().classList.contains('active')&&
+      ocFree().querySelector('.session-meta').textContent.startsWith('OpenCode busy')&&
+      $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
+
+    await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
+    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents']);
+    check('every request the phone made was a read-only GET from the five shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
+      fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
+      !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
+      fx.channels.length===0&&fx.channelPosts.length===0);
+
+    const layout=d.querySelector('main').getBoundingClientRect(),aside=d.querySelector('aside').getBoundingClientRect(),scroll=$('sessions-scroll');
+    const rule=Math.abs(layout.height-(w.innerHeight-110))<2?'sessions.css body:not(.embedded) main (100vh − 110px)':
+      Math.abs(layout.height-(w.innerHeight-6))<2?'m-programs.css 100dvh − 6px (the phone page heads the view)':'another rule';
+    check('phone layout at 390px: main '+Math.round(layout.height)+'px of '+w.innerHeight+'px ('+rule+'), aside '+Math.round(aside.height)+'px, list '+Math.round(scroll.clientHeight)+'px, no horizontal overflow',
+      layout.height>=w.innerHeight-65&&aside.height>=layout.height-2&&scroll.clientHeight>w.innerHeight*.8&&scroll.scrollHeight>=scroll.clientHeight&&
+      d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&w.getComputedStyle($('sessions-role')).fontSize==='16px'&&
+      parseFloat(w.getComputedStyle($('sessions-role')).minHeight)>=40&&parseFloat(w.getComputedStyle($('sessions-collapse')).minHeight)>=40&&
+      w.getComputedStyle(itemOf('a nested worker').querySelector('.session-name')).whiteSpace==='normal'&&
+      w.getComputedStyle(itemOf('a nested worker').querySelector('.name-text')).whiteSpace==='normal');
+
+    const nameText=itemOf('a nested worker').querySelector('.name-text'),nameBox=nameText.getBoundingClientRect(),copyBox=itemOf('a nested worker').querySelector('.session-copy').getBoundingClientRect();
+    check('the long nested name wraps to more than one line, and the touch copy control stays clear of it, on a 390px phone',
+      nameBox.height>=28&&nameBox.right<=copyBox.left+1&&copyBox.width>0&&copyBox.height>0&&
+      w.getComputedStyle(itemOf('a nested worker').querySelector('.session-copy')).opacity==='1');
+
+    check('the renderer never touched the conversation DOM it does not have: no error, rejection or failed status across list, filter, fold, glance and refresh',
+      fx.errors.length===0&&$('sessions-status').dataset.error==='false'&&!d.getElementById('history-events')&&!d.getElementById('history-target')&&
+      !d.querySelector('.focus-open')&&!d.querySelector('.session-rename'));
+
+    check('the twin transcript row stays a plain dim label, never a second conversation link',
+      itemOf('freestanding, outside any program').querySelector('.session-twin')!==null&&
+      itemOf('freestanding, outside any program').querySelector('.session-twin').textContent==='↳ its native transcript'&&
+      !itemOf('freestanding, outside any program').querySelector('.session-twin').onclick&&
+      w.getComputedStyle(itemOf('freestanding, outside any program').querySelector('.session-twin')).cursor==='default');
+
+    const sets=fx.storage.filter(([op])=>op==='set').map(([,key])=>key);
+    check('the phone wrote only its two display preferences and never a PC or phone-Manager key',
+      sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections')&&
+      !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===1);
+  } catch(e) {
+    checks.push({name:e.message,passed:false});
+    try{diagnostics={status:d?d.getElementById('sessions-status')?.textContent:null,filter:d?d.getElementById('sessions-filter-status')?.textContent:null,
+      labels:d?[...d.querySelectorAll('#sessions-list > .session-group > h3')].map(h=>h.textContent).join('|'):null,
+      listText:d?d.getElementById('sessions-list')?.textContent.slice(0,800):null,ocItems:d?d.querySelectorAll('.oc-item').length:null,
+      glanceHtml:d?d.querySelector('.oc-glance')?.outerHTML.slice(0,700):null,
+      pages:fx.sessionPages,ocReads:fx.ocReads,glances:fx.glanceReads,subagents:fx.subagentReads,previewCalls:fx.previewCalls,
+      errors:fx.errors,requests:fx.requests.slice(0,10)};}catch(_){diagnostics='unavailable';}
+  }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,diagnostics},null,2);
+  document.body.dataset.testPassed=String(checks.every(x=>x.passed));
+})();
+</script>
