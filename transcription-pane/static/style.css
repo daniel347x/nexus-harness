@@ -120,6 +120,27 @@ h4 { margin: 10px 0 4px; font-size: 13px; }
 .snippet { background: var(--panel); padding: 3px 6px; border-radius: 4px; font-size: 11px; max-width: 80%; overflow-x: auto; white-space: nowrap; }
 dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; width: 90vw; max-height: 85vh; }
 dialog pre { white-space: pre-wrap; font: 12px/1.4 ui-monospace, Consolas, monospace; max-height: 72vh; overflow: auto; }
+/* Refine-context View (refine-view.js): Context | Full prompt; the chat history takes the room,
+   the draft before/after the selection stay one line when empty. */
+#ctx-dialog[open] { display: flex; flex-direction: column; gap: 6px; }
+#ctx-body { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.rv > [hidden] { display: none; }
+.rv-switch { flex: none; align-self: flex-start; display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.rv-switch button { border: 0; border-radius: 0; background: transparent; color: var(--dim); padding: 2px 12px; font-size: 12px; }
+.rv-switch button + button { border-left: 1px solid var(--line); }
+.rv-switch button[aria-checked="true"] { background: color-mix(in srgb, var(--blue) 22%, var(--panel)); color: var(--text); font-weight: 600; }
+.rv-context, .rv-prompt { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.rv-prompt { overflow: auto; }
+.rv-pane { display: flex; flex-direction: column; min-height: 0; gap: 2px; }
+.rv-history { flex: 0 1 auto; }
+.rv-draft { flex: 0 0 auto; }
+.rv-cap { flex: none; display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--dim); }
+.rv-cap strong { color: var(--text); font-weight: 600; }
+.rv-text { margin: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); overflow-wrap: anywhere; }
+.rv-history .rv-text { flex: 0 1 auto; min-height: 0; }
+.rv-draft .rv-text { max-height: 18vh; }
+.rv-prompt .rv-text { max-height: none; overflow: visible; flex: none; }
+.rv-note { color: var(--dim); font-style: italic; }
 /* Native context choice stays readable at split-view widths; does not resize the held inspector. */
 #native-context-choice { padding: 4px 12px; overflow-wrap: anywhere; }
 #native-context-choice label { display: inline-flex; align-items: center; gap: 5px; }

@@ -895,6 +895,28 @@ function refineSelectionContext(full, start, end) {
   if (utf8len(draftAfter) > REFINE_DRAFT_LIMIT) draftAfter = utf8Head(draftAfter, REFINE_DRAFT_LIMIT - utf8len('…')) + '…';
   return { draftBefore, draftAfter };
 }
+// The passage Refine cleans: the box's selection, or the whole box when nothing is selected.
+function refineSelection(box) {
+  const full = box.value;
+  let a = box.selectionStart, b = box.selectionEnd;
+  const usingSel = a != null && b != null && b > a;
+  if (!usingSel) { a = 0; b = full.length; }
+  return { full, a, b, usingSel, target: full.substring(a, b) };
+}
+// @beacon[
+//   id=opc-pane@refineRequest,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The one PC Refine request assembly (chat history, draft-before/after of a selection, prompt parts, dictionary) through opcRefineCore.buildRequest; refine() sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+// ]
+function refineRequest(full, a, b, usingSel, ctx) {
+  const history = ctx && ctx.text.trim() ? ctx.text : '';
+  // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
+  const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
+  const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
+  return opcRefineCore.buildRequest({ transcription: full.substring(a, b), parts: part, history,
+    draftBefore, draftAfter, dictionaryTerms: dictTerms() });
+}
 function ensureKey(p) {
   let key = ls.get(K.key[p]);
   if (!key) {
@@ -961,7 +983,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter uses the shared request/provider core with live cancel/+30s; retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s; retain context and 256 KiB selection-side guards plus full-original recovery and apply only complete output into unchanged input.,
 // ]
 async function refine() {
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return; }
@@ -970,12 +992,8 @@ async function refine() {
   const frozen = freezeRefineTarget(), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
-  const full = box.value;
+  const { full, a, b, usingSel, target } = refineSelection(box);
   if (!full.trim()) return status('nothing to refine', 'err');
-  let a = box.selectionStart, b = box.selectionEnd;
-  const usingSel = a != null && b != null && b > a;
-  if (!usingSel) { a = 0; b = full.length; }
-  const target = full.substring(a, b);
   if (!target.trim()) return status('the selection is empty', 'err');
   const p = getProvider(), model = getModel(p);
   const apiKey = ensureKey(p);
@@ -1000,12 +1018,8 @@ async function refine() {
       $('ctx-info').textContent = kb(ctx.bytes) + ' · ' + ctx.turns + ' prose turns · ' + (usingSel ? 'conversation context read' : 'submitted context') + replayExclusions(ctx);
     }
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    const history = ctx && ctx.text.trim() ? ctx.text : '';
-    // Chat history (already sent) and the unsent draft around a selection are separate read-only blocks.
-    const { draftBefore, draftAfter } = usingSel ? refineSelectionContext(full, a, b) : { draftBefore: '', draftAfter: '' };
-    const part = Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)]));
-    const request = opcRefineCore.buildRequest({ transcription: target, parts: part, history,
-      draftBefore, draftAfter, dictionaryTerms: dictTerms() });
+    const request = refineRequest(full, a, b, usingSel, ctx);
+    const { history, draftBefore, draftAfter } = request;
     status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
@@ -1049,6 +1063,29 @@ function showCost(cost, estimated, ms) {
   if (typeof cost === 'number' && !isNaN(cost)) { total += cost; ls.set(K.totalCost, String(total)); }
   const c = typeof cost === 'number' ? (estimated ? '~$' : '$') + (cost < 0.01 ? cost.toFixed(5) : cost.toFixed(4)) : '—';
   $('cost-info').textContent = 'last: ' + c + ' · ' + (ms / 1000).toFixed(1) + 's   total: $' + total.toFixed(2);
+}
+
+// @beacon[
+//   id=opc-pane@showRefineView,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The Refine-context View dialog: reads the context as Refine would, then shows the chat history with the draft before/after the selection, or the Full prompt from refineRequest (exactly what refine() sends); opens scrolled to the end; sends nothing.,
+// ]
+async function showRefineView() {
+  const ctx = state.backend === 'claude' ? await refreshContext(false) : state.ctx || (await refreshContext(false));
+  const noContext = state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true';
+  const missing = state.backend === 'claude' ? (noContext ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
+  const { full, a, b, usingSel, target } = refineSelection($('transcript'));
+  const request = refineRequest(full, a, b, usingSel, ctx), p = getProvider();
+  $('ctx-dialog').showModal(); // Escape closes a modal dialog natively.
+  opcRefineView.render($('ctx-body'), {
+    mode: state.refineViewMode, history: ctx ? ctx.text : null, historyNote: missing,
+    historyDetail: ctx ? ctx.turns + (state.backend === 'claude' ? ' prose turns' : ' turns (' + ctx.users + ' yours)') + ' · read ' + ctx.at.toLocaleTimeString() + replayExclusions(ctx) : '',
+    usingSelection: usingSel, draftBefore: request.draftBefore, draftAfter: request.draftAfter,
+    // A required context that could not be read blocks Refine, so there is no prompt to show.
+    request: state.backend === 'claude' && !ctx && !noContext ? null : request, promptNote: missing,
+    promptDetail: PROVIDERS[p].label + ' · ' + getModel(p) + ' · thinking ' + getThink() + (target.trim() ? '' : ' · nothing to refine yet'),
+  }, { historyId: 'ctx-pre', onMode: (mode) => { state.refineViewMode = mode; } });
 }
 
 // ---------------------------------------------------------------- Native Manager (separate from OpenCode)
@@ -2164,14 +2201,7 @@ function wire() {
     if (state.refineAbort) { state.refineAbort.reason_ = 'context'; state.refineAbort.abort(); }
     renderTarget();
   };
-  $('ctx-view').onclick = async () => {
-    const ctx = state.backend === 'claude' ? await refreshContext(false) : state.ctx || (await refreshContext(false));
-    $('ctx-pre').textContent = ctx ? ctx.text : state.backend === 'claude' ?
-      (ls.get(K.nativeNoContext, 'false') === 'true' ? 'Conversation context omitted by explicit choice' : 'Context unavailable; required-context Refine is blocked') : '(no session)';
-    $('ctx-dialog').showModal();
-    // The newest context is at the end: open on it. (Escape closes a modal dialog natively.)
-    const pre = $('ctx-pre'); if (pre) pre.scrollTop = pre.scrollHeight || 0;
-  };
+  $('ctx-view').onclick = showRefineView;
   $('ctx-close').onclick = () => $('ctx-dialog').close();
   document.addEventListener('keydown', (e) => {
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter

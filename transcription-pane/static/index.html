@@ -160,9 +160,9 @@
     <div class="row small"><button id="import-btn" class="mini">Import</button><span id="import-note" class="dim"></span></div>
   </details>
 
-  <dialog id="ctx-dialog">
-    <div class="row"><strong>Context Refine will send</strong><span class="spacer"></span><button id="ctx-close" class="mini">close</button></div>
-    <pre id="ctx-pre"></pre>
+  <dialog id="ctx-dialog" aria-labelledby="ctx-title">
+    <div class="row"><strong id="ctx-title">What Refine will send</strong><span class="spacer"></span><button id="ctx-close" class="mini">close</button></div>
+    <div id="ctx-body"></div>
   </dialog>
   <dialog id="recovery-dialog">
     <div class="row"><strong>Recent originals</strong><span class="spacer"></span><button id="recovery-close" class="mini">close</button></div>
@@ -184,6 +184,7 @@
 
   <script src="refine-defaults.js"></script>
   <script src="refine-core.js"></script>
+  <script src="refine-view.js"></script>
   <script src="app.js"></script>
   <script src="tool-record-text.js"></script>
   <script src="vendor/marked.umd.js"></script>

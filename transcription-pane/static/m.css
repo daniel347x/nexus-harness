@@ -163,13 +163,22 @@ button:disabled { opacity: .5; cursor: default; }
 /* Refine-done cue: the box sits low on the screen, so a green ring (your colour) says it changed. */
 #m-draft.m-refined { border-color: var(--you-accent); box-shadow: 0 0 0 3px rgba(63,207,122,.3), 0 0 18px rgba(63,207,122,.25); animation: m-refined 1.4s ease-out; }
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }
-.m-compose-footer { display: flex; gap: 6px; }
+.m-compose-footer { position: relative; display: flex; gap: 6px; }
 #m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
 #m-actions button { flex: 1 1 0; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #m-refine { border-color: #4a6ea8; background: #23375a; }
 #m-refine[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
-#m-recheck { flex-grow: .9; font-size: 14px; font-weight: 500; color: var(--dim); }
 #m-send { border-color: #3f9e6a; background: #1f4d37; }
+/* ⋯ More: the rarely used actions (what Refine sends, Re-check settings) in a small menu that
+   opens above the row; it still keeps Refine and Send apart. */
+#m-actions #m-more { flex: 0 0 46px; padding: 0; display: grid; place-items: center; color: var(--dim); }
+#m-more svg { width: 20px; height: 20px; }
+#m-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+#m-more-menu { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+#m-more-menu button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }
+#m-more-menu button:active { background: #283d5b; }
+#m-more-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-status, #m-release { font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
 #m-status:empty, #m-release:empty { display: none; }
 #m-release p { margin: 0; }
@@ -233,3 +242,32 @@ body[data-keyboard="true"] #m-composer.m-maximized-panel { padding-bottom: 6px; 
 #m-composer.m-maximized-panel #m-draft { flex: 1 1 0; height: auto; max-height: none; min-height: 0; }
 #m-composer.m-maximized-panel #m-actions button { height: 38px; font-size: 14px; }
 #m-composer.m-maximized-panel .m-max { height: 38px; }
+
+/* What Refine sends (⋯ menu): the shared refine-view.js body as a full-screen sheet over every
+   view; the chat history fills it, an empty draft side is one line, Close returns. */
+body.m-sheet-open { overflow: hidden; }
+#m-refine-sheet { position: fixed; z-index: 40; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+  display: flex; flex-direction: column; gap: 8px; background: #151922;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#m-rv-title { flex: none; margin: 0; font-size: 17px; font-weight: 650; white-space: nowrap; }
+#m-rv-close { flex: none; padding: 7px 14px; font-size: 15px; }
+#m-rv-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-rv-body .rv-switch { flex: none; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
+#m-rv-body .rv-switch button { flex: 1; padding: 6px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
+#m-rv-body .rv-switch button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
+.rv-context, .rv-prompt { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.rv-prompt { gap: 4px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.rv-pane { min-height: 0; display: flex; flex-direction: column; gap: 3px; }
+.rv-history { flex: 1 1 auto; }
+.rv-draft { flex: 0 0 auto; }
+.rv-cap { flex: none; display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12.5px; color: var(--dim); }
+.rv-cap strong { flex: none; font-size: 12px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: #9aa6b8; }
+.rv-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rv-whole { display: block; font-size: 13px; line-height: 1.35; color: var(--faint); }
+.rv-text { margin: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px;
+  background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; -webkit-user-select: text; user-select: text; }
+.rv-history .rv-text { flex: 1 1 auto; }
+.rv-draft .rv-text { max-height: 22vh; max-height: 22svh; }
+.rv-prompt .rv-text { flex: none; overflow: visible; }
+.rv-prompt .rv-text + .rv-cap { margin-top: 10px; }
+.rv-note { font: 14px/1.45 system-ui, -apple-system, sans-serif; color: var(--dim); }

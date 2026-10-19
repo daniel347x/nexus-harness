@@ -8,8 +8,8 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,previews,records]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js',
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
@@ -92,7 +92,7 @@
           if(fixture.contextFailure)return new Response(JSON.stringify(env({status:'incomplete-context',error:'replay still draining'})),{status:409});
           const t=[fixture.A,fixture.B].find(t=>t.targetRef===q.targetRef);
           data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:fixture.contextMismatch?'different':t.executionId,
-            generation:t.generation,text:'[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'});
+            generation:t.generation,text:'[USER] Context for '+t.title+'\\n[ASSISTANT] buildContext handles [ap:ABC123].'+(fixture.longContext?'\\n[ASSISTANT] More context, line by line.'.repeat(300):''),turns:2});
         }else if(u.pathname==='/api/claude/reconnect'){
           fixture.reconnects.push(body);const t=target(body),old=t.generation;
           t.generation++;t.targetRef='reconnected-'+t.uuid;t.lifecycle='live';t.capabilities={nativeInput:true,controls:true,reconnect:true};
@@ -123,16 +123,17 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
     const el=id=>d.getElementById('m-'+id),edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
-    check('actual production script order and four normal actions after Dan added Paste, Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/m.js')&&
+    check('actual production script order; four row buttons: Paste, Refine, ⋯ (What Refine sends, Re-check settings), Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/refine-view')&&html.indexOf('/refine-view')<html.indexOf('/m.js')&&
       html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/tool-reading')&&html.indexOf('/tool-reading')<html.indexOf('/m.js')&&
-      [...el('actions').querySelectorAll('button')].map(n=>n.textContent).join('|')==='Paste|Refine|Re-check|Send'&&el('recheck').title.startsWith('Re-check settings'));
+      [...el('actions').querySelectorAll('button')].map(n=>n.id).join('|')==='m-paste|m-refine|m-more|m-send'&&el('recheck').title.startsWith('Re-check settings')&&
+      el('more-menu').contains(el('recheck'))&&el('more-menu').hidden&&el('more').getBoundingClientRect().width<el('refine').getBoundingClientRect().width);
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
     el('managers').children[0].click();await until(()=>el('messages').querySelector('table'));
@@ -422,6 +423,47 @@
       box.value===fullPaste.slice(0,range[0])+'Use [ap:ABC123] and buildContext.'+fullPaste.slice(range[1])&&el('original').value===fullPaste&&
       !/TOOL_SECRET|THINKING_SECRET/.test(phoneFixture.providers.at(-1).messages.at(-1).content));
     check('refined replacement remains the selected passage, as on desktop',box.value.slice(box.selectionStart,box.selectionEnd)==='Use [ap:ABC123] and buildContext.');
+
+    // ⋯ → What Refine sends: the shared Refine-context View as a full-screen sheet.
+    phoneFixture.longContext=true;edit('Draft before.\n\nSELECTED passage\n\nDraft after.');box.focus();box.setSelectionRange(15,31);
+    const touchDown=id=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el(id).dispatchEvent(e);return e.defaultPrevented;};
+    const moreKept=touchDown('more');el('more').click();
+    check('⋯ keeps the editor range and opens a small menu just above the row: What Refine sends, Re-check settings',moreKept&&d.activeElement===box&&
+      box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-refine-view|m-recheck'&&
+      el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
+    const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
+    const rv=sel=>d.querySelector('#m-rv-body '+sel);
+    await until(()=>rv('.rv-history .rv-text')?.textContent.includes('More context'));
+    const sheet=el('refine-sheet'),hist=rv('.rv-history .rv-text');
+    check('What Refine sends: a full-screen sheet on this Manager’s Refine context (same 50 KiB read), opened at the bottom, keyboard closed',viewKept&&!sheet.hidden&&
+      el('more-menu').hidden&&sheet.getBoundingClientRect().height>=w.innerHeight-1&&sheet.getBoundingClientRect().top<=0&&d.activeElement!==box&&
+      phoneFixture.contexts.length===contextsBefore+1&&phoneFixture.contexts.at(-1).targetRef===A.targetRef&&phoneFixture.contexts.at(-1).budgetBytes==='51200'&&
+      hist.textContent.startsWith('[USER] Context for Newest Manager')&&hist.scrollHeight>hist.clientHeight&&hist.scrollHeight-hist.scrollTop-hist.clientHeight<=2&&
+      el('rv-for').textContent==='Newest Manager'&&rv('.rv-history .rv-detail').textContent.endsWith('2 prose turns'));
+    check('the unselected draft before and after the selection are their own short panes; history keeps most of the screen',
+      rv('.rv-before .rv-text')?.textContent==='Draft before.\n\n'&&rv('.rv-after .rv-text')?.textContent==='\n\nDraft after.'&&
+      hist.getBoundingClientRect().height>w.innerHeight*.45&&rv('.rv-before').getBoundingClientRect().height<120);
+    rv('.rv-switch [data-mode="prompt"]').click();
+    const shownPrompt=[...d.querySelectorAll('#m-rv-body .rv-prompt .rv-text')].map(n=>n.textContent),promptScroller=rv('.rv-prompt');
+    check('Full prompt: the system prompt and the user message, opened at the end; the View sends nothing',rv('.rv-context').hidden&&!promptScroller.hidden&&
+      shownPrompt.length===2&&shownPrompt[0]==='Imported system'&&shownPrompt[1].includes('<chat-history>')&&shownPrompt[1].includes('<draft-before>')&&
+      promptScroller.scrollHeight>promptScroller.clientHeight&&promptScroller.scrollHeight-promptScroller.scrollTop-promptScroller.clientHeight<=2&&
+      rv('.rv-prompt .rv-whole').textContent==='OpenRouter · fixture/model · thinking medium'&&phoneFixture.providers.length===sentBeforeView);
+    el('rv-close').click();
+    check('Close returns to the same draft and selection',sheet.hidden&&!d.body.classList.contains('m-sheet-open')&&box.value==='Draft before.\n\nSELECTED passage\n\nDraft after.'&&
+      box.selectionStart===15&&box.selectionEnd===31);
+    await click('refine',()=>!api.state.refineAbort&&box.classList.contains('m-refined'));
+    const refinedMessages=phoneFixture.providers.at(-1).messages;
+    check('the Full prompt is exactly what Refine then sends',phoneFixture.providers.length===sentBeforeView+1&&refinedMessages[0].content===shownPrompt[0]&&refinedMessages[1].content===shownPrompt[1]);
+    phoneFixture.longContext=false;phoneFixture.contextFailure=true;box.setSelectionRange(0,0);await api.refineView();
+    check('a failed context read says so, and Refine would not run: no prompt is shown; it reopens in the mode last chosen',!sheet.hidden&&
+      rv('.rv-history .rv-note').textContent.includes('replay still draining')&&!rv('.rv-prompt').hidden&&rv('.rv-prompt .rv-note').textContent.includes('Refine does not run')&&!rv('.rv-before'));
+    phoneFixture.contextFailure=false;rv('.rv-switch [data-mode="context"]').click();
+    check('with nothing selected the whole box is the passage: one line, no draft panes',!!rv('.rv-context .rv-whole')&&!rv('.rv-after'));
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));check('Escape closes the View',sheet.hidden);
+    el('more').click();d.body.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+    check('a tap outside closes the ⋯ menu',el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='false');
     const repeated=await paste('repeat repeat',7,13,'repeat',{beforeOnly:true});
     check('paste is positional even for identical replacement text and beforeinput-only paste',box.value==='repeat repeat'&&box.selectionStart===7&&box.selectionEnd===13&&repeated==='repeat');
     await paste('start\n',6,6,'next thought');
@@ -510,8 +552,10 @@
     check('edit interleaved during reconnect prevents Send, retaining changed draft',box.value==='Changed during reconnect.'&&phoneFixture.posts.length===reconnectPosts);
     await api.selectManager(A.executionId);phoneFixture.hold=true;edit('Held by host.');await api.send();
     check('positive settings refusal preserves host reason and full text',box.value==='Held by host.'&&el('status').textContent.includes('host settings held')&&!el('recheck').disabled);
-    const controls=phoneFixture.controls.length;await click('recheck',()=>!api.state.checking&&phoneFixture.controls.length===controls+1);
-    check('Re-check is one fresh get_settings and matching readback opens stale hold',phoneFixture.controls.length===controls+1&&phoneFixture.controls.at(-1).operation==='get_settings'&&
+    const controls=phoneFixture.controls.length;el('more').click();const menuOpened=!el('more-menu').hidden;
+    await click('recheck',()=>!api.state.checking&&phoneFixture.controls.length===controls+1);
+    check('Re-check (⋯ → Re-check settings) is one fresh get_settings, closes the menu, and matching readback opens stale hold',menuOpened&&el('more-menu').hidden&&
+      phoneFixture.controls.length===controls+1&&phoneFixture.controls.at(-1).operation==='get_settings'&&
       !!phoneFixture.controls.at(-1).requestId&&!phoneFixture.hold&&el('status').textContent.includes('verified, Send is open'));
     await api.send();check('Send after Re-check succeeds and clears exact draft',box.value==='');
     edit('Storage failure keeps me.');phoneFixture.failStorage=(op,key)=>op==='set'&&key.startsWith('pane_m_v1:send:');const storageSends=phoneFixture.posts.length;await api.send();phoneFixture.failStorage=null;

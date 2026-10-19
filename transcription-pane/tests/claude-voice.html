@@ -10,7 +10,7 @@
   try {
     const base=new URL('../static/',location.href), read=async name=>(await fetch(new URL(name,base))).text();
     const [html,app,defaults,refineCore,inspector]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','tool-inspector.js'].map(read));
-    const reading=await read('tool-reading.js');
+    const reading=await read('tool-reading.js');const refineView=await read('refine-view.js');
     const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
     const mock=`
       window.fixture={providers:[],contextReads:0,targetReads:0,copied:[],errors:[],failContext:false,replaceSource:false,defer:false,release:null};
@@ -53,7 +53,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,K,refine,send,renderTarget,invalidateTarget,draftChanged,readOriginals,wire,refreshContext}; wire();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(resolve=>frame.onload=resolve); await sleep(60);
     const w=frame.contentWindow,d=w.document,f=w.fixture,el=id=>d.getElementById(id),box=el('transcript');
     f.api.state.backend='claude';f.api.state.claudeTarget={...f.target};f.api.renderTarget();
@@ -70,6 +70,27 @@
     check('native metric absent, no borrowed OpenCode cache',el('cache-info').textContent.includes('—'));
     el('ctx-view').click();await sleep(30);
     check('real context view displays exactly the reader text',el('ctx-pre').textContent===f.context);el('ctx-dialog').close();
+    const rv=sel=>d.querySelector('#ctx-body '+sel),rvAll=sel=>[...d.querySelectorAll('#ctx-body '+sel)];
+    box.value='draft before\n\nselected words\n\ndraft after';box.setSelectionRange(14,28);const viewSent=f.providers.length;
+    el('ctx-view').click();await sleep(30);
+    check('View: chat history, then the unselected draft before and after the selection, each its own pane',el('ctx-pre').textContent===f.context&&
+      rv('.rv-before .rv-text')?.textContent==='draft before\n\n'&&rv('.rv-after .rv-text')?.textContent==='\n\ndraft after'&&rv('.rv-prompt').hidden&&
+      rv('.rv-switch [data-mode="context"]').getAttribute('aria-checked')==='true');
+    rv('.rv-switch [data-mode="prompt"]').click();await sleep(10);
+    const shown=rvAll('.rv-prompt .rv-text').map(n=>n.textContent),scroller=rv('.rv-prompt');
+    check('View: Full prompt shows the system prompt and the user message, scrolled to the end, sending nothing',rv('.rv-context').hidden&&!scroller.hidden&&
+      shown.length===2&&shown[1].includes('<draft-before>')&&shown[1].includes('selected words')&&scroller.scrollHeight>scroller.clientHeight&&
+      scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<=2&&rv('.rv-switch').getBoundingClientRect().height>=16&&f.providers.length===viewSent);
+    el('ctx-dialog').close();await f.api.refine();
+    check('View: the Full prompt is exactly the request Refine then sends',f.providers.length===viewSent+1&&f.providers[viewSent].system===shown[0]&&f.providers[viewSent].messages[0].content===shown[1]);
+    box.value='selected first\n\nafter it';box.setSelectionRange(0,14);el('ctx-view').click();await sleep(30);
+    check('View: reopens in the mode last chosen',!rv('.rv-prompt').hidden&&rv('.rv-switch [data-mode="prompt"]').getAttribute('aria-checked')==='true');
+    rv('.rv-switch [data-mode="context"]').click();await sleep(10);
+    check('View: an empty draft side is one short line with no text box',rv('.rv-before').classList.contains('rv-empty')&&!rv('.rv-before .rv-text')&&
+      rv('.rv-before').getBoundingClientRect().height<30&&rv('.rv-after .rv-text')?.textContent==='\n\nafter it');
+    el('ctx-dialog').close();box.setSelectionRange(0,0);el('ctx-view').click();await sleep(30);
+    check('View: with no selection Refine cleans the whole box, said in one line instead of draft panes',!!rv('.rv-whole')&&!rv('.rv-before')&&!rv('.rv-after'));
+    el('ctx-dialog').close();
     box.value='retained outage';box.setSelectionRange(0,0);const n=f.providers.length;f.failContext=true;
     await f.api.refine();
     check('required context outage blocks provider, retains full text/original',f.providers.length===n&&box.value==='retained outage'&&f.api.readOriginals()[0].text===box.value);

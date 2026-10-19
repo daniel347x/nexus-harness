@@ -994,9 +994,23 @@ Refine entry points (the button and Alt+R / Alt+Shift+R) take this path. Whitesp
 **Bounds:** chat history keeps its own configured budget (⚙, default 50 KiB), exactly as for whole-box Refine; the
 draft never shares it. Each draft side is sent **whole** up to a **256 KiB** UTF-8 ceiling; past it, the side keeps
 the end nearest the selection (the before-side's tail, the after-side's head) with a `…` marker, counted in the
-bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row /
-**view** still describe conversation history; the running Refine status reports the chat-history and both draft
-sizes. Four editable prompt parts and saved overrides remain unchanged; restore the system default (and the
+bound and never splitting a Unicode code point. The selected transcription is always sent whole. The context row
+describes conversation history; the running Refine status reports the chat-history and both draft sizes.
+
+The context row's **view** button opens the **Refine-context View**, which shows what Refine would send without
+sending anything. It reads the context the way Refine does and opens scrolled to the end. A switch at its top offers
+two modes:
+- **Context:** the chat history (with its size, turns and read time), then **Draft before the selection** and
+  **Draft after the selection**, each in its own pane, exactly as Refine sends them (cropped the same way). An
+  empty side is one short line, and with no selection one line says the whole box is the passage.
+- **Full prompt:** the system prompt and the user message, start to finish, with the provider, model and thinking
+  level above them. The user message holds the filled-in context, the protected terms, the selected passage and
+  the final fence. They come from `refineRequest`, the same function whose output `refine()` sends, so the view
+  cannot drift from the request.
+
+The View reopens in the mode you last chose. When a required Claude context cannot be read, it shows why and
+offers no prompt, because Refine would not run. The phone page draws the same view through the shared
+`static/refine-view.js` (⋯ → **What Refine sends**). Four editable prompt parts and saved overrides remain unchanged; restore the system default (and the
 chat-history preamble, if overridden) to adopt the new rules. Activate after merge with a pane page reload only; no
 server restart.
 
@@ -1259,7 +1273,7 @@ replace the PC's held inspector, and no collapsed tool fetches a body. The exist
 and all phone/Claude origin refusals are unchanged.
 
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
-It is not the desktop pane: no full held-tool inspector, Refine-context View, native model controls, New Manager,
+It is not the desktop pane: no full held-tool inspector, native model controls, New Manager,
 push notifications or offline/service-worker mode.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
@@ -1307,8 +1321,10 @@ itself. The maximized text box follows the keyboard-visible viewport, keeping it
 the iPhone keyboard. Outside maximize, the text box grows with its text up to about a third of
 the screen.
 
-Dictate/type in the box, then use the four normal buttons, **Paste · Refine · Re-check · Send**
-(Send last, away from Refine):
+Dictate/type in the box, then use the button row, **Paste · Refine · ⋯ · Send**, with the text
+box's maximize icon after it. Send is last, and the small ⋯ keeps it away from Refine. ⋯ opens a
+small menu above the row with the two rarely used actions, **What Refine sends** and **Re-check
+settings**. It closes on a choice or a tap elsewhere.
 
 - **Paste** reads the clipboard directly from your tap and selects exactly the pasted passage for
   Refine, without opening the keyboard. At a cursor it pastes there. When text is selected (the
@@ -1342,7 +1358,15 @@ Dictate/type in the box, then use the four normal buttons, **Paste · Refine · 
   conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send. **Send receipts** retains the outcomes.
-- **Re-check** (settings) makes one read-only `get_settings` request, even while busy or held on
+- **⋯ → What Refine sends** is the desktop's Refine-context View on a full-screen sheet. It reads
+  this Manager's conversation context as Refine does (the same 50 KiB read and checks) and opens
+  scrolled to the bottom. **Context** shows the chat history, then the unselected draft before
+  and after the selection, each in its own pane; an empty side is one line. **Full prompt** shows
+  the system prompt and user message exactly as Refine would send them, built by the same
+  function as the real request. The keyboard closes while you read, and **Close** (or Escape)
+  returns to the same draft and selection. It sends nothing and needs no key. A failed context
+  read is shown, with no prompt, since Refine would not run.
+- **⋯ → Re-check settings** makes one read-only `get_settings` request, even while busy or held on
   settings, to show the applied model/thinking and clear a matching stale host hold. It sets
   nothing. The status says Send is open, still held (the host's reason), or did not verify.
 
@@ -1408,7 +1432,9 @@ scrolling inside the reader, never the page), thinking, ↓ Latest,
 the growing text box, all four real buttons (Paste placement and selection included), selection
 Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
-read-only Re-check, the three maximize views and the Context view (the sliding view row, gauges
+the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom, the draft panes,
+a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
+views and the Context view (the sliding view row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
 inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
@@ -1419,8 +1445,11 @@ configured Serve headers and refused with remote OFF, plus the usage cache's sin
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool (an Edit's Readable
 input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
-refined passage, each maximize view, Context, and Programs before, after one and after two taps
-of its control, from the offline fixture `phone-ui-demo.html`.
+refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, Context, and
+Programs before, after one and after two taps of its control, from the offline fixture
+`phone-ui-demo.html`. On the desktop, `claude-voice.html` checks the Refine-context View's
+draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`
+checks that it opens at the newest context.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture

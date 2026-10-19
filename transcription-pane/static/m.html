@@ -36,10 +36,14 @@
             <div id="m-actions">
               <button id="m-paste" type="button">Paste</button>
               <button id="m-refine" type="button">Refine</button>
-              <button id="m-recheck" type="button" title="Re-check settings: read the Manager's applied model and thinking">Re-check</button>
+              <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: what Refine sends, Re-check settings" title="More: what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
               <button id="m-send" type="button">Send</button>
             </div>
             <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+            <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
+              <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
+              <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
+            </div>
           </div>
           <div id="m-status" role="status" aria-live="polite"></div>
           <div id="m-release"></div>
@@ -78,6 +82,11 @@
       <details><summary>Send receipts</summary><div id="m-receipts"></div></details>
       <div id="m-unreadable"></div>
     </section>
+    <section id="m-refine-sheet" role="dialog" aria-modal="true" aria-labelledby="m-rv-title" hidden>
+      <div class="m-bar"><h2 id="m-rv-title">What Refine sends</h2><span id="m-rv-for" class="m-caption"></span>
+        <button id="m-rv-close" type="button" class="m-small">Close</button></div>
+      <div id="m-rv-body"></div>
+    </section>
   </main>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>
@@ -87,6 +96,7 @@
   <script src="/tool-reading.js"></script>
   <script src="/refine-defaults.js"></script>
   <script src="/refine-core.js"></script>
+  <script src="/refine-view.js"></script>
   <script src="/m.js"></script>
 </body>
 </html>

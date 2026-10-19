@@ -10,7 +10,7 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null,
+    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0};
@@ -767,20 +767,42 @@ const phoneManager = (() => {
         (saved ? '' : ' Browser storage failed; some settings are only on this page.'),!saved,'setup-status');
     } catch (e) { notice('Import not applied: '+e.message,true,'setup-status'); }
   }
+  // The passage Refine cleans: the selection, or the whole box when nothing is selected.
+  function refinePassage(box) {
+    const original=box.value, usingSelection=box.selectionEnd > box.selectionStart;
+    const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
+    return {original,usingSelection,start,end,transcription:original.slice(start,end)};
+  }
+  // The selected Manager's main conversation (50 KiB), read and checked as Refine requires it.
+  async function refineContext(t, revision, signal) {
+    const ctx=await request('/api/claude/context?'+new URLSearchParams({targetRef:t.targetRef,targetRevision:revision,budgetBytes:51200}),undefined,{signal});
+    if (ctx.status !== 'stored' || ctx.source !== 'host' || ctx.targetRef !== t.targetRef || ctx.executionId !== t.executionId ||
+        ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main'))
+      throw new Error('Selected Manager context mismatch; text kept');
+    return ctx;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRefineRequest,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one phone Refine request assembly (chat history, draft before/after a selection, dictionary, prompt parts) through opcRefineCore.buildRequest; phoneRefine sends it and the Refine-context View's Full prompt shows it, so the two never drift.,
+  // ]
+  function refineRequest(passage, history) {
+    const {original,usingSelection,start,end,transcription}=passage;
+    return opcRefineCore.buildRequest({transcription,history,dictionaryTerms:dictionary(),parts:parts(),
+      draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : ''});
+  }
   // @beacon[
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selection-or-whole-box Refine retains the full original and Manager context, delegates history/draft/dictionary assembly and provider completion to opcRefineCore, then splices complete unchanged-input output and lights the editor.,
+  //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore, then splices complete unchanged-input output and lights the editor.,
   // ]
   async function phoneRefine() {
     $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return; }
-    const box=$('draft'), original=box.value, t=state.target, selection=state.selectionRevision;
+    const box=$('draft'), passage=refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision;
     if (!original.trim()) return notice('Nothing to Refine.');
-    const usingSelection=box.selectionEnd > box.selectionStart;
-    const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
-    const transcription=original.slice(start,end);
     if (!transcription.trim()) return notice('The selection is empty; text kept.');
     if (!registered(t)) return notice('Choose a Manager for its conversation context; text kept.',true);
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
@@ -788,15 +810,10 @@ const phoneManager = (() => {
     const backupNote=retainOriginal(original), controller=new AbortController(); state.refineAbort=controller; $('refine').textContent='Cancel'; $('refine').dataset.busy='true';
     notice('Reading this Manager’s context…'+(backupNote ? ' '+backupNote : ''));
     try {
-      const revision=selection;
-      const ctx=await request('/api/claude/context?'+new URLSearchParams({targetRef:t.targetRef,targetRevision:revision,budgetBytes:51200}),undefined,{signal:controller.signal});
-      if (ctx.status !== 'stored' || ctx.source !== 'host' || ctx.targetRef !== t.targetRef || ctx.executionId !== t.executionId ||
-          ctx.generation !== t.generation || ctx.targetRevision !== revision || typeof ctx.text !== 'string' || (ctx.scope && ctx.scope !== 'main'))
-        throw new Error('Selected Manager context mismatch; text kept');
+      const ctx=await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
       if (state.selected !== t.executionId || selection !== state.selectionRevision || box.value !== original) throw new Error('Manager or text changed; Refine not applied');
-      const requestText=opcRefineCore.buildRequest({transcription,history:ctx.text,dictionaryTerms:dictionary(),parts:parts(),
-        draftBefore:usingSelection ? original.slice(0,start) : '',draftAfter:usingSelection ? original.slice(end) : ''});
+      const requestText=refineRequest(passage,ctx.text);
       notice('Refining with this Manager’s context and your dictionary…'+(backupNote ? ' '+backupNote : ''));
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking:setting('refine_think_level','medium'),
         system:requestText.system,user:requestText.user,signal:controller.signal});
@@ -826,6 +843,42 @@ const phoneManager = (() => {
         'Settings re-check did not verify: '+(r.disclosure || r.state || 'no readback')+' · try again',!r.applied || !!r.blocks_send);
     } catch (e) { notice('Settings re-check failed: '+e.message+' · nothing was changed',true); }
     finally { state.checking=false; await observeState(); renderState(); }
+  }
+  // ⋯ More: the rarely used actions in a small menu above the button row.
+  function setMoreMenu(open) {
+    $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
+  }
+  function closeRefineView() {
+    state.refineViewSeq++; $('refine-sheet').hidden=true; document.body.classList.remove('m-sheet-open');
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRefineView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone Refine-context View (⋯ → What Refine sends): a full-screen sheet drawn by the shared refine-view.js over this Manager's context read exactly as Refine reads it, with the draft before/after the selection, or the Full prompt from refineRequest; opens at the end, sends nothing.,
+  // ]
+  async function phoneRefineView() {
+    setMoreMenu(false);
+    const box=$('draft'), passage=refinePassage(box), t=state.target, revision=state.selectionRevision, seq=++state.refineViewSeq, p=provider();
+    $('refine-sheet').hidden=false; document.body.classList.add('m-sheet-open'); box.blur(); // reading, not typing
+    text($('rv-for'),t?.title || '');
+    const label=$('provider').querySelector('option[value="'+p+'"]')?.textContent || p;
+    const paint=(ctx, note)=>{
+      if (seq !== state.refineViewSeq) return; // closed, or opened again meanwhile
+      let built=null, failure='';
+      try { built=refineRequest(passage,ctx ? ctx.text : ''); } catch (e) { failure='Refine would stop here: '+e.message; }
+      opcRefineView.render($('rv-body'),{mode:state.refineViewMode,history:ctx ? ctx.text : null,historyNote:note,
+        historyDetail:Number.isSafeInteger(ctx?.turns) ? ctx.turns+' prose turns' : '',usingSelection:passage.usingSelection,
+        draftBefore:built ? built.draftBefore : passage.original.slice(0,passage.start),draftAfter:built ? built.draftAfter : passage.original.slice(passage.end),
+        // Refine never runs without this Manager's context, so without it there is no prompt to show.
+        request:ctx ? built : null,promptNote:ctx ? failure : note,
+        promptDetail:label+' · '+model(p)+' · thinking '+setting('refine_think_level','medium')+(passage.transcription.trim() ? '' : ' · nothing to refine yet')},
+        {onMode:mode=>{state.refineViewMode=mode;}});
+    };
+    if (!registered(t)) return paint(null,'Choose a Manager: Refine reads its conversation as context.');
+    paint(null,'Reading this Manager’s context…');
+    try { paint(await refineContext(t,revision)); }
+    catch (e) { paint(null,'Context not read: '+e.message+'. Refine does not run without it; close and open this view to read again.'); }
   }
   // Context view: the desktop's context gauge for each live Manager (and the selected one), and
   // Dan's subscription allotments from the pane's cached `oc.sh usage --json` reading.
@@ -991,7 +1044,7 @@ const phoneManager = (() => {
     } finally { state.pollBusy=false; }
   }
   function showPhoneView(view) {
-    setMaximized(null);
+    setMaximized(null); setMoreMenu(false);
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     for (const name of ['chat','programs','context']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
@@ -1077,13 +1130,13 @@ const phoneManager = (() => {
       setTimeout(()=>{if (box.value === value && state.draftRevision === revision) box.setSelectionRange(before.start,end);},0);
     });
     // A touch on either action must not discard Safari's textarea range before its click.
-    for (const action of ['paste','refine','draft-max']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
+    for (const action of ['paste','refine','draft-max','more','refine-view']) $(action).addEventListener('pointerdown',event=>{if (document.activeElement === box) event.preventDefault();});
   }
   // @beacon[
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires four actions, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1099,7 +1152,17 @@ const phoneManager = (() => {
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
-    $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend); $('recheck').addEventListener('click',phoneRecheck);
+    $('refine').addEventListener('click',phoneRefine); $('send').addEventListener('click',phoneSend);
+    $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
+    $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
+    $('refine-view').addEventListener('click',()=>void phoneRefineView());
+    $('rv-close').addEventListener('click',closeRefineView);
+    // The menu closes on any tap outside it; Escape closes the menu, then the View.
+    document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
+    document.addEventListener('keydown',event=>{
+      if (event.key !== 'Escape') return;
+      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-sheet').hidden) closeRefineView();
+    });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
@@ -1118,7 +1181,7 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,state};
 })();
 

@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|context|programs|programs-max|programs-collapsed|programs-running -->
+     ?shot=chat|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|context|programs|programs-max|programs-collapsed|programs-running -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -10,10 +10,10 @@
   const shot=new URLSearchParams(location.search).get('shot')||'chat';
   const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs]=await Promise.all([
+  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
     read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
-    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js')]);
+    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('refine-view.js')]);
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
   const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
     .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -91,7 +91,8 @@
       else if(u.pathname==='/api/claude/state'){const t=[A,B,C].find(t=>t.executionId===q.executionId);
         data=env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:t.uuid,source:'host',role:'Manager',capabilities:t.capabilities,lifecycle:t.lifecycle,
           liveState:{native_session_state:'running',primary_turn_open:true}});}
-      else if(u.pathname==='/api/claude/context')data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,text:'[USER] context'});
+      else if(u.pathname==='/api/claude/context'){const prose=events.filter(e=>e.text).map(e=>(e.kind==='user'?'[USER]':'[ASSISTANT]')+'\\n'+e.text);
+        data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,turns:prose.length,text:prose.join('\\n\\n---\\n\\n')});}
       else throw new Error('offline fixture: '+url);
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
@@ -132,7 +133,7 @@
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
   const frame=document.getElementById('phone');
-  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,reading,defaults,core,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
@@ -159,6 +160,13 @@
   }
   if(shot==='draft-max'){el('draft-max').click();await sleep(30);}
   if(shot==='chat-max'){el('chat-max').click();await sleep(30);}
+  if(shot==='more-menu'){el('more').click();await sleep(30);check('menu open',!el('more-menu').hidden);}
+  if(shot==='refine-view'||shot==='refine-view-prompt'){
+    box.value='Dictated earlier and already clean.\n\nplease also show the running programs on the phone read only as a second view\n\nThen the Context view.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+    box.setSelectionRange(box.value.indexOf('please'),box.value.indexOf('\n\nThen'));await api.refineView();
+    check('view rendered',!!d.querySelector('#m-rv-body .rv-history .rv-text')&&!!d.querySelector('#m-rv-body .rv-after .rv-text'));
+    if(shot==='refine-view-prompt'){d.querySelector('#m-rv-body .rv-switch [data-mode="prompt"]').click();await sleep(30);check('prompt shown',!d.querySelector('#m-rv-body .rv-prompt').hidden);}
+  }
   if(shot==='context'){
     el('view-context').click();
     check('context gauges and allotments rendered',await until(()=>el('context-managers').querySelectorAll('.m-meter').length===2&&
