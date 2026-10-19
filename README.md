@@ -147,9 +147,11 @@ without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
 
 ## Quick-run model selection
 
-`oc.sh quick` defaults to Sol Fast/high workers and a Sol Fast/medium Conductor. Independently select
+`oc.sh quick` defaults to Sol Fast/high workers and a **Claude Opus 5.5/high Conductor** (Claude Code, Dan's Max
+subscription; it stays awake in a background wait, which Sol Conductors have failed to do). Independently select
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
-`--conductor-speed fast|standard`, and `--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
+`--conductor-speed fast|standard` (a Sol Conductor instead, default medium), and
+`--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works).
 Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.
 Worker choices persist for scouted starts and fresh continuations; forks still inherit the Manager's model/level.
 Manager-direct `subagent` uses `agent: manager-quick` (Fast/high) and its native `model` override, e.g.

@@ -56,7 +56,9 @@ BOARD = "[ap:QHUADA]"
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
 SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = SOL_MODELS["fast"], "medium", "quick-sol61-fast-high"
+# The Conductor defaults to Claude (it reliably stays awake in a background wait); a Sol Conductor is opt-in.
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "high", "quick-sol61-fast-high"
+SOL_CONDUCTOR_VARIANT = "medium"
 RULE = "=" * 96
 
 
@@ -67,7 +69,7 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; reject competing selectors, never alter fork inheritance.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model (default Claude Opus 5.5 high; --conductor-speed or --model selects a Sol Conductor, default medium); reject competing selectors, never alter fork inheritance.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
@@ -86,11 +88,12 @@ def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model
     worker = worker or f"quick-sol61{'-fast' if (worker_speed or 'fast') == 'fast' else ''}-{worker_thinking or 'high'}"
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", worker):
         raise ValueError("--worker must name a quick-* agent, never a dispatched cast agent")
-    model = model or SOL_MODELS[conductor_speed or "fast"]
+    model = model or (SOL_MODELS[conductor_speed] if conductor_speed else DEFAULT_MODEL)
     if "#" in model:
         raise ValueError("--model is provider/model without #thinking; use --variant / --conductor-thinking separately")
     parse_model_ref(model)  # rejects malformed provider/model
-    return worker, model, variant or DEFAULT_VARIANT
+    default_variant = DEFAULT_VARIANT if model.startswith("anthropic/") else SOL_CONDUCTOR_VARIANT
+    return worker, model, variant or default_variant
 
 
 def yq(value) -> str:
@@ -349,10 +352,12 @@ def main() -> int:
     ap.add_argument("--worker-thinking", choices=oc_seat.VARIANTS, help="fresh/scouted/fallback worker thinking (default high)")
     conductor = ap.add_mutually_exclusive_group()
     conductor.add_argument("--model", help=f"the Conductor's explicit provider/model (default {DEFAULT_MODEL})")
-    conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS), help="Conductor Sol speed (default fast)")
+    conductor.add_argument("--conductor-speed", choices=tuple(SOL_MODELS),
+                           help="run a Sol Conductor at this speed instead of the default Claude Conductor")
     thinking = ap.add_mutually_exclusive_group()
     thinking.add_argument("--variant", choices=oc_seat.VARIANTS,
-                    help=f"the Conductor's thinking level (default {DEFAULT_VARIANT})")
+                    help=f"the Conductor's thinking level (default {DEFAULT_VARIANT} for Claude, "
+                         f"{SOL_CONDUCTOR_VARIANT} for a Sol Conductor)")
     thinking.add_argument("--conductor-thinking", dest="variant", choices=oc_seat.VARIANTS, help="alias for --variant")
     ap.add_argument("--continuations", type=int, default=2, help="workers allowed after the first (default 2)")
     ap.add_argument("--board", default=BOARD, help=f"the Board to add the row to (default {BOARD}); '' for none")
