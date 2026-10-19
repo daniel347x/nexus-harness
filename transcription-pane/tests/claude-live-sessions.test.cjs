@@ -617,22 +617,25 @@ test('the role filter flattens programs into one list with a breadcrumb under ea
   f.el('sessions-role').value='lead-seat';f.el('sessions-role').onchange();
   assert.equal(sidebarItems(f).length,1);assert.match(find(f.el('sessions-list'),'session-crumb')[0].textContent,/^\[ap:BBBBBB\] ▸ -001 ▸$/);
 });
-test('an OpenCode row opens a glance under itself and never touches the conversation view; its id has a copy button',async()=>{
+// U2: on the desktop the row itself opens the OpenCode conversation; its 💬 chip alone is the glance.
+test('an OpenCode row\'s 💬 chip opens a glance under it and never touches the conversation view; its id has a copy button',async()=>{
   const c=cond(1,'CCCCCC',1),oc=ocRow('glance1',{program:'CCCCCC',kind:'seat',quick:true,conductorN:1,busy:true,title:'[ap:CCCCCC]-001 ▸ ⚡ quick worker · ask'});
   const glance={schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,title:oc.title,busy:true,outcome:null,model:oc.model,agent:'quick-ds41-flash',cost:0.01,
     messages:[{role:'user',time:1,chars:5,text:'hello'},{role:'assistant',time:2,chars:4000,text:'x'.repeat(1200)+'…'}]};
   const f=fixture(sessionsOf(c),{opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv([oc])});
   await f.api.list();await f.api.browse(c);await f.flush();const before={session:f.api.state.session,generation:f.api.state.generation,scope:f.api.state.scope,events:f.el('history-events').children.length};
   await f.api.ocList();
-  const ocButton=find(f.el('sessions-list'),'oc-item')[0].children[0];
-  ocButton.onclick();await f.flush();await f.flush();
+  const chip=()=>find(find(f.el('sessions-list'),'oc-item')[0],'oc-glance-chip')[0];
+  assert.equal(chip().getAttribute('aria-expanded'),'false');
+  chip().onclick({stopPropagation(){}});await f.flush();await f.flush();assert.equal(chip().getAttribute('aria-expanded'),'true');
   assert.deepEqual(f.ocRequests.filter(u=>u.startsWith('/api/opencode/glance')),['/api/opencode/glance?id='+oc.id]);
   const box=find(f.el('sessions-list'),'oc-glance')[0];
   assert.match(box.textContent,/busy · quick-ds41-flash · deepseek-v4.1-flash#max · \$0.010.*prompt.*hello.*said.*x{20}/s);assert.match(box.textContent,new RegExp(oc.id));
   assert.equal(find(box,'glance-copy').length,1);
   assert.equal(f.api.state.session,before.session);assert.equal(f.api.state.generation,before.generation);assert.equal(f.api.state.scope,before.scope);
   assert.equal(f.el('history-events').children.length,before.events);assert.equal(f.messages.length,0);
-  find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();assert.equal(find(f.el('sessions-list'),'oc-glance').length,0);
+  chip().onclick({stopPropagation(){}});await f.flush();assert.equal(find(f.el('sessions-list'),'oc-glance').length,0);
+  assert.equal(f.api.state.session,before.session,'closing the glance does not browse either');
 });
 test('Claude rows never wait on OpenCode: a hung OpenCode read leaves the list complete; a failed one says "OpenCode unavailable" and keeps the last rows, marked',async()=>{
   const c=cond(1,'DDDDDD',1);let answer=new Promise(()=>{});
@@ -719,7 +722,7 @@ test('Open in CodeNomad on the glance: posts the session, its folder and title, 
   };
   const f=fixture(transport,{opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv([oc])});
   await f.api.list();await f.api.browse(c);await f.flush();const before={session:f.api.state.session,generation:f.api.state.generation,events:f.el('history-events').children.length};
-  await f.api.ocList();find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();await f.flush();
+  await f.api.ocList();find(f.el('sessions-list'),'oc-glance-chip')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   const button=()=>find(f.el('sessions-list'),'focus-open')[0],status=()=>find(f.el('sessions-list'),'focus-status')[0]?.textContent || '';
   assert.equal(button().textContent,'Open in CodeNomad');assert.equal(button().disabled,false);
   button().onclick({stopPropagation(){}});await f.flush();await f.flush();
@@ -742,7 +745,7 @@ test('Open in CodeNomad is disabled when OpenCode gave no folder, and a refused 
   const c=cond(1,'GGGGGG',1),oc=ocRow('focus2',{program:'GGGGGG',kind:'seat',quick:true,conductorN:1,busy:true});
   const f=fixture(url=>url==='/api/focus-request'?(()=>{throw new Error('pane server refused');})():sessionsOf(c)(url),
     {opencode:url=>url.startsWith('/api/opencode/glance?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,messages:[]}:ocEnv([oc])});
-  await f.api.list();await f.api.ocList();find(f.el('sessions-list'),'oc-item')[0].children[0].onclick();await f.flush();await f.flush();
+  await f.api.list();await f.api.ocList();find(f.el('sessions-list'),'oc-glance-chip')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   assert.equal(find(f.el('sessions-list'),'focus-open')[0].disabled,true);
   await f.api.openInCodeNomad(oc.id,{directory:'/r/x'});
   assert.match(find(f.el('sessions-list'),'focus-status')[0].textContent,/✗ the pane server refused/);
@@ -1097,7 +1100,7 @@ test('U9.A3: lazy OpenCode hover has two leading lines before, after and across 
   const c=cond(300,'U9HOOC',1),oc=ocRow('u9hover',{program:'U9HOOC',kind:'seat',conductorN:1,agent:'quick-worker',updatedAt:2000,idleAt:2100});
   const f=fixture(sessionsOf(c),{opencode:url=>url.includes('/turns?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')}:ocEnv([oc])});
   f.setNow(Date.parse('2026-10-17T16:00:00Z'));f.api.state.lineageOpen.set('p:U9HOOC',true);await f.api.list();await f.api.ocList();
-  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click for a glance under this row; read the whole transcript in CodeNomad.'];
+  const button=()=>find(f.el('sessions-list'),'oc-item')[0].children[0],tail=[oc.title,oc.id,'OpenCode · quick-worker · '+oc.model,'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.'];
   assert.deepEqual(button().title.split('\n'),['first turn: unknown (turn times still being read)','last turn: unknown (turn times still being read)',...tail]);
   assert.equal(f.ocRequests.filter(u=>u.includes('/turns')).length,1);await f.flush();await f.flush();button().onfocus();await f.flush();await f.flush();
   const expected=['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET',...tail];assert.deepEqual(button().title.split('\n'),expected);
@@ -1785,7 +1788,8 @@ test('freestanding quick workers of both backends form one forest in Quick worke
   assert.deepEqual(find(section,'backend-chip').map(n=>n.textContent),['OpenCode','OpenCode','Claude Code','Claude Code','OpenCode','OpenCode'],'tree nodes name their backend; the flat transcript row does not');
   const row=name=>find(section,'session-item').find(n=>find(n,'name-text')[0]?.textContent===name);
   assert.match(row('Claude lead').textContent,/host · ended · history \/ context only · for Manager-Session-193/,'no program row above it names the Manager Session');
-  assert.match(row('Research: Sol vs Astra').textContent,/OpenCode idle · succeeded · deepseek-v4.1-flash#max · \$0.001 · for Manager-Session-193$/);
+  // The row's own line (its 💬 glance chip sits beside it since U2).
+  assert.match(row('Research: Sol vs Astra').children[0].textContent,/OpenCode idle · succeeded · deepseek-v4.1-flash#max · \$0.001 · for Manager-Session-193$/);
   assert.equal(find(row('legacy'),'session-note')[0].textContent,'started by ses_gonegonegone…, not listed');
   assert.equal(sidebarItems(f).length,3,'each Claude row once: the lead, its helper, the transcript');
   assert.equal(f.el('sessions-filter-status').textContent,'7 shown · 7 listed · 3 in the whole inventory · OpenCode: 4 sessions');
@@ -1816,14 +1820,14 @@ test('the role filter flattens freestanding nodes in their own section under a Q
   assert.deepEqual(find(f.el('sessions-list'),'name-text').map(n=>n.textContent),['Research: Sol vs Astra','old quick transcript','Claude lead']);
   assert.equal(sidebarGroup(f,'Running now'),undefined);
 });
-test('a freestanding OpenCode quick worker opens its glance with Open in CodeNomad for its folder; the conversation view never changes',async()=>{
+test('a freestanding OpenCode quick worker\'s 💬 chip opens its glance with Open in CodeNomad for its folder; the conversation view never changes',async()=>{
   const r=forestRows(),glance={schemaVersion:1,backend:'opencode',status:'complete',id:r.ocWorker.id,title:r.ocWorker.title,busy:false,directory:'/r/quick-worker',parentId:null,messages:[]};
   const posts=[],transport=(url,opts)=>{
     if(url==='/api/focus-request' && opts?.method==='POST'){const body=JSON.parse(opts.body);posts.push(body);return {schemaVersion:1,request:{nonce:body.nonce,state:'pending',missingTab:null,noPage:false,outcome:null}};}
     return sessionsOf(...r.claude)(url);};
   const f=forestFixture(r,{transport,opencode:url=>url.startsWith('/api/opencode/glance?')?glance:ocEnv(r.oc)});
   await f.api.list();await f.api.ocList();const before={session:f.api.state.session,generation:f.api.state.generation};
-  find(f.el('sessions-list'),'oc-item').find(n=>find(n,'name-text')[0].textContent==='Research: Sol vs Astra').children[0].onclick();await f.flush();await f.flush();
+  find(find(f.el('sessions-list'),'oc-item').find(n=>find(n,'name-text')[0].textContent==='Research: Sol vs Astra'),'oc-glance-chip')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   assert.deepEqual(f.ocRequests.filter(u=>u.startsWith('/api/opencode/glance')),['/api/opencode/glance?id='+r.ocWorker.id]);
   const button=find(f.el('sessions-list'),'focus-open')[0];assert.equal(button.disabled,false);
   button.onclick({stopPropagation(){}});await f.flush();await f.flush();

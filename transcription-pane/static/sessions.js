@@ -119,7 +119,11 @@
         return data;
       } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',abort);}
     }
-    function envelope(data) { if(!data || data.schemaVersion!==1 || data.backend!=='claude')throw new Error('wrong history schema/backend'); }
+    // An OpenCode conversation object (openCodeSession): view-only, never a Send/Refine/control
+    // target; every Claude-only path below branches on it before any role or source fallback.
+    function isOpenCode(row) { return row?.backend==='opencode'; }
+    // Inventory, subagent and Claude history pages expect Claude; only an OpenCode conversation page expects OpenCode.
+    function envelope(data,backend='claude') { if(!data || data.schemaVersion!==1 || data.backend!==backend)throw new Error('wrong history schema/backend'); }
     // The registry role: the only role that carries authority (Send, controls, targeting).
     function role(row) { return row.parentUuid && row.role==='subagent' ? 'subagent' : row.source!=='host' ? 'history' : ['manager','conductor','worker','helper','base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown'; }
     const ROLE_BADGE=Object.freeze({manager:'Manager',conductor:'Conductor','lead-seat':'Lead seat','quick-worker':'Quick worker',helper:'Helper',worker:'Worker',base:'Base',subagent:'Subagent',history:'History',unknown:'Unknown host role'});
@@ -130,20 +134,23 @@
       const plain=role(row);
       return plain!=='subagent' && Object.hasOwn(ROLE_BADGE,row?.displayRole) && row.displayRole!=='subagent' ? row.displayRole : plain;
     }
-    function roleLabel(row) { return ROLE_BADGE[realRole(row)]; }
+    function roleLabel(row) { return isOpenCode(row) ? ROLE_BADGE[row.ocRole] || 'OpenCode session' : ROLE_BADGE[realRole(row)]; }
     function roleSource(row) {
+      if(isOpenCode(row))return row.ocRole?'OpenCode session · role from its launch labels':'OpenCode session · not listed in the sidebar (opened by its id)';
       return {host:'role from the host registry',
         'host-twin':'the native transcript of a host session; role from its host record',
         folder:'role from its working folder (no host record)'}[row?.roleSource] ||
         (role(row)==='subagent'?'native subagent of a listed session':row?.source==='host'?'role from the host registry':'no host record: role unknown');
     }
-    function writable(row) { return row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
-    function ended(row) { return row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session; }
+    // Lifecycle and authority are Claude host facts: an OpenCode conversation has none of them, also
+    // through the selected-state fallbacks (state.liveState / targetInfo) a Claude view left behind.
+    function writable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && !ended(row) && row.capabilities?.nativeInput===true && row.capabilities?.controls===true; }
+    function ended(row) { return !isOpenCode(row) && (row?.lifecycle==='ended' || row?.lifecycle==='sleeping' || ['exited','exited_draining','launch_failed','stopped','collected'].includes(row?.state) || ['exited','exited_draining','launch_failed','stopped','collected'].includes(state.liveState?.state) && row===state.session); }
     // A collected conversation sleeps, not ended: nothing is lost and the next Send
     // reconnects it. Proved-ended registered Managers keep the same reconnect Send path.
-    function sleeping(row) { return row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected'); }
-    function reconnectable(row) { return row?.source==='host' && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
-    function successor(row) { return row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
+    function sleeping(row) { return !isOpenCode(row) && (row?.lifecycle==='sleeping' || row?.close_reason==='collected' || (row===state.session && state.liveState?.close_reason==='collected')); }
+    function reconnectable(row) { return !isOpenCode(row) && row?.source==='host' && role(row)==='manager' && ended(row) && row.capabilities?.reconnect===true; }
+    function successor(row) { return isOpenCode(row) ? null : row?.successor || state.targetInfo?.successor || state.inventory.find(r=>writable(r) && r.cwd===row?.cwd && r.executionId!==row.executionId); }
     function endedText(row) { const live=successor(row);const replacement=live?' The live Manager is '+(live.title || live.executionId)+'.':' No live Manager in this workspace is ready yet; the list refreshes automatically.';
       if(row?.capabilities?.reconnect!==true && typeof row?.reconnectBlocked==='string' && row.reconnectBlocked)
         return 'This Manager has ended and Send cannot reconnect it: '+row.reconnectBlocked+replacement;
@@ -171,7 +178,7 @@
     //   id=opc-pane@contextGauge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The status bar's context pie: keeps the last measured figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. Unknown newer reads keep their reason and the old as-of time; theme thresholds color the share and hover gives exact figures.,
+    //   comment=The status bar's context pie: keeps the last measured figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. Unknown newer reads keep their reason and the old as-of time; theme thresholds color the share and hover gives exact figures. An OpenCode conversation has no context figure: unknown, never a Claude figure carried over.,
     // ]
     function contextGauge() {
       const node=$('context-gauge');if(!node)return;
@@ -181,6 +188,7 @@
       const known=session && state.lastContext?.identity===session ? state.lastContext : null;
       const set=(kind,title,fill)=>{if(node.dataset)node.dataset.known=kind;node.title=title;node.setAttribute?.('aria-label',title);
         if(fill==null)node.style?.removeProperty?.('--gauge-fill');else node.style?.setProperty?.('--gauge-fill',fill.toFixed(1));};
+      if(isOpenCode(state.session))return set('false','Context: unknown · OpenCode conversations report no context figure here',null);
       if(!known)return set('false','Context: no figure known yet'+(session && typeof readout?.reason==='string' && readout.reason?' ('+readout.reason.slice(0,160)+')':''),null);
       const tokens=known.occupancy_tokens,window=Number.isSafeInteger(known.window_tokens) && known.window_tokens>0 ? known.window_tokens : null;
       const at=typeof known.measured_at==='number' && Number.isFinite(known.measured_at) && known.measured_at>0 ? ' · as of '+clock(known.measured_at) : '';
@@ -200,11 +208,20 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Selected-session activity and ticking event age from explicit host observations only, with the bounded last-call context figure attached; history/offline stay unknown and silence never drives controls.,
+    //   comment=Selected-session activity and ticking event age from explicit host observations only, with the bounded last-call context figure attached; history/offline stay unknown and silence never drives controls. An OpenCode conversation shows only its page's busy fact (OpenCode · busy / idle / activity unknown), the age of the last good read and a failed read; no host state is inferred.,
     // ]
     function activity(now=Date.now()) {
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
+      if(isOpenCode(row)) {
+        const busy=state.ocBusyFact,at=state.ocObservedAt;
+        const age=Number.isFinite(at)?Math.max(0,Math.floor((now-at)/1000))+' s ago':'not read yet';
+        const label='OpenCode · '+(busy===true?'busy':busy===false?'idle':'activity unknown')+
+          (state.observationError?' · last read failed: '+String(state.observationError).slice(0,160)+' · last good read '+age:' · read '+age)+' · view only';
+        text(banner,label);banner.dataset.state=state.observationError?'unknown':busy===true?'busy':busy===false?'idle':'unknown';
+        contextGauge();banner.dataset.context='none';banner.title='OpenCode reports only busy or idle; following reads it every '+(busy===true?'second':'3 seconds')+'.';
+        return;
+      }
       let label='Choose a session · activity unknown';
       if(row && role(row)==='subagent')label='Native subagent transcript · following recorded messages · completion/activity unknown';
       else if(row && row.source!=='host')label='Stored history · live activity unknown';
@@ -240,6 +257,7 @@
     // Sidebar names: the Manager-Session number when the reader found one, else a real
     // title, else a short UUID. The full UUID stays on hover and behind a copy control.
     function sessionName(row) {
+      if(isOpenCode(row))return row.title || row.id; // its recorded title, else the bare ses_ id
       if(typeof row?.sessionLabel==='string' && row.sessionLabel)return row.sessionLabel;
       if(typeof row?.title==='string' && row.title && row.title!==row.uuid)return row.title;
       return 'Session '+String(row?.uuid || 'unknown').slice(0,8);
@@ -247,6 +265,7 @@
     // The row's second line (line 1 carries the role word). Inside a program the program row
     // already names its Manager Session.
     function sessionStatus(row,inProgram=false) {
+      if(isOpenCode(row))return 'opencode · '+(row.busy===true?'busy':row.busy===false?'idle':'activity unknown')+' · view only';
       return `${row.source} · ${row.source==='host' ? ended(row)?(sleeping(row)?'sleeping (reconnects on Send)':'ended'):writable(row)?'live':evidence(row.state ?? row.status) : evidence(row.status)}${writable(row)?' · Send ready':reconnectable(row)?' · Send reconnects it':' · history / context only'}`+
         (typeof row.managerSession==='string' && realRole(row)!=='manager' && !inProgram?' · for Manager-Session-'+row.managerSession:'');
     }
@@ -260,6 +279,7 @@
     // A name chosen with ✎ rename wins exactly as typed; a host seat's script title loses its prefixes.
     function displayName(row) {
       const name=sessionName(row);
+      if(isOpenCode(row))return shortTitle(name) || name;
       return row?.nameSource==='chosen' || row?.source!=='host' ? name : shortTitle(name) || name;
     }
     function conductorName(n,title,programTitle,entry) {
@@ -276,7 +296,7 @@
     }
     function backendChip(backend) {
       const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
-      chip.title=backend==='opencode'?'An OpenCode session: click for a glance; read its transcript in CodeNomad':'A Claude Code session: click to open its conversation here';return chip;
+      chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: click for a glance; read its transcript in CodeNomad':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
     // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-1 → Fable 5.1,
@@ -304,8 +324,17 @@
       return {models:names.length>3?'multiple models':names.join(', '),levels:levels.length<=3?levels:[],
         title:'Recorded by its own turns: '+facts.models.join(', ')+(levels.length?' · thinking '+levels.join(', '):' · thinking level not recorded for every turn')};
     }
-    // A Claude block's own label: the model and thinking level recorded on that message, or nothing.
+    // A block's own label: the model and thinking level recorded on that message, or nothing. An
+    // OpenCode block shows its own recorded model and variant (OpenCode's thinking level), never the
+    // session's current settings; a missing one says it was not recorded.
     function turnModel(event) {
+      if(isOpenCode(state.session)) {
+        if(event?.kind!=='assistant')return null;
+        const model=typeof event.model==='string' && event.model?event.model:null,variant=typeof event.effort==='string' && event.effort?event.effort:null;
+        if(!model && !variant)return null;
+        return {text:'('+(model?shortModel(model):'model not recorded')+(variant?' · '+variant:'')+')',
+          title:'Recorded on this OpenCode block: '+(model || 'model not recorded')+(variant?' · variant '+variant:' · no variant recorded')+(typeof event.agent==='string' && event.agent?' · agent '+event.agent:'')};
+      }
       const name=event?.kind==='assistant'?modelName(event.model):null;if(!name)return null;
       const level=typeof event.effort==='string' && event.effort?event.effort:null;
       return {text:'('+name+(level?' · '+level:'')+')',
@@ -498,14 +527,18 @@
       return badge;
     }
     // A session's identity that survives a pane-server restart (its handles do not): the host
-    // execution, else the transcript (source + UUID), a subagent by its parent and agent.
+    // execution, else the transcript (source + UUID), a subagent by its parent and agent. An
+    // OpenCode conversation is its ses_ id, decided before any Claude role logic.
     function identityOf(row) {
       if(!row)return null;
+      if(isOpenCode(row))return 'opencode:'+row.id;
       if(role(row)==='subagent')return typeof row.agentId==='string'?'sub:'+row.parentUuid+':'+row.agentId:'ref:'+row.sessionRef;
       return row.source==='host' && typeof row.executionId==='string' ? 'host:'+row.executionId : 'native:'+row.source+':'+row.uuid;
     }
     // The row whose conversation is on screen, also after a restart re-issued every handle.
-    function isSelected(row) { return !!state.session && !!row && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
+    function isSelected(row) { return !!state.session && !!row && isOpenCode(state.session)===isOpenCode(row) && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
+    // An OpenCode tree row (an /api/opencode/programs row) is outlined by its own ses_ id.
+    function ocSelected(id) { return isOpenCode(state.session) && state.session.id===id; }
     // @beacon[
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
@@ -738,7 +771,8 @@
     // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
     // because its own members were drawn. An explicit fold click releases just its own held rows.
     function conductorRuns(p) {
-      const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) || it.children.some(selected);
+      const selected=it=>(it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
+        (it.backend==='opencode' && ocSelected(it.row.id)) || it.children.some(selected);
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run});run=[];expanded=false;};
       for(const it of p.top) {
@@ -815,8 +849,10 @@
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
+    // An OpenCode conversation is found by its ses_ id; an unlisted one reveals nothing (no host execution is invented).
     function reveal(row) {
-      const it=state.tree?.byId.get(row?.executionId),keys=state.tree?.ancestors.get('s:'+(row?.executionId || ''));
+      const key=isOpenCode(row)?row.id:row?.executionId;
+      const it=state.tree?.byId.get(key),keys=state.tree?.ancestors.get('s:'+(key || ''));
       const home=it?.home.forest?{groupKey:state.placed.get(keys?.[0] || it.key)==='running'?'programs:running':it.home.groupKey}:it?.home;
       for(const key of keys || [])if(!viewOpen(key,state.treeDefaults.get(key) ?? true,home))setViewOpen(key,true,home);
     }
@@ -841,7 +877,7 @@
     //   id=opc-pane@openCodeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=An OpenCode row's click opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages, its ses_ id with copy); it never selects, browses or targets anything in the Claude conversation view.,
+    //   comment=An OpenCode row's 💬 chip (on the phone, a row tap without a tree) opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages clipped, its ses_ id with copy); it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation (openOpenCode).,
     // ]
     async function toggleGlance(id) {
       if(state.glances.has(id)){state.glances.delete(id);inventory();return;}
@@ -868,7 +904,7 @@
         for(const m of d.messages) {
           const line=element('div',undefined,'glance-msg');line.dataset.role=m.role;
           line.append(element('span',(m.role==='user'?'prompt':m.role==='assistant'?'said':String(m.role))+(clock(m.time)?' · '+clock(m.time):''),'glance-who'),element('span',String(m.text),'glance-text'));
-          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?' (shortened here; the whole message is in CodeNomad)':'');list.append(line);
+          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; the whole message is in CodeNomad)':' (shortened here; click the row for the whole conversation)'):'');list.append(line);
         }
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         box.append(list);
@@ -877,7 +913,7 @@
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
       copy.title='Copy '+id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
-      foot.append(element('span',id,'glance-id'),copy,refresh,element('span','· whole transcript: CodeNomad','glance-who'));box.append(foot);
+      foot.append(element('span',id,'glance-id'),copy,refresh,element('span',sidebarOnly?'· whole transcript: CodeNomad':'· whole conversation: click the row','glance-who'));box.append(foot);
       return box;
     }
     // The glance's "Open in CodeNomad" button and what became of the latest request for this session.
@@ -904,17 +940,17 @@
     //   id=opc-pane@openInCodeNomad,
     //   slice_labels=opc-pane,opc-codenomad-tools,
     //   kind=ast,
-    //   comment=The glance's Open in CodeNomad: posts one focus request (session id, folder, title) to the pane server, then follows it (pending → claimed → done / failed / expired; a missing workspace tab says which folder to open and waits); never touches the Claude conversation view.,
+    //   comment=Open in CodeNomad, from a desktop glance or the OpenCode conversation header: posts one focus request (session id, folder, title) to the pane server, then follows it (pending → claimed → done / failed / expired; a missing workspace tab says which folder to open and waits) and shows its state in both places; never browses, targets or changes the held tool.,
     // ]
     async function openInCodeNomad(id,{directory,title=null,parentId=null}) {
       if(!directory)return;
       const nonce=globalThis.crypto?.randomUUID?.() || ('focus-'+Date.now()+'-'+Math.random().toString(36).slice(2));
-      state.focus={sessionId:id,nonce,directory,state:'posting'};inventory();
+      state.focus={sessionId:id,nonce,directory,state:'posting'};inventory();header();
       try {
         const data=await json('/api/focus-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:id,directory,title:title?String(title).slice(0,400):null,parentId,nonce})});
         focusAccept(data,nonce);
       } catch(e) {if(state.focus?.nonce===nonce)state.focus={...state.focus,state:'failed',error:'the pane server refused: '+e.message};}
-      state.focusNextPoll=Date.now()+FOCUS_POLL_MS;inventory();
+      state.focusNextPoll=Date.now()+FOCUS_POLL_MS;inventory();header();
     }
     function focusAccept(data,nonce) {
       const r=data?.request;
@@ -930,7 +966,7 @@
       try {changed=focusAccept(await json('/api/focus-request'),f.nonce);}
       catch(e) {if(state.focus?.nonce===f.nonce){state.focus={...state.focus,state:'failed',error:e.message};changed=true;}}
       finally {state.focusBusy=false;state.focusNextPoll=Date.now()+FOCUS_POLL_MS;}
-      if(changed)inventory();
+      if(changed){inventory();header();}
     }
     // An OpenCode row's turn times are read when the row is first drawn (one small server read, at most
     // three at a time, cached per session) and kept while the row's own stamps (updated, idle, busy)
@@ -965,6 +1001,12 @@
       state.ocTurns.set(r.id,{...t,loading});
       return loading;
     }
+    // @beacon[
+    //   id=opc-pane@ocItem,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip) and no conversation exists.,
+    // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
@@ -989,19 +1031,29 @@
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
-      const how=sidebarOnly && tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Click for a glance under this row; read the whole transcript in CodeNomad.';
+      const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Click for a glance under this row; read the whole transcript in CodeNomad.'):
+        'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
       const hover=()=>void ocTurns(r).then(()=>{button.title=title();showTimes();});
       button.onpointerenter=hover;button.onfocus=hover;hover();
-      button.setAttribute('aria-expanded',String(open));
-      button.onclick=()=>void toggleGlance(r.id); // a glance only: the conversation view never changes
-      item.append(button);
-      // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
-      if(sidebarOnly && tap) {
-        button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));
+      const glanceChip=()=>{
         const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
-        chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));item.append(chip);
+        chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
+      };
+      if(sidebarOnly) {
+        // The phone page has no conversation view: a row tap is a glance (or its tree, below).
+        button.setAttribute('aria-expanded',String(open));
+        button.onclick=()=>void toggleGlance(r.id);
+        item.append(button);
+        // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
+        if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));item.append(glanceChip());}
+      } else {
+        // Desktop: the row opens its whole conversation in the same viewer; the 💬 chip alone opens the glance.
+        const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
+        button.setAttribute('aria-pressed',String(selected));
+        button.onclick=()=>void openOpenCode(r);
+        item.append(button,glanceChip());
       }
       if(open)item.append(glanceBox(r.id));
       return item;
@@ -1010,7 +1062,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit conversation and rename actions, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit conversation and rename actions, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1233,8 +1285,9 @@
         }
         return box;
       }
-      const selectedIn=p=>p.members.some(m=>m.backend==='claude' && isSelected(m.row));
-      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(it=>it.backend==='claude' && isSelected(it.row));
+      const memberSelected=it=>it.backend==='claude'?isSelected(it.row):ocSelected(it.row.id);
+      const selectedIn=p=>p.members.some(memberSelected);
+      const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(memberSelected);
       function foot(group,total,limit,page,unit) {
         if(!(total>limit || limit>page))return null;
         const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);
@@ -1355,7 +1408,49 @@
       if(!value || typeof value!=='object' || !Number.isSafeInteger(value.indexedBytes) || value.indexedBytes<0)return null;
       return value;
     }
+    // The OpenCode conversation header (hidden for Claude): OpenCode, its role and recorded title (else the
+    // bare id), the ses_ id with Copy, and Open in CodeNomad through the glance's focus request and status.
+    // Rebuilt only when what it shows changes, so a focused button or copy survives the polls.
+    function header() {
+      const box=$('oc-header');if(!box)return;
+      const s=state.session;
+      if(!isOpenCode(s)){if(!box.hidden){box.hidden=true;box.replaceChildren();delete box.dataset.signature;}return;}
+      const f=state.focus?.sessionId===s.id?state.focus:null;
+      const signature=JSON.stringify([s.id,s.title,s.ocRole,s.agent,s.model,s.directory,s.parentId,f?focusText(f):null]);
+      box.hidden=false;if(box.dataset.signature===signature)return;box.dataset.signature=signature;
+      const top=element('div',undefined,'oc-header-line'),facts=element('div',undefined,'oc-header-facts');
+      const chip=element('span','OpenCode','backend-chip');chip.dataset.backend='opencode';chip.title='An OpenCode conversation: view only here';
+      const name=element('span',displayName(s),'oc-header-title');name.title=s.title || s.id;
+      const copy=element('span','⧉','oc-header-copy');copy.title='Copy '+s.id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,s.id));
+      top.append(chip,element('span',roleLabel(s)+':','oc-header-role'),name,element('span',s.id,'oc-header-id'),copy,focusLine(s.id,{directory:s.directory,title:s.title,parentId:s.parentId}));
+      if(!s.directory)top.append(element('span','folder not recorded · Open in CodeNomad unavailable','oc-header-missing'));
+      text(facts,['view only',s.agent?'agent '+s.agent:'agent unknown',s.model?'model '+shortModel(s.model):'model unknown',s.directory || 'folder unknown',s.parentId?'started by '+s.parentId:null].filter(Boolean).join(' · '));
+      facts.title=s.model || '';
+      box.replaceChildren(top,facts);
+    }
+    // An OpenCode page's display facts only: its busy fact and the same-id sessionInfo (which gives an
+    // unlisted child its title and folder); there is no host, incident, target or context state to keep.
+    function ocDisclosure(data) {
+      const s=state.session;
+      if(Object.hasOwn(data,'busy')){state.ocBusyFact=typeof data.busy==='boolean'?data.busy:null;state.ocObservedAt=Date.now();s.busy=state.ocBusyFact;}
+      const info=data.sessionInfo;
+      if(info && typeof info==='object' && info.id===s.id) {
+        const fact=v=>typeof v==='string' && v?v:null;
+        if(fact(info.title) && (info.title!==s.id || !s.title))s.title=info.title;
+        for(const key of ['agent','model','directory','parentId'])if(fact(info[key]))s[key]=info[key];
+      }
+      $('history-title').textContent='OpenCode · '+sessionName(s)+(sessionName(s)!==s.id?' · '+s.id:'');
+      $('history-source').textContent=`OpenCode · ${roleLabel(s)} · ${s.id} · ${s.directory || 'folder unknown'} · agent ${s.agent || 'unknown'} · model ${s.model || 'unknown'}${s.parentId?' · started by '+s.parentId:''}`;
+      $('history-capabilities').textContent='View only · an OpenCode conversation is never a Send, Refine or control target here (OpenCode Send mode in the editor is unchanged). Text and thinking appear as each block is stored; tool states follow live. Browsing never sends, launches or resumes anything.';
+      const link=$('history-successor');if(link){link.hidden=true;link.textContent='';link.onclick=null;}
+      const live='OpenCode reports only busy or idle: no host evidence, ownership or incidents exist for this backend.';
+      if($('history-live').textContent!==live)$('history-live').textContent=live;
+      $('history-observation').textContent='OpenCode · '+(state.ocBusyFact===true?'busy':state.ocBusyFact===false?'idle':'activity unknown')+' · read-only; Inspect selects one call in the shared inspector and never changes the target.';
+      header();ribbon();activity();
+    }
     function disclosure(data={}) {
+      if(isOpenCode(state.session))return ocDisclosure(data);
+      header();
       const previousState=state.liveState?.state || state.session?.state;
       if(data.hostLaunch || (['launching','initializing'].includes(previousState) && data.liveState?.state==='ready') ||
           Array.isArray(data.incidents) && data.incidents.some(i=>['session_launched','launch','launch_ready'].includes(i?.category)))state.inventoryNextPoll=0;
@@ -1394,7 +1489,7 @@
     }
     function controls() {
       if(sidebarOnly)return;
-      $('history-target').disabled=!state.target || state.blocked;
+      $('history-target').disabled=!state.target || state.blocked || isOpenCode(state.session);
       $('history-reload').disabled=!state.session;
       $('history-more').disabled=!state.next || state.loading || state.blocked || !!state.resync;
       $('history-older').disabled=!state.session || atStart() || state.blocked || !!state.resync;
@@ -1450,12 +1545,23 @@
       state.failures=0;state.nextPoll=0;
       state.liveState=null;state.incidents=[];state.incidentsKnown=false;state.incidentOverflow=false;state.targetInfo=null;state.tailEvicted=false;state.observationError=null;
       state.contextReadout=null;state.sourceProgress=null;state.dropped=false;state.indexLimit=null;state.blockedReason=null;
+      state.ocBusyFact=null;state.ocObservedAt=null;
       state.resync=null;state.resyncWarn=null;
       state.subagentActivity.clear();state.agents.clear();state.runs.clear();state.lastJump=null;
       $('history-events').replaceChildren();$('history-viewport').scrollTop=0; controls();
     }
+    // @beacon[
+    //   id=opc-pane@browse,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Opens one conversation of either backend in the one viewer: resets the prior generation, target, live, context and child state, selects its scope, renders its header and reads its newest page; a different conversation lands on its newest turn Following, a same-session reload keeps the follow choice. Only a live main-scope Claude Manager auto-targets; an OpenCode conversation drops the watched Claude parent and never targets.,
+    // ]
     async function browse(session, scope=null, leaf=null) {
-      if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
+      if(isOpenCode(session)) {
+        // An OpenCode conversation watches no native subagents: the Claude parent and its in-flight child reads go.
+        if(state.childParent){state.childParent=null;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
+          state.parentLive=null;state.parentLiveAt=0;renderChildren();}
+      } else if(role(session)!=='subagent' && state.childParent?.sessionRef!==session.sessionRef) {
         state.childParent=session;state.children=[];state.childNext=null;state.childNextPoll=0;state.childPaged=false;state.childGeneration++;
         state.parentLive=null;state.parentLiveAt=0;
         renderChildren();
@@ -1466,7 +1572,7 @@
       }
       // Opening a different conversation lands on its newest turn, following, whatever the
       // last one was doing; a reload of the same conversation keeps Dan's choice.
-      const switched=state.session?.sessionRef!==session.sessionRef;
+      const switched=state.session?.sessionRef!==session.sessionRef || isOpenCode(state.session)!==isOpenCode(session);
       reset();state.session=session;state.scope=scope || session.scopes.find(x=>x.label==='main') || session.scopes[0];
       if(switched){state.follow=true;state.followPaused=false;state.selectionPause=false;}
       $('history-title').textContent=sessionName(session)+(session.uuid && sessionName(session)!==session.uuid?' · '+session.uuid:'');ribbon();
@@ -1474,7 +1580,7 @@
       const scopes=doc.createDocumentFragment();for(const item of session.scopes){const opt=element('option',item.label);opt.value=item.scopeRef;scopes.append(opt);}
       $('history-scope').replaceChildren(scopes);$('history-scope').value=state.scope?.scopeRef || '';
       if(!state.scope){message('history-status','No supported scope; inspect inventory diagnostics.',true);return;}
-      const auto=parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && !ended(session);
+      const auto=!isOpenCode(session) && parentEditor && state.scope.label==='main' && session.source==='host' && role(session)==='manager' && !ended(session);
       // Inventory carries session-only authority, so validation starts alongside
       // the history read, never after a cold replay drain. No text is sent.
       if(auto && ref(session.targetRef))useTarget(session.targetRef,true);
@@ -1482,6 +1588,35 @@
       if(auto && state.session===session && !session.targetRef && state.target && !state.targetAction)useTarget(state.target,true);
       // Following: the next poll tick pages on to the newest turn instead of resting on page one.
       if(state.follow && state.session===session && state.next && !state.indexingContinuation)state.nextPoll=0;
+    }
+    // @beacon[
+    //   id=opc-pane@openCodeSession,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Builds the viewer's OpenCode conversation object from a sidebar row, a bare ses_ id (listed or not) or the conversation on screen: backend and source opencode, one main scope, every capability false and no Claude host identity (no targetRef, execution, generation, uuid, parent uuid or agent id); recorded display facts only (title else the id; agent/model/folder/parent else null; role word from the sidebar tree).,
+    // ]
+    function openCodeSession(rowOrId) {
+      const given=rowOrId && typeof rowOrId==='object'?rowOrId:null,id=given?given.id:rowOrId;
+      if(typeof id!=='string' || !/^ses_[A-Za-z0-9]{8,64}$/.test(id))throw new Error('not an OpenCode session id: '+String(id).slice(0,80));
+      const listed=state.oc.rows.find(r=>r.id===id),node=state.tree?.byId.get(id);
+      const fact=key=>[listed?.[key],given?.[key]].find(v=>typeof v==='string' && v) || null;
+      const busy=[listed?.busy,given?.busy].find(v=>typeof v==='boolean');
+      return {backend:'opencode',source:'opencode',id,sessionRef:id,scopes:[{label:'main',scopeRef:'main'}],
+        capabilities:{history:false,nativeInput:false,controls:false,subagents:false,reconnect:false},
+        title:fact('title') || id,agent:fact('agent'),model:fact('model'),directory:fact('directory'),parentId:fact('parentId'),busy:busy ?? null,
+        ocRole:node?.backend==='opencode'?nodeRole(node):typeof given?.ocRole==='string'?given.ocRole:null};
+    }
+    // @beacon[
+    //   id=opc-pane@openOpenCode,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click or a subagent call's child link (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following; never a glance, a target, a Send or an Inspect. The phone's sidebar-only page never opens one.,
+    // ]
+    async function openOpenCode(rowOrId) {
+      if(sidebarOnly)return;
+      let session;
+      try{session=openCodeSession(rowOrId);}catch(e){notice('Cannot open that OpenCode conversation: '+e.message,true);return;}
+      await browse(session);
     }
     // @beacon[
     //   id=opc-pane@loadState,
@@ -1539,12 +1674,22 @@
     //   id=opc-pane@reconnectHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ribbon's one-click Reconnect: reads the whole list again (fresh server handles), finds the same conversation by its stable identity (host execution, else source + UUID; a subagent through its parent) or, with nothing selected, the newest Manager, clears the fold's stale lines and reloads it at its newest turn, Following.,
+    //   comment=The ribbon's one-click Reconnect: reads the whole list again (fresh server handles), finds the same conversation by its stable identity (host execution, else source + UUID; a subagent through its parent) or, with nothing selected, the newest Manager, clears the fold's stale lines and reloads it at its newest turn, Following. An OpenCode conversation reopens the same ses_ at its newest turn directly: no list, no Manager fallback, no Claude route; its events read alone says whether it still exists.,
     // ]
     async function reconnect({afterRestart=null}={}) {
       if(state.reconnecting)return;state.reconnecting=true;ribbon();
       const was=state.session,scopeLabel=state.scope?.label;
       try {
+        if(isOpenCode(was)) {
+          const row=openCodeSession(was);
+          state.failed=null;state.pending=null;mark();
+          message('inspect-status','Inspect selects one held call in the existing editor.');message('history-status','');
+          state.follow=true;state.followPaused=false;state.selectionPause=false;state.newCount=0;
+          await browse(row);
+          notice(afterRestart?'Reloaded '+sessionName(row)+' at its newest turn: the rows on screen could not be matched after the pane server lost its place ('+afterRestart+'); nothing was lost':
+            'Reconnected: '+sessionName(row)+' · its newest turn');
+          return;
+        }
         const before=state.inventoryAt;await list();if(state.inventoryAt===before)await list(); // one retry: another tab may hold the scan
         const row=was?await sameSession(was):newestManager();
         if(!row){notice(was?'Reconnect: '+sessionName(was)+' is no longer listed; choose a session':'Reconnect: no Manager is listed yet',true);return;}
@@ -1567,8 +1712,10 @@
       finally {state.reconnecting=false;ribbon();}
     }
     // The same conversation in the freshly read list: its host execution (a newer generation is the
-    // same conversation), its transcript, or a subagent found again under its parent.
+    // same conversation), its transcript, or a subagent found again under its parent. An OpenCode
+    // conversation is the same ses_, rebuilt without any inventory or subagent read.
     async function sameSession(was) {
+      if(isOpenCode(was))return openCodeSession(was);
       if(role(was)!=='subagent')
         return state.inventory.filter(r=>role(r)!=='subagent' && identityOf(r)===identityOf(was)).sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
       const parent=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===was.parentUuid).sort((a,b)=>Number(b.source==='host')-Number(a.source==='host'))[0];
@@ -1641,7 +1788,7 @@
     //   id=opc-pane@resyncHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Resync after void handles: fresh list, same conversation by identity, then checked fromSeq rows from its oldest resident position; conversation-only subagent events re-deliver under fresh handles, a mismatch falls back to reload and only real failure shows orange.,
+    //   comment=Resync after void handles: fresh list, same conversation by identity, then checked fromSeq rows from its oldest resident position; conversation-only subagent events re-deliver under fresh handles, a mismatch falls back to reload and only real failure shows orange. An OpenCode conversation (its index epoch lost to a pane restart or eviction) skips the list: the same ses_ is re-read by position, and a mismatch reloads that same conversation's tail.,
     // ]
     async function resync() {
       const job=state.resync;
@@ -1651,10 +1798,14 @@
       try {
         if(!(job.swapped && state.session===job.row)) {
           const was=state.session,scopeLabel=state.scope?.label;
-          const before=state.inventoryAt;await list();
-          if(state.resync!==job)return;
-          if(state.inventoryAt===before)return retryResync(job,'the session list could not be read');
-          const row=await sameSession(was);
+          let row;
+          if(isOpenCode(was))row=openCodeSession(was); // never the Claude list, a Manager or a subagents read
+          else {
+            const before=state.inventoryAt;await list();
+            if(state.resync!==job)return;
+            if(state.inventoryAt===before)return retryResync(job,'the session list could not be read');
+            row=await sameSession(was);
+          }
           if(state.resync!==job)return;
           if(!row)return retryResync(job,sessionName(was)+' is no longer listed',true);
           const scope=row.scopes?.find(s=>s.label===scopeLabel) || row.scopes?.find(s=>s.label==='main') || row.scopes?.[0];
@@ -1697,7 +1848,15 @@
       if(!row){await list();row=find();}
       if(row && state.session?.sessionRef!==row.sessionRef)await browse(row);
     }
+    // The page URL by backend, decided first: an OpenCode conversation reads /api/opencode/events with its
+    // ses_ id, the current epoch and exactly one of a server cursor or a position (never scope/leaf/target).
     function address(cursor) {
+      if(isOpenCode(state.session)) {
+        const q=new URLSearchParams({id:state.session.id});
+        if(state.epoch)q.set('fileEpoch',state.epoch);
+        if(cursor && typeof cursor==='object')q.set('fromSeq',String(cursor.fromSeq));else if(cursor)q.set('cursor',cursor);
+        return '/api/opencode/events?'+q;
+      }
       const q=new URLSearchParams({sessionRef:state.session.sessionRef,scopeRef:state.scope.scopeRef});
       if(state.epoch)q.set('fileEpoch',state.epoch);
       // A position read ({fromSeq}) is a first page starting at that row, with fresh cursors.
@@ -1769,7 +1928,8 @@
       const tools=$('history-tools'),chip=$('ribbon-tools');if(chip&&tools)chip.setAttribute('aria-pressed',String(!!tools.checked));
       const agents=$('ribbon-subagents');if(agents){agents.setAttribute('aria-pressed',String(!state.activityHidden));
         agents.title=state.activityHidden?'Subagent activity folded: each group shows one header line. Click to show every entry.':'Subagent activity shown (one colored group per subagent between your turns). Click to fold each group to one line.';}
-      if($('ribbon-session')){text($('ribbon-session'),state.session?sessionName(state.session):'');$('ribbon-session').title=state.session?'UUID '+(state.session.uuid || 'unknown'):'';}
+      if($('ribbon-session')){text($('ribbon-session'),state.session?sessionName(state.session):'');
+        $('ribbon-session').title=!state.session?'':isOpenCode(state.session)?'OpenCode session '+state.session.id+' · view only':'UUID '+(state.session.uuid || 'unknown');}
       for(const id of ['nav-start','nav-user-prev','nav-user-next','nav-final-prev','nav-final-next'])if($(id))$(id).disabled=!state.session;
     }
     // Jump to the previous/next turn of one kind relative to the top of the view.
@@ -1817,18 +1977,21 @@
       for(const b of blocks)if(!['stored','omitted','redacted','body-limit'].includes(b.availability) || typeof b.streaming!=='boolean' ||
         (b.availability==='stored'&&typeof b.text!=='string'))warn('thinking display metadata');
     }
+    // The ONE end-of-turn receipt renderer. An OpenCode receipt adds its recorded reasoning tokens (the
+    // turn's last step) and shows an unknown cost or token count as —; a recorded zero stays 0.
     function resultMarker(event) {
-      const receipt=event.receipt || {},parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
+      const receipt=event.receipt || {},oc=isOpenCode(state.session),parts=[receipt.origin?.kind==='task-notification'?'Background result':'End of turn'];
       const outcome=typeof receipt.subtype==='string'&&receipt.subtype?receipt.subtype:receipt.is_error===true?'error':receipt.is_error===false?'completed':'outcome unknown';
       parts.push(outcome);
       if(receipt.is_error===true && outcome!=='error')parts.push('error receipt');
       if(typeof receipt.total_cost_usd==='number'&&Number.isFinite(receipt.total_cost_usd)&&receipt.total_cost_usd>=0)
         parts.push('list-price estimate $'+receipt.total_cost_usd.toFixed(4)+' (not billed spend)');
+      else if(oc)parts.push('cost —');
       const usage=[];
-      for(const [key,label]of [['input_tokens','input'],['output_tokens','output'],['cache_read_input_tokens','cache read'],['cache_creation_input_tokens','cache write']]) {
-        const n=receipt.usage?.[key];if(Number.isSafeInteger(n)&&n>=0)usage.push(label+' '+n.toLocaleString('en-US'));
+      for(const [key,label]of [['input_tokens','input'],['output_tokens','output'],['reasoning_tokens','reasoning'],['cache_read_input_tokens','cache read'],['cache_creation_input_tokens','cache write']]) {
+        const n=receipt.usage?.[key];if(Number.isSafeInteger(n)&&n>=0)usage.push(label+' '+n.toLocaleString('en-US'));else if(oc)usage.push(label+' —');
       }
-      if(usage.length)parts.push('tokens: '+usage.join(', '));
+      if(usage.length)parts.push((oc?'tokens (last step): ':'tokens: ')+usage.join(', '));
       if(Array.isArray(receipt.permission_denials))parts.push('permission denials '+receipt.permission_denials.length);
       else if(Number.isSafeInteger(receipt.permission_denials_count)&&receipt.permission_denials_count>=0)parts.push('permission denials '+receipt.permission_denials_count);
       return parts.join(' · ');
@@ -1836,7 +1999,7 @@
     function updateRow(row,event,epoch) {
       if(!ref(event.recordRef) || !Array.isArray(event.calls || []))throw new Error('invalid event identity');
       validateThinking(event);
-      const node=row.node;
+      const node=row.node,oc=isOpenCode(state.session),sessionId=oc?state.session.id:null;
       // A readable time where the UUID used to be; the UUID stays on hover only.
       const when=fullTime(event.time),odd=event.status && !['stored','metadata'].includes(event.status)?event.status:'';
       text(row.meta,[when || 'time unknown',odd].filter(Boolean).join(' · '));
@@ -1855,7 +2018,8 @@
         const source=typeof event.text==='string'?event.text:`Stored body unavailable · ${event.status} · ${event.bodyBytes ?? event.textBytes ?? 'unknown'} bytes`;
         // Display-only Markdown on final genuine prose. Thinking and tool bodies
         // retain their separate safe-text/inspector paths; partial replies stay text.
-        const markdown=['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.partial!==true;
+        // OpenCode's labelled meta rows (an unknown part, a malformed tool) keep their recorded text as plain text.
+        const markdown=['user','assistant'].includes(event.kind) && typeof event.text==='string' && event.partial!==true && !(oc && event.isMeta===true);
         if(globalThis.opcMessageMarkdown)opcMessageMarkdown.render(row.prose,source,markdown);
         else text(row.prose,source); // complete safe text if a local asset fails to load
         codeCopies(row.prose);
@@ -1869,7 +2033,8 @@
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
         if(!block) {
           const details=element('details',undefined,'event-thinking'),summary=element('summary'),body=element('pre',undefined,'thinking-text');
-          const note=element('span',undefined,'thinking-note');summary.append(element('span','Thinking summary','thinking-name'),note);
+          // OpenCode stores the reasoning itself, not a generated summary.
+          const note=element('span',undefined,'thinking-note');summary.append(element('span',oc?'Thinking':'Thinking summary','thinking-name'),note);
           // An empty disclosure has nothing to open: keep it a quiet one-line marker.
           summary.onclick=e=>{if(details.classList.contains('thinking-empty'))e?.preventDefault?.();};
           details.open=b.streaming===true;details.append(summary,body);block={node:details,summary,note,body,blockIndex:b.blockIndex};
@@ -1914,16 +2079,31 @@
           // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
           const tier=known!=null&&known>=200*1024?'huge':known!=null&&known>=100*1024?'large':'';if((caption.dataset.tier||'')!==tier)caption.dataset.tier=tier;
         }
-        button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});calls.push(call);
+        if(!oc)button.onclick=()=>inspect({key,callRef:c.callRef,fileEpoch:epoch});
+        else if(typeof c.messageId==='string' && c.messageId && Number.isSafeInteger(c.partIndex) && c.partIndex>=0) {
+          // The exact OpenCode part, frozen into the click before any await (backend, session, message, part, epoch).
+          button.disabled=false;button.onclick=()=>inspect({key,backend:'opencode',sessionId,messageId:c.messageId,partIndex:c.partIndex,partId:c.id,callRef:c.callRef,fileEpoch:epoch});
+        } else {button.onclick=null;button.disabled=true;button.setAttribute('aria-label',c.name+' · '+status+' · not inspectable: no complete part identity');}
+        // A subagent call's child session opens as its own conversation, beside (never inside) the Inspect bar.
+        const child=oc && typeof c.childSessionId==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(c.childSessionId)?c.childSessionId:null;
+        if(child) {
+          if(!call.child){call.child=element('button',undefined,'oc-child-link');call.child.type='button';}
+          text(call.child,'↳ Open child conversation · '+child);call.child.setAttribute('aria-label','Open child conversation '+child);
+          call.child.title='Open the session this call started ('+child+') as its own conversation here. It does not inspect this call.';
+          call.child.onclick=event=>{event?.stopPropagation?.();void openOpenCode(child);};
+        } else if(call.child){call.child.remove();call.child=null;}
+        calls.push(call);
       }
       // Keep existing tools in place. New/removed tools are the only structural edits;
       // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call))call.node.remove();
-      for(let i=0;i<calls.length;i++)if(calls[i].node.parentNode!==node) {
-        const next=calls.slice(i+1).find(call=>call.node.parentNode===node)?.node || row.orphan || null;
-        if(node.insertBefore)node.insertBefore(calls[i].node,next);else node.append(calls[i].node);
+      for(const call of row.calls)if(!calls.includes(call)){call.node.remove();call.child?.remove();}
+      const callNodes=calls.flatMap(call=>call.child?[call.node,call.child]:[call.node]);
+      for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
+        const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
+        if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
       }
-      row.calls=calls;node.classList.toggle('has-tools',!!calls.length);
+      // An OpenCode shell MESSAGE is tool-styled (and kept by Tools only) but has no call to inspect.
+      row.calls=calls;node.classList.toggle('has-tools',!!calls.length || (oc && event.kind==='shell'));node.classList.toggle('oc-shell',oc && event.kind==='shell');
       const orphans=listField(event.orphanResults,'orphanResults'),orphan=orphans.length?'Orphan tool results: '+orphans.join(', '):'';
       if(orphan){if(!row.orphan){row.orphan=element('p');node.append(row.orphan);}text(row.orphan,orphan);}
       else if(row.orphan){row.orphan.remove();row.orphan=null;}
@@ -1932,7 +2112,8 @@
       // bookkeeping, not conversation: always a one-line flag.
       const empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls.length && !thinking.length && !orphans.length);
       row.facts={kind:event.kind,result,empty,partial:event.partial===true,calls:calls.length,thinking:thinking.length,
-        text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null};
+        text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null,
+        oc:oc?ocRowFacts(event,calls.length):null};
       if(empty)flag(row,event);else if(row.flag){row.flag.remove();row.flag=null;}
       row.renderedSignature=JSON.stringify(event);row.deferred=null;
     }
@@ -1959,17 +2140,41 @@
       row.label.append(row.role,row.model,row.copy,row.meta);
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
+    // OpenCode display facts for classify: what an unusual row is (labelled, never hidden), and the quiet
+    // one-line marker of a block with nothing readable (empty, encrypted-only or still-loading reasoning; a
+    // started step with no part yet), which a later readable body replaces in place under the same key.
+    function ocRowFacts(event,calls) {
+      const blocks=listField(event.thinking,'thinking'),readable=b=>b?.availability==='stored' && typeof b.text==='string' && b.text.length>0;
+      const prose=typeof event.text==='string' && !!event.text.trim();
+      let quiet=null;
+      if(event.kind==='assistant' && !calls && blocks.length && !prose && !blocks.some(readable))
+        quiet=blocks.some(b=>b?.availability==='redacted') || event.originKind==='encrypted-reasoning'?'Thinking · encrypted; no readable text':
+          blocks.some(b=>b?.streaming===true)?'Thinking · loading':blocks.some(b=>b?.availability==='omitted')?'Thinking · omitted':
+          blocks.some(b=>b?.availability==='body-limit')?'Thinking · too large to show (body-limit)':'Thinking · empty';
+      else if(event.kind==='assistant' && event.originKind==='assistant-empty' && !calls && !blocks.length)quiet='Step started · no content recorded'+(event.partial===true?' yet':'');
+      const known={synthetic:'synthetic message',system:'system message',skill:'skill',shell:'shell'};
+      const what=event.status==='response-limit'?String(event.kind)+' · too large to show here':
+        Object.hasOwn(known,event.kind)?known[event.kind]:
+        event.kind==='assistant' && event.originKind==='future-part'?'unknown part · '+event.originKind:
+        event.kind==='assistant' && event.originKind==='tool'?'tool · not inspectable (no unique part id)':
+        event.kind==='assistant' && event.isMeta===true?String(event.originKind || 'recorded detail'):
+        !['user','assistant','result','task'].includes(event.kind)?'unknown message type · '+String(event.kind):null;
+      return {quiet,what,origin:typeof event.originKind==='string'?event.originKind:null};
+    }
     // A record with no conversation content: a one-line flag whose disclosure holds its metadata.
+    // An OpenCode task flag (compaction, a switch, an assistant error/retry state) names its original type.
     function flag(row,event) {
       if(!row.flag){const summary=element('summary');summary.append(element('span','⚑','flag-mark'),element('span'));row.flag=element('details',undefined,'event-flag');row.flag.append(summary,element('dl'));row.node.append(row.flag);}
-      const taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
-      const kind=event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
+      const oc=isOpenCode(state.session),taskLine=key=>String(event.text || '').split('\n').find(l=>l.startsWith(key+': '))?.slice(key.length+2);
+      const kind=oc && event.kind==='task'?(taskLine('description') || 'OpenCode · '+(event.originKind || 'task')):
+        oc && event.kind==='user'?'user message · no text recorded':
+        event.kind==='task'?'task · '+(taskLine('description') || taskLine('summary') || taskLine('task_id') || 'native task')+(taskLine('status')?' · '+taskLine('status'):''):
         event.kind==='user'?(event.isMeta===true?'meta message':typeof event.originKind==='string'&&event.originKind?event.originKind.replace(/[-_]/g,' '):
         event.toolResults>0?'tool result record':'user record without prose'):String(event.kind)+(event.status&&!['metadata','stored'].includes(event.status)?' · '+event.status:'');
       text(row.flag.children[0].children[1],(event.kind==='task'?'':'event · ')+kind+(fullTime(event.time)?' · '+fullTime(event.time):''));
       const list=doc.createDocumentFragment();
-      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',event.toolResults],
-        ['detail',event.kind==='task'?event.text:null],
+      for(const [name,value] of [['kind',event.kind],['status',event.status],['time',fullTime(event.time)],['uuid',event.uuid],['scope',event.scope],['tool results',oc?null:event.toolResults],
+        ['detail',event.kind==='task'?event.text:null],['model',oc?event.model:null],['agent',oc?event.agent:null],
         ['meta',event.isMeta],['origin',event.originKind],['text bytes',event.textBytes],['replays',event.replays],['provenance',event.provenance]]) {
         if(value===undefined || value===null || value==='' || value===false || (name==='replays'&&value===0))continue;
         list.append(element('dt',name),element('dd',String(value)));
@@ -2106,10 +2311,10 @@
     //   id=opc-pane@classifyClaudeTurns,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags.,
+    //   comment=Display-only turn roles over the resident window: your messages, final answers (assistant prose with no tool call before the next user turn), mid-round prose, tool rows; tool-result carrier records fold away, other empty records become flags. OpenCode blocks read "OpenCode · tools / answer / thinking", unusual rows keep a labelled readable line (synthetic, system, skill, shell, unknown type or part) and empty or encrypted reasoning is one quiet dim line.,
     // ]
     function classify() {
-      const child=role(state.session || {})==='subagent';let previousTools=false;
+      const child=role(state.session || {})==='subagent',who=isOpenCode(state.session)?'OpenCode':'Claude';let previousTools=false;
       for(const key of state.order){const row=state.rows.get(key),f=row?.facts;if(!f)continue;
         // Claude Code stores every tool result as a user record already shown under its call.
         if(f.empty)row.silent=f.kind==='user' && (f.toolResults!==null ? f.toolResults>0 : previousTools);
@@ -2122,13 +2327,16 @@
         if(f.result)toolsAhead=false;
         else if(f.empty)label='';
         else if(f.kind==='user'){if(f.text){turn='turn-user';label=child?'Prompt':'You';toolsAhead=false;}}
+        else if(f.oc?.quiet)label=f.oc.quiet;
+        else if(f.oc?.what){label=who+' · '+f.oc.what;if(f.kind==='shell')turn='turn-tools';}
         else if(f.kind==='assistant') {
-          if(f.calls){turn='turn-tools';label='Claude · tools';toolsAhead=true;}
-          else if(f.text){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?'Claude · answer':'Claude';}
-          else if(f.thinking){turn='turn-thinking';label='Claude · thinking';}
-          else label='Claude';
+          if(f.calls){turn='turn-tools';label=who+' · tools';toolsAhead=true;}
+          else if(f.text){const final=!toolsAhead && !f.partial;turn=final?'turn-final':'turn-mid';label=final?who+' · answer':who;}
+          else if(f.thinking){turn='turn-thinking';label=who+' · thinking';}
+          else label=who;
         } else if(f.kind==='task')label='Task observation';
         for(const name of TURNS)row.node.classList.toggle(name,name===turn);
+        row.node.classList.toggle('event-quiet',!f.empty && !!f.oc?.quiet);
         row.node.classList.toggle('event-silent',f.empty && row.silent);row.node.classList.toggle('event-flagged',f.empty && !row.silent);
         if(row.role)text(row.role,label);
         // Claude blocks only (answer, tools, thinking, prose): the model/level recorded on that message.
@@ -2140,11 +2348,11 @@
     //   id=opc-pane@markRunningCalls,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Yellow conversation call from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while its watched parent's host task registry says it runs.,
+    //   comment=Yellow conversation call from host signals only: a live Manager's result-less call in its still-open turn (no end-of-turn receipt after it, activity not idle), or a subagent's result-less call while its watched parent's host task registry says it runs. An OpenCode call is yellow only while its page says busy and it is pending or streaming after the last end-of-turn receipt; idle or unknown busy never marks one, and a background subagent's own status is not consulted.,
     // ]
     function markRunning(child) {
       const session=state.session || {},host=session.source==='host' && role(session)==='manager' && !ended(session);
-      const busy=host && state.liveState?.activity?.state!=='idle';
+      const busy=isOpenCode(session)?state.ocBusyFact===true:host && state.liveState?.activity?.state!=='idle';
       const childRunning=child && typeof session.agentId==='string' && runningAgents(state.childParent).has(session.agentId);
       let open=true;
       for(let i=state.order.length-1;i>=0;i--) {
@@ -2303,8 +2511,9 @@
       const generation=state.generation,readStartedAt=Date.now(),resyncing=mode==='resync';state.loading=true;state.loadingMode=mode;state.abort=new AbortController();controls();
       let added=0;state.readError=null;
       try {
-        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data);
-        if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) ||
+        const oc=isOpenCode(state.session);
+        const data=await json(address(cursor),{signal:state.abort.signal});if(generation!==state.generation)return 0;envelope(data,oc?'opencode':'claude');
+        if(data.sessionRef!==state.session.sessionRef || data.scopeRef!==state.scope.scopeRef || !ref(data.fileEpoch) || (oc && data.source!=='opencode') ||
           (state.epoch && data.fileEpoch!==state.epoch) || !Array.isArray(data.events) || data.events.length>100 || (data.hasMore&&!ref(data.nextCursor)))throw Object.assign(new Error('history identity/FileEpoch changed; reload/reselect'),{code:409,status:'stale-epoch'});
         if(resyncing) {
           // The restarted server rebuilds its index from the start: wait (each read drains more of
@@ -2312,13 +2521,14 @@
           if(['indexing','validating'].includes(data.status))throw Object.assign(new Error('the pane server is still loading this conversation'),{resyncWait:true});
           adopt(data.events,cursor);mode='forward';
         }
-        state.epoch=data.fileEpoch;state.leaf=data.leafRef;state.target=state.scope.label==='main'?data.targetRef:null;
+        // An OpenCode conversation is never a target and has one linear scope: no target, leaf or child activity.
+        state.epoch=data.fileEpoch;state.leaf=oc?null:data.leafRef;state.target=!oc && state.scope.label==='main'?data.targetRef:null;
         state.observationError=null;disclosure(data);
         const branches=doc.createDocumentFragment(),choose=element('option','Choose an explicit main leaf','');choose.value='';branches.append(choose);
-        for(const b of listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
-        $('history-leaf').replaceChildren(branches);$('history-leaf').value=data.status==='ambiguous'?'':data.leafRef;
-        $('history-leaf').disabled=state.scope.label!=='main';
-        ingestActivity(data);
+        for(const b of oc?[]:listField(data.branches,'branches')) {if(!b || !ref(b.leafRef)){warn('branch label');continue;}const opt=element('option',b.uuid);opt.value=b.leafRef;branches.append(opt);}
+        $('history-leaf').replaceChildren(branches);$('history-leaf').value=oc || data.status==='ambiguous'?'':data.leafRef;
+        $('history-leaf').disabled=oc || state.scope.label!=='main';
+        if(!oc)ingestActivity(data);
         const checkpoint={cursor,next:data.hasMore?data.nextCursor:null,epoch:data.fileEpoch};
         // Rows remember the page they came from, so "older" can always find the page before them.
         const tag=mode==='delta'?null:bookmark!==null?(state.pages[bookmark] || checkpoint):checkpoint;
@@ -2464,12 +2674,13 @@
       return added;
     }
     // Reopens the conversation at its first page, paused (the reading position never moves on its own).
+    // Host and OpenCode histories read position 0 explicitly; an OpenCode null cursor would reopen the tail.
     async function fromStart() {
       if(!state.session || !state.scope)return 0;
       const session=state.session,scope=state.scope,leaf=state.leaf;
       state.follow=false;state.followPaused=true;state.selectionPause=false;
       reset();state.session=session;state.scope=scope;disclosure();ribbon();
-      state.leaf=leaf;const added=await pageWhenIdle(state.session.source==='host'?{fromSeq:0}:null,'initial');
+      state.leaf=leaf;const added=await pageWhenIdle(state.session.source==='host' || isOpenCode(state.session)?{fromSeq:0}:null,'initial');
       $('history-viewport').scrollTop=0;return added;
     }
     // @beacon[
@@ -2516,21 +2727,38 @@
       if(state.accepted && (state.accepted.epoch!==data.epoch || state.accepted.revision!==data.revision || data.selection?.callRef!==state.accepted.callRef)) {state.accepted=null;mark();message('inspect-status','Held call closed or replaced; click deliberately to select again.');}
       return data;
     }
+    // One deliberate click: its backend and exact call identity are frozen here, before any await.
     function inspect(call) {
-      const action={...call,generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now()};
+      const action={...call,backend:call.backend==='opencode'?'opencode':'claude',generation:state.generation,sequence:++state.clickSequence,observedAt:Date.now()};
       state.queued=action;state.pending=action;state.accepted=null;state.failed=null;mark();
       message('inspect-status','Inspect pending · not yet accepted');void relay();
     }
+    // An OpenCode ACK must name exactly the frozen click: backend, session, message, part, call, epoch, selector, sequence.
+    function ocAck(data,action) {
+      const s=data?.selection;
+      return data?.schemaVersion===1 && data.backend==='opencode' && data.ok===true && ref(data.epoch) && Number.isSafeInteger(data.revision) && !!s &&
+        s.backend==='opencode' && s.source==='opencode' && s.sessionId===action.sessionId && s.messageId===action.messageId && s.partId===action.partId &&
+        s.partIndex===action.partIndex && s.callRef===action.callRef && s.fileEpoch===action.fileEpoch && s.selectorId===clientId && s.sequence===action.sequence;
+    }
+    // @beacon[
+    //   id=opc-pane@relayInspect,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Posts the latest deliberate Inspect click by its frozen backend (Claude callRef/epoch to /api/claude/inspect; an OpenCode part to /api/opencode/inspect), checks the ACK names exactly that click, then requires the shared mailbox's epoch, revision and selection to still agree before the accepted highlight; a later click or a browse drops a late ACK; nothing retries by itself.,
+    // ]
     async function relay() {
       if(state.posting)return;state.posting=true;
       try {while(state.queued){const action=state.queued;state.queued=null;
         try {
-          const data=await json('/api/claude/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'claude',callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})});
+          const oc=action.backend==='opencode';
+          const data=oc?await json('/api/opencode/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'opencode',id:action.sessionId,messageId:action.messageId,partIndex:action.partIndex,callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})}):
+            await json('/api/claude/inspect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,backend:'claude',callRef:action.callRef,fileEpoch:action.fileEpoch,selectorId:clientId,sequence:action.sequence,observedAt:action.observedAt})});
           if(action.generation!==state.generation || action.sequence!==state.clickSequence)continue;
-          if(data.selection?.backend!=='claude' || data.selection.callRef!==action.callRef || data.selection.fileEpoch!==action.fileEpoch || data.selection.selectorId!==clientId || data.selection.sequence!==action.sequence)throw new Error('Inspect ACK identity changed');
+          if(oc?!ocAck(data,action):data.selection?.backend!=='claude' || data.selection.callRef!==action.callRef || data.selection.fileEpoch!==action.fileEpoch || data.selection.selectorId!==clientId || data.selection.sequence!==action.sequence)throw new Error('Inspect ACK identity changed');
           const current=await mailbox();
           if(action.generation!==state.generation || action.sequence!==state.clickSequence)continue;
-          if(current.epoch!==data.epoch || current.revision!==data.revision || current.selection?.callRef!==action.callRef)throw new Error('Inspect closed or replaced before ACK');
+          if(current.epoch!==data.epoch || current.revision!==data.revision || current.selection?.callRef!==action.callRef ||
+            (oc && (current.selection?.backend!=='opencode' || current.selection?.sessionId!==action.sessionId || current.selection?.partId!==action.partId)))throw new Error('Inspect closed or replaced before ACK');
           state.accepted={...action,epoch:data.epoch,revision:data.revision};state.pending=null;
           message('inspect-status','Exact call accepted in the existing inspector; target unchanged');
         } catch(e) {if(action.generation===state.generation&&action.sequence===state.clickSequence){state.pending=null;state.accepted=null;state.failed=action.key;message('inspect-status','Inspect not accepted: '+e.message+' · Click deliberately to retry.',true);}}
@@ -2555,14 +2783,15 @@
     //   id=opc-pane@useClaudeTarget,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Integrated viewer addresses only its actual parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only.,
+    //   comment=Integrated viewer addresses only its actual parent editor; BroadcastChannel discovers duplicate tabs but never carries target authority, and standalone history remains read-only. With an OpenCode conversation on screen nothing is posted (an explicit call or a delayed earlier Claude action alike): the editor keeps its target.,
     // ]
     function useTarget(target=state.target,automatic=false) {
+      if(isOpenCode(state.session)){message('target-status','Not a Send/Refine target: an OpenCode conversation is view-only here; the editor keeps its current target (OpenCode Send mode is unchanged).');return;}
       if(!target || (state.blocked && !automatic))return;
       if(!parentEditor){message('target-status','Target not applied: standalone sessions is read-only. Use the sessions panel inside the pane you want to target.',true);return;}
       clearTimeout(state.targetAction?.timer);const action={id:id(),sequence:++state.targetSequence,ref:target,automatic,editorId:null,editors:new Set(),sent:false};state.targetAction=action;
       action.timer=setTimeout(()=>{
-        if(state.targetAction!==action)return;
+        if(state.targetAction!==action || isOpenCode(state.session))return;
         if(!action.editorId)return finishTarget('Target not applied: no parent editor answered. Reload this pane, then click again.',true);
         action.sent=true;
         action.timer=setTimeout(()=>finishTarget('Target ACK timed out; application unknown, not claimed. Check this editor before another deliberate action.',true),13000);
@@ -2593,10 +2822,10 @@
     //   id=opc-pane@pollClaudeSubagents,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Parent-scoped native child pages at the unchanged three-second cadence; rebuilds sidebar activity before rendering every answered page, including equal-size replacements, with independent paging, hidden-view pause and no target/selection changes.,
+    //   comment=Parent-scoped native child pages at the unchanged three-second cadence; rebuilds sidebar activity before rendering every answered page, including equal-size replacements, with independent paging, hidden-view pause and no target/selection changes. Every entry (poll, refresh, more) reads nothing while an OpenCode conversation is on screen or watched: its children open by their own links.,
     // ]
     async function children(cursor=null) {
-      if(!state.childParent || state.childBusy)return;
+      if(!state.childParent || state.childBusy || isOpenCode(state.childParent) || isOpenCode(state.session))return;
       const parent=state.childParent,generation=state.childGeneration;state.childBusy=true;
       try {
         const data=await json('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(cursor?{cursor}:{})}));
@@ -2609,7 +2838,12 @@
       } catch(e){if(generation===state.childGeneration){state.childNextPoll=Date.now()+15000;message('subagents-status','Subagent discovery unavailable: '+e.message+' · last page retained',true);}}
       finally {state.childBusy=false;if($('subagents-more'))$('subagents-more').disabled=!state.childNext;}
     }
-    function pollDelay() {return state.session?.source==='host'||role(state.session || {})==='subagent'?600:3000;}
+    // Conversation polling cadence. OpenCode first: about 1 s while its page says busy, 3 s idle or unknown
+    // (never the native-subagent 600 ms); a host or native subagent conversation 600 ms, else 3 s.
+    function pollDelay() {
+      if(isOpenCode(state.session))return state.ocBusyFact===true?1000:3000;
+      return state.session?.source==='host'||role(state.session || {})==='subagent'?600:3000;
+    }
     // @beacon[
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
@@ -2767,7 +3001,7 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover};
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

@@ -195,8 +195,10 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }
 .conductor-fold { padding:1px 6px; font-size:var(--fs-micro); color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
-/* an OpenCode row's inline glance (never the conversation view) */
+/* an OpenCode row's inline glance (never the conversation view); on the desktop its 💬 chip opens it, the row opens the conversation */
 .session-item.glancing { background:var(--side-item-hover); }
+body:not(.phone-programs) .oc-item > .oc-glance-chip { position:absolute; top:3px; right:4px; width:20px; line-height:20px; text-align:center; font-size:12px; cursor:pointer; user-select:none; border-radius:3px; opacity:.55; }
+body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-programs) .oc-item > .oc-glance-chip:focus-visible,body:not(.phone-programs) .oc-item > .oc-glance-chip[aria-expanded=true] { opacity:1; background:var(--surface-3); }
 .oc-glance { margin:0 4px 5px 20px; padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
 .glance-head { color:var(--side-meta); margin-bottom:3px; overflow-wrap:anywhere; }
 .glance-error { color:var(--error-text); margin-right:6px; }
@@ -282,6 +284,18 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 #history-activity[data-state=tool]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
 #history-activity[data-state=retrying]::before { background:var(--activity-dot-retrying); }
 #history-activity[data-state=permission]::before { background:var(--activity-dot-permission); }
+#history-activity[data-state=busy]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
+/* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
+.oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }
+.oc-header-line { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 8px; min-width:0; }
+.oc-header-role { color:var(--text-dim); font-weight:650; }
+.oc-header-title { min-width:0; font-weight:650; color:var(--text); overflow-wrap:anywhere; }
+.oc-header-id { font-family:var(--mono); font-size:var(--fs-micro); color:var(--side-meta); user-select:all; overflow-wrap:anywhere; }
+.oc-header-copy { cursor:pointer; user-select:none; padding:0 3px; border-radius:3px; color:var(--side-meta); }
+.oc-header-copy:hover { color:var(--text); background:var(--surface-3); } .oc-header-copy.copied { color:var(--side-live); }
+.oc-header .glance-focus { margin:0; font-size:var(--fs-micro); }
+.oc-header-missing { font-size:var(--fs-micro); color:var(--error-text); }
+.oc-header-facts { font-size:var(--fs-micro); color:var(--side-meta); overflow-wrap:anywhere; }
 
 /* tiny expander: everything that used to fill the top of the pane */
 #history-more-info { flex:none; font-size:var(--more-fs); color:var(--more-color); margin:1px 0 3px; }
@@ -413,6 +427,17 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .history-event.end-of-turn { background:transparent; border-left-color:transparent; padding:0 10px; margin-top:2px; }
 .end-of-turn .event-label { display:none; }
 .result-marker { font-size:var(--fs-micro); color:var(--meta-color); border-top:1px dashed var(--line); padding-top:2px; }
+
+/* OpenCode: one quiet dim line for a block with nothing readable (empty, encrypted or loading reasoning; a step with no content yet) */
+.history-event.event-quiet { background:transparent; border-left-color:transparent; padding-top:0; padding-bottom:0; margin-top:0; margin-bottom:0; opacity:.62; }
+.event-quiet > .event-thinking,.event-quiet > .event-prose { display:none; }
+.event-quiet .event-role { font-weight:400; font-style:italic; }
+/* a subagent call's own conversation, beside (never inside) its Inspect bar */
+.oc-child-link { display:block; margin:-1px 0 4px 10px; padding:1px 6px; background:none; border:0; border-radius:3px; color:var(--link); font-size:var(--fs-micro); text-align:left; cursor:pointer; overflow-wrap:anywhere; }
+.oc-child-link:hover,.oc-child-link:focus-visible { background:var(--surface-3); text-decoration:underline; }
+/* an OpenCode shell message: tool-styled, its stored command and output kept under Tools only; never an Inspect bar */
+.history-event.oc-shell .event-prose { font:12px/1.4 var(--mono); }
+.tools-only .history-event.oc-shell .event-prose { display:block; }
 
 /* ------------------------------------------------------------------ thinking */
 .event-thinking { margin:4px 0; padding:3px 8px; border:1px solid var(--thinking-border); border-radius:4px; background:var(--thinking-bg); }

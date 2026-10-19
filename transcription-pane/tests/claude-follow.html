@@ -48,7 +48,11 @@
     let n=100;
     const until=async(cond,max=1500)=>{for(let t=0;t<max && !cond();t+=50)await sleep(50);await sleep(60);};
     const grow=async(ref,text)=>{const key='r'+n;w.fixture.events[ref].push(w.fixture.event(n++,text));api.state.nextPoll=0;await until(()=>api.state.rows.has(key));};
-    const open=async index=>{const row=d.querySelectorAll('#sessions-list .session-open')[index];row.click();await until(()=>api.state.session && !api.state.loading && api.state.order.length>0);};
+    // A row by list position, or by its session name: the selected root Manager is pinned above the list
+    // (#sessions-pinned), so list positions shift once one is open.
+    const open=async which=>{const rows=[...d.querySelectorAll('#sessions-list .session-open')];
+      const row=typeof which==='number'?rows[which]:rows.find(r=>r.querySelector('.name-text')?.textContent===which);
+      row.click();await until(()=>api.state.session && !api.state.loading && api.state.order.length>0);};
 
     await load();
     check('production initializes without errors',w.fixture.errors.length===0);
@@ -81,7 +85,7 @@
     check('scrolling up by hand pauses (the toggle says so)',!following()&&el('history-follow-label').textContent.startsWith('Paused'));
     const held=v.scrollTop;api.state.scrollIntent=0;await grow(ref());
     check('paused never moves the reading position',v.scrollTop===held&&/new/.test(el('history-follow-label').textContent));
-    await open(1);
+    await open('Manager-Session-182');
     check('session switch: the other conversation opens Following on its last pixel',following()&&gap()<=1&&ref()==='s182');
     await grow('s182');
     check('session switch: growth stays pinned',following()&&gap()<=1);

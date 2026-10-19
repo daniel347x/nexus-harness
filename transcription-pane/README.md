@@ -405,10 +405,20 @@ rows know only busy/idle (`/api/session/active`): an idle OpenCode parent with a
 flagged waiting as a best guess, and its tooltip says so. A collapsed program or session shows a small dim busy/waiting count for activity hidden beneath it, including a Claude row's collapsed native-subagent list. **⊟** beside the Show filter collapses every program and every home section, keeping **Running now** open; **⊞** still opens programs, tree nodes and quiet-Conductor folds without reopening sections (choices remembered like the expanders). Each program's dim ⊟ / ⊞ folds to the minimal subtree showing everything busy or waiting, or opens everything; quiet runs of two or more numbered Conductors become a thin clickable `Conductors -001 – -008` line, except selected or pointer-held rows, and an open fold keeps its ribbon available to close immediately on click even under the pointer. Clicking anywhere on a section header collapses or expands the group; its independent **active only** control (except in Running now) keeps only entries with busy or waiting work, opened minimally on first appearance and then kept until turned off; its page-only expanders leave saved choices untouched, while section choices survive reloads. **OpenCode
 sessions** of a program (Conductors, seats, helpers, and the subagent children under them) join the
 same tree, and freestanding ones the quick-worker forest, with an **OpenCode** flag (Claude rows in a tree say **Claude Code**), a busy spinner,
-outcome, model and cost. Clicking one opens a **glance** under the row — busy/idle, outcome, model,
+outcome, model and cost. On the desktop, clicking one opens its **whole conversation** in the same
+viewer as a Claude session, at its newest rows, Following: prompts, reasoning, each tool call with its
+preview and In/Out sizes, prose and end-of-turn receipts (outcome, the turn's cost, the last step's
+tokens including reasoning); empty or encrypted reasoning is one quiet line, and unusual rows
+(synthetic, system, skill, shell, an unknown type) are labelled, never hidden. Text and reasoning
+follow per stored block (no token streaming) and tool states live, about every second while busy and
+every 3 s idle; ⤒ First reads its first row and every row in between pages in. It is view only: never a
+Send, Refine or control target, and a tool click uses the shared inspector. A `subagent` call's **Open
+child conversation** link opens that child the same way, listed or not. The conversation's header
+shows OpenCode, its title (else the bare id), the `ses_…` id with copy and **Open in CodeNomad**. The
+row's **💬** chip alone opens a **glance** under the row — busy/idle, outcome, model,
 cost, its last five text messages (each clipped) and its `ses_…` id with a copy button — and never
-selects, browses or targets anything in the conversation view; the whole transcript stays in
-CodeNomad. The glance's **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
+selects, browses or targets anything in the conversation view. On the phone's Programs page a row tap
+is still the glance and no conversation opens there. The glance's (and the header's) **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
 beside the pane: the pane server holds one request (`codenomad_focus.FocusRequests`), and our Chrome
 extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the session's folder
 claims it, clicks that tab and the session's row, and reports back. The button reads pending →
@@ -467,6 +477,16 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/opencode/turns` — exactly one `id=ses_…`; the session's `firstAt` (its oldest user/assistant/
   synthetic message's `created`) and `lastAt` (its newest such message's latest stamp), idle and switch markers
   skipped; `null` when unknown; cached 8 s; OpenCode down answers `status:"unavailable"`.
+- `GET /api/opencode/events` — `id=ses_…`, optional `fileEpoch`, and either a server `cursor` (needs the
+  epoch) or `fromSeq` (a position; `0` is the first row); neither reads the newest ≤100 rows. Schema-1
+  pages of whole rows (≤100 events, 8 MiB) with `busy` and `sessionInfo`; a larger page or session is a
+  visible 413 (`response-limit` / `session-limit`), an oversized row a placeholder at its own position.
+  The epoch is index-local: after a pane-server restart or cache eviction an old epoch answers 409
+  `stale-epoch` and the viewer re-reads the same `ses_…` by position (rows that no longer match reload that
+  conversation's tail with a notice); 502 `read-failure` retries with the usual backoff.
+- `POST /api/opencode/inspect` — same-origin JSON naming exactly one viewer call (`id`, `messageId`,
+  `partIndex`, `callRef`, `fileEpoch`, selector, sequence); the server checks that part against its own read
+  and admits it to the shared `/api/tool-selection` mailbox (below); never Send or control.
 - `POST /api/focus-request` — same-origin JSON only: `sessionId` (`ses_…`), absolute `directory`,
   optional `title`/`parentId`, a fresh `nonce`; replaces any earlier request (`superseded`).
   `GET /api/focus-request` returns it (`pending` → `claimed` → `done`/`failed`; `expired` after 60 s
@@ -913,6 +933,10 @@ tool name/call ID against its **fixed local OpenCode service**, with auth held s
 missing or mismatched records fail visibly; there is no arbitrary URL router or password in browser code.
 This is record association for the current shared-local-service, single-CodeNomad-tab/single-pane workflow,
 not generalized remote routing or proof against deliberately cloned record identities.
+**The latest deliberate click wins across CodeNomad, Claude and OpenCode viewer calls; a viewer click
+replaces a CodeNomad-held call and vice versa.** An OpenCode viewer click (`POST /api/opencode/inspect`) is
+associated by the pane server from its own read of that part (`callId` null on the V2 wire) and shows the
+same raw sizes as the row; browsing, polling and child links never select a call or change the target.
 
 Only the selected message is fetched, one in-flight read at a time, with timeout and 2 s live throttling,
 3–15 s transient-failure backoff and stale-generation rejection. Terminal state/message completion stops
@@ -1452,7 +1476,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all twelve `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all thirteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
