@@ -803,8 +803,12 @@ The pane shows the latest deliberately selected call while CodeNomad's live hist
 available stored input is above output, with two independent scrollers and a movable internal divider.
 Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
 dictation. The inspector appears with the first deliberate click and is never closed or collapsed (round 9a):
-the next click replaces the call. Its thin head row names the tool and the call's start time (OpenCode
-`state.time.start`, Claude record time); unfolding it shows the source details, read status and **refresh**.
+the next click replaces the call. Its thin head row names the tool and the call's start time in Eastern time,
+`2026-10-18 23:52:07 ET` (OpenCode `state.time.start`, Claude record time), then `· took 1m 23s` when the
+stored records carry its end too (OpenCode `state.time.end`; Claude: its result's record time, on the host
+feed the arrival of the frame carrying its result, so measured from the call's shown time, which on the host is
+its message's start); a call still running shows no duration (`opcToolReading.callTimeText`, shared with the
+phone). Unfolding it shows the source details, read status and **refresh**.
 On small windows the page can scroll rather than squash dictation or the reading regions to nothing.
 No incoming selection steals focus.
 
@@ -1271,8 +1275,9 @@ Markdown-looking body without JSON rendered; each rendered block has **Rendered 
 it changes something (plain text has none), and the desktop's caption says what is shown. One
 **Wrap** switch, on by default, covers every tool view: off keeps lines whole and scrolls sideways
 inside the reader. The choices are page-wide and reset on reload, as on the desktop, and a text
-selection defers a repaint until it ends. **Refresh** rereads the call; an open live call updates until
-settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
+selection defers a repaint until it ends. Its status line names the call's date and time and, when stored,
+how long it took, exactly as the desktop inspector does (`Complete · 2026-10-18 23:52:07 ET · took 1m 23s`).
+**Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
 the newest message. Opened views keep their state while polling. Neither tool bodies nor

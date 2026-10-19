@@ -2621,11 +2621,12 @@ class ClaudeFacade:
                 block = root.members()['message'].members()['content'].children[call.get('source_block', call['block'])].members()
                 inp = projection(text, block.get('input'))
             status, output = join_status(call)
-            out = None
+            out, result_time = None, None
             if output:
                 text, root = self._validated_raw(output['frame'], output['frame_hash'], cache)
                 block = root.members()['message'].members()['content'].children[output['block']].members()
                 out = result_projection(text, block.get('content'))
+                result_time = self._result_time(idx, output)
             counts = [len(v.encode()) if v is not None else None for v in (inp, out)]
             if sum(v or 0 for v in counts) > BODY_LIMIT:
                 raise ReaderError(413, 'body-limit', 'combined stored host snapshot exceeds 8 MiB; not cropped')
@@ -2640,8 +2641,17 @@ class ClaudeFacade:
                 outputAvailability='stored' if out is not None else status, caption='stored', artifactRef=None,
                 inputFinal=call['input_path'] == 'final', live=True,
                 terminal=status in ('stored', 'error', 'ambiguous') or blocked,
-                liveState=self._live_state(state), time=row.get('time'),
+                liveState=self._live_state(state), time=row.get('time'), resultTime=result_time,
                 provenance='host-durable-feed', outputProvenance='native model-facing tool_result; diagnostic payload is not output')
+
+    def _result_time(self, idx, output):
+        """The time of the row a tool result arrived in (display only: how long the call took); unknown → None."""
+        try:
+            row = self._row_origin(idx, output['frame']) if isinstance(idx, RowsIndex) else idx.by_origin.get(output['frame'])
+        except (ReaderError, RowsUnavailable, KeyError, TypeError):
+            return None
+        stamp = row.get('time') if isinstance(row, dict) else None
+        return stamp if type(stamp) in (int, float) else None
 
     def artifact(self, artifactRef, callRef, fileEpoch):
         if callRef in self.handles:

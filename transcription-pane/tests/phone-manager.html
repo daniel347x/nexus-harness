@@ -85,7 +85,7 @@
           if(fixture.deferTool)await new Promise(resolve=>fixture.toolRelease=resolve);
           data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:fixture.toolInput??'{"command":"TOOL_SECRET TOOL_INPUT","n":9007199254740993}',
             output:fixture.toolOutput??'TOOL_OUTPUT <img src=x onerror=bad()>\\n雪',inputAvailability:'stored',outputAvailability:'stored',
-            status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive});
+            status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive,...(fixture.toolTimes||{})});
         }else if(u.pathname==='/api/claude/state')data=live(q);
         else if(u.pathname==='/api/claude/context'){
           fixture.contexts.push(q);
@@ -174,6 +174,12 @@
       ios()[0].textContent.includes('"n": 9007199254740993')&&!modes(0).hidden&&pressed(0)==='readable'&&modes(1).hidden&&captions()[1].textContent==='');
     const copies=tool.querySelectorAll('.m-io-head button:not([aria-pressed])');copies[1].click();await until(()=>phoneFixture.clipboardWrites.length===1);
     check('Copy puts the exact stored output on the clipboard, not the displayed view',phoneFixture.clipboardWrites[0]===tool.querySelectorAll('pre')[1].textContent);
+    phoneFixture.toolTimes={time:1792008603,resultTime:1792008686};refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.includes('took'));
+    check('the tool status names the call\u2019s Eastern date and time, and how long it took when its result\u2019s time is stored',
+      tool.querySelector('.m-tool-status').textContent==='Complete · 2026-10-14 16:10:03 ET · took 1m 23s');
+    phoneFixture.toolTimes={time:1792008603};refreshTool(tool);await until(()=>!tool.querySelector('.m-tool-status').textContent.includes('took')&&tool.querySelector('.m-tool-status').textContent!=='Reading stored input and output…');
+    check('no result time stored: the date and time alone, no duration',tool.querySelector('.m-tool-status').textContent==='Complete · 2026-10-14 16:10:03 ET');
+    phoneFixture.toolTimes=null;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent==='Complete');
     thinking.querySelector('summary').click();check('thinking expands safe stored summary text, never markup',thinking.open&&thinking.querySelector('pre').textContent.includes('THINKING_SECRET')&&!thinking.querySelector('script'));
     const reads=phoneFixture.toolReads.length;await api.readChat();
     check('unchanged polling retains disclosures and does not refetch settled tools',tool.open&&thinking.open&&phoneFixture.toolReads.length===reads);

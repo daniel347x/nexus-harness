@@ -91,7 +91,8 @@
           events:q.cursor||q.fromSeq?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
       else if(u.pathname==='/api/claude/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
         data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputAvailability:'stored',outputAvailability:c.output===null?'missing':'stored',
-          inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true});}
+          inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true,
+          time:now-180,resultTime:c.status==='pending-or-missing'?null:now-97});}
       else if(u.pathname==='/api/claude/state'){const t=[A,B,C].find(t=>t.executionId===q.executionId);
         data=env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:t.uuid,source:'host',role:'Manager',capabilities:t.capabilities,lifecycle:t.lifecycle,
           liveState:{native_session_state:'running',primary_turn_open:true}});}

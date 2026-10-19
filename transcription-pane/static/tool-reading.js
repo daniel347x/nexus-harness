@@ -285,6 +285,27 @@
         // Nothing to read in an empty or unavailable text: no reading caption.
         (reading && count ? view.readingLimit ? ' · Pretty JSON (reading limit)' : view.documents ? ' · reading view (not JSON)' + (markdown ? ' · Markdown' : '') : markdown ? ' · reading view (Markdown)' : reason === 'non-JSON' ? ' · raw (not JSON)' : reason === 'format limit' ? ' · reading unavailable' : ' · no document strings' : '') };
   }
+  // @beacon[
+  //   id=opc-pane@callTimeText,
+  //   slice_labels=opc-pane,opc-codenomad-tools,
+  //   kind=ast,
+  //   comment=An opened tool call's time line, desktop inspector and phone tool view alike: "2026-10-18 23:52:07 ET · took 1m 23s" (Eastern, DST-correct, 24-hour); the duration only when the stored records carry both the call's time and its result's, never for a call still running; unknown start → empty.,
+  // ]
+  function callTimeText(startMs, endMs) {
+    if (!Number.isFinite(startMs) || startMs <= 0) return '';
+    let stamp;
+    try {
+      const p = {};
+      for (const x of new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(startMs))) p[x.type] = x.value;
+      stamp = `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ET`;
+    } catch (_) { return ''; }
+    if (!Number.isFinite(endMs) || endMs < startMs) return stamp;
+    const ms = endMs - startMs, s = Math.round(ms / 1000), two = n => String(n).padStart(2, '0');
+    const took = ms < 10000 ? (ms / 1000).toFixed(1) + 's' : s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + two(s % 60) + 's' :
+      Math.floor(s / 3600) + 'h ' + two(Math.floor(s / 60) % 60) + 'm ' + two(s % 60) + 's';
+    return stamp + ' · took ' + took;
+  }
   globalThis.opcToolReading = Object.freeze({ prettyJSON, markdownLike, numberedNote, readingView, snapshotViews, regionView,
-    paint, forget: element => painted.delete(element), readerSelecting });
+    paint, forget: element => painted.delete(element), readerSelecting, callTimeText });
 })();

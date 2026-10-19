@@ -297,6 +297,16 @@ class ReaderTests(unittest.TestCase):
         page = self.events()
         call = [c for e in page["events"] for c in e["calls"]][0]
         self.assertEqual(self.reader.snapshot(call["callRef"], page["fileEpoch"])["time"], 1792026129.0)
+        self.assertIsNone(self.reader.snapshot(call["callRef"], page["fileEpoch"])["resultTime"])  # no result yet
+        # Its result's own record time too, so the tool view can say how long the call took.
+        self.write(rows[:1] + [record(2, 1, "assistant", [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}],
+                                      timestamp="2026-10-15T01:02:09.000Z"),
+                               record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "x"}],
+                                      timestamp="2026-10-15T01:03:32.500Z")])
+        page = self.events()
+        call = [c for e in page["events"] for c in e["calls"]][0]
+        snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
+        self.assertEqual((snap["time"], snap["resultTime"]), (1792026129.0, 1792026212.5))
 
     def test_reused_tool_id_across_branches_not_global_join(self):
         rows = [record(1), record(2, 1, "assistant", [{"type": "tool_use", "id": "same", "name": "tool", "input": "A"}]),

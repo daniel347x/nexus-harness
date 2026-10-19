@@ -1779,9 +1779,10 @@ class ClaudeReader:
             block = root.members()["message"].members()["content"].children[number].members()
             inp = projection(text, block.get("input"))
             status, result = self._join(index, record, call, selected)
-            out, artifact = None, None
+            out, artifact, result_time = None, None, None
             if result:
                 rr, rb = result
+                result_time = getattr(rr, "time", None)  # display only: how long the call took
                 wire, tree = self._read(index, rr)
                 resultblock = tree.members()["message"].members()["content"].children[rb["block"]].members()
                 out = result_projection(wire, resultblock.get("content"))
@@ -1802,7 +1803,7 @@ class ClaudeReader:
                             inputAvailability="stored" if inp is not None else "missing",
                             outputAvailability="stored" if out is not None else status,
                             caption="stored", artifactRef=artifact, provenance="recorded-jsonl",
-                            time=getattr(record, "time", None))
+                            time=getattr(record, "time", None), resultTime=result_time)
 
     def artifact(self, artifactRef, callRef, fileEpoch):
         with self.lock:

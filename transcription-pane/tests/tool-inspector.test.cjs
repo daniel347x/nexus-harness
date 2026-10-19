@@ -382,18 +382,29 @@ test('round 9a: the pane never closes; it holds a call from the first click and 
   assert.equal(f.el('tool-inspector').classList.contains('held'), true); assert.ok(f.api.state().snapshot);
 });
 
-test('round 9a: the head row shows the call time (OpenCode part start, native record seconds); unknown stays blank', async () => {
+test('round 9a: the head row shows the call date and time in ET and how long it took (OpenCode part start/end, native record seconds); unknown stays blank', async () => {
   const f = fixture(), start = Date.UTC(2026, 9, 15, 20, 10, 3);
-  f.response(record({ status: 'completed', input: {}, output: 'x', time: { start, end: start + 900 } })); await f.api.pollInspection();
-  const shown = f.el('inspector-time').textContent;
-  assert.match(shown, /^· .*2026/); assert.ok(shown.includes(new Date(start).toLocaleString('en-US', { second: '2-digit' }).slice(-2)));
+  f.response(record({ status: 'completed', input: {}, output: 'x', time: { start, end: start + 83000 } })); await f.api.pollInspection();
+  assert.equal(f.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · took 1m 23s');   // EDT
   f.api.selectInspection(mail(2)); assert.equal(f.el('inspector-time').textContent, '');
   f.response(record({ status: 'completed', input: {}, output: 'x' }, 2)); await f.api.readInspection();
   assert.equal(f.el('inspector-time').textContent, '');
   const g = fixture(), data = nativeRecord('in', 'out'); data.snapshot.time = start / 1000;
   g.mailbox(nativeMail()); g.response(data); await g.api.pollInspection();
-  assert.equal(g.el('inspector-time').textContent, shown);
+  assert.equal(g.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET', 'no result time stored: no duration');
   assert.equal(g.el('inspector-title').textContent, 'mcp__workflowy__anchor');
+  const h = fixture(), timed = nativeRecord('in', 'out'); timed.snapshot.time = start / 1000; timed.snapshot.resultTime = start / 1000 + 7510;
+  h.mailbox(nativeMail()); h.response(timed); await h.api.pollInspection();
+  assert.equal(h.el('inspector-time').textContent, '· 2026-10-15 16:10:03 ET · took 2h 05m 10s');
+});
+test('callTimeText: Eastern date and time (EST in winter), durations from tenths of a second to hours, no duration without a sane end', () => {
+  const { api } = fixture(), t = Date.UTC(2026, 0, 2, 3, 4, 5), say = (end) => api.callTimeText(t, end);
+  assert.equal(say(null), '2026-01-01 22:04:05 ET');
+  assert.equal(say(t + 400), '2026-01-01 22:04:05 ET · took 0.4s');
+  assert.equal(say(t + 42000), '2026-01-01 22:04:05 ET · took 42s');
+  assert.equal(say(t + 65000), '2026-01-01 22:04:05 ET · took 1m 05s');
+  assert.equal(say(t - 1), '2026-01-01 22:04:05 ET');
+  assert.equal(api.callTimeText(null, t), '');
 });
 
 test('a newer click is always taken; polling never overlaps', async () => {

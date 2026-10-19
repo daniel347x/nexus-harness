@@ -318,6 +318,8 @@ class LiveTests(unittest.TestCase):
         raw = ('{"type":"assistant","uuid":"assistant-1","session_id":"'+UUID+'","parent_tool_use_id":null,"message":{"role":"assistant","id":"provider-id","content":[{"type":"text","text":"answer"},'+blocks+']}}\n').encode()
         self.host.add(value, raw=raw)
         self.host.frame('user', [{'type':'tool_result','tool_use_id':'c'+str(n),'content':'stored\nresult 🌈'+str(n)} for n in range(40)], 'outputs')
+        for n, event in enumerate(self.host.events):
+            event['time'] = 1792000000.0 + 60 * n  # the durable store's arrival time column
         page = self.page(self.address())
         calls = [c for e in page['events'] for c in e['calls']]
         self.assertEqual(len(calls), 40)
@@ -329,6 +331,8 @@ class LiveTests(unittest.TestCase):
         ack, result = self.inspect(page, calls[0])
         self.assertEqual(result['snapshot']['input'], lexical)
         self.assertEqual(result['snapshot']['output'], 'stored\nresult 🌈0')
+        # The call's row time and its result's row time: how long the call took (display only).
+        self.assertEqual(result['snapshot']['resultTime'] - result['snapshot']['time'], 60.0)
         self.assertEqual(result['provenance'], 'host-durable-feed')
         self.assertEqual(result['snapshot']['inputBytes'], len(lexical.encode()))
         self.assertEqual(len(ack['selection']['identity']), 14)

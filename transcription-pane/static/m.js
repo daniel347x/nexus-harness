@@ -335,7 +335,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons, its status line naming the call's Eastern date and time and, when the result's time is stored, how long it took; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
     if (state.chat !== chat || !call.node.open) return;
@@ -352,7 +352,10 @@ const phoneManager = (() => {
         call.views={...opcToolReading.snapshotViews(input,output),inputText:input,outputText:output};
       call.snapshot=snapshot; paintTool(call);
       const label=snapshot.status === 'stored' ? 'Complete' : CALL_FLAGS[snapshot.status] || snapshot.status || 'status unknown';
-      text(call.status,label+(Number.isFinite(snapshot.time) ? ' · '+clockTime(snapshot.time) : '')+
+      // The call's time in Eastern time, and how long it took when its result's time is stored too.
+      const when=opcToolReading.callTimeText(Number.isFinite(snapshot.time) ? snapshot.time*1000 : NaN,
+        Number.isFinite(snapshot.resultTime) ? snapshot.resultTime*1000 : NaN);
+      text(call.status,label+(when ? ' · '+when : '')+
         (snapshot.inputFinal === false ? ' · input still streaming' : '')+(snapshot.live && !snapshot.terminal ? ' · updating' : ''));
       call.status.dataset.error='false';
       if (call.reveal) { call.reveal=false; revealTool(call); }

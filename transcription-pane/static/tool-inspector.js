@@ -53,13 +53,6 @@
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
   }
-  // The call's own time (the time the conversation shows), human-readable; unknown stays blank.
-  function callTime(stamp) {
-    const time = new Date(stamp);
-    if (!Number.isFinite(stamp) || stamp <= 0 || Number.isNaN(time.getTime())) return '';
-    return time.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
-      hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  }
   function render() {
     if (!snapshot) return;
     for (const kind of ['input', 'output']) {
@@ -84,7 +77,9 @@
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
     $('inspector-artifact-read').hidden = snapshot.backend !== 'claude' || !snapshot.artifactRef;
-    const time = callTime(snapshot.time);
+    // The call's own time (the time the conversation shows) in Eastern time, and how long it took when
+    // the stored records carry its result's time too; unknown stays blank.
+    const time = opcToolReading.callTimeText(snapshot.time, snapshot.endTime);
     if ($('inspector-time').textContent !== (time && '· ' + time)) $('inspector-time').textContent = time && '· ' + time;
   }
 
@@ -107,7 +102,8 @@
     }
     const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef,
       live:host && raw.live, terminal:!host || raw.terminal,
-      time: typeof raw.time === 'number' ? raw.time * 1000 : null };
+      time: typeof raw.time === 'number' ? raw.time * 1000 : null,
+      endTime: typeof raw.resultTime === 'number' ? raw.resultTime * 1000 : null };
     for (const kind of ['input', 'output']) {
       const available = raw[kind + 'Availability'] === 'stored', count = raw[kind + 'Bytes'];
       if (available ? typeof raw[kind] !== 'string' || !Number.isSafeInteger(count) || count < 0 || bytes(raw[kind]) !== count :
@@ -216,7 +212,7 @@
       if (!native && (data.backend === 'claude' || data.part?.id !== held.partId || data.part?.type !== 'tool'))
         throw Object.assign(new Error('Selected tool association changed'), {status:409});
       const rawSnapshot = native ? nativeSnapshot(data, held) : { ...toolSnapshotText(data.part.state || {}, data.rawState),
-        time: data.part.state?.time?.start ?? null }, status = rawSnapshot.status;
+        time: data.part.state?.time?.start ?? null, endTime: data.part.state?.time?.end ?? null }, status = rawSnapshot.status;
       const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
       if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
       // Views budgeted for every pretty/readable/raw combination, computed once per snapshot.
