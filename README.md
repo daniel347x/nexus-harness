@@ -144,6 +144,29 @@ transcript supplies its messages (`scripts/oc_claude_view.py`). `oc.sh peek --si
 same transcripts. An unreachable host is said in the header, never read as "no Claude sessions".
 Running mode cannot be combined with these selectors or detail/modal options. Script changes apply immediately,
 without a server restart. Canonical usage: Workflowy [ap:8Z49BK].
+A named program's compact view ends with its newest implementer telemetry rows (below).
+
+## Telemetry: context and wall clock per phase
+
+`oc.sh telemetry "[ap:PROG]"` prints one line per implementer job segment; `--sid SID` does one session
+(`ses_…` prefix or `cc-` + ≥8 hex). Both backends; read-only (OpenCode's database and the Claude host's
+database with `mode=ro`, native transcripts); **no Workflowy calls**.
+
+    N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2
+
+Context is occupancy in **KT** (input + cache read + cache write of the response issuing the boundary call):
+start-up = at the first source read, edit@ = the first real edit, report@ = the first write to the worker's own
+socket subtree after its last file edit. Minutes are loading / source recon / implementation / finalization.
+A follow-up job in the same session shows `carried` context, never start-up. ⚑ counts review flags (a boundary
+resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
+(`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
+flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
+Only implementers are classified; other roles are listed as not supported yet. Roles come from the session title,
+the socket's title or its `session_role:` line; a leg's job root from its socket's first paragraph.
+Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
+reads only new messages: a whole program takes ~1 s uncached, well under 0.5 s cached. Rules and evidence: the
+feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
+(frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze`, see the test's docstring).
 
 ## Quick-run model selection
 

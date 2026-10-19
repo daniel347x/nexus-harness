@@ -1,0 +1,1341 @@
+#!/usr/bin/env python3
+"""oc_telemetry.py — where an implementer's context and wall clock went, phase by phase, from its session records.
+
+    oc.sh telemetry --sid SID                 one session (ses_… prefix, or cc- + ≥8 hex), cut-down line per job segment
+    oc.sh telemetry "[ap:PROG]"               every implementer job of a program, one line per job segment
+        --role IMPLEMENTER                    the only role this build classifies (the default); any other role is
+                                              listed as "role not supported yet", never guessed
+        --full                                the on-demand report: boundaries (message index, time, occupancy), phase
+                                              table, growth by activity, largest items, helpers, every flag
+        --json                                the same data for a machine (one record per job segment + a roll-up)
+        --no-cache                            read every message again and leave the cache alone
+
+The cut-down line:
+    N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/13 min · ⚑2
+start-up = occupancy at the first source read; edit@ = at the first real edit; report@ = at the first write to the
+worker's own socket subtree after its last file edit; end = at the last response; the four minutes are the phases
+loading / source recon / implementation / finalization; ⚑ = review flags (a boundary resting on a heuristic: read them
+with --full). A follow-up job in the same session shows `carried` (the context it arrived with, never start-up).
+Context is in KT (kilo-tokens); bytes in KB.
+
+Context at a boundary = input + cache read + cache write of the model response that issues the boundary call, exact on
+both backends. `#N` is the message index `oc.sh peek --sid … --at N` takes. The rules are the feasibility study's
+([ap:9J9VCU]), all deterministic: a source read is any read of repository source (not only beacon.snippet); docs,
+scratch and receipts are not source; tool edits outrank shell parsing; report writes are recognised by their TARGET
+(the socket's subtree, the leg's job root, register / human-account nodes), never by keywords; finalization starts at
+the first own write after the last file edit, the gap before it shown separately; follow-up messages split jobs.
+
+Read-only and local: OpenCode's database (mode=ro), the Claude host's database (mode=ro) and the native Claude
+transcripts. No Workflowy call at all: roles come from the session title, the socket's own title or its
+`session_role:` line (read from the worker's own history), and children an earlier leg created come from that leg's
+own records. Parsed messages are cached per session under ~/.local/state/opencode-companion/telemetry/
+(OC_TELEMETRY_DIR overrides), keyed by the last message seq (OpenCode) or transcript byte offset (Claude), so a
+repeat call reads only new messages.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import re
+import sqlite3
+import statistics
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from oc_claude_usage import read_host  # noqa: E402  — the host database, read-only, without the Store's migrations
+from oc_claude_view import transcript_path  # noqa: E402  — where a cc- session's native transcript lives
+from oc_search import DB as OC_DB  # noqa: E402  — OpenCode's database
+from oc_search import to_wsl_path  # noqa: E402
+
+HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
+CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
+EXTRACT_VERSION = 3           # bump when the compact message format changes: every cache entry is rebuilt
+SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
+RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
+CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
+
+# ---------------------------------------------------------------------------------------------- formatting
+
+
+def kt(tokens: int | None, sign: bool = False) -> str:
+    """Kilo-tokens, always with the unit: 50.3 KT under 100 KT, 431 KT above."""
+    if tokens is None:
+        return "—"
+    v = tokens / 1000
+    body = f"{abs(v):.1f}" if abs(v) < 100 else f"{abs(v):.0f}"
+    return f"{'-' if v < 0 else ('+' if sign else '')}{body} KT"
+
+
+def kb(nbytes: int) -> str:
+    return f"{nbytes / 1000:.1f} KB"
+
+
+def minutes(ms: int | None, digits: int = 0) -> str:
+    if ms is None:
+        return "—"
+    v = ms / 60000
+    return f"{int(v + 0.5)}" if digits == 0 else f"{v:.{digits}f}"
+
+
+def hms(ms: int | None) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(ms / 1000)) if ms else "—"
+
+
+def short_sid(sid: str) -> str:
+    """ses_ + 9 characters, or cc- + 8 hex: what oc.sh peek --sid accepts back."""
+    return sid[:13] if sid.startswith("ses_") else sid[:11]
+
+
+MODEL_LABELS = ((r"sol\d*-fast", "Sol Fast"), (r"sol", "Sol"), (r"astra", "Astra"), (r"opus", "Opus"),
+                (r"fable", "Fable"), (r"sonnet", "Sonnet"), (r"haiku", "Haiku"), (r"ds\d*-flash|deepseek", "DS Flash"),
+                (r"grok", "Grok"), (r"gemini", "Gemini"), (r"kimi", "Kimi"))
+
+
+def model_label(agent: str) -> str:
+    for rx, label in MODEL_LABELS:
+        if re.search(rx, agent or "", re.I):
+            return label
+    return agent or "?"
+
+
+# ---------------------------------------------------------------------------------------------- one tool call
+#
+# A session is reduced once, when its messages are first read, to compact steps: one per message, an assistant step
+# carrying its occupancy and its tool calls. A call keeps what the rules read (tool, verb, target handles, path or
+# command) plus a few facts from its output (a node's title line, the job root a socket names, created ids), never the
+# output itself. The rules then run over these steps on every call (milliseconds), so a rule change needs no re-read.
+
+WF_PREFIXES = ("mcp__workflowy__", "workflowy_", "workflowy-")
+HANDLE_KEYS = ("node_handle", "parent_handle", "handle", "root_handle", "source_handle", "dock_handle")
+RENDER_VERBS = {"estate", "run", "render", "sift", "render_tags", "render_search", "render_symbols", "render_nodes"}
+WF_MUT_VERBS = {"edit", "append_note", "prepend_note", "etch", "move", "complete", "uncomplete", "delete",
+                "point.capture", "point.extract", "point.assign_id", "point.remove_id", "point.promote",
+                "point.touch", "add", "remove", "rename", "batch", "update_emoji", "prepend_emoji",
+                "append_emoji", "dock.create", "dock.update", "dock.promote", "dock.demote", "tags.ensure",
+                "tags.remove", "sync_node", "purge.apply", "merge.persist", "archives.mount"}
+FILE_READ = {"read", "grep", "glob", "list", "ls", "view"}
+FILE_EDIT = {"edit", "write", "patch", "apply_patch", "multiedit", "notebookedit"}
+SHELL = {"shell", "bash"}
+SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+# A leg's socket names its job in its first paragraph: 'Leg 6 of job [ap:X]', 'Continuation of U03 on [ap:X]' or the
+# continuation block's 'resumes: "[ap:X]"'. Its role: a `session_role: IMPLEMENTER` line (or mid-line).
+JOB_ROOT_RX = re.compile(r"\bof job (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})|\bContinuation of [^\n\[]{0,40}?\bon (\[ap:[0-9A-Z]+\])"
+                         r"|\bresumes:\s*[\"']?(\[ap:[0-9A-Z]+\])")
+SESSION_ROLE_RX = re.compile(r"\bsession_role:\s*[*`]*([A-Za-z][A-Za-z_]*(?: [A-Za-z][A-Za-z_]*){0,2})")
+
+
+def norm_tool(name: str | None) -> str:
+    """mcp__workflowy__node / workflowy_node → wf.node; the context tool → context_status; Claude's Read → read."""
+    n = name or "?"
+    for pre in WF_PREFIXES:
+        if n.startswith(pre):
+            return "wf." + n[len(pre):]
+    if n.startswith("mcp__context__") or n.startswith("context_"):
+        return "context_status"
+    return n.lower()
+
+
+def norm_handle(h) -> str:
+    """'[ap:X]' stays; a full UUID or any hex prefix → its first 8 hex characters (the house handle)."""
+    s = str(h or "").strip().strip("`'\"")
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F-]+)?", s):
+        return s[:8].lower()
+    m = re.fullmatch(r"\[?ap:([0-9A-Z]+)\]?", s)
+    return f"[ap:{m.group(1)}]" if m else s
+
+
+def params_of(inp: dict) -> dict:
+    p = inp.get("params")
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except ValueError:
+            p = {}
+    return p if isinstance(p, dict) else {}
+
+
+def _json_head(out: str) -> dict:
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def compact_call(name: str | None, inp) -> dict:
+    """The input half of one call's compact record (finish_call adds the output half)."""
+    tool = norm_tool(name)
+    inp = inp if isinstance(inp, dict) else {}
+    c: dict = {"tool": tool, "in_len": len(json.dumps(inp, ensure_ascii=False, default=str).encode())}
+    if tool.startswith("wf."):
+        p = params_of(inp)
+        c["verb"] = str(inp.get("verb") or "")
+        hs = {k: norm_handle(p[k]) for k in HANDLE_KEYS if isinstance(p.get(k), str) and p.get(k)}
+        if hs:
+            c["h"] = hs
+        if c["verb"] in RENDER_VERBS:
+            c["spec"] = json.dumps(p, ensure_ascii=False, default=str)[:2000]
+        if c["verb"] == "point.capture":
+            c["cname"] = str(p.get("name") or "")[:200]
+            c["chead"] = str(p.get("content") or "")[:200]
+        first = next(iter(hs.values()), "")
+        c["desc"] = f"{tool[3:]}.{c['verb']} {first}".strip()
+    elif tool in FILE_READ or tool in FILE_EDIT:
+        path = str(inp.get("filePath") or inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or "")
+        if path:
+            c["path"] = path
+        pt = inp.get("patchText") or inp.get("patch_text") or inp.get("patch") or ""
+        files = re.findall(r"\*\*\* (?:Add|Update|Delete) File: (.+)", str(pt))
+        if files:
+            c["files"] = [f.strip() for f in files[:20]]
+        target = path or (files[0] if files else "") or str(inp.get("pattern") or "")
+        c["desc"] = f"{tool} {target[-70:]}"
+    elif tool in SHELL:
+        cmd = str(inp.get("command") or "")
+        c["cmd"] = cmd[:CMD_CAP]
+        wd = str(inp.get("workdir") or inp.get("cwd") or "")
+        if wd:
+            c["wd"] = wd
+        c["desc"] = "$ " + re.sub(r"\s+", " ", cmd)[:80]
+    else:
+        c["desc"] = tool
+    return c
+
+
+def finish_call(c: dict, out: str, ok: bool) -> None:
+    """The output half: its size, success and the few facts the rules need."""
+    out = out or ""
+    c["out_len"] = len(out.encode())
+    c["ok"] = bool(ok)
+    tool, verb = c["tool"], c.get("verb", "")
+    if tool == "wf.node" and verb == "read" and out.startswith("[name:"):
+        # a read from the note's head: '[name: not editable] [ap:X] TITLE …' (a windowed read starts mid-note)
+        c["head"] = out[:300]
+        m = JOB_ROOT_RX.search(out[:1500])
+        if m:
+            c["job"] = norm_handle(next(g for g in m.groups() if g))
+        m = SESSION_ROLE_RX.search(out[:2500])
+        if m:
+            c["srole"] = m.group(1).strip()
+    if tool.startswith("wf.") and verb in WF_MUT_VERBS:
+        d = _json_head(out) if out[:1] == "{" else {}
+        det = d.get("detail") if isinstance(d.get("detail"), dict) else {}
+        if verb == "point.capture":
+            ids = [norm_handle(x) for x in (det.get("ap_id"), det.get("uuid")) if x]
+            ids += [norm_handle(x) for x in (det.get("root_node_ids") or [])[:1] if isinstance(x, str)]
+            if ids:
+                c["created"] = sorted(set(ids))
+        if isinstance(det.get("name"), str):
+            c["dname"] = "] " + det["name"][:200] if not det["name"].startswith("[") else det["name"][:200]
+    if tool in SHELL and re.search(r"oc_seat\.sh|oc\.sh\s+seat", c.get("cmd", "")):
+        ids = SID_RX.findall(c.get("cmd", "") + "\n" + out[:4000])
+        if ids:
+            c["sids"] = sorted(set(ids))
+
+
+def tool_output(state: dict) -> str:
+    """OpenCode's stored tool output text (the same reading as oc_search)."""
+    out = "".join(x.get("text", "") for x in state.get("content") or [] if isinstance(x, dict))
+    return out or str((state.get("metadata") or {}).get("output") or "")
+
+
+# ---------------------------------------------------------------------------------------------- loading: OpenCode
+
+
+def oc_step(pos: int, mid: str, mtype: str, created: int, data: dict) -> dict:
+    """One stored OpenCode message → a compact step."""
+    if mtype != "assistant":
+        text = data.get("text") if isinstance(data.get("text"), str) else ""
+        return {"i": pos, "id": mid, "k": mtype, "t": created or 0, "text": text[:2000]}
+    tk = data.get("tokens") or {}
+    cache = tk.get("cache") or {}
+    calls = []
+    for part in data.get("content") or []:
+        if not isinstance(part, dict) or part.get("type") != "tool":
+            continue
+        st = part.get("state") or {}
+        c = compact_call(part.get("name"), st.get("input"))
+        finish_call(c, tool_output(st), not st.get("error"))
+        calls.append(c)
+    return {"i": pos, "id": mid, "k": "assistant", "t": created or 0,
+            "occ": (tk.get("input") or 0) + (cache.get("read") or 0) + (cache.get("write") or 0), "calls": calls}
+
+
+def oc_rows(con: sqlite3.Connection, sid: str, after_seq: int | None = None, after_updated: int | None = None):
+    sql = "select seq, id, type, time_created, time_updated, data from session_message where session_id=?"
+    args: list = [sid]
+    if after_seq is not None:
+        sql += " and (seq > ? or time_updated > ?)"
+        args += [after_seq, after_updated or 0]
+    return con.execute(sql + " order by seq, time_created, id", args).fetchall()
+
+
+def load_opencode(con: sqlite3.Connection, sid: str, cached: dict | None) -> tuple[dict, str]:
+    """(state, how) for one OpenCode session; state['steps'] in message order (index = oc_peek's #N).
+
+    The cache keeps (row count, last seq, last time_updated). A repeat call reads only rows added (seq above) or rewritten
+    (time_updated above, e.g. a response that was still streaming); a deleted or reordered row rebuilds from scratch."""
+    count, max_seq, max_tu = con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
+                                         "from session_message where session_id=?", (sid,)).fetchone()
+    if cached and cached.get("backend") == "opencode" and cached.get("count") == count \
+            and cached.get("max_seq") == max_seq and cached.get("max_tu") == max_tu:
+        return cached, "cached"
+    steps, how = [], "read"
+    if cached and cached.get("backend") == "opencode" and cached.get("count", 0) <= count:
+        steps = list(cached["steps"])
+        where = {s["id"]: n for n, s in enumerate(steps)}
+        rows = oc_rows(con, sid, cached["max_seq"], cached["max_tu"])
+        for seq, mid, mtype, created, _tu, data in rows:
+            n = where.get(mid)
+            if n is None and seq <= cached["max_seq"]:
+                steps = []  # an unknown row inside the cached range: rebuild
+                break
+            st = oc_step(n if n is not None else len(steps), mid, mtype, created, json.loads(data))
+            if n is None:
+                where[mid] = len(steps)
+                steps.append(st)
+            else:
+                steps[n] = st
+        how = f"+{len(rows)} rows"
+        if len(steps) != count:
+            steps = []
+    if not steps and count:
+        steps = [oc_step(n, mid, mtype, created, json.loads(data))
+                 for n, (_seq, mid, mtype, created, _tu, data) in enumerate(oc_rows(con, sid))]
+        how = "read"
+    return {"backend": "opencode", "count": count, "max_seq": max_seq, "max_tu": max_tu, "steps": steps}, how
+
+
+# ---------------------------------------------------------------------------------------------- loading: Claude Code
+
+
+def stamp_ms(stamp) -> int:
+    if not isinstance(stamp, str):
+        return 0
+    try:
+        return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def result_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return ""
+
+
+class ClaudeParser:
+    """Native transcript records → compact steps, incrementally, with exactly oc_claude_view.transcript_messages'
+    message boundaries (so #N is oc_peek's index): one assistant step per model response (blocks merged by message id,
+    usage counters taken at their maximum), tool results completing their calls, prompts/steers as user, task
+    notifications as synthetic; meta and sidechain records skipped. Its state (steps, open responses, calls still
+    awaiting a result) survives in the cache, so a repeat call parses only the bytes appended since."""
+
+    def __init__(self, state: dict | None = None):
+        st = state or {}
+        self.steps: list[dict] = st.get("steps", [])
+        self.mids: dict[str, int] = st.get("mids", {})
+        self.pending: dict[str, list[int]] = st.get("pending", {})
+        self.usage: dict[str, list[int]] = st.get("usage", {})
+
+    def feed(self, r) -> None:
+        if not isinstance(r, dict) or r.get("isSidechain") or r.get("isMeta"):
+            return
+        kind, at = r.get("type"), stamp_ms(r.get("timestamp"))
+        msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+        content = msg.get("content")
+        if kind == "assistant":
+            mid = str(msg.get("id") or r.get("uuid") or len(self.steps))
+            pos = self.mids.get(mid)
+            if pos is None:
+                pos = self.mids[mid] = len(self.steps)
+                self.steps.append({"i": pos, "k": "assistant", "t": at, "occ": 0, "calls": []})
+            step = self.steps[pos]
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    step["calls"].append(compact_call(b.get("name"), b.get("input")))
+                    step["calls"][-1].update(out_len=0, ok=True)
+                    if b.get("id"):
+                        self.pending[b["id"]] = [pos, len(step["calls"]) - 1]
+            u = msg.get("usage")
+            if isinstance(u, dict):
+                seen = self.usage.setdefault(mid, [0, 0, 0])
+                for n, key in enumerate(("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
+                    v = u.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        seen[n] = max(seen[n], v)
+                step["occ"] = sum(seen)
+        elif kind == "user":
+            blocks = content if isinstance(content, list) else []
+            results = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            for b in results:
+                where = self.pending.pop(b.get("tool_use_id"), None)
+                if where is not None:
+                    finish_call(self.steps[where[0]]["calls"][where[1]], result_text(b.get("content")),
+                                not b.get("is_error"))
+            if results:
+                return
+            text = content if isinstance(content, str) else result_text(blocks)
+            origin = r.get("origin") if isinstance(r.get("origin"), dict) else {}
+            notice = origin.get("kind") == "task-notification" or r.get("turnOrigin") == "task_notification"
+            self.steps.append({"i": len(self.steps), "k": "synthetic" if notice else "user", "t": at,
+                               "text": (text or "")[:2000]})
+
+    def state(self) -> dict:
+        return {"steps": self.steps, "mids": self.mids, "pending": self.pending, "usage": self.usage}
+
+
+def load_claude(path: Path, cached: dict | None) -> tuple[dict, str]:
+    """(state, how) for one transcript. The cache keeps the byte offset after the last complete line read; only bytes
+    after it are parsed. A transcript that shrank or was replaced (another inode) is parsed from the start."""
+    st = os.stat(path)
+    ident = [str(path), st.st_ino]
+    ok = cached and cached.get("backend") == "claude" and cached.get("ident") == ident \
+        and cached.get("offset", 0) <= st.st_size
+    if ok and cached["offset"] == st.st_size:
+        return cached, "cached"
+    parser = ClaudeParser(cached if ok else None)
+    offset = cached["offset"] if ok else 0
+    start = offset
+    with open(path, "rb") as f:
+        f.seek(offset)
+        remaining = st.st_size - offset
+        while remaining > 0:
+            line = f.readline(remaining)
+            if not line or not line.endswith(b"\n"):
+                break  # the newest line may be mid-write: read it next time
+            remaining -= len(line)
+            offset += len(line)
+            try:
+                parser.feed(json.loads(line))
+            except ValueError:
+                continue
+    how = "read" if not ok else f"+{offset - start:,} B"
+    return {"backend": "claude", "ident": ident, "offset": offset, **parser.state()}, how
+
+
+# ---------------------------------------------------------------------------------------------- cache
+
+
+def cache_path(sid: str) -> Path:
+    return CACHE_DIR / f"{re.sub(r'[^0-9A-Za-z_-]', '_', sid)}.json.gz"
+
+
+def cache_get(sid: str) -> dict | None:
+    try:
+        with gzip.open(cache_path(sid), "rt", encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError, EOFError):
+        return None
+    return d if isinstance(d, dict) and d.get("v") == EXTRACT_VERSION else None
+
+
+def cache_put(sid: str, state: dict) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".tmp_", suffix=".gz")
+        with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as f:
+            f.write(json.dumps({**state, "v": EXTRACT_VERSION}, separators=(",", ":")).encode())
+        os.replace(tmp, cache_path(sid))
+    except OSError:
+        pass  # a cache that cannot be written only costs speed
+
+
+# ---------------------------------------------------------------------------------------------- sessions and roles
+
+ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins; recons and helpers before roles
+    ("CONDUCTOR", re.compile(r"\bCONDUCTOR\b")),
+    ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b")),
+    ("PROMPT RECON", re.compile(r"\bPROMPT RECON\b|\bresident\b")),
+    ("RESULT RECON", re.compile(r"\bRESULT RECON\b")),
+    ("RECON", re.compile(r"\bRECON\b")),
+    ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
+    ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
+    ("STRICTNESS PASS", re.compile(r"\bSTRICTNESS\b|\bstrictness pass\b")),
+    ("FINDINGS AUDITOR", re.compile(r"\bFINDINGS AUDITOR\b|· Findings ·|\bAudit \d|\bspec audit\b|\bpost-revision audit\b")),
+    ("ADJUDICATOR", re.compile(r"\bADJUDICATOR\b")),
+)
+SUPPORTED = {"IMPLEMENTER"}
+
+
+def role_of_title(title: str) -> str | None:
+    t = title or ""
+    for role, rx in ROLE_RULES:
+        if rx.search(t):
+            return role
+    # a quick worker's own description, e.g. '⚡ quick worker · Astra implementer: install …' (never a recon seat's)
+    if re.search(r"quick worker|⚡ QUICK", t) and re.search(r"\bimplementer\b", t, re.I) \
+            and not re.search(r"recon|resident|audit|author|adjudicat", t, re.I):
+        return "IMPLEMENTER"
+    return None
+
+
+def role_of_label(value: str) -> str | None:
+    """A socket's `session_role:` value (up to three words, e.g. 'IMPLEMENTER · agent …' captured as IMPLEMENTER) → a
+    role name: the longest leading run of words that names a role exactly, else None."""
+    words = (value or "").replace("_", " ").upper().split()
+    names = {role for role, _rx in ROLE_RULES} | {"STRICTNESS"}
+    for n in range(len(words), 0, -1):
+        v = " ".join(words[:n])
+        if v in names:
+            return "STRICTNESS PASS" if v == "STRICTNESS" else v
+    return None
+
+
+UNIT_RX = re.compile(r"\b(CUT-[A-Z0-9]+|[A-Z]{1,2}\d{1,3}[a-z]?)\b")
+
+
+def unit_of(title: str) -> str | None:
+    t = re.sub(r"\[ap:[0-9A-Z]+\]|\b[0-9a-f]{8}\b", " ", title or "")
+    m = UNIT_RX.search(t)
+    return m.group(1) if m else None
+
+
+def leg_of(title: str) -> str | None:
+    m = re.search(r"\bLeg (\d+)\b", title or "")
+    return f"Leg {m.group(1)}" if m else None
+
+
+def open_ro(path: Path) -> sqlite3.Connection | None:
+    if not path.exists():
+        return None
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+
+
+class Inventory:
+    """Every session the local records know, both backends, from metadata only (no history read)."""
+
+    def __init__(self, oc_db: Path = OC_DB, host_db: Path = HOST_DB):
+        self.con = open_ro(oc_db)
+        self.host = {}
+        if host_db.exists():
+            try:
+                self.host = {r["execution_id"]: r for r in read_host(host_db).values() if r.get("execution_id")}
+            except (OSError, sqlite3.Error, ValueError):
+                self.host = {}
+
+    def _oc(self, where: str, args: list) -> list[dict]:
+        if self.con is None:
+            return []
+        out = []
+        for sid, title, agent, md, parent, created, updated in self.con.execute(
+                "select id, title, agent, metadata, parent_id, time_created, time_updated from session_v2 " + where,
+                args):
+            try:
+                meta = json.loads(md) if md else {}
+            except ValueError:
+                meta = {}
+            meta = meta if isinstance(meta, dict) else {}
+            out.append({"sid": sid, "backend": "opencode", "title": title or "", "agent": agent or meta.get("agent") or "",
+                        "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
+                        "kind": meta.get("kind"), "parent": parent or meta.get("parent_seat"),
+                        "created": created or 0, "updated": updated or 0})
+        return out
+
+    def _cc(self, r: dict) -> dict:
+        labels = r.get("labels") if isinstance(r.get("labels"), dict) else {}
+        return {"sid": r["execution_id"], "backend": "claude", "title": labels.get("title") or "",
+                "agent": r.get("agent") or "", "model": r.get("requested_model") or "", "program": r.get("program"),
+                "socket": r.get("socket"), "kind": labels.get("kind") or r.get("role"),
+                "host_role": r.get("role"), "parent": r.get("parent") or labels.get("parent_seat"),
+                "created": int((r.get("first_launched_at") or 0) * 1000),
+                "updated": int((r.get("last_activity_at") or 0) * 1000), "record": r}
+
+    def program(self, prog: str) -> list[dict]:
+        out = [s for s in self._oc("where instr(title, ?) > 0 or instr(metadata, ?) > 0", [prog, prog])
+               if s["program"] == prog or prog in s["title"]]
+        out += [self._cc(r) for r in self.host.values()
+                if r.get("program") == prog or prog in ((r.get("labels") or {}).get("title") or "")]
+        return sorted(out, key=lambda s: (s["created"], s["sid"]))
+
+    def resolve(self, handle: str) -> dict:
+        h = handle.strip().strip("`'\"")
+        if h.startswith("cc-") or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", h):
+            body = (h[3:] if h.startswith("cc-") else h).lower().replace("-", "")
+            if len(body) < 8:
+                raise SystemExit(f"❌ {handle!r}: a Claude id needs cc- plus at least 8 hex characters")
+            hits = [r for sid, r in self.host.items() if sid[3:].replace("-", "").startswith(body)]
+            if len(hits) != 1:
+                raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} Claude session(s) on the host "
+                                 "match (copy the id from the tool output)")
+            return self._cc(hits[0])
+        hits = self._oc("where id like ?", [h + "%"])
+        if len(hits) != 1:
+            raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} OpenCode session(s) match")
+        return hits[0]
+
+    def by_socket(self, sockets: set[str]) -> list[dict]:
+        out = [s for s in self._oc("where instr(metadata, '\"socket\"') > 0", []) if s["socket"] in sockets]
+        out += [self._cc(r) for r in self.host.values() if r.get("socket") in sockets]
+        return out
+
+
+def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:
+    """A session's compact steps, from the cache plus whatever is new; (steps, how) where how says what was read."""
+    cached = cache_get(s["sid"]) if use_cache else None
+    if s["backend"] == "opencode":
+        if inv.con is None:
+            raise RuntimeError(f"OpenCode's database is not at {OC_DB}")
+        state, how = load_opencode(inv.con, s["sid"], cached)
+    else:
+        path = transcript_path(s["sid"], s.get("record"))
+        if path is None:
+            raise RuntimeError(f"{s['sid']}: native transcript not found")
+        state, how = load_claude(path, cached)
+    if use_cache and how != "cached":
+        cache_put(s["sid"], state)
+    return state["steps"], how
+
+
+# ---------------------------------------------------------------------------------------------- the rules
+#
+# Path rules: a repository is a folder under REPOS (the quick-worker folder is never a project); its tmp/ and tmp_*
+# files, /tmp, /mnt/c/tmp, tool-output spills, caches and test receipts are scratch; .md/.txt/.rst files and docs/
+# folders are docs. Docs and scratch reads are not source reads; a docs edit is an edit.
+
+REPOS = "/mnt/e/__daniel347x/__Dan_Root/__repos/"
+NOT_PROJECT = ("quick-worker",)
+SCRATCH_RX = re.compile(r"^(/tmp/|/mnt/c/tmp/|/home/[^/]+/\.local/share/opencode/tool-output/|/root/|/home/[^/]+/\.cache/)"
+                        r"|/tmp/|/tests/\.runs/|\.last_run\.json$|/\.pytest_cache/|/__pycache__/")
+DOC_RX = re.compile(r"(\.md|\.txt|\.rst)$|/docs?/", re.I)
+SRC_EXT = re.compile(r"\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|sh|ps1|sql|json|jsonl|toml|ya?ml|css|html|ini|cfg|lock)$",
+                     re.I)
+
+
+def path_kind(path: str) -> str:
+    """repo-src | repo-doc | scratch | other"""
+    p = (path or "").replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", p):
+        p = "/mnt/" + p[0].lower() + p[2:]
+    if SCRATCH_RX.search(p):
+        return "scratch"
+    if p.startswith(REPOS):
+        rest = p[len(REPOS):]
+        repo = rest.split("/", 1)[0]
+        if repo in NOT_PROJECT or rest.startswith(repo + "/tmp/") or "/tmp_" in rest:
+            return "scratch"
+        return "repo-doc" if DOC_RX.search(p) else "repo-src"
+    return "other"
+
+
+# Shell commands are the heuristic part: a write is recognised by a redirect/copy/tee target inside a repository, or
+# an in-place sed/perl/git apply/python write run from a repository folder; a read by a read verb (cat, sed -n, grep,
+# rg, awk, git show/diff …) given an explicit repository source path. Quoted strings and heredoc bodies are blanked
+# first, so `awk 'NR>=4990'` is no redirect; checksums, counts and `git diff --stat` are not reads.
+SH_WRITE_RX = re.compile(r"(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-pi|git\s+(?:apply|checkout\s+--|restore|am)\b|patch\s+-p)"
+                         r"|\bwrite_text\(|\.write\(|open\([^)]*['\"][wa]b?\+?['\"]")
+SH_REDIRECT_RX = re.compile(r"(?<![0-9&])>>?\s*([^\s;&|<>]+)")
+SH_COPY_RX = re.compile(r"(?:^|[;&|]\s*)(?:cp|mv|install|rsync)\s+(?:-\S+\s+)*\S+\s+(\S+)")
+SH_TEE_RX = re.compile(r"\btee\s+(?:-a\s+)?(\S+)")
+SH_READ_RX = re.compile(r"(?:^|[;&|(]\s*|\$\()(?:cat|sed\s+-n|grep|rg|awk|nl|less|git\s+(?:show|grep|diff|"
+                        r"blame|log\s+-p)|ast\.parse|read_text)\b|\bast\.parse\(|\.read_text\(")
+SH_TEST_RX = re.compile(r"run_tests\.py|pytest|py_compile|npm\s+(?:run\s+)?test|node\s+--test|build_agent_kit\.py\s+--check")
+SH_DELEGATE_RX = re.compile(r"oc_seat\.sh|oc\.sh\s+seat")
+SH_PROBE_RX = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?(?:pwd|git\s+(?:status|rev-parse|branch|log|ls-remote|remote)|ls)\b")
+SH_GIT_COMMIT_RX = re.compile(r"\bgit\s+(?:add|commit)\b")
+
+
+def shell_kind(cmd: str, workdir: str) -> tuple[str, str]:
+    """(category, note) for one shell command: delegate | src-edit? | scratch | test | src-read? | probe | other."""
+    c = cmd or ""
+    m = re.match(r"\s*cd\s+(\S+)", c)
+    cwd = (m.group(1).strip("'\"") if m else "") or workdir or ""
+    in_repo = path_kind(cwd.rstrip("/") + "/x.py") == "repo-src"
+
+    def resolve(t: str) -> str:
+        t = t.strip("'\"")
+        if t.startswith("/") or re.match(r"^[A-Za-z]:", t):
+            return t
+        if t.startswith("$") or t.startswith("~"):
+            return "/tmp/" + t  # environment-relative: unknown, treated like scratch
+        return (cwd.rstrip("/") + "/" + t) if cwd else t
+
+    if SH_DELEGATE_RX.search(c):
+        return "delegate", "helper seat command"
+    bare = re.sub(r"<<-?\s*'?(\w+)'?\n.*?\n\1\b", " HEREDOC ", c, flags=re.S)
+    bare = re.sub(r"'[^']*'", "''", bare)
+    bare = re.sub(r'"[^"]*"', '""', bare)
+    targets = [resolve(t) for t in SH_REDIRECT_RX.findall(bare) + SH_COPY_RX.findall(bare) + SH_TEE_RX.findall(bare)]
+    targets = [t for t in targets if not t.startswith("/dev/") and t not in ("&1", "&2")]
+    repo_writes = [t for t in targets if path_kind(t) in ("repo-src", "repo-doc")]
+    if repo_writes:
+        return "src-edit?", f"shell write → {repo_writes[0][-70:]}"
+    if SH_WRITE_RX.search(bare) or re.search(r"\bsed\s+-i|write_text\(|open\([^)]*['\"][wa]", c):
+        if in_repo and not re.search(r"/mnt/c/tmp|/tmp/", c):
+            return "src-edit?", "shell write (sed -i / python write) in a repository folder"
+    heredoc_cat = re.search(r"cat\s+>>?\s*(\S+)\s*<<", c)
+    if heredoc_cat and path_kind(resolve(heredoc_cat.group(1))) == "scratch":
+        return "scratch", "scratch script written"
+    if SH_TEST_RX.search(c):
+        return "test", ""
+    reads = re.sub(r"git\s+diff\s+[^;&|]*--(?:stat|name-only|check|exit-code|quiet)[^;&|]*", " ", bare)
+    reads = re.sub(r"\b(?:sha256sum|md5sum|cmp|stat|ls|wc)\b[^;&|]*", " ", reads)
+    if SH_READ_RX.search(reads):
+        paths = [resolve(t) for t in re.findall(r"(?<![\w>=])((?:/|\.{0,2}/?)?[\w./-]+\.\w{1,5})\b", reads)]
+        src = [p for p in paths if path_kind(p) == "repo-src" and SRC_EXT.search(p)]
+        if src:
+            return "src-read?", f"shell read {src[0][-60:]}"
+    if SH_PROBE_RX.search(c) or SH_GIT_COMMIT_RX.search(c):
+        return "probe", ""
+    return "other", ""
+
+
+def base_category(c: dict) -> tuple[str, str]:
+    """The context-free category of one call: src-read · src-read? · src-edit · src-edit? · doc-read · wf-read ·
+    wf-mut (resolved by target in classify) · test · probe · scratch · delegate · ctx · other."""
+    tool = c["tool"]
+    if tool == "context_status":
+        return "ctx", ""
+    if tool.startswith("wf."):
+        fam, verb = tool[3:], c.get("verb", "")
+        if verb == "describe":
+            return "ctx", ""
+        if fam == "beacon" and verb in ("snippet", "resolve"):
+            return "src-read", f"beacon.{verb}"
+        if fam == "lightning_rod" and verb in ("render_symbols", "render_nodes"):
+            return "src-read", f"lightning_rod.{verb}"
+        if fam in ("glimpse", "slice_group", "lightning_rod") and verb in RENDER_VERBS:
+            spec = c.get("spec", "")
+            if '"tags"' in spec or '"symbols"' in spec:
+                return "src-read", f"{fam}.{verb} beacon slice"
+            return "wf-read", ""
+        if fam == "beacon" and verb in ("tags.ensure", "tags.remove", "sync_node"):
+            return "src-edit", f"beacon.{verb}"
+        if verb in WF_MUT_VERBS:
+            return "wf-mut", ""
+        return "wf-read", ""
+    if tool in FILE_READ:
+        path = c.get("path", "")
+        k = path_kind(path)
+        return {"repo-src": ("src-read", path[-60:]), "repo-doc": ("doc-read", path[-60:]),
+                "scratch": ("scratch", "")}.get(k, ("other", path[-60:]))
+    if tool in FILE_EDIT:
+        paths = [c["path"]] if c.get("path") else c.get("files", [])
+        if not c.get("ok", True):
+            return "other", "failed edit"
+        if {path_kind(x) for x in paths} & {"repo-src", "repo-doc"}:
+            return "src-edit", (paths[0] if paths else "")[-60:]
+        return "scratch", "scratch write"
+    if tool in SHELL:
+        return shell_kind(c.get("cmd", ""), c.get("wd", ""))
+    return "other", tool
+
+
+HELPER_RX = re.compile(r"HELPER|Helper|^You are a quick helper")
+OWN_TITLE_RX = re.compile(r"\] (?:⚖️|↪ Leg|✅ Leg|⏸ Leg|⚡ QUICK ·)|PARTIAL · RESULT|· DISPATCHED|For the human")
+REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
+
+
+# @beacon[
+#   id=oc-telemetry@classify,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=One call's telemetry category in context (target-based, never keywords): a Workflowy mutation is a report write when its target is own (socket, job root, created children, socket/leg/human-account/register titles), delegation for a helper socket, else real work; source vs doc vs scratch by path; shell by parsing (base_category, shell_kind).,
+# ]
+def classify(c: dict, ctx: dict) -> tuple[str, str]:
+    """One call's category in its context: a Workflowy mutation is report writing when its target is the worker's own
+    (the socket, the leg's job root, what they created, a node titled as a socket / leg / human account / register),
+    delegation when it is a helper's socket, and real work otherwise; a read of a helper's socket is its result."""
+    cat, note = base_category(c)
+    h = c.get("h", {})
+    if c["tool"].startswith("wf.") and c.get("verb") in ("read", "point.read", "search") \
+            and h.get("node_handle") in ctx["helpers"]:
+        return "helper-read", f"helper result {h['node_handle']}"
+    if cat != "wf-mut":
+        return cat, note
+    verb = c["verb"]
+    handle = h.get("node_handle") or h.get("parent_handle") or h.get("handle") or ""
+    title = ctx["titles"].get(handle) or c.get("dname", "")
+    where = f"{c['tool'][3:]}.{verb} {handle}"
+    if verb == "point.capture" and HELPER_RX.search(c.get("cname", "") + "\n" + c.get("chead", "")):
+        return "delegate", "helper socket"
+    if handle in ctx["helpers"] or HELPER_RX.search(title[:120]):
+        return "delegate", "helper socket note"
+    if REGISTER_TITLE_RX.search(title):
+        return "report", f"{where} (register)"
+    if handle in ctx["own"] or OWN_TITLE_RX.search(title):
+        return "report", f"{where} (own)"
+    return "wf-work", f"{where} {title[:50]}".strip()
+
+
+def learn(c: dict, cat: str, ctx: dict) -> None:
+    """What a call teaches about targets: the title of a node read, the job root a socket names, and the nodes created
+    (a capture under an own node is own; a helper socket is a helper)."""
+    h = c.get("h", {})
+    if c["tool"] == "wf.node" and c.get("verb") == "read":
+        hh = h.get("node_handle", "")
+        if hh and c.get("head"):
+            ctx["titles"].setdefault(hh, c["head"])
+        if hh and hh == ctx["socket"] and c.get("head"):
+            if c.get("job"):
+                ctx["own"].add(c["job"])
+                ctx.setdefault("job_root", c["job"])
+            if c.get("srole"):
+                ctx.setdefault("srole", c["srole"])
+            ctx.setdefault("socket_head", c.get("head", ""))
+    if c["tool"] == "wf.anchor" and c.get("verb") == "point.capture":
+        for hh in c.get("created", []):
+            ctx["titles"][hh] = "] " + c.get("cname", "")
+            if cat == "delegate":
+                ctx["helpers"].add(hh)
+            elif h.get("parent_handle") in ctx["own"]:
+                ctx["own"].add(hh)
+
+
+# ---------------------------------------------------------------------------------------------- segments
+
+FOLLOWUP_RX = re.compile(r"FOLLOW-UP from your conductor|this is a new job|^You are a QUICK WORKER", re.I)
+GROUP = {"wf-read": "workflowy_reads", "doc-read": "workflowy_reads", "ctx": "workflowy_reads",
+         "src-read": "source_reads", "src-read?": "source_reads", "src-edit": "edits", "src-edit?": "edits",
+         "wf-work": "edits", "test": "tests_shell", "probe": "tests_shell", "scratch": "tests_shell",
+         "other": "tests_shell", "report": "report_writing", "delegate": "helpers", "helper-read": "helpers"}
+GROUP_NAMES = {"workflowy_reads": "Workflowy & doc reads", "source_reads": "source reads", "tests_shell": "tests/shell",
+               "edits": "edits", "report_writing": "report writing", "helpers": "helpers", "prose": "prose only"}
+PHASES = (("loading", "start"), ("recon", "first_source_read"), ("implementation", "first_edit"),
+          ("finalization", "first_report_write"))
+BOUNDARY_LABEL = {"first_source_read": "first source read", "first_edit": "first edit",
+                  "first_report_write": "first report write", "prep_start": "report prep from"}
+REVIEW = "flag"   # a boundary resting on a heuristic or the finalization gray zone: counted in ⚑
+NOTE = "note"     # a fact worth knowing about the segment; never changes a boundary
+
+
+def segment_bounds(steps: list[dict]) -> list[tuple[int, int]]:
+    """[(start, end)) positions of job segments: the first prompt and each follow-up job's message."""
+    starts = [n for n, s in enumerate(steps) if s["k"] == "user" and (n == 0 or FOLLOWUP_RX.search(s.get("text", "")))]
+    if not starts or starts[0] != 0:
+        starts = [0] + starts
+    return list(zip(starts, starts[1:] + [len(steps)]))
+
+
+def point(call: tuple | None, how: str = "") -> dict | None:
+    """A boundary record from a call tuple (idx, t, occ, cat, note, desc, call)."""
+    if call is None:
+        return None
+    return {"idx": call[0], "t": call[1], "tokens": call[2] or None, "category": call[3],
+            "what": call[4] or call[5], "via": how or call[3]}
+
+
+# @beacon[
+#   id=oc-telemetry@analyze_segment,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Places one job segment's boundaries from its classified calls: first source read (shell-parsed flagged), first real edit (tool edits outrank shell parsing), first own write after the last file edit (earlier report writes flagged, the prep gap kept); growth by activity, largest items, helper notes.,
+# ]
+def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> dict:
+    seg = {"index": None, "start_idx": steps[a]["i"], "end_idx": steps[b - 1]["i"], "follow_up": a > 0,
+           "t_start": steps[a]["t"], "t_end": max(s["t"] for s in steps[a:b]) or steps[a]["t"],
+           "flags": [], "categories": {}}
+    occs = [s for s in steps[a:b] if s["k"] == "assistant" and s.get("occ")]
+    seg["tokens_start"] = occs[0]["occ"] if occs else None
+    seg["tokens_end"] = occs[-1]["occ"] if occs else None
+    calls, weights = [], {}
+    for s in steps[a:b]:
+        if s["k"] == "user" and s is not steps[a]:
+            seg["flags"].append((NOTE, "steer", f"user message inside the job at #{s['i']} (a steer, not a new job)"))
+        for c in s.get("calls", []):
+            cat, note = classify(c, ctx)
+            learn(c, cat, ctx)
+            seg["categories"][cat] = seg["categories"].get(cat, 0) + 1
+            rec = (s["i"], s["t"], s.get("occ") or 0, cat, note, c.get("desc", c["tool"]), c)
+            calls.append(rec)
+            weights.setdefault(s["i"], []).append((GROUP.get(cat, "tests_shell"), c.get("out_len", 0) + c["in_len"]))
+            if cat == "delegate":
+                ctx["helper_sids"].update(x for x in c.get("sids", []) if x != sid)
+    # growth by activity, boundary-free: each response's growth to the next is split across its calls by size
+    growth: dict[str, int] = {}
+    for s0, s1 in zip(occs, occs[1:]):
+        grow = max(0, s1["occ"] - s0["occ"])
+        ws = weights.get(s0["i"], [])
+        tot = sum(w for _, w in ws) or 1
+        if not ws:
+            growth["prose"] = growth.get("prose", 0) + grow
+        for g, w in ws:
+            growth[g] = growth.get(g, 0) + grow * w // tot
+    seg["growth"] = growth
+    flags = seg["flags"]
+    hard = next((c for c in calls if c[3] in ("src-edit", "wf-work")), None)
+    soft = next((c for c in calls if c[3] == "src-edit?"), None)
+    b2 = b2_how = None
+    if hard:
+        b2, b2_how = hard, "tool edit" if hard[3] == "src-edit" else "Workflowy work"
+        if soft and soft[0] < hard[0]:
+            flags.append((REVIEW, "earlier_shell_edit", f"possible earlier shell edit at #{soft[0]} ({soft[4]}); the "
+                                                        f"first edit is kept at the first tool edit #{hard[0]}"))
+    elif soft:
+        b2, b2_how = soft, "shell (parsed)"
+        flags.append((REVIEW, "b2_shell", f"the first edit rests on shell parsing at #{soft[0]} ({soft[4]})"))
+    b2i = b2[0] if b2 else 10 ** 9
+    read = next((c for c in calls if c[3] in ("src-read", "src-read?") and c[0] <= b2i), None)
+    b1 = b1_how = None
+    if read:
+        b1, b1_how = read, "shell (parsed)" if read[3] == "src-read?" else "tool read"
+        if read[3] == "src-read?":
+            flags.append((REVIEW, "b1_shell", f"the first source read rests on shell parsing at #{read[0]} ({read[4]})"))
+    elif b2:
+        b1, b1_how = b2, "= first edit"
+        flags.append((NOTE, "no_read_before_edit", "no source read before the first edit (source recon phase empty)"))
+    reports = [c for c in calls if c[3] == "report"]
+    file_edits = [c for c in calls if c[3] in ("src-edit", "src-edit?")]
+    last_edit = file_edits[-1][0] if file_edits else (b2[0] if b2 else -1)
+    b3 = prep = None
+    if b2:
+        b3 = next((c for c in reports if c[0] > last_edit), None)
+        if b3:
+            work = [c for c in calls if b2[0] <= c[0] < b3[0] and c[3] in ("src-edit", "src-edit?", "wf-work", "test")]
+            after = [c for c in calls if work and work[-1][0] < c[0] <= b3[0]]
+            if after and after[0][0] < b3[0]:
+                prep = after[0]
+        early = [c for c in reports if b2[0] < c[0] < (b3[0] if b3 else 10 ** 9)]
+        if early:
+            flags.append((REVIEW, "report_before_last_edit",
+                          f"{len(early)} report write(s) before the last file edit (first #{early[0][0]}: {early[0][4]}); "
+                          f"finalization is placed at the first own write after the last file edit #{last_edit}"))
+        pre = [c for c in reports if c[0] < b2[0]]
+        if pre:
+            flags.append((NOTE, "own_write_before_edit", f"own-socket write at #{pre[0][0]} before the first edit "
+                                                         "(a working note or acknowledgement; not a boundary)"))
+        if not b3:
+            flags.append((NOTE, "no_report", "no own-socket write after the last file edit (yet)"))
+    elif reports:
+        b3 = reports[0]
+        flags.append((NOTE, "no_edit", f"no edit in this job; report at #{b3[0]} (a STOP or PARTIAL before any edit: "
+                                       "implementation n/a)"))
+    hr = [c for c in calls if c[3] == "helper-read"]
+    if hr and b2 and hr[0][0] < b2[0]:
+        flags.append((NOTE, "helper_read_before_edit", f"helper result read before the first edit (#{hr[0][0]}): "
+                                                       "source recon partly by proxy"))
+    sockets = [c for c in calls if c[3] == "delegate" and c[6].get("verb") in ("point.capture", "etch")]
+    if sockets:
+        where = "recon" if not b2 or sockets[0][0] < b2[0] else "implementation"
+        flags.append((NOTE, "helpers", f"{len(sockets)} helper socket(s); first in the {where} phase (#{sockets[0][0]})"))
+    seg["boundaries"] = {"first_source_read": point(b1, b1_how), "first_edit": point(b2, b2_how),
+                         "first_report_write": point(b3, "own write after the last file edit" if b2 else "own write"),
+                         "prep_start": point(prep, "after the last edit/test")}
+    seg["helpers"] = {"sockets": len(sockets), "result_reads": len(hr)}
+    seg["largest"] = sorted(({"idx": s["i"], "dir": "out", "bytes": c.get("out_len", 0), "what": c.get("desc", "")}
+                             for s in steps[a:b] for c in s.get("calls", [])), key=lambda x: -x["bytes"])[:6]
+    seg["largest"] += sorted(({"idx": s["i"], "dir": "in", "bytes": c["in_len"], "what": c.get("desc", "")}
+                              for s in steps[a:b] for c in s.get("calls", [])), key=lambda x: -x["bytes"])[:3]
+    return seg
+
+
+def phases(seg: dict) -> dict:
+    """Wall clock (ms) and context growth (tokens) per phase, between consecutive present boundaries; a phase whose
+    boundary is absent is None (n/a), and its time falls to the phase before it."""
+    bd = seg["boundaries"]
+    pts = [("start", seg["t_start"], seg["tokens_start"])]
+    for _name, key in PHASES[1:]:
+        if bd.get(key):
+            pts.append((key, bd[key]["t"], bd[key]["tokens"]))
+    pts.append(("end", seg["t_end"], seg["tokens_end"]))
+    out = {name: None for name, _ in PHASES}
+    names = {key: name for name, key in PHASES}
+    for (k0, t0, o0), (_k1, t1, o1) in zip(pts, pts[1:]):
+        out[names[k0]] = {"ms": max(0, (t1 or 0) - (t0 or 0)) if t0 and t1 else None,
+                          "tokens": (o1 - o0) if o0 is not None and o1 is not None else None}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- sessions → records
+
+
+def new_ctx(socket: str) -> dict:
+    s = norm_handle(socket) if socket else ""
+    return {"socket": s, "own": {s} if s else set(), "titles": {}, "helpers": set(), "helper_sids": set()}
+
+
+def socket_of(steps: list[dict], meta_socket: str | None) -> str:
+    if meta_socket:
+        return norm_handle(meta_socket)
+    first = next((s for s in steps if s["k"] == "user"), None)
+    m = re.search(r"Your socket is (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})", (first or {}).get("text", ""))
+    return norm_handle(m.group(1)) if m else ""
+
+
+def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> dict:
+    """One session's job segments, with the family's shared knowledge (own nodes, helper sockets, titles learned by
+    earlier legs of the same job) folded in; returns {session facts, segments}."""
+    ctx = new_ctx(socket_of(steps, s.get("socket")))
+    if shared:
+        ctx["own"] |= shared["own"]
+        ctx["helpers"] |= shared["helpers"]
+        ctx["titles"].update(shared["titles"])
+    segs = []
+    for n, (a, b) in enumerate(segment_bounds(steps)):
+        seg = analyze_segment(steps, a, b, ctx, s["sid"])
+        seg["index"] = n
+        seg["phases"] = phases(seg)
+        segs.append(seg)
+    if shared is not None:
+        shared["own"] |= ctx["own"]
+        shared["helpers"] |= ctx["helpers"]
+        shared["titles"].update(ctx["titles"])
+    return {"ctx": ctx, "segments": segs}
+
+
+def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
+    """(role, source) from the session title, then the socket's own title line, then its `session_role:` line."""
+    if s.get("agent") == "conductor" or s.get("host_role") == "conductor":
+        return "CONDUCTOR", "agent"
+    if s.get("kind") == "helper" or s.get("host_role") == "helper":
+        return "HELPER", "metadata"
+    r = role_of_title(s.get("title", ""))
+    if r:
+        return r, "title"
+    head = ctx.get("socket_head", "")
+    title_line = head.split("\n", 1)[0]
+    r = role_of_title(title_line)
+    if r:
+        return r, "socket title"
+    if ctx.get("srole"):
+        r = role_of_label(ctx["srole"])
+        if r:
+            return r, "socket session_role"
+    return None, ""
+
+
+def records(s: dict, analysis: dict, role: str, role_src: str, unit: str | None, now_ms: int) -> list[dict]:
+    """The JSON records (one per job segment) for one analysed session."""
+    ctx = analysis["ctx"]
+    title_line = ctx.get("socket_head", "").split("\n", 1)[0]
+    leg = leg_of(s.get("title", "")) or leg_of(title_line)
+    m = re.search(r"· #(\d+)\b", s.get("title", ""))
+    label = leg or (f"#{m.group(1)}" if m else "fresh")
+    out = []
+    last_t = max((seg["t_end"] or 0) for seg in analysis["segments"]) if analysis["segments"] else 0
+    for seg in analysis["segments"]:
+        bd = seg["boundaries"]
+        b1, b2, b3, prep = (bd["first_source_read"], bd["first_edit"], bd["first_report_write"], bd["prep_start"])
+        flags = [{"code": code, "text": text} for kind, code, text in seg["flags"] if kind == REVIEW]
+        notes = [{"code": code, "text": text} for kind, code, text in seg["flags"] if kind == NOTE]
+        live = seg is analysis["segments"][-1] and now_ms - last_t < RECENT_MS
+        rec = {
+            "key": f"{s['sid']}#{seg['index']}", "sid": s["sid"], "sid_short": short_sid(s["sid"]),
+            "backend": s["backend"], "program": s.get("program"), "unit": unit, "role": role, "role_source": role_src,
+            "agent": s.get("agent"), "model": s.get("model"), "model_label": model_label(s.get("agent", "")),
+            "title": s.get("title"), "socket": ctx["socket"] or None, "job_root": ctx.get("job_root") or ctx["socket"] or None,
+            "segment": seg["index"], "kind": "follow_up" if seg["follow_up"] else "fresh",
+            "label": f"+{seg['index']} follow-up" if seg["follow_up"] else label, "live": live,
+            "start": {"idx": seg["start_idx"], "t": seg["t_start"], "tokens": seg["tokens_start"]},
+            "end": {"idx": seg["end_idx"], "t": seg["t_end"], "tokens": seg["tokens_end"]},
+            "carried_tokens": seg["tokens_start"] if seg["follow_up"] else None,
+            "startup_tokens": (b1 or {}).get("tokens") if not seg["follow_up"] else None,
+            "boundaries": bd, "phases": seg["phases"],
+            "prep_gap": ({"ms": (b3["t"] - prep["t"]) if b3["t"] and prep["t"] else None,
+                          "tokens": (b3["tokens"] - prep["tokens"]) if b3["tokens"] and prep["tokens"] else None}
+                         if b3 and prep else None),
+            "growth_by_activity": seg["growth"], "calls": seg["categories"],
+            "helpers": {**seg["helpers"], "session_ids": sorted(ctx["helper_sids"])},
+            "largest": seg["largest"], "flags": flags, "notes": notes,
+        }
+        rec["line"] = cut_line(rec)
+        out.append(rec)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- program / family
+
+
+def family_key(analysis: dict) -> str:
+    ctx = analysis["ctx"]
+    return ctx.get("job_root") or ctx["socket"]
+
+
+def classify_all(loaded: list[tuple[dict, list[dict]]], target_ids: set[str], now_ms: int | None = None) -> dict:
+    """Classify the target sessions with their job families' shared knowledge. `loaded` = (session, steps) pairs,
+    oldest first; sessions of one job (same job root) are analysed in that order, so a leg sees the nodes earlier legs
+    created and the titles they read. Non-target sessions only complete families (never reported)."""
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    # first pass: each session alone, for its socket and job root
+    solo = {s["sid"]: analyze_session(s, steps) for s, steps in loaded}
+    families: dict[str, list] = {}
+    for s, steps in loaded:
+        families.setdefault(family_key(solo[s["sid"]]), []).append((s, steps))
+    recs, unsupported = [], []
+    for members in families.values():
+        if not any(s["sid"] in target_ids for s, _ in members):
+            continue
+        shared = {"own": set(), "helpers": set(), "titles": {}}
+        family_unit = family_role = None
+        for s, steps in members:
+            analysis = analyze_session(s, steps, shared)
+            role, src = session_role(s, analysis["ctx"])
+            if role is None and family_role and s["sid"] in target_ids:
+                role, src = family_role, "job root"
+            if role and family_role is None and src != "job root":
+                family_role = role
+            unit = unit_of(s.get("title", "")) or unit_of(analysis["ctx"].get("socket_head", "").split("\n", 1)[0]) \
+                or family_unit
+            family_unit = family_unit or unit
+            if s["sid"] not in target_ids:
+                continue
+            forced = s.get("force_role")
+            if role not in SUPPORTED and not forced:
+                unsupported.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role or "unknown",
+                                    "role_source": src or None, "title": s.get("title")})
+                continue
+            if forced and role not in SUPPORTED:
+                role, src = forced, f"--role (recorded: {role or 'unknown'})"
+            recs.extend(records(s, analysis, role, src, unit, now_ms))
+    recs.sort(key=lambda r: (r["start"]["t"] or 0, r["sid"], r["segment"]))
+    return {"segments": recs, "unsupported": unsupported}
+
+
+def run(inv: Inventory, targets: list[dict], use_cache: bool, extra: list[dict] | None = None,
+        preloaded: dict | None = None) -> dict:
+    """Load the targets (and `extra` sessions that may complete their job families), then classify_all.
+    `preloaded` = {sid: (steps, how)} already read by the caller."""
+    t0 = time.perf_counter()
+    loaded, how, problems = [], {"cached": 0, "read": 0, "incremental": 0}, []
+    for s in sorted(targets + (extra or []), key=lambda x: (x["created"], x["sid"])):
+        try:
+            steps, h = (preloaded or {}).get(s["sid"]) or load_steps(inv, s, use_cache)
+        except (RuntimeError, OSError, sqlite3.Error) as e:
+            if s in targets:
+                problems.append({"sid": s["sid"], "error": str(e)[:200]})
+            continue
+        how["cached" if h == "cached" else "read" if h == "read" else "incremental"] += 1
+        loaded.append((s, steps))
+    t1 = time.perf_counter()
+    res = classify_all(loaded, {s["sid"] for s in targets})
+    t2 = time.perf_counter()
+    return {**res, "problems": problems,
+            "timing_ms": {"load": round(1000 * (t1 - t0), 1), "classify": round(1000 * (t2 - t1), 1)},
+            "sessions": {"loaded": len(loaded), **how}}
+
+
+def rollup(recs: list[dict]) -> dict:
+    fresh = [r["startup_tokens"] for r in recs if r["kind"] == "fresh" and r["startup_tokens"]]
+    stats = ({"count": len(fresh), "median": int(statistics.median(fresh)), "mean": int(statistics.mean(fresh)),
+              "min": min(fresh), "max": max(fresh)} if fresh else {"count": 0})
+    return {"segments": len(recs), "sessions": len({r["sid"] for r in recs}),
+            "fresh": sum(1 for r in recs if r["kind"] == "fresh"),
+            "follow_ups": sum(1 for r in recs if r["kind"] == "follow_up"),
+            "flagged": sum(1 for r in recs if r["flags"]), "live": sum(1 for r in recs if r["live"]),
+            "startup_tokens_fresh": stats,
+            "by_unit": {u: [r["key"] for r in recs if r["unit"] == u] for u in sorted({r["unit"] or "—" for r in recs})}}
+
+
+# ---------------------------------------------------------------------------------------------- rendering
+
+
+def cut_line(r: dict, widths: dict | None = None) -> str:
+    w = widths or {}
+    bd, ph = r["boundaries"], r["phases"]
+
+    def at(key):
+        return kt((bd.get(key) or {}).get("tokens"))
+    if r["kind"] == "follow_up":
+        first = f"carried {kt(r['carried_tokens'])} · src@{at('first_source_read')}"
+    else:
+        first = f"start-up {at('first_source_read')}"
+    mins = "/".join(minutes((ph[name] or {}).get("ms")) for name, _ in PHASES)
+    tail = f"⚑{len(r['flags'])}"
+    if not bd.get("first_edit") and bd.get("first_report_write"):
+        tail += " (no edit)"
+    if r["live"]:
+        tail += " · so far"
+    return " · ".join([(r["unit"] or "—").ljust(w.get("unit", 0)), r["sid_short"].ljust(w.get("sid", 0)),
+                       r["model_label"].ljust(w.get("model", 0)), r["label"].ljust(w.get("label", 0)), first,
+                       f"edit@{at('first_edit')}", f"report@{at('first_report_write')}",
+                       f"end {kt(r['end']['tokens'])}", f"{mins} min", tail])
+
+
+def table(recs: list[dict]) -> list[str]:
+    widths = {"unit": max((len(r["unit"] or "—") for r in recs), default=0),
+              "sid": max((len(r["sid_short"]) for r in recs), default=0),
+              "model": max((len(r["model_label"]) for r in recs), default=0),
+              "label": max((len(r["label"]) for r in recs), default=0)}
+    return [cut_line(r, widths) for r in recs]
+
+
+def full_report(r: dict) -> list[str]:
+    bd, ph = r["boundaries"], r["phases"]
+    lines = [f"■ {r['unit'] or '—'} · {r['sid']} · {r['agent']} ({r['model_label']}) · {r['role']} ({r['role_source']}) · "
+             f"socket {r['socket'] or '—'} · job {r['job_root'] or '—'} · {r['label']}"]
+    dur = (r["end"]["t"] - r["start"]["t"]) if r["end"]["t"] and r["start"]["t"] else None
+    lines.append(f"  job segment {r['segment'] + 1} · {'follow-up (carried context, never start-up)' if r['kind'] == 'follow_up' else 'fresh start'}"
+                 f" · {hms(r['start']['t'])}–{hms(r['end']['t'])} ({minutes(dur, 1)} min) · #{r['start']['idx']}–#{r['end']['idx']}"
+                 f" · {kt(r['start']['tokens'])} → {kt(r['end']['tokens'])}{' · may still be running' if r['live'] else ''}")
+    lines.append(f"  boundaries (check one: oc.sh peek --sid {r['sid']} --at N)")
+    for key in ("first_source_read", "first_edit", "first_report_write", "prep_start"):
+        p = bd.get(key)
+        if not p:
+            if key != "prep_start":
+                lines.append(f"    {BOUNDARY_LABEL[key]:<19} —")
+            continue
+        lines.append(f"    {BOUNDARY_LABEL[key]:<19} #{p['idx']:<5} {hms(p['t'])}  {kt(p['tokens']):>8}  [{p['via']}] {p['what']}")
+    if r["prep_gap"]:
+        lines.append(f"    gap: last edit/test → first report write = {kt(r['prep_gap']['tokens'])}, "
+                     f"{minutes(r['prep_gap']['ms'], 1)} min (finalization's gray zone)")
+    lines.append(f"  {'phase':<16} {'wall clock':>10}  {'context growth':>14}")
+    for n, (name, _key) in enumerate(PHASES, 1):
+        p = ph[name]
+        lines.append(f"    {n} {name:<13} {(minutes(p['ms'], 1) + ' min') if p else 'n/a':>10}  "
+                     f"{kt(p['tokens'], sign=True) if p else 'n/a':>14}")
+    g = r["growth_by_activity"]
+    tot = sum(g.values()) or 1
+    lines.append("  growth by activity  " + " · ".join(f"{GROUP_NAMES.get(k, k)} {kt(v)} ({100 * v // tot}%)"
+                                                     for k, v in sorted(g.items(), key=lambda x: -x[1]) if v))
+    lines.append("  largest items  " + " · ".join(f"#{x['idx']} {x['dir']} {kb(x['bytes'])} {x['what']}"
+                                                for x in r["largest"] if x["bytes"]))
+    hp = r["helpers"]
+    if hp["sockets"] or hp["result_reads"] or hp["session_ids"]:
+        lines.append(f"  helpers  {hp['sockets']} socket(s) · {hp['result_reads']} result read(s) · sessions "
+                     + (", ".join(hp["session_ids"]) or "—"))
+    lines.append("  calls  " + " · ".join(f"{k} {v}" for k, v in sorted(r["calls"].items(), key=lambda x: -x[1])))
+    for f in r["flags"]:
+        lines.append(f"  ⚑ {f['text']}")
+    for f in r["notes"]:
+        lines.append(f"  · {f['text']}")
+    return lines
+
+
+def unsupported_lines(items: list[dict]) -> list[str]:
+    if not items:
+        return []
+    by: dict[str, int] = {}
+    for x in items:
+        by[x["role"]] = by.get(x["role"], 0) + 1
+    return ["not classified (role not supported yet; this build classifies implementers only): "
+            + " · ".join(f"{k} {v}" for k, v in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])))]
+
+
+# ---------------------------------------------------------------------------------------------- main
+
+
+def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
+    """(targets, skipped): every worker session of the program that may be an implementer job. Conductors and helpers
+    (recognised from metadata or title) are skipped without reading; sessions whose title names no role are read, since
+    a leg's role is in its socket."""
+    targets, skipped = [], []
+    for s in inv.program(prog):
+        role = "CONDUCTOR" if s.get("agent") == "conductor" or s.get("host_role") == "conductor" else \
+            "HELPER" if s.get("kind") == "helper" or s.get("host_role") == "helper" else role_of_title(s["title"])
+        if role is None or role in SUPPORTED:
+            targets.append(s)
+        else:
+            skipped.append({"sid": s["sid"], "sid_short": short_sid(s["sid"]), "role": role, "role_source": "title",
+                            "title": s["title"]})
+    return targets, skipped
+
+
+def view_lines(prog: str, limit: int = 6) -> list[str]:
+    """The newest implementer rows of a program for `oc.sh view "[ap:PROG]"` (cached, read-only); never raises."""
+    try:
+        prog = f"[ap:{prog}]" if re.fullmatch(r"[0-9A-Z]{6}", prog.strip()) else prog.strip()
+        inv = Inventory()
+        recs = run(inv, program_targets(inv, prog)[0], True)["segments"]
+    except Exception as e:  # noqa: BLE001 — telemetry must never break the boom
+        return [f"  telemetry: unavailable ({str(e)[:120]})"]
+    if not recs:
+        return []
+    shown = recs[-limit:]
+    head = f"  telemetry · implementer jobs, newest {len(shown)} of {len(recs)} · context in KT · min = loading/recon/" \
+           f"implementation/finalization · oc.sh telemetry \"{prog}\" [--full]"
+    return [head] + ["    " + line for line in table(shown)]
+
+
+# @beacon[
+#   id=oc-telemetry@main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=oc.sh telemetry: per-phase context (KT) and wall clock for implementer jobs, one session (--sid) or a whole program; cut-down table by default, --full report, --json for the pane; read-only over OpenCode's DB and Claude transcripts, no Workflowy call, incremental per-session cache.,
+# ]
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("program", nargs="?", help='program root handle, e.g. "[ap:Z362II]"')
+    ap.add_argument("--sid", help="one session: ses_… (unique prefix) or cc-… (≥8 hex)")
+    ap.add_argument("--role", help="IMPLEMENTER (default; the only role classified). With --sid it also asserts the role "
+                                   "when the records name none or another")
+    out = ap.add_mutually_exclusive_group()
+    out.add_argument("--full", action="store_true", help="the full report per job segment")
+    out.add_argument("--json", action="store_true", help="machine-readable records")
+    ap.add_argument("--no-cache", action="store_true", help="read every message again; leave the cache alone")
+    args = ap.parse_args(argv)
+    if bool(args.program) == bool(args.sid):
+        ap.error("give a program handle or --sid (one of them)")
+    if os.name == "nt" and not os.environ.get("OC_TELEMETRY_IN_WSL"):
+        # the records live inside WSL: run this same script there, with the same arguments (as oc_search does)
+        import subprocess
+        cmd = ["wsl.exe", "-e", "python3", to_wsl_path(Path(__file__)), *(argv if argv is not None else sys.argv[1:])]
+        return subprocess.run(cmd, env=dict(os.environ, OC_TELEMETRY_IN_WSL="1")).returncode
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    role = (args.role or "IMPLEMENTER").strip().upper()
+    if role not in SUPPORTED:
+        print(f"role {role}: not supported yet (this build classifies implementers only)")
+        return 2
+    t0 = time.perf_counter()
+    inv = Inventory()
+    if args.sid:
+        s = inv.resolve(args.sid)
+        if args.role:
+            s["force_role"] = role
+        first, how0 = load_steps(inv, s, not args.no_cache)
+        ctx = analyze_session(s, first)["ctx"]
+        sockets = {x for x in (ctx["socket"], ctx.get("job_root")) if x}
+        extra = [x for x in inv.by_socket(sockets) if x["sid"] != s["sid"] and x["created"] < s["created"]]
+        if s.get("program"):  # earlier legs of the same job may sit on other (leg) sockets
+            extra += [x for x in program_targets(inv, s["program"])[0]
+                      if x["sid"] != s["sid"] and x["created"] < s["created"] and leg_of(x["title"]) and x not in extra]
+        res = run(inv, [s], not args.no_cache, extra, preloaded={s["sid"]: (first, how0)})
+        scope = {"sid": s["sid"], "program": s.get("program"), "role": role}
+        skipped = []
+    else:
+        prog = args.program.strip()
+        if re.fullmatch(r"[0-9A-Z]{6}", prog):
+            prog = f"[ap:{prog}]"
+        targets, skipped = program_targets(inv, prog)
+        res = run(inv, targets, not args.no_cache)
+        scope = {"sid": None, "program": prog, "role": role}
+    res["unsupported"] = skipped + res["unsupported"]
+    res["timing_ms"]["total"] = round(1000 * (time.perf_counter() - t0), 1)
+    recs = res["segments"]
+    if args.json:
+        print(json.dumps({"schema": SCHEMA, "generated_at": int(time.time() * 1000),
+                          "units": {"tokens": "tokens (text output shows KT = 1,000 tokens)", "t": "epoch ms",
+                                    "ms": "milliseconds", "bytes": "bytes"},
+                          "scope": scope, "segments": recs, "rollup": rollup(recs),
+                          "unsupported": res["unsupported"], "problems": res["problems"],
+                          "sessions": res["sessions"], "timing_ms": res["timing_ms"]}, ensure_ascii=False, default=str))
+        return 0
+    if args.sid and not recs:
+        for x in res["unsupported"]:
+            print(f"{x['sid_short']} · {x['role']} · role not supported yet (this build classifies implementers only; "
+                  f"--role IMPLEMENTER asserts it)")
+        for p in res["problems"]:
+            print(f"{short_sid(p['sid'])} · unreadable: {p['error']}")
+        return 1
+    if args.full:
+        for r in recs:
+            print("\n".join(full_report(r)))
+            print()
+    else:
+        if scope["program"] and not args.sid:
+            print(f"{scope['program']} · implementer jobs · context in KT · minutes = loading/recon/implementation/"
+                  f"finalization · ⚑ = review flags (--full)")
+        print("\n".join(table(recs)) if recs else "(no implementer job found)")
+    for line in unsupported_lines(res["unsupported"] if not args.sid else []):
+        print(line)
+    for p in res["problems"]:
+        print(f"⚠ {short_sid(p['sid'])}: {p['error']}")
+    sess = res["sessions"]
+    print(f"({len(recs)} job segment(s) from {sess['loaded']} session(s): {sess['cached']} cached, "
+          f"{sess['incremental']} updated, {sess['read']} read · {res['timing_ms']['total']:.0f} ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

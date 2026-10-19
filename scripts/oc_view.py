@@ -986,7 +986,8 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
                 from oc_view_reports import program_reports, report_messages
                 lines, emitted = await program_reports(inventory, e, info, args, status_ok, status, report_messages, ago, wf=wf)
                 emitted_histories.update(emitted)
-                for line in lines:
+                from oc_telemetry import view_lines
+                for line in lines + view_lines(key[-1]):
                     print(line)
                 print(RULE)
                 continue
