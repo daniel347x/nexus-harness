@@ -37,7 +37,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it and one two-tap Collapse / Show running control replaces ⊟ ⊞.,
+  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -296,7 +296,8 @@
     }
     function backendChip(backend) {
       const chip=element('span',backend==='opencode'?'OpenCode':'Claude Code','backend-chip');chip.dataset.backend=backend;
-      chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: click for a glance; read its transcript in CodeNomad':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):'A Claude Code session: click to open its conversation here';return chip;
+      chip.title=backend==='opencode'?(sidebarOnly?'An OpenCode session: tap for a glance; its Read conversation › opens the whole conversation in Chat':'An OpenCode session: click to read its whole conversation here (view only); 💬 opens a quick glance'):
+        sidebarOnly?'A Claude Code session: Read › opens its conversation in Chat (read-only)':'A Claude Code session: click to open its conversation here';return chip;
     }
     const shortModel=model=>typeof model==='string' && model?model.split('/').at(-1):null;
     // A recorded model id as Dan reads it: claude-opus-5-5 → Opus 5.5, claude-fable-5-1 → Fable 5.1,
@@ -575,8 +576,23 @@
       button.title=claudeTurnTimes(row)+'\n'+(row.title || type)+(facts?'\n'+facts.title:'')+' · native subagent · view-only; transcript growth is not task acceptance';
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
+      if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
       if(!sidebarOnly)button.onclick=()=>void browse(row);return button;
     }
+    // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
+    // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
+    function readChip(session,label='Read ›',cls='session-read') {
+      const chip=element('span',label,cls);chip.title='Read this conversation in Chat (read-only)';chip.setAttribute('aria-label',chip.title);
+      pressable(chip,()=>{if(view?.parent && view.parent!==view)view.parent.postMessage({type:'open-session',schemaVersion:1,session},origin);});
+      return chip;
+    }
+    function claudeOpen(row,title) {
+      const sub=role(row)==='subagent';
+      return {backend:'claude',sessionRef:row.sessionRef,scopeRef:(row.scopes.find(s=>s.label==='main') || row.scopes[0]).scopeRef,
+        executionId:typeof row.executionId==='string'?row.executionId:null,uuid:row.uuid || null,source:row.source || null,
+        parentUuid:sub?row.parentUuid || null:null,agentId:sub && typeof row.agentId==='string'?row.agentId:null,title,label:ROLE_BADGE[realRole(row)] || 'Session'};
+    }
+    function readable(row) { return sidebarOnly && ref(row?.sessionRef) && Array.isArray(row.scopes) && !!row.scopes[0]?.scopeRef; }
     function pressable(node,action) {
       node.setAttribute('role','button');node.setAttribute('tabindex','0');
       node.onclick=event=>{event?.stopPropagation?.();action();};
@@ -877,7 +893,7 @@
     //   id=opc-pane@openCodeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=An OpenCode row's 💬 chip (on the phone, a row tap without a tree) opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages clipped, its ses_ id with copy); it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation (openOpenCode).,
+    //   comment=An OpenCode row's 💬 chip (on the phone, a row tap without a tree) opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages clipped, its ses_ id with copy); it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation (openOpenCode); on the phone the glance's Read conversation › opens it read-only in the phone's Chat.,
     // ]
     async function toggleGlance(id) {
       if(state.glances.has(id)){state.glances.delete(id);inventory();return;}
@@ -893,7 +909,7 @@
       } catch(e) {if(state.glances.has(id))state.glances.set(id,{data:prior.data,error:e.message});}
       inventory();
     }
-    function glanceBox(id) {
+    function glanceBox(id,who=null) {
       const g=state.glances.get(id) || {},d=g.data,box=element('div',undefined,'oc-glance'),head=element('div',undefined,'glance-head');
       if(g.error)head.append(element('span','OpenCode unavailable: '+g.error+(d?' · showing the last glance':''),'glance-error'));
       else if(g.loading && !d)head.append(element('span','loading …'));
@@ -904,7 +920,7 @@
         for(const m of d.messages) {
           const line=element('div',undefined,'glance-msg');line.dataset.role=m.role;
           line.append(element('span',(m.role==='user'?'prompt':m.role==='assistant'?'said':String(m.role))+(clock(m.time)?' · '+clock(m.time):''),'glance-who'),element('span',String(m.text),'glance-text'));
-          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; the whole message is in CodeNomad)':' (shortened here; click the row for the whole conversation)'):'');list.append(line);
+          line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; Read conversation › shows it whole)':' (shortened here; click the row for the whole conversation)'):'');list.append(line);
         }
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
         box.append(list);
@@ -913,7 +929,9 @@
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
       copy.title='Copy '+id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
-      foot.append(element('span',id,'glance-id'),copy,refresh,element('span',sidebarOnly?'· whole transcript: CodeNomad':'· whole conversation: click the row','glance-who'));box.append(foot);
+      // Phone: the whole conversation opens read-only in Chat; desktop: the row itself opens it.
+      foot.append(element('span',id,'glance-id'),copy,refresh,sidebarOnly?readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read'):
+        element('span','· whole conversation: click the row','glance-who'));box.append(foot);
       return box;
     }
     // The glance's "Open in CodeNomad" button and what became of the latest request for this session.
@@ -1005,7 +1023,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip) and no conversation exists.,
+    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
@@ -1031,7 +1049,7 @@
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
-      const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Click for a glance under this row; read the whole transcript in CodeNomad.'):
+      const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
         'Click to read its whole conversation here (view only); 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
@@ -1042,7 +1060,7 @@
         chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));return chip;
       };
       if(sidebarOnly) {
-        // The phone page has no conversation view: a row tap is a glance (or its tree, below).
+        // Phone: a row tap is a glance (or its tree, below); the glance's Read conversation › opens it in Chat.
         button.setAttribute('aria-expanded',String(open));
         button.onclick=()=>void toggleGlance(r.id);
         item.append(button);
@@ -1055,14 +1073,14 @@
         button.onclick=()=>void openOpenCode(r);
         item.append(button,glanceChip());
       }
-      if(open)item.append(glanceBox(r.id));
+      if(open)item.append(glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
       return item;
     }
     // @beacon[
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit conversation and rename actions, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1193,6 +1211,7 @@
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
+        if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));item.append(pencil);
@@ -1616,7 +1635,7 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click or a subagent call's child link (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following; never a glance, a target, a Send or an Inspect. The phone's sidebar-only page never opens one.,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar row click or a subagent call's child link (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following; never a glance, a target, a Send or an Inspect. The phone's sidebar-only page never opens one here: its glance's Read conversation › hands the ses_ id to the phone page's Chat instead.,
     // ]
     async function openOpenCode(rowOrId) {
       if(sidebarOnly)return;

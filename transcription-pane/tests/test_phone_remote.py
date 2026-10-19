@@ -210,6 +210,44 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(calls, before)
         self.assertEqual(self.host.writes, [])
 
+    def test_phone_opencode_conversation_and_tool_record_reads_have_the_phone_policy(self):
+        calls = []
+
+        class Conversation:
+            def events(self, **args):
+                calls.append(('events', args))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'source': 'opencode', 'sessionRef': args['id'], 'events': []}
+
+            def snapshot(self, **args):
+                calls.append(('snapshot', args))
+                return {'schemaVersion': 1, 'backend': 'opencode', 'callRef': args['callRef'], 'fileEpoch': args['fileEpoch'],
+                        'input': '{}', 'output': 'ok 雪'}
+
+        self.httpd.opencode_conversation = Conversation()  # Inert; never contact the real OpenCode service.
+        routes = ('/api/opencode/events?id=ses_fixture123',
+                  '/api/opencode/tool-record?' + urlencode({'id': 'ses_fixture123', 'callRef': 'occall_x', 'fileEpoch': 'oc_y'}))
+        for route in routes:
+            self.assertEqual(self.request(route, self.headers())[0], 403)  # remote access OFF
+        self.assertEqual(calls, [])
+        self.enable()
+        for route in routes:
+            code, headers, data = self.request(route, self.headers())
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data['backend'], 'opencode')
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            self.assertEqual(self.request(route, self.headers(), 'POST')[0], 405)
+            self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(calls, [('events', {'id': 'ses_fixture123'}),
+                                 ('snapshot', {'id': 'ses_fixture123', 'callRef': 'occall_x', 'fileEpoch': 'oc_y'})])
+        for route in routes:
+            for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                           self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
+                           self.headers(host='foreign.example.ts.net'), self.headers() + [('Tailscale-User-Login', LOGIN)]):
+                code, _, data = self.request(route, fields)
+                self.assertEqual((code, data['status']), (403, 'origin'))
+        self.assertEqual(len(calls), 2)  # every refusal stopped before the reader
+        self.assertEqual(self.host.writes, [])
+
     def test_phone_usage_route_has_the_phone_origin_policy_and_answers_from_its_cache(self):
         runs = []
 

@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running -->
+     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running|viewer-conductor|viewer-worker|viewer-opencode -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -83,6 +83,28 @@
     if(${JSON.stringify(shot)}==='chat-board')events.push(
       ev(12,'user','Knight to f3.\\n\\n🇧8️⃣🇨6️⃣ 🐴'),
       ev(13,'assistant','Both moves check out: **2. Nf3 Nc6**. White to move.\\n\\n\`\`\`fen\\nr1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\\nb8c6\\n\`\`\`\\n\\n**Moves:** 1. e4 e5 2. Nf3 Nc6'));
+    // Sessions viewed read-only from Programs (Read ›): a Conductor, its quick worker and an OpenCode helper.
+    calls.dispatch=call('dispatch','Bash',[['command','bash scripts/oc_seat.sh quick --agent quick-opus55-high --socket "[ap:K7M2QF]" --no-wait'],['description','Start the U1 worker']],
+      {outputBytes:61,output:'cc-55555555-5555-4555-8555-555555555555 started · socket [ap:K7M2QF]'});
+    calls.doorbell=call('doorbell','Bash',[['command','bash scripts/oc_seat.sh wait cc-55555555-5555-4555-8555-555555555555 --max 540'],['description','Wait on the worker']],
+      {outputBytes:52,output:'done · result in [ap:K7M2QF] · 21 checks green'});
+    calls.sweep=call('sweep','shell',[['command','ls tmp/phone-shots'],['description','List the screenshots']],{outputBytes:96,output:'phone-viewer-conductor.png\\nphone-viewer-worker.png\\nphone-viewer-opencode.png'});
+    const viewed={
+      'session-cond':{role:'conductor',executionId:'cc-44444444-4444-4444-8444-444444444444',events:[
+        ev(1,'user','You are the **Conductor** for [ap:UED2ON] (quick program). Read your socket, then dispatch unit 1.'),
+        ev(2,'assistant','Socket read. Dispatching **U1 · phone viewer** to a quick worker.',{calls:[wire(calls.dispatch)]}),
+        ev(3,'assistant','Worker started; waiting on its doorbell.',{calls:[wire(calls.doorbell)]}),
+        ev(4,'user','🔔 Doorbell: cc-55555555 finished · result in [ap:K7M2QF]'),
+        ev(5,'assistant','## U1 landed\\n\\nThe worker\\u2019s result is in **[ap:K7M2QF]**: 21 checks green, three screenshots.\\n\\n| Unit | State |\\n| --- | --- |\\n| U1 · phone viewer | done |\\n| U2 · OpenCode reader | next |')]},
+      'session-work':{role:'worker',executionId:'cc-55555555-5555-4555-8555-555555555555',events:[
+        ev(1,'user','You are a QUICK WORKER (session cc-55555555). Your socket is [ap:K7M2QF]: its note is your prompt.'),
+        ev(2,'assistant','Reading the socket and the feasibility study first.',{calls:[wire(calls.spec)],thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'The study names the files; start with m.js.'}]}),
+        ev(3,'assistant','',{calls:[wire(calls.edit),wire(calls.tests)]}),
+        ev(4,'assistant','The phone viewer works: **21 checks** green.\\n\\n- **Read \\u203a** opens a Conductor or worker read-only\\n- **✕** returns to your Manager, draft intact')]}};
+    const ocEvents=[ev(0,'user','You are a quick helper. Sweep the phone screenshots and list them.'),
+      ev(1,'assistant','',{thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'List the folder, then report the three names.'}]}),
+      ev(2,'assistant','Listing the folder.',{calls:[wire(calls.sweep)]}),
+      ev(3,'assistant','Three screenshots are there: **conductor**, **worker** and **opencode**.')];
     // ＋ New Manager: a launch is listed at once, still starting, with no message yet.
     const launched=[],managers=()=>[A,B,C,...launched];
     window.demo={store,A,B,C,calls,events,usage,launched};
@@ -95,6 +117,14 @@
         launched.push({...row(b.nativeUuid,b.name,now,'pending'),state:'initializing',capabilities:{nativeInput:false,controls:false,reconnect:false}});
         data=env({executionId:'cc-'+b.nativeUuid,uuid:b.nativeUuid,name:b.name,generation:1,state:'initializing',hostStarted:false,alreadyLaunched:false,warnings:[],sent:false});}
       else if(u.pathname==='/api/usage')data=usage;
+      else if(u.pathname==='/api/claude/events'&&viewed[q.sessionRef]){const v=viewed[q.sessionRef];
+        data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:v.role,executionId:v.executionId,generation:1,fileEpoch:'epoch',
+          events:q.cursor||q.fromSeq?[]:v.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',liveState:{native_session_state:'running',primary_turn_open:true}});}
+      else if(u.pathname==='/api/opencode/events')data={schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc_epoch',busy:true,
+        hasMore:false,status:'complete',deltaCursor:'oc-delta',eventUpdates:[],events:q.cursor||q.fromSeq?[]:ocEvents};
+      else if(u.pathname==='/api/opencode/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
+        data={schemaVersion:1,backend:'opencode',callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputBytes:c.inputBytes,outputBytes:c.outputBytes,
+          inputAvailability:'stored',outputAvailability:'stored',status:'stored',live:true,terminal:true,inputFinal:true,time:now-300,resultTime:now-298};}
       else if(u.pathname==='/api/claude/events'){const t=managers().find(t=>t.sessionRef===q.sessionRef);
         data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:1,fileEpoch:'epoch',
           events:q.fromSeq==='0'&&t===A?opening:q.cursor||q.fromSeq||launched.includes(t)?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
@@ -194,6 +224,16 @@
     if(shot==='new-manager-started'){el('new-start').click();
       check('the new Manager is selected in the chip row before any message',await until(()=>el('managers').querySelector('[aria-pressed="true"]')?.textContent==='Manager-Session-196'&&
         el('new-form').hidden&&el('read-status').textContent.startsWith('No prose messages')));}
+  }
+  if(shot.startsWith('viewer-')){
+    const host=(kind,id,title,label)=>({backend:'claude',sessionRef:'session-'+kind,scopeRef:'main-'+kind,executionId:'cc-'+id,uuid:id,source:'host',title,label});
+    const session={'viewer-conductor':host('cond','44444444-4444-4444-8444-444444444444','⚡ Phone page round 2','Conductor'),
+      'viewer-worker':host('work','55555555-5555-4555-8555-555555555555','tool and thinking views','Quick worker'),
+      'viewer-opencode':{backend:'opencode',id:'ses_phonehelp1',title:'screenshot sweep',label:'Helper'}}[shot];
+    api.openSession({type:'open-session',schemaVersion:1,session});
+    check('the session is viewed read-only with its own chip',await until(()=>el('managers').querySelector('.m-viewer')&&el('messages').querySelector('.m-final')&&!el('readonly').hidden));
+    if(shot==='viewer-worker')await openTool('Edit',t=>t.textContent.includes('new_string'),t=>t.querySelector('.m-io-head'));
+    if(shot==='viewer-opencode')await openTool('shell',t=>t.querySelectorAll('pre.m-io')[1]?.textContent.includes('phone-viewer-opencode.png'),t=>t.closest('.m-row'));
   }
   if(shot==='context'){
     el('view-context').click();

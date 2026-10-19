@@ -37,3 +37,14 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .sidebar-child .child-sub { color: var(--side-meta); font-size: var(--fs-micro); }
 .phone-programs .sidebar-child.active { background: var(--running-bg); }
 .phone-programs .session-twin { cursor: default; white-space: normal; }
+/* Read › (top right, beside ⧉; on a native subagent, its top right) and an OpenCode glance's Read conversation ›:
+   open that conversation read-only in the phone's Chat. The row's first line keeps clear of the chip. */
+.phone-programs .session-read, .phone-programs .glance-read { display: inline-block; padding: 1px 8px; font-size: 12.5px; line-height: 20px; font-weight: 600;
+  white-space: nowrap; cursor: pointer; -webkit-user-select: none; user-select: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  border: 1px solid #4a6ea8; border-radius: 999px; color: #a9c4ec; background: #1d2431; }
+.phone-programs .session-item > .session-read { position: absolute; top: 5px; right: 30px; }
+.phone-programs .session-item.readable > .session-open .session-name { padding-right: 62px; }
+.phone-programs .sidebar-child { position: relative; }
+.phone-programs .sidebar-child > .session-read { position: absolute; top: 4px; right: 4px; }
+.phone-programs .sidebar-child.readable > .child-title { padding-right: 64px; }
+.phone-programs .glance-read { margin-left: auto; }

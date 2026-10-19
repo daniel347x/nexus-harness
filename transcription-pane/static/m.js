@@ -13,7 +13,10 @@ const phoneManager = (() => {
     refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
     toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
-    contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0};
+    contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
+    // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
+    // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
+    viewing:null};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -66,13 +69,13 @@ const phoneManager = (() => {
     const {schemaVersion,backend,...fields} = identity(t);
     return new URLSearchParams({...fields,...extra}).toString();
   }
-  function envelope(data, t=null) {
-    if (!data || data.schemaVersion !== 1 || data.backend !== 'claude' ||
+  function envelope(data, t=null, backend='claude') {
+    if (!data || data.schemaVersion !== 1 || data.backend !== backend ||
         (t && ['targetRef','executionId','generation','uuid'].some(k=>data[k] !== t[k])))
       throw new Error('Manager response identity/schema mismatch; draft retained');
     return data;
   }
-  async function request(url, body, {signal, budget=12000}={}) {
+  async function request(url, body, {signal, budget=12000, backend='claude'}={}) {
     // This observes HTTP, never cancels host work or permits a repeated Send.
     const controller = new AbortController(), cancel = () => controller.abort();
     signal?.addEventListener('abort',cancel,{once:true});
@@ -83,11 +86,26 @@ const phoneManager = (() => {
         ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
       const data = JSON.parse(await response.text());
       if (!response.ok) { const e = new Error(data.message || data.error || 'HTTP '+response.status); e.status=response.status; e.code=data.status; throw e; }
-      envelope(data);
+      envelope(data,null,backend);
       if (RESYNC.has(data.status)) { const e = new Error(data.error || data.status); e.code=data.status; throw e; }
       return data;
     } finally { clearTimeout(timer); signal?.removeEventListener('abort',cancel); }
   }
+  // Where a conversation's pages and tool bodies are read, and whose pages they must be: the selected
+  // Manager (exact execution and generation, unchanged), a viewed Claude session (its host execution,
+  // else the transcript handle it was opened with) or a viewed OpenCode session (its ses_ id).
+  const claudeEvents=(chat,q)=>'/api/claude/events?'+new URLSearchParams({sessionRef:chat.sessionRef,scopeRef:chat.scopeRef,...q});
+  const claudeTool=(chat,callRef,fileEpoch)=>'/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch});
+  const READERS={
+    manager:{backend:'claude',events:claudeEvents,tool:claudeTool,
+      same:(chat,data)=>data.source === 'host' && data.role === 'Manager' && data.executionId === chat.executionId && data.generation === chat.generation},
+    claude:{backend:'claude',events:claudeEvents,tool:claudeTool,
+      same:(chat,data)=>chat.executionId ? data.source === 'host' && data.executionId === chat.executionId : !data.executionId && data.sessionRef === chat.sessionRef},
+    opencode:{backend:'opencode',events:(chat,q)=>'/api/opencode/events?'+new URLSearchParams({id:chat.sessionRef,...q}),
+      tool:(chat,callRef,fileEpoch)=>'/api/opencode/tool-record?'+new URLSearchParams({id:chat.sessionRef,callRef,fileEpoch}),
+      same:(chat,data)=>data.source === 'opencode' && data.sessionRef === chat.sessionRef}};
+  // The conversation on screen: the viewed session's while one is open, else the Manager's.
+  function shown() { return state.viewing ? state.viewing.chat : state.chat; }
   function frozenIntent() { return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected}; }
   function unchanged(witness, text) {
     return witness.page === state.page && witness.selectionRevision === state.selectionRevision &&
@@ -98,7 +116,7 @@ const phoneManager = (() => {
 
   // One line of chips, newest first: a dot for live/sleeping, the full name on hover.
   function renderList() {
-    const container=$('managers'), old=new Map([...container.children].map(n=>[n.dataset.executionId,n]));
+    const container=$('managers'), old=new Map([...container.children].filter(n=>n.dataset.executionId).map(n=>[n.dataset.executionId,n]));
     for (const row of state.managers) {
       let button=old.get(row.executionId);
       if (!button) {
@@ -109,11 +127,38 @@ const phoneManager = (() => {
       const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
       button.firstChild.dataset.life=life; text(button.lastChild,name);
       button.title=name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life);
-      button.setAttribute('aria-pressed',String(row.executionId === state.selected)); container.append(button); old.delete(row.executionId);
+      // While a session is viewed, the Manager underneath is held (outlined), not pressed.
+      button.setAttribute('aria-pressed',String(row.executionId === state.selected && !state.viewing));
+      button.dataset.held=String(row.executionId === state.selected && !!state.viewing);
+      container.append(button); old.delete(row.executionId);
     }
     for (const button of old.values()) button.remove();
+    renderViewerChip(container);
+  }
+  // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
+  function renderViewerChip(container) {
+    const v=state.viewing; let chip=container.querySelector('.m-viewer');
+    if (!v) { chip?.remove(); return; }
+    if (!chip) {
+      chip=element('span',undefined,'m-manager m-viewer'); chip.setAttribute('aria-pressed','true');
+      const close=element('button','✕','m-viewer-close'); close.type='button';
+      close.title='Close this read-only view: back to your Manager'; close.setAttribute('aria-label',close.title);
+      close.addEventListener('click',()=>void leaveViewer());
+      chip.append(element('span',undefined,'m-viewer-role'),element('span',undefined,'m-name'),close);
+    }
+    text(chip.children[0],v.label); text(chip.children[1],v.title); chip.title=v.label+' · '+v.title+' · read-only';
+    if (container.firstChild !== chip) container.prepend(chip);
+  }
+  function renderViewerState() {
+    const v=state.viewing;
+    $('title').textContent=v.title; $('state').dataset.busy=String(v.busy === true);
+    // The chip is narrow on a phone; the state line carries the whole name.
+    $('state').textContent='Read-only · '+v.label+': '+v.title+(v.busy === true ? ' · Working' : v.busy === false ? ' · idle' : '');
   }
   function renderState(data) {
+    // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
+    $('composer').dataset.readonly=String(!!state.viewing); $('readonly').hidden=!state.viewing;
+    if (state.viewing) { renderViewerState(); renderJournals(); return; }
     const t=state.target;
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
     const live=data?.liveState || t?.liveState, working=!!t && t.lifecycle !== 'sleeping' && busy(live);
@@ -131,15 +176,23 @@ const phoneManager = (() => {
     const old=state.target;
     state.target={...row,scope:'main'};
     if (force || !old || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
-      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),sessionRef:row.sessionRef,
-        scopeRef:(row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef,
+      state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
+        scopeRef:mainScope(row),
         executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false};
-      state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
+      // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
+      if (!state.viewing) clearConversation();
     }
     renderState();
   }
+  function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
+  function clearConversation() {
+    state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
+  }
   async function selectManager(executionId) {
     const row=state.managers.find(t=>t.executionId === executionId); if (!row) return;
+    // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
+    if (state.viewing && executionId === state.selected) return leaveViewer();
+    state.viewing=null;
     state.selected=executionId; state.selectionRevision++;
     try { write(KEYS.target,executionId); saveDraft(); } catch (e) { notice('Selection/draft only on this page: '+e.message,true); }
     bindManager(row,true); renderList();
@@ -169,7 +222,8 @@ const phoneManager = (() => {
         if (data.hasMore && !cursor) throw new Error('Manager inventory continuation missing');
       } while (cursor);
       if (state.selected && !rows.has(state.selected)) {
-        state.target=null; state.chat=null; renderState(); notice('Selected Manager is unavailable; retrying the same execution.',true,'read-status');
+        state.target=null; state.chat=null; renderState();
+        if (!state.viewing) notice('Selected Manager is unavailable; retrying the same execution.',true,'read-status');
       }
       if (!rows.size) notice('No host-registered Claude Code Managers found.',false,'list-status');
       if (state.launch?.phase === 'waiting') adoptLaunched(rows);
@@ -180,10 +234,92 @@ const phoneManager = (() => {
     } finally { state.listBusy=false; }
   }
   async function resync(reason) {
-    notice('Reconnecting to the same conversation: '+reason,false,'read-status');
+    if (!state.viewing) notice('Reconnecting to the same conversation: '+reason,false,'read-status');
     state.chat=null;
     await phoneLoadManagers();
     if (state.target && !state.chat) bindManager(state.target,true);
+  }
+  // The Programs view's open-session message, checked field by field before it addresses anything.
+  function viewerSession(d) {
+    const s=d?.session, str=(v,max=4096)=>typeof v === 'string' && !!v && v.length <= max, opt=k=>str(s[k]) ? s[k] : null;
+    if (d?.type !== 'open-session' || d.schemaVersion !== 1 || !s || typeof s !== 'object') return null;
+    const title=str(s.title,400) ? s.title : null, label=str(s.label,40) ? s.label : null;
+    if (s.backend === 'opencode') return /^ses_[A-Za-z0-9]{8,64}$/.test(s.id || '') ?
+      {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode'} : null;
+    if (s.backend !== 'claude' || !str(s.sessionRef) || !str(s.scopeRef)) return null;
+    return {backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
+      parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session'};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneOpenSession,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself; anything else becomes the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; ✕ or any Manager chip leaves it.,
+  // ]
+  function phoneOpenSession(message) {
+    const s=viewerSession(message); if (!s) return;
+    const manager=s.executionId && state.managers.find(t=>t.executionId === s.executionId);
+    showPhoneView('chat');
+    if (manager) { if (state.viewing || manager.executionId !== state.selected) void selectManager(manager.executionId); return; }
+    state.viewing=s; bindViewer(); renderList(); renderState();
+    $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+    void phoneReadChat();
+  }
+  function bindViewer() {
+    const v=state.viewing;
+    v.chat={revision:(v.chat?.revision || 0)+1,rows:new Map(),reader:READERS[v.backend],viewer:true,label:v.label,you:v.agentId ? 'Prompt' : 'You',
+      sessionRef:v.sessionRef,scopeRef:v.scopeRef,executionId:v.executionId,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false};
+    clearConversation();
+  }
+  // ✕ on the viewed chip (or the Manager underneath tapped): that Manager comes back as it was left —
+  // the same selection, draft and Send state, its conversation read fresh. Nothing is selected anew.
+  async function leaveViewer() {
+    if (!state.viewing) return;
+    state.viewing=null;
+    if (state.target) bindManager(state.target,true); else { clearConversation(); notice('',false,'read-status'); }
+    renderList(); renderState();
+    await phoneReadChat();
+  }
+  // @beacon[
+  //   id=opc-pane@phoneResyncViewer,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A viewed session whose handles went void (pane restart, rebuilt index): OpenCode rereads the same ses_ tail; Claude scans the whole session list once (no role filter) for the same host execution, else source + UUID, a subagent under its parent by agent id, then reads it fresh; not listed retries every 10 s, never another session.,
+  // ]
+  async function phoneResyncViewer(reason='') {
+    const v=state.viewing; if (!v || v.finding || Date.now() < (v.retryAt || 0)) return;
+    notice('Reconnecting to the same conversation'+(reason ? ': '+reason : '')+' …',false,'read-status');
+    if (v.backend === 'opencode') { bindViewer(); return; }
+    v.chat=null; v.finding=true;
+    try {
+      const row=await findClaudeSession(v);
+      if (state.viewing !== v) return;
+      if (!row) { v.retryAt=Date.now()+10000; notice(v.title+' is not listed right now; trying again · ✕ returns to your Manager.',true,'read-status'); return; }
+      Object.assign(v,{sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:typeof row.executionId === 'string' ? row.executionId : null,retryAt:0});
+      bindViewer();
+    } catch (e) {
+      if (state.viewing === v) { v.retryAt=Date.now()+5000; notice('Reconnecting failed: '+e.message+' · retrying',true,'read-status'); }
+    } finally { v.finding=false; }
+  }
+  async function findClaudeSession(v) {
+    const rows=[]; let cursor=null, pages=0;
+    do {
+      const data=await request('/api/claude/sessions'+(cursor ? '?'+new URLSearchParams({cursor}) : ''));
+      if (!Array.isArray(data.sessions)) throw new Error('session list missing');
+      rows.push(...data.sessions); cursor=data.hasMore ? data.nextCursor : null;
+    } while (cursor && ++pages < 40);
+    const primary=rows.filter(r=>r?.role !== 'subagent' && Array.isArray(r.scopes));
+    if (!v.agentId) return primary.filter(r=>v.executionId ? r.executionId === v.executionId : r.source === v.source && r.uuid === v.uuid)
+      .sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
+    const parent=primary.filter(r=>r.uuid === v.parentUuid).sort((a,b)=>Number(b.source === 'host')-Number(a.source === 'host'))[0];
+    for (let next=null, i=0; parent && i<64; i++) {
+      const data=await request('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(next ? {cursor:next} : {})}));
+      const hit=(data.sessions || []).find(r=>r?.agentId === v.agentId && r.parentUuid === v.parentUuid && Array.isArray(r.scopes));
+      if (hit) return hit;
+      if (!data.hasMore || !data.nextCursor) break;
+      next=data.nextCursor;
+    }
+    return null;
   }
   async function observeState() {
     const t=state.target, revision=state.selectionRevision; if (!t) return;
@@ -324,7 +460,7 @@ const phoneManager = (() => {
     call.deferred=deferred;
   }
   function eachTool(fn) {
-    for (const row of state.chat?.rows.values() || []) for (const call of row.calls.values()) if (call.snapshot) fn(call);
+    for (const row of shown()?.rows.values() || []) for (const call of row.calls.values()) if (call.snapshot) fn(call);
   }
   function setToolView(kind, mode) { state.toolView[kind]=mode; eachTool(paintTool); }
   // One Wrap for every tool view (CSS only: no repaint, a selection survives).
@@ -336,16 +472,16 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons, its status line naming the call's Eastern date and time and, when the result's time is stored, how long it took; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons, its status line naming the call's Eastern date and time and, when the result's time is stored, how long it took; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
-    if (state.chat !== chat || !call.node.open) return;
+    if (shown() !== chat || !call.node.open) return;
     if (call.busy) { call.again=true; return; } // A Refresh tap during a read is never lost.
     const callRef=call.data.callRef, fileEpoch=chat.fileEpoch;
     call.busy=true; call.refresh=false; text(call.status,'Reading stored input and output…'); call.status.dataset.error='false';
     try {
-      const snapshot=await request('/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch}),undefined,{budget:30000});
-      if (state.chat !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
+      const snapshot=await request(chat.reader.tool(chat,callRef,fileEpoch),undefined,{budget:30000,backend:chat.reader.backend});
+      if (shown() !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
       if (snapshot.callRef !== callRef || snapshot.fileEpoch !== fileEpoch) throw new Error('Tool snapshot identity changed');
       const input=typeof snapshot.input === 'string' ? snapshot.input : '', output=typeof snapshot.output === 'string' ? snapshot.output : '';
       // The desktop's views, computed once per fetched text (not on each poll or switch).
@@ -361,7 +497,7 @@ const phoneManager = (() => {
       call.status.dataset.error='false';
       if (call.reveal) { call.reveal=false; revealTool(call); }
     } catch (e) {
-      if (state.chat !== chat || call.data.callRef !== callRef) return;
+      if (shown() !== chat || call.data.callRef !== callRef) return;
       text(call.status,'Tool read unavailable: '+e.message+' · tap Refresh to retry.'); call.status.dataset.error='true';
     } finally {
       call.busy=false;
@@ -416,9 +552,10 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneClassify,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The desktop's turn roles on the phone (same rule as sessions.js classify): your messages green, a final answer (Manager prose with no tool call after it before your next message) red, prose inside a working round dim orange, tool records blue bars, thinking-only records quiet.,
+  //   comment=The desktop's turn roles on the phone (same rule as sessions.js classify): your messages green, a final answer (prose with no tool call after it before your next message) red, prose inside a working round dim orange, tool records blue bars, thinking-only records quiet. Labels name the speaker: Manager, or a viewed session's role (Conductor, Quick worker, Helper, OpenCode …; a subagent's prompt reads Prompt).,
   // ]
-  function classify(ordered) {
+  function classify(ordered, chat) {
+    const who=chat.label || 'Manager', you=chat.you || 'You';
     let toolsAhead=false;
     for (let i=ordered.length-1;i>=0;i--) {
       const row=ordered[i], event=row.event;
@@ -428,7 +565,7 @@ const phoneManager = (() => {
       else if (prose(event)) kind=!toolsAhead && !event.partial ? 'm-final' : 'm-mid';
       else kind='m-thinking-row';
       if (row.kind !== kind) { row.node.className='m-row '+kind; row.kind=kind; }
-      text(row.role,kind === 'm-user' ? 'You' : event.partial ? 'Manager · writing…' : 'Manager');
+      text(row.role,kind === 'm-user' ? you : event.partial ? who+' · writing…' : who);
       row.head.hidden=!['m-user','m-final','m-mid'].includes(kind);
     }
   }
@@ -443,7 +580,8 @@ const phoneManager = (() => {
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
-        if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,true);
+        // OpenCode's labelled meta rows (an unknown part, a malformed tool) stay plain text, as on the desktop.
+        if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,!(chat.reader.backend === 'opencode' && event.isMeta === true));
         row.text=event.text; row.partial=!!event.partial;
       }
       text(row.time,clockTime(event.time));
@@ -468,7 +606,7 @@ const phoneManager = (() => {
     const cutoff=(chat.start ? proseRows[79] : proseRows.at(-80))?.event.seq;
     for (const row of ordered) if (cutoff !== undefined && (chat.start ? row.event.seq > cutoff : row.event.seq < cutoff)) { row.node.remove(); chat.rows.delete(row.key); }
     const kept=ordered.filter(row=>chat.rows.has(row.key));
-    classify(kept);
+    classify(kept,chat);
     place($('messages'),kept.map(row=>row.node));
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
@@ -477,35 +615,39 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneFirst,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the same Manager with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page; the first 80 prose rows kept) and holds still, scrolled to the top, so the opening prompt can be copied; ↓ Latest (phoneLatest) rebinds the ordinary live tail.,
+  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page; the first 80 prose rows kept) and holds still, scrolled to the top, so the opening prompt can be copied; ↓ Latest (phoneLatest) rebinds the ordinary live tail.,
   // ]
   async function phoneFirst() {
-    if (!state.target) return;
-    bindManager(state.target,true);
-    state.chat.start=true; state.chat.seek=false; state.follow=false;
+    if (!rebindShown()) return;
+    const chat=shown(); chat.start=true; chat.seek=false; state.follow=false;
     $('first').setAttribute('aria-pressed','true');
     notice('Opening the conversation’s first message…',false,'read-status');
     await phoneReadChat();
   }
+  function rebindShown() {
+    if (state.viewing) bindViewer(); else if (state.target) bindManager(state.target,true); else return false;
+    return true;
+  }
   function phoneLatest() {
-    if (state.chat?.start && state.target) { bindManager(state.target,true); void phoneReadChat(); return; }
+    if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
     const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
   }
   function followCheck() {
     const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
-    $('latest').hidden=(state.follow && !state.chat?.start) || !state.chat?.rows.size;
+    $('latest').hidden=(state.follow && !shown()?.start) || !shown()?.rows.size;
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery; each page's context figure also feeds the Context view.,
+  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
   // ]
   async function phoneReadChat() {
-    const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
+    if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
+    const chat=shown(); if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
     chat.busy=true;
     try {
-      const params={sessionRef:chat.sessionRef,scopeRef:chat.scopeRef};
+      const params={};
       if (chat.start) params.fromSeq=0;
       else if (chat.next) params.cursor=chat.next;
       else if (chat.loaded && chat.seek && chat.lo > 0) {
@@ -513,13 +655,16 @@ const phoneManager = (() => {
       }
       else if (chat.delta) params.cursor=chat.delta;
       if (chat.fileEpoch) params.fileEpoch=chat.fileEpoch;
-      const data=await request('/api/claude/events?'+new URLSearchParams(params));
-      if (state.chat !== chat) return;
-      if (data.source !== 'host' || data.role !== 'Manager' || data.executionId !== chat.executionId || data.generation !== chat.generation)
-        throw new Error('Conversation Manager identity mismatch');
-      if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resync('conversation epoch changed'); return; }
+      const data=await request(chat.reader.events(chat,params),undefined,{backend:chat.reader.backend});
+      if (shown() !== chat) return;
+      if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
+      if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
-      rememberContext(chat.executionId,data.contextReadout);
+      if (!chat.viewer) rememberContext(chat.executionId,data.contextReadout);
+      else {
+        state.viewing.busy=chat.reader.backend === 'opencode' ? (typeof data.busy === 'boolean' ? data.busy : null) : data.liveState ? busy(data.liveState) : null;
+        renderViewerState();
+      }
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       const scroll=$('conversation'), top=scroll.scrollTop;
@@ -545,11 +690,12 @@ const phoneManager = (() => {
         (params.fromSeq === undefined && (data.events.length || data.eventUpdates?.length));
       if (progressed && (chat.next || (chat.seek && chat.lo > 0))) setTimeout(()=>phoneReadChat(),0);
     } catch (e) {
-      if (state.chat !== chat) return;
-      if (RESYNC.has(e.code)) await resync(e.message);
+      if (shown() !== chat) return;
+      if (RESYNC.has(e.code)) await resyncChat(chat,e.message);
       else notice('Conversation unavailable: '+e.message+' · retrying',true,'read-status');
     } finally { chat.busy=false; }
   }
+  function resyncChat(chat, reason) { return chat.viewer ? phoneResyncViewer(reason) : resync(reason); }
 
   function journalValid(op, key) {
     return op?.schemaVersion === 1 && registered(op.target) && UUID.test(op.messageUuid) &&
@@ -725,6 +871,7 @@ const phoneManager = (() => {
   //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable.,
   // ]
   async function phoneSend() {
+    if (state.viewing) return notice('Read-only · Send goes to Managers; draft kept.',true); // a viewed session never receives Send
     $('draft').classList.remove('m-refined');
     if (state.sending) return;
     let t=state.target;
@@ -829,6 +976,7 @@ const phoneManager = (() => {
   //   comment=Selection-or-whole-box Refine retains the full original, reads the Manager context and builds its request with refineRequest (the View's Full prompt shows the same), completes through opcRefineCore, then splices complete unchanged-input output and lights the editor.,
   // ]
   async function phoneRefine() {
+    if (state.viewing) return; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return; }
     const box=$('draft'), passage=refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision;
@@ -864,7 +1012,7 @@ const phoneManager = (() => {
   //   comment=One fresh get_settings request reads applied model/effort and clears a matching stale host hold, even busy or settings-held; no setters or Send, then ordinary state observation.,
   // ]
   async function phoneRecheck() {
-    const t=state.target; if (!writable(t) || state.checking) return;
+    const t=state.target; if (!writable(t) || state.checking || state.viewing) return;
     state.checking=true; renderState();
     try {
       const data=envelope(await request('/api/claude/control',{...identity(t),requestId:crypto.randomUUID(),operation:'get_settings'}),t), r=data.settingsReadback || {};
@@ -972,6 +1120,7 @@ const phoneManager = (() => {
   // ]
   async function phoneRefineView() {
     setMoreMenu(false);
+    if (state.viewing) return;
     const box=$('draft'), passage=refinePassage(box), t=state.target, revision=state.selectionRevision, seq=++state.refineViewSeq, p=provider();
     $('refine-sheet').hidden=false; document.body.classList.add('m-sheet-open'); box.blur(); // reading, not typing
     text($('rv-for'),t?.title || '');
@@ -1153,7 +1302,8 @@ const phoneManager = (() => {
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts();
       if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); return; }
-      await Promise.all([phoneReadChat(),observeState()]);
+      // A viewed session's page carries its own state; the Manager is observed again once it is back.
+      await Promise.all([phoneReadChat(),state.viewing ? null : observeState()]);
     } finally { state.pollBusy=false; }
   }
   function showPhoneView(view) {
@@ -1207,6 +1357,7 @@ const phoneManager = (() => {
   //   comment=The Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
   // ]
   async function phonePaste() {
+    if (state.viewing) return;
     const box=$('draft');
     let pending;
     try { pending=navigator.clipboard.readText(); } // Must start inside the tap's user activation, before any await.
@@ -1249,7 +1400,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1295,13 +1446,19 @@ const phoneManager = (() => {
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
     $('latest').addEventListener('click',phoneLatest);
     $('first').addEventListener('click',()=>void phoneFirst());
+    // Only the Programs view (the same-origin sidebar frame) opens a session here.
+    window.addEventListener('message',event=>{
+      if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;
+      phoneOpenSession(event.data);
+    });
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
     setInterval(()=>{if (!document.hidden) poll();},1000);
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,state};
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
+    openSession:phoneOpenSession,leaveViewer,state};
 })();
 
 phoneManager.start();

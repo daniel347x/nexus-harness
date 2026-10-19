@@ -505,8 +505,8 @@ test('phone sidebar-only page: a row tap is still the glance, a tree row toggles
   leaf.children[0].onclick();await f.flush();
   assert.ok(f.requests.some(([u])=>u==='/api/opencode/glance?id=ses_phoneseat01'));assert.equal(byId('ses_phoneseat01').children[0].getAttribute('aria-expanded'),'true');
   const tree=byId('ses_phonelead01');assert.equal(find(tree,'oc-glance-chip').length,1);
-  assert.match(byId('ses_phoneseat01').children[0].title,/Click for a glance under this row; read the whole transcript in CodeNomad\./);
-  assert.match(find(f.el('sessions-list'),'oc-glance')[0].textContent,/whole transcript: CodeNomad/);
+  assert.match(byId('ses_phoneseat01').children[0].title,/Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat\./);
+  assert.equal(find(find(f.el('sessions-list'),'oc-glance')[0],'glance-read')[0].textContent,'Read conversation ›','the phone page reads it in its own Chat');
   assert.equal(find(f.el('sessions-list'),'focus-open').length,0);
   await f.api.openOpenCode('ses_phoneseat01');await f.flush();
   assert.equal(f.api.state.session,null);assert.equal(ocReads(f).length,0,'no conversation read on the phone');

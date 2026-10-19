@@ -1298,7 +1298,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Same-origin OpenCode reads with full events using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
+    #   comment=Same-origin OpenCode reads (the /m policy, _claude_origin) with full events and the phone's one-call tool-record using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
     # ]
     def _opencode_route(self, path, query):
         """Serve whole OpenCode rows with the same bytes used for fitting; Inspect is view-only."""
@@ -1333,6 +1333,20 @@ class Handler(BaseHTTPRequestHandler):
                 body = encoded(result)
                 if len(body) > TOOL_PART_LIMIT:
                     raise ReaderError(413, "response-limit", "OpenCode events exceed 8 MiB; not cropped")
+                return self._send(200, body)
+            if path == "/api/opencode/tool-record":
+                # The phone's tool body read: one call by its row's callRef, never the inspector mailbox.
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=4)
+                    if set(q) != {"id", "callRef", "fileEpoch"} or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                        raise ValueError()
+                except ValueError:
+                    raise ReaderError(400, "schema", "tool-record needs exactly id, callRef and fileEpoch") from None
+                from opencode_conversation import encoded
+                body = encoded(reader.snapshot(**{k: v[0] for k, v in q.items()}))
+                # The Claude tool-record's wire allowance: JSON escaping can expand the 8 MiB stored text.
+                if len(body) > TOOL_UPSTREAM_LIMIT:
+                    raise ReaderError(413, "response-limit", "OpenCode tool snapshot exceeds 16 MiB; not cropped")
                 return self._send(200, body)
             programs = getattr(self.server, "opencode_programs", _opencode_programs)
             if path == "/api/opencode/programs":

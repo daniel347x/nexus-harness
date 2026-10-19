@@ -208,6 +208,13 @@ def event(message, slot, kind, text="", *, part=None, **facts):
             "agent": string_value(message.get("agent")), "receipt": None, **facts}
 
 
+def call_status(state):
+    """A tool part's state as the event rows' call status (shared with the phone's tool snapshot)."""
+    status = string_value(state.get("status"))
+    return {"streaming": "not-final-fragment", "running": "pending-or-missing",
+            "completed": "stored", "error": "error"}.get(status, "unknown · " + str(status or "missing"))
+
+
 def input_preview(state_wire):
     raw = raw_members(state_wire).get("input")
     if raw is None:
@@ -248,9 +255,7 @@ def message_rows(session_id, source):
                 state = object_value(p.get("state"))
                 state_wire = raw_members(wire_parts[i]).get("state", "{}")
                 snapshot = snapshot_text(state_wire)
-                status = string_value(state.get("status"))
-                status = {"streaming": "not-final-fragment", "running": "pending-or-missing",
-                          "completed": "stored", "error": "error"}.get(status, "unknown · " + str(status or "missing"))
+                status = call_status(state)
                 child = object_value(state.get("metadata")).get("sessionID") if p.get("name") == "subagent" else None
                 row.update(partial=state.get("status") in ("streaming", "running"), calls=[{
                     "callRef": call_ref(session_id, mid, i, p["id"]), "block": i, "id": p["id"],
@@ -656,3 +661,49 @@ class OpenCodeConversation:
                     "sessionTitle": string_value(session.get("title")) or id, "workspaceName": directory,
                     "association": {"sessionCreated": created, "directory": directory,
                         "messageCreated": message_created, "toolName": p.get("name"), "callId": None}}
+
+    # @beacon[
+    #   id=opc-pane@OpenCodeConversation.snapshot,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The phone's direct read of one OpenCode tool body (GET /api/opencode/tool-record): finds callRef in the current index (the tail revalidated as events does), re-checks its session/message/unique tool slot as witness does, and returns snapshot_text in the Claude snapshot's shape (exact text with lone surrogates, TextEncoder byte counts, the row's call status, times, live/terminal); never the inspector mailbox.,
+    # ]
+    def snapshot(self, *, id, callRef, fileEpoch):
+        if not isinstance(id, str) or SESSION_ID.fullmatch(id) is None:
+            raise ReaderError(400, "schema", "invalid OpenCode session id")
+        if not safe_ref(callRef) or not safe_ref(fileEpoch):
+            raise ReaderError(400, "schema", "invalid OpenCode call identity")
+        with self.lock:
+            index = self._refresh(id)
+            if fileEpoch != index.epoch:
+                raise ReaderError(409, "stale-epoch", "OpenCode index discarded/rebuilt; read the conversation again")
+            call = next((c for row in index.rows for c in row["calls"] if c["callRef"] == callRef), None)
+            source = call and next((s for s in index.messages if s.data["id"] == call["messageId"]), None)
+            if source is None:
+                raise ReaderError(404, "missing", "OpenCode call missing from this conversation")
+            m, i = source.data, call["partIndex"]
+            content = m.get("content") if isinstance(m.get("content"), list) else []
+            p = object_value(content[i]) if i < len(content) else {}
+            pid = p.get("id")
+            if (m.get("type") != "assistant" or p.get("type") != "tool" or not isinstance(pid, str) or not pid or
+                    sum(isinstance(v, dict) and v.get("id") == pid for v in content) != 1 or call_ref(id, m["id"], i, pid) != callRef):
+                raise ReaderError(404, "missing", "OpenCode call identity missing or mismatched")
+            state_wire = raw_members(raw_members(raw_members(source.wire).get("content", "[]"))[i]).get("state", "{}")
+            snap = snapshot_text(state_wire)
+            if (snap["inputBytes"] or 0) + (snap["outputBytes"] or 0) > self.response_limit:
+                raise ReaderError(413, "body-limit", f"OpenCode tool snapshot exceeds {self.response_limit} bytes; not cropped")
+            state, times = object_value(p.get("state")), object_value(p.get("time"))
+            status, stored = call_status(state), snap["hasOutput"] or snap["hasError"]
+            started, ended = number(times.get("created")), number(times.get("completed"))
+            if started is None:
+                started = number(object_value(m.get("time")).get("created"))
+            terminal = status in ("stored", "error") or settled(m)
+            return {"schemaVersion": 1, "backend": "opencode", "source": "opencode", "sessionRef": id,
+                    "callRef": callRef, "fileEpoch": index.epoch, "toolName": string_value(p.get("name")) or "unknown tool",
+                    "input": snap["input"] if snap["hasInput"] else None, "output": snap["output"] if stored else None,
+                    "inputBytes": snap["inputBytes"], "outputBytes": snap["outputBytes"], "status": status,
+                    "inputAvailability": "stored" if snap["hasInput"] else "missing",
+                    "outputAvailability": "stored" if stored else status, "caption": "stored", "artifactRef": None,
+                    "provenance": "opencode-v2", "inputFinal": state.get("status") != "streaming", "live": True,
+                    "terminal": terminal, "time": started / 1000 if started is not None else None,
+                    "resultTime": ended / 1000 if ended is not None and terminal else None}

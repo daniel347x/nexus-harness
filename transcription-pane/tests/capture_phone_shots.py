@@ -17,7 +17,7 @@ import uuid
 
 SHOTS = ('chat', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
-         'programs-collapsed', 'programs-running')
+         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode')
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):

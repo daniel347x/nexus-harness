@@ -1276,8 +1276,9 @@ Optionally choose Safari **Share → Add to Home Screen**. Enter/import Refine s
 you will actually use it: a Home Screen app or another browser may have separate storage and
 need its own import. Do not clear site data to troubleshoot a Send.
 
-The page immediately lists **Claude Code host-registered Managers only**, live or sleeping,
-newest created first, and keeps refreshing. It is one screen: **Chat · Programs · Context** at
+The page immediately lists **Claude Code host-registered Managers**, live or sleeping,
+newest created first, and keeps refreshing. Any other session (a Conductor, seat, worker, helper, native
+subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context** at
 the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
 rather than squeezing it), a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
@@ -1346,8 +1347,9 @@ The sidebar loads only on the first tap and stays mounted when you return to **C
 views never changes your Manager or draft. It reads the existing `/api/claude/sessions`,
 `/api/claude/subagents` and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
-mode, not a copied program renderer: no conversation, targeting, rename, launch or CodeNomad
-focus actions are wired there. Only local display fold/filter choices change. On the phone a tap
+mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
+wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Only local
+display fold/filter choices change. On the phone a tap
 anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
 them; reopening restores each inner row's own saved open state. Rows are tap targets, not
 selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
@@ -1358,6 +1360,29 @@ row (programs, freestanding trees, root rows' subagent lists; inner states kept)
 home sections as ⊟ does, keeping Running now open; **Show running** then opens only what is busy
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
 freestanding tree, with only the sections that draw that work left open.
+
+**Reading other sessions (read-only).** **Read ›** on a Claude row in Programs (beside its ⧉; an
+expanded native subagent has its own) and **Read conversation ›** inside an OpenCode row's 💬 glance
+open that session in **Chat**, in the same conversation view as a Manager: Markdown turns in the
+desktop colours, labelled with the session's role (*Conductor*, *Quick worker*, *Helper*, *Subagent* …;
+a subagent's prompt reads *Prompt*), tool bars that open their stored input and output, thinking,
+⤒ First and ↓ Latest. It gets its own chip at the start of the chip strip (role, name, ✕), and the
+state line names it in full, e.g. *Read-only · Conductor: ⚡ Phone page round 2 · Working*. The text box gives way to one line, *Read-only ·
+Send goes to Managers*: these sessions have no Send, Refine or Re-check, by design (they take their
+instructions through their sockets, and the host refuses a Send to anything but a Manager). Your
+Manager stays selected underneath, its chip dashed, with its draft, Send receipts and Refine untouched;
+tapping that chip or ✕ brings it back as it was, and another Manager chip selects that Manager.
+Read › on a Manager simply selects it. A Claude session is read through `/api/claude/events` (checked by
+its host execution, else by the transcript handle it was opened with) and its tools through
+`/api/claude/tool-record`. An OpenCode session is read through `/api/opencode/events` by its `ses_` id,
+and its tools through **`GET /api/opencode/tool-record?id=…&callRef=…&fileEpoch=…`**, which re-checks
+the call's session, message and unique tool slot and returns the same text and byte counts the desktop
+inspector shows, without touching the PC's held inspector. Both routes sit behind the same origin policy
+as `/m`; the `/oc/*` proxy stays loopback-only. After a pane restart the same session is found again
+(a Claude session by one scan of the session list, an OpenCode session by its id). Only the Programs
+frame of the same page and origin can open a session. Not included: a session's other scopes,
+following a subagent call to its child, a Context gauge for viewed sessions, and keeping the viewed
+session across a page reload.
 
 **Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
@@ -1478,7 +1503,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all thirteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all fourteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1486,7 +1511,7 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other eleven retained suites keep their existing virtual-time runner. `phone-manager.html`
+the other twelve retained suites keep their existing virtual-time runner. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
 colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown
@@ -1505,16 +1530,24 @@ Send waiting for it to be ready, another Manager chosen mid-launch winning). `ph
 inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
 also as replayed iPhone touch taps (touch pointer events, then the pointer leaving every ancestor,
 with the click delivered only if the tapped row is still the one under the finger).
-`test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
-configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
+`phone-viewer.html` loads the actual `/m` page with the actual `/m-programs.html` sidebar in its frame:
+real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
+read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
+↓ Latest, a refused other-execution page, the resync after re-issued handles, a message from anywhere
+else ignored), while the Manager's draft, selection and Send stay untouched until its chip brings it back.
+`test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html`, `/api/usage` and
+`/api/opencode/{events,tool-record}` accepted with the configured Serve headers and refused with remote
+OFF or foreign headers, plus the usage cache's single-flight and gap; `test_opencode_conversation_api.py`
+checks the OpenCode tool-record against the desktop inspector's own reading of the same bytes.
 `test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
 back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Readable
 input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
-form (folded and open) and the new Manager selected, Context, and
-Programs before, after one and after two taps of its control, from the offline fixture
+form (folded and open) and the new Manager selected, Context, Programs before, after one and after
+two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
+OpenCode helper), from the offline fixture
 `phone-ui-demo.html`. On the desktop, `claude-voice.html` checks the Refine-context View's
 draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`
 checks that it opens at the newest context.

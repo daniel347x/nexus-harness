@@ -321,6 +321,66 @@ class ApiTests(unittest.TestCase):
             code,obj,_,_=self.http("/api/opencode/events?id="+SID)
         self.assertEqual((code,obj["status"]),(413,"response-limit")); self.assertIn("not cropped",obj["error"])
 
+    def tool_record(self, page, call, **changes):
+        query = {"id": SID, "callRef": call["callRef"], "fileEpoch": page["fileEpoch"], **changes}
+        return self.http("/api/opencode/tool-record?" + urlencode(query))
+
+    def test_phone_tool_record_is_the_rows_exact_snapshot_without_the_mailbox(self):
+        page = self.page()
+        call = next(r["calls"][0] for r in page["events"] if r["calls"])
+        code, snap, raw, headers = self.tool_record(page, call)
+        self.assertEqual(code, 200, snap); self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(raw, oc.encoded(snap)); self.assertEqual(browser_decode(raw), snap)
+        _, source = fixture()
+        state_wire = pane.wire_members(pane.wire_members(pane.wire_members(source[1])["content"])[4])["state"]
+        node = node_snapshots([state_wire])[0]  # the desktop inspector's own reading of the same bytes
+        self.assertEqual([snap[k] for k in ("input", "output", "inputBytes", "outputBytes")],
+                         [node[k] for k in ("input", "output", "inputBytes", "outputBytes")])
+        self.assertEqual([snap[k] for k in ("callRef", "fileEpoch", "status", "inputBytes", "outputBytes")],
+                         [call["callRef"], page["fileEpoch"], call["status"], call["inputBytes"], call["outputBytes"]])
+        self.assertEqual([snap[k] for k in ("backend", "toolName", "inputAvailability", "outputAvailability", "live", "terminal", "time", "resultTime")],
+                         ["opencode", "subagent", "stored", "stored", True, True, 1792390003.0, 1792390005.0])
+        self.assertNotIn(b"TEST_SENTINEL", raw)
+        running = next(c for r in page["events"] for c in r["calls"] if c["status"] == "pending-or-missing")
+        code, live, _, _ = self.tool_record(page, running)
+        self.assertEqual(code, 200)
+        self.assertEqual([live[k] for k in ("status", "output", "outputAvailability", "live", "terminal", "resultTime", "inputFinal")],
+                         ["pending-or-missing", None, "pending-or-missing", True, False, None, True])
+        self.assertEqual(json.loads(live["input"]), {"command": "work"})
+        self.assertIsNone(pane._tools.selection)  # the desktop's held inspector is untouched
+        self.assertTrue(all(method == "GET" for method, _, _ in self.upstream_calls))
+
+    def test_phone_tool_record_keeps_lone_surrogates_and_refuses_stale_wrong_or_foreign_reads(self):
+        for face in ("i-output", "ii-input", "iii-content", "iv-error"):
+            with self.subTest(face=face):
+                self.wire = Wire([message(0), surrogate_cases()[face]])
+                self.server.opencode_conversation = oc.OpenCodeConversation()
+                page = self.page(); call = next(r["calls"][0] for r in page["events"] if r["calls"])
+                code, snap, raw, _ = self.tool_record(page, call)
+                self.assertEqual(code, 200, snap)
+                self.assertEqual(browser_decode(raw), snap)
+                part = oc.raw_members(oc.raw_members(self.wire.messages[1])["content"])[0]
+                node = node_snapshots([oc.raw_members(part)["state"]])[0]
+                self.assertEqual([snap[k] for k in ("input", "output", "inputBytes", "outputBytes")],
+                                 [node[k] for k in ("input", "output", "inputBytes", "outputBytes")])
+                self.assertEqual((snap["inputBytes"], snap["outputBytes"]), (call["inputBytes"], call["outputBytes"]))
+        for changes, expected in (({"fileEpoch": "oc_" + "0" * 32}, (409, "stale-epoch")), ({"callRef": "occall_" + "0" * 64}, (404, "missing")),
+                                  ({"id": "../bad"}, (400, "schema")), ({"callRef": "bad/ref"}, (400, "schema"))):
+            with self.subTest(changes=changes):
+                code, obj, _, _ = self.tool_record(page, call, **changes)
+                self.assertEqual((code, obj["status"]), expected)
+        good = urlencode({"id": SID, "callRef": call["callRef"], "fileEpoch": page["fileEpoch"]})
+        for query in ("", "id=" + SID, good + "&bogus=1", good + "&id=" + SID, good.replace("callRef=", "callRef=&x=")):
+            with self.subTest(query=query):
+                code, obj, _, _ = self.http("/api/opencode/tool-record?" + query)
+                self.assertEqual((code, obj["status"]), (400, "schema"))
+        self.assertEqual(self.http("/api/opencode/tool-record?" + good, method="POST", data={})[0], 405)
+        before = len(self.upstream_calls)
+        for origin in ("http://evil.invalid", "http://localhost:1"):
+            code, obj, _, _ = self.http("/api/opencode/tool-record?" + good, origin=origin)
+            self.assertEqual((code, obj["status"]), (403, "origin"))
+        self.assertEqual(len(self.upstream_calls), before)  # refused before any OpenCode read
+
     def test_missing_session_invalid_envelope_and_busy_failure_are_distinct(self):
         def missing(path):
             if path=="/api/session/"+SID:
