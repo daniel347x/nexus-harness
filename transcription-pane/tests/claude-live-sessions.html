@@ -7,6 +7,7 @@
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,js,css,index,inspector]=await Promise.all(['sessions.html','sessions.js','sessions.css','index.html','tool-inspector.js'].map(read));
+    const reading=await read('tool-reading.js');
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -19,7 +20,7 @@
       window.fetch=async(url,opts)=>{fixture.requests.push(['editor',url]);let data;if(url==='/api/tool-selection')data=fixture.mail;else if(url.startsWith('/api/tool-record'))data=fixture.snapshot();else throw new Error('No live editor request: '+url);return new Response(JSON.stringify(data));};
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>fixture.copied.push(t)},configurable:true});
     `;
-    const editorFrame=document.getElementById('editor');editorFrame.srcdoc=index.replace('<head>',`<head><base href="${base.href}">`).replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(editorMock)}<\/script><script>${safe(shared)}<\/script><script>${safe(inspector)}<\/script></body>`);
+    const editorFrame=document.getElementById('editor');editorFrame.srcdoc=index.replace('<head>',`<head><base href="${base.href}">`).replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(editorMock)}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
     await new Promise(r=>editorFrame.onload=r);await sleep(50);
     const mock=`
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0};addEventListener('error',e=>fixture.errors.push(e.message));

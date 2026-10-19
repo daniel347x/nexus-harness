@@ -831,7 +831,8 @@ traceback markers, or has a real share of code, log/timestamp, `path:line:` hit,
 a small **Rendered / Source** switch (Rendered by default); Source shows the block's exact text and the choice
 survives repaints until the next deliberate Inspect. Rendered prose always wraps (code blocks scroll); Word wrap
 governs Source. Rendering is bounded (1 MiB per text, 200 blocks / 1 MiB per region) and falls back to plain
-text if the renderer is unavailable.
+text if the renderer is unavailable. Pretty JSON, Readable text, Markdown and the painter live in
+`static/tool-reading.js`, shared with the phone page's tool view.
 
 Independent **Word wrap** checkboxes default ON after page reload and retain their choices across selections and
 refresh within that page. OFF preserves physical line breaks/tabs, disables soft wrapping
@@ -1232,9 +1233,17 @@ the desktop viewer's turn colours (copied exactly from `sessions.css`): your mes
 compact gentle-blue bar (amber while pending, red-bordered on error). A bar shows the tool name,
 the shared In/Out stored sizes and the desktop's shared argument preview as `key: value` pairs.
 Tap it to read the stored input and output in small scrollers, each with **Copy** (the exact
-stored text). An input whose JSON round-trips exactly in the browser reads as key/value fields
-with real newlines; **Raw** shows the exact stored text, and any input that would not round-trip
-exactly is always shown raw. **Refresh** rereads the call; an open live call updates until
+stored text), through the desktop inspector's own reading view (the same `tool-reading.js`; see
+*Persistent selected-tool inspector*). Each region has a **Readable · Pretty · Raw** switch, the
+desktop's Pretty JSON and Readable text checkboxes as one control: **Readable** (default) shows
+lossless Pretty JSON with multiline string values as document blocks, a leading JSON value
+prettified with the text after it rendered as Markdown when it looks like Markdown, and a
+Markdown-looking body without JSON rendered; each rendered block has **Rendered / Source**.
+**Pretty** is the indented JSON alone; **Raw** the exact stored text. The switch appears only where
+it changes something (plain text has none), and the desktop's caption says what is shown. One
+**Wrap** switch, on by default, covers every tool view: off keeps lines whole and scrolls sideways
+inside the reader. The choices are page-wide and reset on reload, as on the desktop, and a text
+selection defers a repaint until it ends. **Refresh** rereads the call; an open live call updates until
 settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
@@ -1242,8 +1251,8 @@ the newest message. Opened views keep their state while polling. Neither tool bo
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy
-as `/m`**, including the configured Serve origin (no inline fork), and the shared size helper
-`/tool-record-text.js`. Read-only
+as `/m`**, including the configured Serve origin (no inline fork), the shared size helper
+`/tool-record-text.js` and the shared reading view `/tool-reading.js` (an ordinary static file). Read-only
 **`GET /api/claude/tool-record?callRef=…&fileEpoch=…`** delegates directly to the desktop's existing
 reader snapshot method, with its same witness checks and response bounds. It does not select or
 replace the PC's held inspector, and no collapsed tool fetches a body. The existing `/oc/*` guard
@@ -1393,7 +1402,9 @@ and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
 the other eleven retained suites keep their existing virtual-time runner. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
 host/provider transports. It checks the cold Managers-only list and table, the desktop turn
-colours, tool bars (sizes, preview, exact/readable input, Copy, live refresh), thinking, ↓ Latest,
+colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw input, a JSON-then-Markdown
+output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
+scrolling inside the reader, never the page), thinking, ↓ Latest,
 the growing text box, all four real buttons (Paste placement and selection included), selection
 Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
@@ -1406,7 +1417,8 @@ with the click delivered only if the tapped row is still the one under the finge
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
 configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
---out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool, thinking, a
+--out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool (an Edit's Readable
+input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, Context, and Programs before, after one and after two taps
 of its control, from the offline fixture `phone-ui-demo.html`.
 

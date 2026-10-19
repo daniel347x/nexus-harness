@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/tool-inspector.js'), 'utf8');
+const readingSource = fs.readFileSync(path.join(__dirname, '../static/tool-reading.js'), 'utf8');
 const shared = fs.readFileSync(path.join(__dirname, '../../chrome-extension/codenomad-session-watcher/tool-record-text.js'), 'utf8');
 const selection = (partId = 'prt_a') => ({ origin: 'http://127.0.0.1:9899', instanceId: 'workspace',
   sessionId: 'ses_original', messageId: 'msg_original', partId, toolName: 'bash', sessionTitle: 'Original' });
@@ -59,10 +60,12 @@ function fixture() {
     },
   };
   // No production page globals: expose closure state only in this isolated fixture.
-  const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { pollInspection, selectInspection, readInspection, render,
-      prettyJSON, rawMembers, readArtifact, markdownLike, readingView, numberedNote,
+  // The shared reading view (prettyJSON, markdownLike, readingView, numberedNote …) is part of the API.
+  const code = source.replace('  void pollInspection();\n})();', `  globalThis.api = { ...opcToolReading, pollInspection, selectInspection, readInspection, render,
+      rawMembers, readArtifact,
      state: () => ({ selected, snapshot, terminal, disconnected, generation, nextRead, polling, cursor }) };\n})();`);
    vm.runInNewContext(shared, ctx);
+   vm.runInNewContext(readingSource, ctx);
    vm.runInNewContext(code, ctx);
   return { api: ctx.api, ctx, el, listeners, copies, requests, reads, timers,
     wire: value => { wire = value; },

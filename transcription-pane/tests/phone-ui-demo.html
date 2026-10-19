@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|tool|thinking|refined|draft-max|chat-max|context|programs|programs-max|programs-collapsed|programs-running -->
+     ?shot=chat|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|context|programs|programs-max|programs-collapsed|programs-running -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -10,9 +10,9 @@
   const shot=new URLSearchParams(location.search).get('shot')||'chat';
   const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,progHtml,sessionsCss,progCss,sessionsJs]=await Promise.all([
+  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
-    read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),
+    read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
     read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js')]);
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
   const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
@@ -55,6 +55,11 @@
         {outputBytes:180000,output:'{"suite": "phone-manager", "passed": true, "checks": 84}\\n'.repeat(40)}),
       routes:call('routes','Grep',[['pattern','_claude_origin\\\\(\\\\)'],['path','transcription-pane/server.py'],['output_mode','content']],{status:'error',outputBytes:41,output:'Error: path not found in the fixture'}),
       live:call('live','Bash',[['command','git diff --stat'],['description','Review the change']],{status:'pending-or-missing',output:null}),
+      write:call('write','Write',[['file_path','/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/docs/phone-tools.md'],
+        ['content','# Phone tool view\\n\\nThe phone now reads tool calls **the way the desktop inspector does**:\\n\\n- **Readable**: multiline JSON values become documents\\n- **Pretty**: the exact JSON, indented\\n- **Raw**: the stored text\\n\\nWord wrap is one switch for every tool view.']],
+        {outputBytes:120,output:'File created successfully at: /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/docs/phone-tools.md'}),
+      spec:call('spec','mcp__workflowy__node',[['verb','read'],['node_handle','[ap:CQIVXO]']],{outputBytes:640,
+        output:'{"success":true,"node":"[ap:CQIVXO]","children":0,"modified":"2026-10-18T21:40:00Z"}\\n\\n## Phone tool view up to par with the desktop\\n\\n**What:** bring the phone page\\u2019s tool view up to the desktop pane\\u2019s. **Desktop unchanged.**\\n\\n- **Readable mode**: JSON strings with newlines read as documents\\n- **JSON at the top, then the rest**: prettified, then rendered as Markdown\\n- **Word wrap** toggle, best effort\\n\\n| Part | Phone |\\n| --- | --- |\\n| Readable | done |\\n| JSON then Markdown | done |\\n| Wrap | done |'}),
     };
     const ev=(seq,kind,text,extra={})=>({seq,kind,text,uuid:'event-'+seq,recordRef:'record-'+seq,scope:'main',calls:[],thinking:[],partial:false,time:now-1800+seq*20,...extra});
     const wire=c=>{const {input,output,...rest}=c;return rest;};
@@ -69,7 +74,7 @@
       ev(8,'user','',{toolResults:1}),
       ev(9,'assistant','## Phone colors fixed\\n\\nManager answers now use the **desktop red** and your messages its **green**:\\n\\n| Role | Accent |\\n| --- | --- |\\n| Manager | \`#ff6b61\` |\\n| You | \`#3fcf7a\` |\\n\\nPasting now selects exactly the pasted passage, so **Refine** cleans just that.'),
       ev(10,'user','Great. Can I also see the running programs from the phone?'),
-      ev(11,'assistant','Looking at the sidebar routes now.',{calls:[wire(calls.routes),wire(calls.live)]}),
+      ev(11,'assistant','Looking at the sidebar routes now.',{calls:[wire(calls.spec),wire(calls.write),wire(calls.routes),wire(calls.live)]}),
     ];
     window.demo={store,A,B,C,calls,events,usage};
     window.fetch=async(url,options={})=>{url=String(url);
@@ -127,7 +132,7 @@
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
   const frame=document.getElementById('phone');
-  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,defaults,core,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,reading,defaults,core,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
@@ -140,6 +145,13 @@
   const conversation=el('conversation'),reveal=node=>{conversation.scrollTop+=node.getBoundingClientRect().top-conversation.getBoundingClientRect().top-8;conversation.dispatchEvent(new w.Event('scroll'));};
   box.value='Next I want the programs view to open straight to Running now.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
   if(shot==='tool'){const tool=toolNamed('Edit');tool.querySelector('summary').click();check('tool body read',await until(()=>tool.textContent.includes('new_string')));await sleep(50);reveal(tool);}
+  // Open one tool and bring the named part of it to the top of the conversation.
+  const openTool=async(name,ready,part=t=>t)=>{const tool=toolNamed(name);tool.querySelector('summary').click();
+    check(name+' read',await until(()=>ready(tool)));await sleep(50);reveal(part(tool));return tool;};
+  if(shot==='tool-readable')await openTool('Write',t=>t.querySelector('.inspector-md-rendered h1'),t=>t.querySelector('.m-io-head'));
+  if(shot==='tool-markdown')await openTool('mcp__workflowy__node',t=>t.querySelectorAll('pre.m-io')[1].querySelector('.inspector-md-rendered table'),t=>t.querySelectorAll('.m-io-head')[1]);
+  if(shot==='tool-nowrap'){const tool=await openTool('grep',t=>t.querySelectorAll('pre.m-io')[1].textContent.includes('--final-accent'),t=>t.querySelectorAll('.m-io-head')[0]);
+    [...tool.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Wrap').click();await sleep(30);check('wrap off',el('messages').classList.contains('m-nowrap'));}
   if(shot==='thinking'){const t=d.querySelector('.m-thinking');t.querySelector('summary').click();await sleep(30);reveal(t);}
   if(shot==='refined'||shot==='draft-max'){
     box.value='Dictated earlier and already clean.\n\nplease also show the running programs on the phone read only as a second view';box.dispatchEvent(new w.Event('input',{bubbles:true}));

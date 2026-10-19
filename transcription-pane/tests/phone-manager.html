@@ -8,8 +8,8 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,previews,records]=await Promise.all([
-      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest',
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,previews,records]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
@@ -123,7 +123,7 @@
     const frame=document.getElementById('phone');
     const mount=async()=>{
       frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,defaults,core,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,defaults,core,coreProbe,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
     };
@@ -131,7 +131,7 @@
     const click=async(id,done)=>{el(id).click();await until(done);};
     await mount();
     check('actual production script order and four normal actions after Dan added Paste, Send last',html.indexOf('/vendor/marked')<html.indexOf('/vendor/purify')&&html.indexOf('/message-markdown')<html.indexOf('/refine-defaults')&&html.indexOf('/refine-core')<html.indexOf('/m.js')&&
-      html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/m.js')&&
+      html.indexOf('/message-markdown')<html.indexOf('/tool-record-text')&&html.indexOf('/tool-record-text')<html.indexOf('/tool-preview-core')&&html.indexOf('/tool-preview-core')<html.indexOf('/tool-reading')&&html.indexOf('/tool-reading')<html.indexOf('/m.js')&&
       [...el('actions').querySelectorAll('button')].map(n=>n.textContent).join('|')==='Paste|Refine|Re-check|Send'&&el('recheck').title.startsWith('Re-check settings'));
     check('cold without key completes Manager pagination newest first, no workers/history ['+el('managers').textContent+'; '+el('list-status').textContent+'; '+phoneFixture.errors.join('; ')+']',el('managers').children.length===2&&el('managers').children[0].textContent.includes('Newest Manager')&&
       !el('managers').textContent.includes('Not a Manager')&&!el('managers').textContent.includes('Native history')&&!phoneFixture.store.has('refine_openrouter_api_key'));
@@ -162,24 +162,27 @@
       mixed.querySelector('.m-tool-flag').textContent==='pending'&&mixed.querySelector('.m-tool').classList.contains('pending')&&
       mixed.querySelector('.m-size').textContent.startsWith('in ')&&mixed.querySelector('.m-tool-preview .m-k').textContent==='command: ');
     const tool=mixed.querySelector('.m-tool'),thinking=mixed.querySelector('.m-thinking');
+    const refreshTool=t=>[...t.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Refresh').click();
+    const ios=()=>tool.querySelectorAll('pre.m-io'),modes=k=>tool.querySelectorAll('.m-modes')[k],captions=()=>tool.querySelectorAll('.m-io-caption');
+    const pick=(k,mode)=>modes(k).querySelector('[data-mode="'+mode+'"]').click(),pressed=k=>modes(k).querySelector('[aria-pressed="true"]')?.dataset.mode;
     tool.querySelector('summary').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='Complete');
     check('tap reads exact callRef/fileEpoch stored input/output as safe text without desktop mailbox',phoneFixture.toolReads.length===1&&
       phoneFixture.toolReads[0].callRef==='call-secret-tool'&&phoneFixture.toolReads[0].fileEpoch==='epoch'&&
       tool.querySelectorAll('pre')[0].textContent.includes('9007199254740993')&&tool.querySelectorAll('pre')[1].textContent.includes('<img')&&
       !tool.querySelector('img')&&!phoneFixture.requests.some(([u])=>u.includes('/inspect')||u.startsWith('/api/tool-'))&&
-      tool.querySelector('.m-io-head button[aria-pressed]').hidden);
+      ios()[0].textContent.includes('"n": 9007199254740993')&&!modes(0).hidden&&pressed(0)==='readable'&&modes(1).hidden&&captions()[1].textContent==='');
     const copies=tool.querySelectorAll('.m-io-head button:not([aria-pressed])');copies[1].click();await until(()=>phoneFixture.clipboardWrites.length===1);
     check('Copy puts the exact stored output on the clipboard, not the displayed view',phoneFixture.clipboardWrites[0]===tool.querySelectorAll('pre')[1].textContent);
     thinking.querySelector('summary').click();check('thinking expands safe stored summary text, never markup',thinking.open&&thinking.querySelector('pre').textContent.includes('THINKING_SECRET')&&!thinking.querySelector('script'));
     const reads=phoneFixture.toolReads.length;await api.readChat();
     check('unchanged polling retains disclosures and does not refetch settled tools',tool.open&&thinking.open&&phoneFixture.toolReads.length===reads);
-    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
+    phoneFixture.toolLive=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
     phoneFixture.toolLive=false;phoneFixture.toolOutput='Completed output 雪';await api.readChat();await until(()=>tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
     check('only opened live tool refreshes until stored completion, keeping disclosure mounted',mixed.querySelector('.m-tool')===tool&&tool.open&&phoneFixture.toolReads.length===reads+2);
-    phoneFixture.toolFailure=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').dataset.error==='true');
+    phoneFixture.toolFailure=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').dataset.error==='true');
     check('tool failure shows retry with last output intact, not a conversation/Send refusal',tool.querySelector('.m-tool-status').textContent.includes('fixture tool read failed')&&tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
-    phoneFixture.toolFailure=false;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').dataset.error==='false');
-    phoneFixture.toolLive=true;tool.querySelector('button').click();await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
+    phoneFixture.toolFailure=false;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').dataset.error==='false');
+    phoneFixture.toolLive=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
     tool.querySelector('summary').click();await sleep(1);const closedReads=phoneFixture.toolReads.length;await api.readChat();
     check('closing a live tool stops its automatic body reads',!tool.open&&phoneFixture.toolReads.length===closedReads);
     phoneFixture.toolLive=false;phoneFixture.eventQueue.push({summaryUpdates:[{recordRef:'record-12',block:1,id:'id-secret-tool',status:'error',outputBytes:28}]});await api.readChat();
@@ -194,15 +197,49 @@
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
     el('latest').click();check('↓ Latest returns to the newest message and resumes following',el('latest').hidden&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
-    phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';tool.querySelector('button').click();
-    await until(()=>tool.querySelector('dl'));
-    check('a losslessly round-tripping input reads as key/value fields with real newlines; Raw shows the exact stored text',
-      [...tool.querySelectorAll('dt')].map(n=>n.textContent).join('|')==='file_path|old_string|new_string|replace_all'&&tool.querySelectorAll('dd')[1].textContent==='a\nb'&&
-      tool.querySelectorAll('dd')[3].textContent==='false'&&!tool.querySelector('.m-io-head button[aria-pressed]').hidden);
-    tool.querySelector('.m-io-head button[aria-pressed]').click();
-    check('Raw toggles to the exact stored input and back',tool.querySelectorAll('pre')[0].textContent===phoneFixture.toolInput&&!tool.querySelector('dl')&&
-      tool.querySelector('.m-io-head button[aria-pressed]').getAttribute('aria-pressed')==='true');
-    tool.querySelector('.m-io-head button[aria-pressed]').click();check('Raw off returns to the fields',!!tool.querySelector('dl'));
+    phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';refreshTool(tool);
+    await until(()=>ios()[0].querySelector('.inspector-document'));
+    check('Readable input is the desktop reading view: pretty JSON keeps every key, the multiline value is a document block with real newlines ['+captions()[0].textContent+']',
+      ios()[0].querySelector('.inspector-document')?.textContent==='a\nb'&&ios()[0].textContent.includes('"file_path": "/tmp/雪.txt"')&&
+      ios()[0].textContent.includes('"replace_all": false')&&captions()[0].textContent==='reading view (not JSON)'&&pressed(0)==='readable');
+    pick(0,'pretty');
+    check('Pretty is the exact JSON tokens indented, the value still escaped, no reading caption',!ios()[0].querySelector('.inspector-document')&&
+      ios()[0].textContent.includes('"old_string": "a\\nb"')&&captions()[0].textContent===''&&pressed(0)==='pretty'&&api.state.toolView.input==='pretty');
+    pick(0,'raw');
+    check('Raw is the exact stored input',ios()[0].textContent===phoneFixture.toolInput&&pressed(0)==='raw');
+    pick(0,'readable');check('Readable again restores the document block',!!ios()[0].querySelector('.inspector-document'));
+    phoneFixture.toolOutput='{"ok":true,"node":"[ap:ABC123]"}\n\n## Result\n\n- one <img src=x onerror=bad()>\n- two\n\n**done**';refreshTool(tool);
+    await until(()=>ios()[1].querySelector('.inspector-markdown'));
+    const block=ios()[1].querySelector('.inspector-markdown');
+    check('JSON at the top of an output is prettified and the rest renders as sanitized Markdown ['+captions()[1].textContent+']',
+      ios()[1].textContent.startsWith('{\n  "ok": true,\n  "node": "[ap:ABC123]"\n}')&&block.querySelector('.inspector-md-rendered h2')?.textContent==='Result'&&
+      block.querySelectorAll('.inspector-md-rendered li').length===2&&!ios()[1].querySelector('img')&&block.querySelector('.inspector-md-rendered').textContent.includes('<img')&&
+      captions()[1].textContent==='reading view (Markdown)'&&!modes(1).hidden&&pressed(1)==='readable');
+    block.querySelector('.inspector-md-modes button:last-child').click();
+    check('Source shows the Markdown block as its exact text',block.dataset.view==='source'&&block.querySelector('.inspector-md-source').textContent==='\n\n## Result\n\n- one <img src=x onerror=bad()>\n- two\n\n**done**');
+    phoneFixture.toolOutput+=' ';refreshTool(tool);await until(()=>ios()[1].querySelector('.inspector-markdown')!==block);
+    check('a repaint keeps that block on Source',ios()[1].querySelector('.inspector-markdown').dataset.view==='source');
+    ios()[1].querySelector('.inspector-md-modes button').click();
+    phoneFixture.toolOutput='## Plan\n\n1. Read the **inspector**\n2. Port it\n\nSee [the README](https://example.com/readme).';refreshTool(tool);
+    await until(()=>ios()[1].querySelector('.inspector-md-rendered h2')?.textContent==='Plan');
+    check('a Markdown body without leading JSON renders as Markdown; Raw shows its source',captions()[1].textContent==='reading view (Markdown)'&&
+      ios()[1].querySelector('.inspector-md-rendered a')?.rel==='noopener noreferrer'&&(pick(1,'raw'),ios()[1].textContent===phoneFixture.toolOutput)&&!ios()[1].querySelector('.inspector-md-rendered'));
+    pick(1,'readable');
+    const selected=ios()[1].textContent,held=d.createRange();held.selectNodeContents(ios()[1].querySelector('.inspector-md-rendered'));
+    w.getSelection().removeAllRanges();w.getSelection().addRange(held);const readsBefore=phoneFixture.toolReads.length;
+    phoneFixture.toolOutput='Changed under a selection';refreshTool(tool);
+    await until(()=>phoneFixture.toolReads.length===readsBefore+1&&tool.querySelector('.m-tool-status').textContent==='Complete');
+    check('a new reading never repaints under a text selection Dan is making',ios()[1].textContent===selected&&!w.getSelection().isCollapsed);
+    w.getSelection().removeAllRanges();await until(()=>ios()[1].textContent==='Changed under a selection');
+    check('ending the selection paints the newer reading',ios()[1].textContent==='Changed under a selection'&&captions()[1].textContent==='');
+    phoneFixture.toolOutput='wide-line-'.repeat(300);refreshTool(tool);await until(()=>ios()[1].textContent===phoneFixture.toolOutput);
+    const wrapButton=[...tool.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Wrap'),wide=ios()[1];
+    check('Wrap is on by default: long lines wrap inside the reader',wrapButton.getAttribute('aria-pressed')==='true'&&style(wide,'whiteSpace')==='pre-wrap'&&wide.scrollWidth<=wide.clientWidth+1);
+    wrapButton.click();
+    check('Wrap off (one switch for every tool view) keeps lines whole and scrolls sideways inside the reader, never the page',
+      el('messages').classList.contains('m-nowrap')&&!api.state.wrap&&style(wide,'whiteSpace')==='pre'&&wide.scrollWidth>wide.clientWidth+50&&
+      [...el('messages').querySelectorAll('.m-wrap')].every(b=>b.getAttribute('aria-pressed')==='false')&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    wrapButton.click();check('Wrap on again',style(wide,'whiteSpace')==='pre-wrap'&&api.state.wrap);
     tool.querySelector('summary').click();phoneFixture.toolInput=null;phoneFixture.toolOutput=null;
     phoneFixture.eventQueue.push({eventUpdates:[{...phoneFixture.events[2],thinking:[{blockIndex:0,availability:'stored',streaming:true,text:'Updated thinking summary 雪'}]}]});await api.readChat();
     check('streamed thinking replacement preserves the mounted disclosure and open state',mixed.querySelector('.m-thinking')===thinking&&thinking.open&&

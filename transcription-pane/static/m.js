@@ -11,6 +11,8 @@ const phoneManager = (() => {
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
     refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null,
+    // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
+    toolView:{input:'readable',output:'readable'}, wrap:true,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
@@ -234,17 +236,10 @@ const phoneManager = (() => {
     });
     return button;
   }
-  // A readable view of the input only when it is lossless: the browser's own JSON
-  // round trip must reproduce the stored text exactly (key order, numbers, escapes).
-  function readableFields(raw) {
-    if (typeof raw !== 'string' || raw.length > 1048576) return null;
-    try {
-      const value=JSON.parse(raw);
-      if (!value || typeof value !== 'object' || Array.isArray(value) || JSON.stringify(value) !== raw) return null;
-      const entries=Object.entries(value);
-      return entries.length ? entries.map(([key,v])=>[key,typeof v === 'string' ? v : JSON.stringify(v,null,2)]) : null;
-    } catch (_) { return null; }
-  }
+  // The desktop inspector's three reading states per region, as one switch: Readable = Pretty JSON +
+  // Readable text, Pretty = Pretty JSON only, Raw = the exact stored text. Page-wide, like the desktop's.
+  const TOOL_VIEWS=[['readable','Readable','Readable text: multiline JSON string values as documents, Markdown-looking text rendered (each block has Rendered / Source). Copy is unchanged.'],
+    ['pretty','Pretty','Pretty JSON: the exact JSON tokens, indented. Copy is unchanged.'],['raw','Raw','The exact stored text']];
   // The desktop's shared argument preview, re-presented as "key: value" pairs when it is a whole object.
   function previewNodes(data) {
     const json=opcToolPreview.preview(data.previewData,data.name,{descriptor:true});
@@ -266,19 +261,24 @@ const phoneManager = (() => {
     const preview=element('span',undefined,'m-tool-preview'), inSize=element('span',undefined,'m-size'), outSize=element('span',undefined,'m-size');
     line.append(name,flag); sizes.append(inSize,outSize); summary.append(line,sizes,preview);
     const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span','Not read yet','m-tool-status');
-    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,refresh); body.append(top);
+    const wrap=element('button','Wrap','m-small m-wrap'); wrap.type='button'; wrap.setAttribute('aria-pressed',String(state.wrap));
+    wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
+    wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
+    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,wrap,refresh); body.append(top);
     const io={};
     for (const kind of ['input','output']) {
-      const head=element('div',undefined,'m-io-head'), size=element('span',undefined,'m-io-size'), view=element('div',undefined,'m-io');
-      head.append(element('span',kind,'m-io-label'),size);
-      let raw=null;
-      if (kind === 'input') {
-        raw=element('button','Raw','m-small'); raw.type='button'; raw.hidden=true; raw.setAttribute('aria-pressed','false');
-        raw.title='Show the exact stored input text'; head.append(raw);
-        raw.addEventListener('click',()=>{call.rawInput=!call.rawInput; paintTool(call);});
+      const head=element('div',undefined,'m-io-head'), size=element('span',undefined,'m-io-size'), modes=element('span',undefined,'m-modes');
+      modes.setAttribute('role','group'); modes.setAttribute('aria-label',(kind === 'input' ? 'Input' : 'Output')+' view'); modes.hidden=true;
+      for (const [mode,label,title] of TOOL_VIEWS) {
+        const button=element('button',label); button.type='button'; button.dataset.mode=mode; button.title=title;
+        button.addEventListener('click',()=>setToolView(kind,mode)); modes.append(button);
       }
       const copy=copyButton('Copy',()=>call.snapshot?.[kind],'Copy the exact stored '+kind); copy.className='m-small';
-      head.append(copy); body.append(head,view); io[kind]={size,view,raw,copy,shown:undefined};
+      head.append(element('span',kind,'m-io-label'),size,modes,copy);
+      const caption=element('div',undefined,'m-io-caption'), view=element('pre',undefined,'m-io');
+      view.tabIndex=0; view.setAttribute('aria-label','Tool '+kind);
+      // Rendered / Source choices of this region's Markdown blocks survive repaints.
+      body.append(head,caption,view); io[kind]={size,modes,copy,caption,view,choices:new Set()};
     }
     node.append(summary,body);
     Object.assign(call,{node,name,flag,inSize,outSize,preview,status,io});
@@ -295,34 +295,47 @@ const phoneManager = (() => {
     if (r.bottom > c.bottom) scroll.scrollTop+=Math.min(r.bottom-c.bottom+6,r.top-c.top-6);
     followCheck();
   }
+  // @beacon[
+  //   id=opc-pane@phonePaintTool,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Paints an opened phone tool's input and output through the desktop inspector's shared reading view (tool-reading.js): Readable / Pretty / Raw per region, the desktop's captions, Rendered / Source Markdown blocks; the switch shows only where it changes something, and a text selection defers the repaint.,
+  // ]
   function paintTool(call) {
     const s=call.snapshot; if (!s) return;
+    let deferred=false;
     for (const kind of ['input','output']) {
-      const io=call.io[kind], value=s[kind], stored=typeof value === 'string';
+      const io=call.io[kind], value=s[kind], stored=typeof value === 'string', view=call.views[kind], mode=state.toolView[kind];
       const count=Number.isSafeInteger(s[kind+'Bytes']) ? s[kind+'Bytes'] : stored ? opcToolText.bytes(value) : null;
       text(io.size,stored ? opcToolText.size(count) : s[kind+'Availability'] || 'unavailable');
       io.copy.disabled=!stored;
-      const fields=kind === 'input' && stored ? readableFields(value) : null;
-      if (io.raw) { io.raw.hidden=!fields; io.raw.setAttribute('aria-pressed',String(!!call.rawInput)); }
-      const mode=!stored ? 'missing' : fields && !call.rawInput ? 'fields' : 'exact';
-      if (io.shown === value && io.mode === mode) continue;
-      // Never repaint under a text selection Dan is making; the next read catches up.
-      const selection=document.getSelection?.();
-      if (selection && !selection.isCollapsed && io.view.contains(selection.anchorNode)) { call.refresh=true; continue; }
-      if (mode === 'missing') io.view.replaceChildren(element('span','Not available · '+(s[kind+'Availability'] || 'unknown'),'m-io-missing'));
-      else if (mode === 'fields') {
-        const list=element('dl');
-        for (const [key,v] of fields) list.append(element('dt',key),element('dd',v));
-        io.view.replaceChildren(list);
-      } else io.view.replaceChildren(element('pre',value));
-      io.shown=value; io.mode=mode;
+      const shown=opcToolReading.regionView(view,stored ? value : '',mode !== 'raw',mode === 'readable',stored ? count : null);
+      // Plain text reads the same in all three views: no switch and no caption for it.
+      const choices=stored && (view.reason !== 'non-JSON' || !!opcToolReading.regionView(view,value,true,true,count).pieces);
+      io.modes.hidden=!choices;
+      for (const button of io.modes.children) button.setAttribute('aria-pressed',String(button.dataset.mode === mode));
+      text(io.caption,stored && (choices || view.reason === 'format limit') ? shown.caption.replace(/^ · /,'') : '');
+      io.view.dataset.missing=String(!stored);
+      if (!opcToolReading.paint(io.view,stored ? shown.text : 'Not available · '+(s[kind+'Availability'] || 'unknown'),
+        stored ? shown.pieces : null,io.choices)) deferred=true;
     }
+    // Never repaint under a text selection Dan is making; selectionchange catches up.
+    call.deferred=deferred;
+  }
+  function eachTool(fn) {
+    for (const row of state.chat?.rows.values() || []) for (const call of row.calls.values()) if (call.snapshot) fn(call);
+  }
+  function setToolView(kind, mode) { state.toolView[kind]=mode; eachTool(paintTool); }
+  // One Wrap for every tool view (CSS only: no repaint, a selection survives).
+  function setToolWrap(on) {
+    state.wrap=on; $('messages').classList.toggle('m-nowrap',!on);
+    for (const button of $('messages').querySelectorAll('.m-wrap')) button.setAttribute('aria-pressed',String(on));
   }
   // @beacon[
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), shows a lossless readable or exact input, the output and copy buttons; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads the desktop reader's exact callRef/fileEpoch snapshot (no inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
     if (state.chat !== chat || !call.node.open) return;
@@ -333,9 +346,14 @@ const phoneManager = (() => {
       const snapshot=await request('/api/claude/tool-record?'+new URLSearchParams({callRef,fileEpoch}),undefined,{budget:30000});
       if (state.chat !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
       if (snapshot.callRef !== callRef || snapshot.fileEpoch !== fileEpoch) throw new Error('Tool snapshot identity changed');
+      const input=typeof snapshot.input === 'string' ? snapshot.input : '', output=typeof snapshot.output === 'string' ? snapshot.output : '';
+      // The desktop's views, computed once per fetched text (not on each poll or switch).
+      if (call.views?.inputText !== input || call.views?.outputText !== output)
+        call.views={...opcToolReading.snapshotViews(input,output),inputText:input,outputText:output};
       call.snapshot=snapshot; paintTool(call);
       const label=snapshot.status === 'stored' ? 'Complete' : CALL_FLAGS[snapshot.status] || snapshot.status || 'status unknown';
-      text(call.status,label+(snapshot.inputFinal === false ? ' · input still streaming' : '')+(snapshot.live && !snapshot.terminal ? ' · updating' : ''));
+      text(call.status,label+(Number.isFinite(snapshot.time) ? ' · '+clockTime(snapshot.time) : '')+
+        (snapshot.inputFinal === false ? ' · input still streaming' : '')+(snapshot.live && !snapshot.terminal ? ' · updating' : ''));
       call.status.dataset.error='false';
       if (call.reveal) { call.reveal=false; revealTool(call); }
     } catch (e) {
@@ -1093,6 +1111,7 @@ const phoneManager = (() => {
     });
     $('import').addEventListener('change',importSettings);
     $('conversation').addEventListener('scroll',followCheck,{passive:true});
+    document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
     $('latest').addEventListener('click',()=>{const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();});
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
     setInterval(()=>{if (!document.hidden) poll();},1000);
