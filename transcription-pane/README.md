@@ -1280,7 +1280,11 @@ how long it took, exactly as the desktop inspector does (`Complete · 2026-10-18
 **Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
-the newest message. Opened views keep their state while polling. Neither tool bodies nor
+the newest message. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page, its first
+80 prose messages) and holds it still at the top, so the startup prompt can be copied with its ⧉;
+it never follows that page's continuation, and **↓ Latest** reopens the live newest window.
+Scrolling up does not load earlier pages. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
 The phone loads the existing **`/tool-preview-core.js`**, now served under the **same origin policy

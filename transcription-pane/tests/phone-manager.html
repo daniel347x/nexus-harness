@@ -77,7 +77,8 @@
           if(past)fixture.contextReads.push(q);
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:t.generation,
             fileEpoch:'epoch',events:q.cursor||past||fresh?[]:fixture.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
-            ...(fixture.readouts[t.executionId]?{contextReadout:fixture.readouts[t.executionId]}:{}),...(past?{}:fixture.eventQueue.shift()||{})});
+            ...(fixture.readouts[t.executionId]?{contextReadout:fixture.readouts[t.executionId]}:{}),
+            ...(q.fromSeq==='0'&&fixture.firstPage||{}),...(past?{}:fixture.eventQueue.shift()||{})});
         }else if(u.pathname==='/api/usage'){
           fixture.usageReads.push(u.search);
           if(!fixture.usage)return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture refused'}),{status:403});
@@ -288,6 +289,29 @@
     await api.selectManager(A.executionId);
     edit('Draft survives a stale read.');phoneFixture.eventQueue.push({status:'reload-required'});await api.readChat();await api.readChat();
     check('stale read re-lists/reloads same execution without dropping draft or choosing successor',api.state.target.executionId===A.executionId&&box.value==='Draft survives a stale read.'&&!!el('messages').querySelector('table'));
+    // ⤒ First: the desktop's fromStart, one opening page from fromSeq 0, held still until ↓ Latest.
+    const firstButton=el('first'),plusButton=el('new');
+    check('⤒ First sits immediately left of ＋ New Manager in the Manager row',firstButton.nextElementSibling===plusButton&&firstButton.parentElement===plusButton.parentElement&&
+      firstButton.getBoundingClientRect().right<=plusButton.getBoundingClientRect().left+1&&Math.abs(firstButton.getBoundingClientRect().top-plusButton.getBoundingClientRect().top)<2&&
+      firstButton.getAttribute('aria-pressed')==='false');
+    phoneFixture.firstPage={events:[event(0,'user','FIRST_PROMPT: you are the **Manager**.'),event(1,'assistant','First reply.')],hasMore:true,nextCursor:'after-first-page'};
+    const beforeFirst=phoneFixture.requests.length;firstButton.click();await until(()=>el('messages').textContent.includes('FIRST_PROMPT'));
+    const firstReads=phoneFixture.requests.slice(beforeFirst).filter(([u])=>u.startsWith('/api/claude/events')&&!u.includes('9007199254740991'));
+    check('⤒ First reads one page from fromSeq 0 with no cursor and shows the very first message, scrolled to the top ['+firstReads.map(([u])=>u).join(' | ')+']',
+      firstReads.length===1&&firstReads[0][0].includes('fromSeq=0')&&!firstReads[0][0].includes('cursor=')&&el('messages').querySelectorAll('article').length===2&&
+      el('messages').firstElementChild.textContent.includes('FIRST_PROMPT')&&el('conversation').scrollTop===0&&firstButton.getAttribute('aria-pressed')==='true'&&
+      !el('latest').hidden&&!api.state.follow&&!api.state.chat.next&&el('read-status').textContent.startsWith('First messages'));
+    await api.readChat();await api.poll();
+    check('the opening page holds still: polling neither follows its continuation nor re-reads it',phoneFixture.requests.slice(beforeFirst)
+      .filter(([u])=>u.startsWith('/api/claude/events')&&!u.includes('9007199254740991')).length===1&&el('messages').textContent.includes('FIRST_PROMPT'));
+    const conv=el('conversation');conv.scrollTop=conv.scrollHeight;conv.dispatchEvent(new w.Event('scroll'));
+    check('scrolled to the bottom of the opening page, ↓ Latest stays offered',!el('latest').hidden);
+    el('messages').firstElementChild.querySelector('.m-copy').click();await until(()=>phoneFixture.clipboardWrites.length);
+    check('the first message’s copy button copies its exact Markdown source',phoneFixture.clipboardWrites.at(-1)==='FIRST_PROMPT: you are the **Manager**.');
+    phoneFixture.clipboardWrites.length=0;phoneFixture.firstPage=null;
+    el('latest').click();await until(()=>el('messages').querySelector('table'));
+    check('↓ Latest returns to the live newest window and resumes following',!el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&el('latest').hidden&&
+      !api.state.chat.start&&firstButton.getAttribute('aria-pressed')==='false'&&box.value==='Draft survives a stale read.');
     const restingHeight=box.getBoundingClientRect().height;edit('a long dictated draft line\n'.repeat(80));const grown=box.getBoundingClientRect().height;
     check('the text box grows with its text up to its cap, the conversation keeps the rest ['+[restingHeight,grown].map(Math.round).join(' → ')+']',
       grown>restingHeight+100&&grown<=w.innerHeight*.38+2&&box.scrollHeight>box.clientHeight&&el('conversation').clientHeight>=100);
@@ -587,7 +611,7 @@
     // A launch adopted while a list read was already running is picked up by the next read.
     const settleLaunch=async()=>{await until(()=>api.state.launch?.phase!=='launching'&&!api.state.listBusy);if(api.state.launch)await api.loadManagers();};
     check('＋ sits at the right end of the Manager row beside maximize, the chips keeping the space to its left ['+[rect(nav).width,rect(plus).width,rect(bar).width].join('; ')+']',
-      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-new|m-chat-max|m-new-form'&&rect(plus).width>=34&&rect(nav).right<=rect(plus).left&&
+      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-first|m-new|m-chat-max|m-new-form'&&rect(plus).width>=34&&rect(nav).right<=rect(el('first')).left&&
       rect(plus).right<=rect(el('chat-max')).left&&rect(nav).width>rect(bar).width*.6&&form.hidden&&plus.getAttribute('aria-label')==='New Manager');
     edit('My first message for the new Manager.');box.blur();
     await click('new',()=>el('new-name').value==='Manager-Session-186');

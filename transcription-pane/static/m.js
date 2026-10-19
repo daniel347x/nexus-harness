@@ -133,8 +133,8 @@ const phoneManager = (() => {
     if (force || !old || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),sessionRef:row.sessionRef,
         scopeRef:(row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef,
-        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false};
-      state.follow=true; $('latest').hidden=true; $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
+        executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false};
+      state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); notice('Loading recent messages…',false,'read-status');
     }
     renderState();
   }
@@ -463,31 +463,51 @@ const phoneManager = (() => {
     for (const row of changed) toolViews(chat,row,row.event);
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
     // Keep the recent-prose window, including the tools between its turns.
-    // A tool-only tail must not evict the latest readable exchange.
-    const cutoff=ordered.filter(row=>prose(row.event)).at(-80)?.event.seq;
-    for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
+    // A tool-only tail must not evict the latest readable exchange. ⤒ First keeps the opening 80 instead.
+    const proseRows=ordered.filter(row=>prose(row.event));
+    const cutoff=(chat.start ? proseRows[79] : proseRows.at(-80))?.event.seq;
+    for (const row of ordered) if (cutoff !== undefined && (chat.start ? row.event.seq > cutoff : row.event.seq < cutoff)) { row.node.remove(); chat.rows.delete(row.key); }
     const kept=ordered.filter(row=>chat.rows.has(row.key));
     classify(kept);
     place($('messages'),kept.map(row=>row.node));
     for (const row of kept) for (const call of row.calls.values())
       if (call.node.open && (call.refresh || call.snapshot?.live && !call.snapshot.terminal)) phoneReadTool(chat,call);
   }
+  // @beacon[
+  //   id=opc-pane@phoneFirst,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the same Manager with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page; the first 80 prose rows kept) and holds still, scrolled to the top, so the opening prompt can be copied; ↓ Latest (phoneLatest) rebinds the ordinary live tail.,
+  // ]
+  async function phoneFirst() {
+    if (!state.target) return;
+    bindManager(state.target,true);
+    state.chat.start=true; state.chat.seek=false; state.follow=false;
+    $('first').setAttribute('aria-pressed','true');
+    notice('Opening the conversation’s first message…',false,'read-status');
+    await phoneReadChat();
+  }
+  function phoneLatest() {
+    if (state.chat?.start && state.target) { bindManager(state.target,true); void phoneReadChat(); return; }
+    const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
+  }
   function followCheck() {
     const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
-    $('latest').hidden=state.follow || !state.chat?.rows.size;
+    $('latest').hidden=(state.follow && !state.chat?.start) || !state.chat?.rows.size;
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery; each page's context figure also feeds the Context view.,
+  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery; each page's context figure also feeds the Context view.,
   // ]
   async function phoneReadChat() {
-    const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef) return;
+    const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef || chat.start && chat.loaded) return;
     chat.busy=true;
     try {
       const params={sessionRef:chat.sessionRef,scopeRef:chat.scopeRef};
-      if (chat.next) params.cursor=chat.next;
+      if (chat.start) params.fromSeq=0;
+      else if (chat.next) params.cursor=chat.next;
       else if (chat.loaded && chat.seek && chat.lo > 0) {
         params.fromSeq=Math.max(0,chat.lo-100); chat.earlierEnd=chat.lo;
       }
@@ -501,7 +521,7 @@ const phoneManager = (() => {
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
       rememberContext(chat.executionId,data.contextReadout);
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
-      chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore ? data.nextCursor : null;
+      chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       const scroll=$('conversation'), top=scroll.scrollTop;
       applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
@@ -512,12 +532,13 @@ const phoneManager = (() => {
         chat.next=null; chat.earlierEnd=null;
       }
       const kinds=new Set([...chat.rows.values()].filter(r=>prose(r.event)).map(r=>r.event.kind));
-      chat.seek=!(kinds.has('user') && kinds.has('assistant')) && (chat.lo === null || chat.lo > 0) &&
+      chat.seek=!chat.start && !(kinds.has('user') && kinds.has('assistant')) && (chat.lo === null || chat.lo > 0) &&
         !(chat.lo === null && !data.hasMore && data.status === 'complete');
-      chat.loaded=true;
-      if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
-      $('latest').hidden=state.follow || !chat.rows.size;
-      notice(chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
+      // The opening page is read once; an index still being built is read again on the next poll.
+      chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
+      if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
+      $('latest').hidden=(state.follow && !chat.start) || !chat.rows.size;
+      notice(chat.start && chat.rows.size ? 'First messages · ↓ Latest returns to the newest.' : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
       const progressed=chat.lo !== previousLo || (chat.next && chat.next !== params.cursor) ||
@@ -1228,7 +1249,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1272,14 +1293,15 @@ const phoneManager = (() => {
     $('import').addEventListener('change',importSettings);
     $('conversation').addEventListener('scroll',followCheck,{passive:true});
     document.addEventListener('selectionchange',()=>eachTool(call=>{if (call.deferred) paintTool(call);}));
-    $('latest').addEventListener('click',()=>{const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();});
+    $('latest').addEventListener('click',phoneLatest);
+    $('first').addEventListener('click',()=>void phoneFirst());
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
     setInterval(()=>{if (!document.hidden) poll();},1000);
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,state};
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,state};
 })();
 
 phoneManager.start();
