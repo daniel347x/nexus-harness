@@ -894,9 +894,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._json,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Serialize JSON and selected OpenCode tool envelopes without continuation fields; the operational state span is forwarded byte-for-byte for the existing inspector and raw Copy.,
+    #   comment=Serialize JSON and selected OpenCode tool envelopes without continuation fields; escape lone surrogates only for pane OpenCode selections and forward operational state wire verbatim.,
     # ]
     def _json(self, code: int, obj, cors: bool | str = False):
+        """Preserve selected OpenCode UTF-16 strings and state wire; other serializers stay strict."""
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
             # Only the outer envelope is projected: a tool input key/string named
@@ -909,7 +910,9 @@ class Handler(BaseHTTPRequestHandler):
             text = text[:-1] + ',"part":' + part_wire + '}'
         else:
             text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        self._send(code, text.encode("utf-8"), cors=cors)
+        selected = obj.get("selection") if isinstance(obj, dict) else None
+        opencode = isinstance(selected, dict) and selected.get("backend") == "opencode"
+        self._send(code, text.encode("utf-8", "backslashreplace" if opencode else "strict"), cors=cors)
 
     def _body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
@@ -1295,9 +1298,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Same-origin OpenCode programs/glance/turns and full event rows via authenticated GETs; POST Inspect alone admits a reader-witnessed tool into the existing shared mailbox, never Send or control.,
+    #   comment=Same-origin OpenCode reads with full events using the reader's lone-surrogate-preserving JSON bytes; POST Inspect alone admits a witnessed tool to the shared mailbox; never Send or control.,
     # ]
     def _opencode_route(self, path, query):
+        """Serve whole OpenCode rows with the same bytes used for fitting; Inspect is view-only."""
         try:
             self._claude_origin()
             reader = getattr(self.server, "opencode_conversation", _opencode_conversation)
@@ -1325,7 +1329,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ReaderError(400, "schema", "invalid OpenCode events query schema") from None
                 result = reader.events(**args)
-                body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                from opencode_conversation import encoded
+                body = encoded(result)
                 if len(body) > TOOL_PART_LIMIT:
                     raise ReaderError(413, "response-limit", "OpenCode events exceed 8 MiB; not cropped")
                 return self._send(200, body)

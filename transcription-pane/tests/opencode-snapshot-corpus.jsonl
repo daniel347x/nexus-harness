@@ -16,3 +16,11 @@
 {"content":[{"type":"text","text":null},{"type":"text","text":false},{"type":"other","text":"not a text block","x":1e-02}]}
 {"input":1e+02,"output":-0}
 {"content": { "a":1,  "b":2 },"error":""}
+{"status":"completed","input":{"command":"ls"},"output":"before \ud83d after"}
+{"status":"completed","input":"before \ud83d after","output":"done"}
+{"status":"completed","input":{},"content":[{"type":"text","text":"before \ud83d after"}]}
+{"status":"error","input":{},"error":"before \ud83d after","output":"partial"}
+{"status":"completed","input":"\ud800","output":"\udfff"}
+{"status":"completed","input":"\ud83d\ude00","output":"汉😀 \ud83d\ud83d x \ude00\ude00 \\ud83d"}
+{"status":"completed","input":{"\ud83d":"\ude00", "n":1e+02},"output":{"cut":"\ud83d", "zero":-0}}
+{"status":"completed","content":[{"type":"text","text":"\ude00"},{"type":"image","cut":"\ud83d"},{"type":"text","text":"\ud83d"}]}

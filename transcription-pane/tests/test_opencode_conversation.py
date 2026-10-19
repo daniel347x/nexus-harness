@@ -38,6 +38,27 @@ def message(n, kind="user", **extra):
     return {"id": "msg_" + str(n), "type": kind, "text": "row " + str(n), "time": {"created": 1792390000000 + n}, **extra}
 
 
+def surrogate_cases(cut="\ud83d"):
+    """The eight WO-1 faces, plus each recorded-detail encoding branch."""
+    text = "before 汉😀 " + cut + " after\nliteral \\ud83d"
+    states = {
+        "i-output": {"status": "completed", "input": {"command": "ls"}, "output": text},
+        "ii-input": {"status": "completed", "input": text, "output": "done"},
+        "iii-content": {"status": "completed", "input": {}, "content": [{"type": "text", "text": text}]},
+        "iv-error": {"status": "error", "input": {}, "error": text, "output": "partial"},
+    }
+    cases = {name: message(1, "assistant", text="", finish="tool-calls", content=[{
+        "type": "tool", "id": "prt_cut", "name": "shell", "state": state}]) for name, state in states.items()}
+    for name, typ in (("v-text", "text"), ("vi-reasoning", "reasoning"), ("unknown-part", "future-part")):
+        cases[name] = message(1, "assistant", text="", finish="tool-calls", content=[{"type": typ, "text": text}])
+    cases["vii-user"] = message(1, text=text)
+    cases["viii-flag"] = message(1, "compaction", summary=text)
+    cases["viii-unknown"] = message(1, "future-message", detail=text)
+    cases["viii-shell"] = message(1, "shell", output={"output": text})
+    cases["assistant-state"] = message(1, "assistant", text="", finish="tool-calls", content=[], error=text)
+    return cases
+
+
 class Wire:
     """Opaque returned-cursor API; no order on continuation, even for a short final page."""
     def __init__(self, messages=None):
@@ -54,7 +75,7 @@ class Wire:
             raise Unavailable("offline")
         parsed = urlsplit(path)
         if parsed.path == "/api/session/active":
-            data = oc.encoded({"data": self.active})
+            data = json.dumps({"data": self.active}, separators=(",", ":")).encode()
         elif parsed.path.endswith("/message"):
             q = parse_qs(parsed.query)
             limit = int(q["limit"][0])
@@ -81,7 +102,8 @@ class Wire:
             data = ('{"data":' + m + '}').encode()
         else:
             session = {**self.session, "id": parsed.path.rsplit("/", 1)[1]}
-            data = oc.encoded({"data": session})
+            # Wire fixtures must accept escaped UTF-16 independently of the reader's encoder.
+            data = json.dumps({"data": session}, separators=(",", ":")).encode()
         return data if raw else json.loads(data)
 
     def set(self, index, **changes):
@@ -224,6 +246,75 @@ class SnapshotTests(unittest.TestCase):
     def test_actual_packaged_js_differential_corpus(self):
         corpus = (HERE / "opencode-snapshot-corpus.jsonl").read_text().splitlines()
         self.assertEqual([oc.snapshot_text(raw) for raw in corpus], node_snapshots(corpus))
+
+
+class SurrogateTests(unittest.TestCase):
+    def test_every_face_cold_tail_first_and_delta_preserves_dense_row_identities(self):
+        for cut in ("\ud83d", "\ude00"):
+            controls = surrogate_cases("\ud83d\ude00")
+            for face, source in surrogate_cases(cut).items():
+                with self.subTest(face=face, cut=ascii(cut)):
+                    messages = [message(0), source, message(2)]
+                    wire = Wire(messages)
+                    reader = oc.OpenCodeConversation(wire.request)
+                    control = oc.OpenCodeConversation(Wire([message(0), controls[face], message(2)]).request)
+                    expected = control.events(id=SID)["events"]
+                    tail = reader.events(id=SID)
+                    first = reader.events(id=SID, fromSeq=0)
+                    for page in (tail, first):
+                        self.assertEqual([r["uuid"] for r in page["events"]], [r["uuid"] for r in expected])
+                        self.assertEqual([r["seq"] for r in page["events"]], list(range(len(expected))))
+                        self.assertTrue(all(r["status"] == "stored" for r in page["events"]))
+                        self.assertEqual(json.loads(oc.encoded(page)), page)
+                        for row in page["events"]:
+                            self.assertEqual(row["textBytes"], len(row["text"].replace(cut, "\ufffd").encode()))
+                    self.assertEqual(tail["events"], first["events"])
+                    self.assertEqual(first["events"], reader.cache[SID].rows)
+                    if face in ("i-output", "ii-input", "iii-content", "iv-error"):
+                        state_wire = oc.raw_members(oc.raw_members(json.dumps(source))["content"])[0]
+                        state_wire = oc.raw_members(state_wire)["state"]
+                        snapshot = node_snapshots([state_wire])[0]
+                        call = first["events"][1]["calls"][0]
+                        self.assertEqual((call["inputBytes"], call["outputBytes"]),
+                                         (snapshot["inputBytes"], snapshot["outputBytes"]))
+                    wire.messages.append(json.dumps(message(3)))
+                    delta = reader.events(id=SID, fileEpoch=tail["fileEpoch"], cursor=tail["deltaCursor"])
+                    combined = first["events"] + delta["events"]
+                    self.assertEqual([r["seq"] for r in combined], list(range(len(expected) + 1)))
+                    self.assertEqual(len({r["uuid"] for r in combined}), len(combined))
+                    self.assertEqual(combined, reader.cache[SID].rows)
+                    self.assertEqual(delta["eventUpdates"], [])
+
+    def test_cut_arriving_in_live_snapshot_keeps_delta_replacement_and_append(self):
+        for face, source in surrogate_cases().items():
+            with self.subTest(face=face):
+                wire = Wire([message(0), surrogate_cases("😀")[face]])
+                reader = oc.OpenCodeConversation(wire.request)
+                tail = reader.events(id=SID)
+                wire.messages[1] = json.dumps(source)
+                wire.messages.append(json.dumps(message(2)))
+                delta = reader.events(id=SID, fileEpoch=tail["fileEpoch"], cursor=tail["deltaCursor"])
+                self.assertEqual(delta["fileEpoch"], tail["fileEpoch"])
+                updates = {r["uuid"]: r for r in delta["eventUpdates"]}
+                combined = [updates.get(r["uuid"], r) for r in tail["events"]] + delta["events"]
+                self.assertEqual(combined, reader.cache[SID].rows)
+                self.assertEqual([r["seq"] for r in combined], list(range(len(combined))))
+                self.assertTrue(updates)
+
+    def test_metadata_and_non_ref_message_id_keep_stored_strings(self):
+        wire = Wire([message(0, id="msg_\ud83d", text="cut \ude00", agent="agent \ud83d",
+                             model={"id": "model \ude00", "variant": "effort \ud83d"})])
+        wire.session.update(title="title \ud83d", agent="agent \ude00", model={"id": "model \ud83d"})
+        wire.session["location"]["directory"] = "/fixture/\ude00"
+        reader = oc.OpenCodeConversation(wire.request)
+        page = reader.events(id=SID)
+        self.assertEqual(page["sessionInfo"]["title"], wire.session["title"])
+        self.assertEqual(page["sessionInfo"]["directory"], wire.session["location"]["directory"])
+        self.assertEqual(page["events"][0]["text"], "cut \ude00\n\nOpenCode · recorded facts\n" + oc.detail({
+            "agent": "agent \ud83d", "model": {"id": "model \ude00", "variant": "effort \ud83d"}}))
+        self.assertEqual(json.loads(oc.encoded(page)), page)
+        self.assertTrue(oc.safe_ref(page["events"][0]["uuid"]))
+        self.assertNotEqual(page["events"][0]["uuid"], oc.row_ref("msg_\\ud83d", "m"))
 
 
 class PagingTests(unittest.TestCase):

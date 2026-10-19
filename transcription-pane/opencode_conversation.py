@@ -37,7 +37,13 @@ FLAGS = frozenset(("compaction", "agent-switched", "model-switched", "location-s
 
 
 def encoded(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    """Compact UTF-8 JSON; escape lone surrogates without changing stored strings."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8", "backslashreplace")
+
+
+def text_bytes(text):
+    """TextEncoder's UTF-8 count: each unpaired UTF-16 surrogate counts as U+FFFD."""
+    return len(text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace").encode("utf-8"))
 
 
 def raw_members(text):
@@ -83,10 +89,10 @@ def stored_text(wire):
 #   id=opc-pane@snapshot_text,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Server port of packaged toolSnapshotText: raw wire lexemes and decoded strings define Copy snapshots; Node differential tests own semantic parity.,
+#   comment=Server port of packaged toolSnapshotText: retain raw lexemes and decoded strings including lone surrogates; count UTF-8 like TextEncoder; Node differential tests own parity.,
 # ]
 def snapshot_text(state_wire):
-    """The existing JS toolSnapshotText snapshot/count definition, not parsed-value sizing."""
+    """Keep JS snapshot text verbatim; TextEncoder counts a lone surrogate as 3 bytes."""
     state = json.loads(state_wire)
     state = state if isinstance(state, dict) else {}
     raw = raw_members(state_wire)
@@ -111,8 +117,8 @@ def snapshot_text(state_wire):
     return {"input": input_text, "output": output, "status": status,
             "pending": status in ("streaming", "pending"), "hasInput": has_input,
             "hasOutput": has_output, "hasError": has_error,
-            "inputBytes": len(input_text.encode("utf-8")) if has_input else None,
-            "outputBytes": len(output.encode("utf-8")) if has_output or has_error else None}
+            "inputBytes": text_bytes(input_text) if has_input else None,
+            "outputBytes": text_bytes(output) if has_output or has_error else None}
 
 
 def safe_ref(value):
@@ -121,7 +127,8 @@ def safe_ref(value):
 
 def row_ref(message_id, slot):
     value = message_id + "_" + slot
-    return value if safe_ref(value) else "ocrow_" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+    # Hash bytes only, never an HTTP body: preserve distinct stored identifiers.
+    return value if safe_ref(value) else "ocrow_" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def call_ref(session_id, message_id, index, part_id):
@@ -193,7 +200,7 @@ def event(message, slot, kind, text="", *, part=None, **facts):
     model = object_value(message.get("model"))
     ref = row_ref(mid, slot)
     return {"recordRef": ref, "uuid": ref, "seq": 0, "kind": kind, "scope": "main",
-            "status": "stored", "text": text, "textBytes": len(text.encode("utf-8")),
+            "status": "stored", "text": text, "textBytes": text_bytes(text),
             "partial": False, "time": stamp / 1000 if stamp is not None else None,
             "thinking": [], "calls": [], "orphanResults": [], "toolResults": 0,
             "isMeta": kind not in ("user", "assistant"), "originKind": None,
@@ -226,7 +233,7 @@ def message_rows(session_id, source):
             row = event(m, "p" + str(i), "assistant", part=p)
             if typ == "text":
                 text = p.get("text") if isinstance(p.get("text"), str) else "OpenCode · text unavailable\n" + detail(p)
-                row.update(text=text, textBytes=len(text.encode("utf-8")),
+                row.update(text=text, textBytes=text_bytes(text),
                            partial=not (settled(m) or number(object_value(m.get("time")).get("streamed")) is not None))
             elif typ == "reasoning":
                 text = p.get("text") if isinstance(p.get("text"), str) else ""
@@ -254,7 +261,7 @@ def message_rows(session_id, source):
             else:
                 label = "malformed tool · no unique part id" if typ == "tool" else "unknown part · " + str(typ or "unknown")
                 text = "OpenCode · " + label + "\n" + detail(item)
-                row.update(originKind=str(typ or "unknown"), text=text, textBytes=len(text.encode("utf-8")), isMeta=True)
+                row.update(originKind=str(typ or "unknown"), text=text, textBytes=text_bytes(text), isMeta=True)
             rows.append(row)
         if not content:
             text = "Assistant empty step · no content recorded" if settled(m) else "Assistant step started · no content yet"
@@ -377,9 +384,11 @@ def topology_same(old, messages, rows):
 #   id=opc-pane@OpenCodeConversation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Authenticated GET-only whole-session reader with byte-accounted LRU, raw lexical tool sizes, tail-range revalidation, positional/stateless cursors and reader-owned Inspect witnesses.,
+#   comment=Authenticated GET-only whole-session reader with lone-surrogate-preserving JSON accounting, TextEncoder tool sizes, byte-accounted LRU, tail revalidation, cursors and reader-owned Inspect witnesses.,
 # ]
 class OpenCodeConversation:
+    """Read every stored row, including lone surrogates, with exact wire sizes and Inspect facts."""
+
     def __init__(self, request=None, *, response_limit=RESPONSE_LIMIT, upstream_limit=UPSTREAM_LIMIT,
                  session_limit=SESSION_LIMIT, cache_limit=CACHE_LIMIT, cache_sessions=CACHE_SESSIONS):
         self.request = request or default_request
