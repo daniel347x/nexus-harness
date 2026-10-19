@@ -2,7 +2,7 @@
 
 The golden sessions are frozen under fixtures/telemetry/ in the tool's own compact form (one gzipped JSON per session:
 its metadata and compact steps), so these tests never read the live databases. Refreeze them from the live records
-(WSL, after a deliberate extraction change) with:  python3 scripts/test_oc_telemetry.py --freeze
+(WSL, after a deliberate extraction change) with:  python3 scripts/test_oc_telemetry.py --freeze [SID ...]
 """
 import gzip
 import json
@@ -26,6 +26,9 @@ GOLDEN = {   # sid → why it is frozen
     "ses_ead773012ffeNX2r0iEVA3ijok": "Beacon U01 #2",
     "ses_ead584896ffevHHQvMO7oWlBnT": "Beacon U01 #3: its first report write is to leg 1's register",
     "ses_eb2048a54ffeCRflVs18nep52l": "UED2ON U01: a working note before the edit; report pieces mid-implementation",
+    "ses_eaa0ca97fffeyEejjhLI36xMqn": "Beacon U04 Leg 2: empty glob is not source; #5 55,850 is the first source read",
+    "ses_eab33eef3ffenJ5Mrd1iEo2t1G": "Beacon U03 Leg 3: guarded Python source windows; #6 53,216, not #9 78,072",
+    "ses_eaa4b98d1ffeT2vrs2ei8flNji": "MCI CUT-2A: timeout git grep REV -- . prints code at #21 144,191, not #22 158,217",
 }
 META_KEYS = ("sid", "backend", "title", "agent", "model", "program", "socket", "kind", "host_role", "created", "updated")
 LATER = 4_000_000_000_000   # 'now' far after every fixture: nothing is live
@@ -141,6 +144,44 @@ def test_ued2on_working_note_and_mid_implementation_report():
     assert [f["code"] for f in r["flags"]] == ["report_before_last_edit"]
 
 
+def test_u04_leg2_empty_glob_is_not_source():
+    sid = "ses_eaa0ca97fffeyEejjhLI36xMqn"
+    session, steps = load_fixture(sid)
+    glob = next(c for s in steps if s["i"] == 4 for c in s["calls"] if c["tool"] == "glob")
+    assert glob["read_result"] == "empty" and T.base_category(glob)[0] == "probe"
+    (r,) = segs(classify(sid), sid)
+    assert bd(r, "first_source_read") == (5, 55_850)
+    assert bd(r, "first_edit") == (12, 112_371)
+    assert r["flags"] == []
+
+
+def test_u03_leg3_guarded_python_windows_set_the_issuing_call_boundary():
+    sid = "ses_eab33eef3ffenJ5Mrd1iEo2t1G"
+    session, steps = load_fixture(sid)
+    calls = [c for s in steps if s["i"] == 6 for c in s["calls"]]
+    windows = next(c for c in calls if "read_text" in c.get("cmd", ""))
+    # The actual result was the oversized-output stub (plus a source tail), not the full 74 KB source dump. B1 is
+    # the call that produced it, not the later dedicated reads of the spill, and the helper launch in the batch isn't B1.
+    assert windows["out_len"] < 3000 and T.base_category(windows)[0] == "src-read?"
+    (r,) = segs(classify(sid), sid)
+    assert bd(r, "first_source_read") == (6, 53_216)
+    assert bd(r, "first_edit") == (13, 102_497)
+    assert r["boundaries"]["first_source_read"]["via"] == "shell (parsed)"
+    assert [f["code"] for f in r["flags"]] == ["b1_shell"]
+
+
+def test_cut2a_timeout_git_grep_uses_observed_source_lines_not_argv_filenames():
+    sid = "ses_eaa4b98d1ffeT2vrs2ei8flNji"
+    (session, steps) = load_fixture(sid)
+    grep = next(c for s in steps if s["i"] == 21 for c in s["calls"] if c["tool"] == "shell")
+    assert "timeout 30s git grep" in grep["cmd"] and grep["shown_paths"]
+    assert T.base_category(grep)[0] == "src-read?"
+    first = segs(classify(sid), sid)[0]
+    assert bd(first, "first_source_read") == (21, 144_191)
+    assert first["boundaries"]["first_edit"] is None
+    assert [f["code"] for f in first["flags"]] == ["b1_shell"]
+
+
 def test_record_keys_are_stable():
     sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
     r = segs(classify(sid), sid)[0]
@@ -170,6 +211,119 @@ def test_record_keys_are_stable():
 ])
 def test_shell_kind(cmd, kind):
     assert T.shell_kind(cmd, "")[0] == kind
+
+
+REPO = T.REPOS + "wnmt"
+
+
+@pytest.mark.parametrize("tool,inp,out,kind", [
+    ("glob", {"path": REPO, "pattern": "*.py"}, REPO + "/a.py", "probe"),
+    ("glob", {"path": REPO, "pattern": "*AGENT*"}, "No files found", "probe"),
+    ("list", {"path": REPO}, "a.py\nb.py", "probe"),
+    ("read", {"path": REPO}, "Read directory " + REPO + "\na.py", "probe"),
+    ("read", {"path": REPO + "/src"}, "<type>directory</type>\n<entries>a.py</entries>", "probe"),
+    ("read", {"path": REPO + "/a.py"}, "Read file a.py, lines 1-2\n1: x = 1", "src-read"),
+    ("read", {"path": REPO + "/Makefile"}, "Read file Makefile, lines 1-2\n1: all:", "src-read"),
+    ("read", {"path": REPO + "/README.md"}, "Read file README.md, lines 1-2\n1: docs", "doc-read"),
+    ("grep", {"path": REPO}, "No matches found", "probe"),
+    ("grep", {"path": REPO}, "Found 1 matches\na.py:1: x = 1", "src-read"),
+    ("Grep", {"path": REPO}, "Found 1 file\n" + REPO + "/a.py", "probe"),
+    ("Grep", {"path": REPO, "output_mode": "count"}, "a.py:20", "probe"),
+    ("Grep", {"path": REPO, "output_mode": "content"}, "a.py:1: x = 1", "src-read"),
+    ("shell", {"workdir": REPO, "command": "rg thing src/a.py"}, "", "probe"),
+])
+def test_source_requires_contents_not_names_or_empty_results(tool, inp, out, kind):
+    c = T.compact_call(tool, inp)
+    T.finish_call(c, out, True)
+    assert T.base_category(c)[0] == kind
+
+
+def test_failed_file_read_is_not_source():
+    c = T.compact_call("read", {"path": REPO + "/missing.py"})
+    T.finish_call(c, "No such file", False)
+    assert T.base_category(c)[0] == "probe"
+
+
+@pytest.mark.parametrize("cmd,kind", [
+    ("ls src/a.py", "probe"),
+    ("find src -name '*.py'", "other"),
+    ("git ls-files '*.py'", "other"),
+    ("rg --files src", "other"),
+    ("rg -l thing src/a.py", "other"),
+    ("grep -ncl thing src/a.py", "other"),
+    ("git show --name-only HEAD:src/a.py", "other"),
+    ("git diff --numstat src/a.py", "other"),
+    ("ls src/a.py; cat README.md", "probe"),
+    ("cmp <(git diff -- src/a.py) /mnt/c/tmp/a.patch", "other"),
+    ("git diff -- src/a.py | cmp - /mnt/c/tmp/a.patch", "other"),
+    ("cat src/a.py | wc -l", "other"),
+    ("cat src/a.py | sha256sum", "other"),
+    ("cat src/a.py | timeout 5s wc -l", "other"),
+    ("timeout 5s cmp <(git diff -- src/a.py) /mnt/c/tmp/a.patch", "other"),
+    ("cmp <(git diff -- src/a.py) /mnt/c/tmp/a.patch; git diff -- src/a.py", "src-read?"),
+    ("git show 'HEAD:src/a.py'", "src-read?"),
+    ("git -C '" + REPO + "' show HEAD:src/a.py", "src-read?"),
+    ("git show HEAD:docs/guide.md", "other"),
+    ("cat 'src/space name.py'", "src-read?"),
+    ("head -n 30 'src/a.py'", "src-read?"),
+    ("python3 -c \"from pathlib import Path; print(Path('src/a.py').read_text())\"", "src-read?"),
+    ("python -c \"print(open('src/a.py').read())\"", "src-read?"),
+    ("python3 - <<'PY'\nfrom pathlib import Path\np=Path('src/a.py')\nlines=p.read_text().splitlines()\n"
+     "print('\\n'.join(lines[10:20]))\nPY", "src-read?"),
+    ("python3 - <<'PY'\nwith open('src/a.py') as f:\n print(f.readlines()[1:10])\nPY", "src-read?"),
+    ("python3 -c \"from pathlib import Path; print(len(Path('src/a.py').read_text()))\"", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path('src/a.py').read_text() == 'x')\"", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path('src/a.py').name)\"", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path('README.md').read_text())\"", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path('/mnt/c/tmp/a.py').read_text())\"", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path('src/a.py').read_text())\" | wc -l", "other"),
+    ("python3 - <<'PY' | wc -l\nfrom pathlib import Path\nprint(Path('src/a.py').read_text())\nPY", "other"),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nif False:\n print(Path('src/a.py').read_text())\nPY", "other"),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nif True:\n print(Path('src/a.py').read_text())\nPY", "src-read?"),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nif condition():\n print(Path('src/a.py').read_text())\nPY", "src-read-unknown"),
+    ("python3 - <<'PY'\nfrom pathlib import Path\nimport json\ndest=Path('/mnt/c/tmp/evidence')\n"
+     "names=['one','two']\na=json.loads((dest/(names[0]+'.json')).read_text())\nprint(a['tree_hash'])\nPY", "other"),
+    ("python3 -c \"from pathlib import Path; print(Path(dynamic_path()).read_text())\"", "src-read-unknown"),
+    ("python3 -c \"from pathlib import Path; print(Path(custom_path('docs', 'a.py')).read_text())\"", "src-read-unknown"),
+    ("python3 -c \"from pathlib import Path; print(custom_transform(Path('src/a.py').read_text()))\"", "src-read-unknown"),
+])
+def test_shell_contents_vs_listings_and_python_windows(cmd, kind):
+    assert T.shell_kind(cmd, REPO)[0] == kind
+
+
+def test_opaque_earlier_python_is_flagged_without_moving_b1():
+    def call(tool, inp):
+        c = T.compact_call(tool, inp)
+        T.finish_call(c, "some output", True)
+        return c
+    steps = [
+        {"i": 0, "k": "user", "t": 1000, "text": "job"},
+        {"i": 1, "k": "assistant", "t": 2000, "occ": 20_000, "calls": [call("shell", {
+            "command": "python3 -c \"print(open(dynamic_path()).read())\"", "workdir": REPO})]},
+        {"i": 2, "k": "assistant", "t": 3000, "occ": 30_000, "calls": [call("read", {"path": REPO + "/a.py"})]},
+    ]
+    seg = T.analyze_segment(steps, 0, 3, T.new_ctx("[ap:SOCKET]"), "ses_x")
+    assert seg["boundaries"]["first_source_read"]["idx"] == 2
+    assert [(k, code) for k, code, _ in seg["flags"]] == [(T.REVIEW, "b1_uncertain")]
+
+
+@pytest.mark.parametrize("cmd,out,kind", [
+    ("timeout 30s git grep -n -E 'some_fn' HEAD -- .", "HEAD:src/a.py:20: def some_fn():", "src-read?"),
+    ("timeout 30s git grep -n -E 'some_fn' HEAD -- .", "HEAD:docs/guide.md:20: some_fn", "other"),
+    ("timeout 30s git grep -n -E 'some_fn' HEAD -- .", "", "probe"),
+    ("timeout 30s git grep -l some_fn HEAD -- .", "HEAD:src/a.py", "other"),
+    ("env -u TOKEN timeout 30s git show 'HEAD:src/a.py'", "source text", "src-read?"),
+    ("git diff", "diff --git a/src/a.py b/src/a.py\n+code", "src-read?"),
+    ("git diff --stat", "src/a.py | 10 +++++", "other"),
+    ("sed -n '1,30p' scripts/run_tests.py", "source text", "src-read?"),
+    ("env -u TOKEN .venv/bin/python scripts/run_tests.py > /mnt/c/tmp/test.log; tail -7 /mnt/c/tmp/test.log",
+     "src/a.py:123: AssertionError\n4 failed", "test"),
+    ("python3 -m pytest; cat /mnt/c/tmp/pytest.log", "src/a.py:123: AssertionError", "test"),
+])
+def test_shell_output_paths_and_runner_diagnostics(cmd, out, kind):
+    c = T.compact_call("shell", {"command": cmd, "workdir": REPO})
+    T.finish_call(c, out, True)
+    assert T.base_category(c)[0] == kind
 
 
 @pytest.mark.parametrize("path,kind", [
@@ -342,11 +496,13 @@ def test_cache_round_trip(tmp_path, monkeypatch):
 # ------------------------------------------------------------------------------------------------ refreezing
 
 
-def freeze() -> None:
-    """Rewrite fixtures/telemetry/ from the live records (read-only), one compact session per GOLDEN entry."""
+def freeze(sids=None) -> None:
+    """Freeze selected GOLDEN sessions (all by default), without rewriting other sessions' historical snapshots."""
     inv = T.Inventory()
     FIXTURES.mkdir(parents=True, exist_ok=True)
-    for sid in GOLDEN:
+    for sid in sids or GOLDEN:
+        if sid not in GOLDEN:
+            raise SystemExit(f"not a GOLDEN session: {sid}")
         s = inv.resolve(sid)
         steps, _ = T.load_steps(inv, s, use_cache=False)
         meta = {k: s.get(k) for k in META_KEYS}
@@ -356,4 +512,4 @@ def freeze() -> None:
 
 
 if __name__ == "__main__" and "--freeze" in sys.argv:
-    freeze()
+    freeze(sys.argv[sys.argv.index("--freeze") + 1:])

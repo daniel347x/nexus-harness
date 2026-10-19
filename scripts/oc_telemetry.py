@@ -35,16 +35,19 @@ repeat call reads only new messages.
 from __future__ import annotations
 
 import argparse
+import ast
 import gzip
 import json
 import os
 import re
+import shlex
 import sqlite3
 import statistics
 import sys
 import tempfile
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,7 +59,7 @@ from oc_search import to_wsl_path  # noqa: E402
 
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
-EXTRACT_VERSION = 3           # bump when the compact message format changes: every cache entry is rebuilt
+EXTRACT_VERSION = 5           # bump when the compact message format changes: every cache entry is rebuilt
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
 RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
@@ -121,6 +124,7 @@ WF_MUT_VERBS = {"edit", "append_note", "prepend_note", "etch", "move", "complete
                 "append_emoji", "dock.create", "dock.update", "dock.promote", "dock.demote", "tags.ensure",
                 "tags.remove", "sync_node", "purge.apply", "merge.persist", "archives.mount"}
 FILE_READ = {"read", "grep", "glob", "list", "ls", "view"}
+FILE_LIST = {"glob", "list", "ls"}   # names, not source contents, even when the names end in .py
 FILE_EDIT = {"edit", "write", "patch", "apply_patch", "multiedit", "notebookedit"}
 SHELL = {"shell", "bash"}
 SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
@@ -191,6 +195,8 @@ def compact_call(name: str | None, inp) -> dict:
         path = str(inp.get("filePath") or inp.get("file_path") or inp.get("notebook_path") or inp.get("path") or "")
         if path:
             c["path"] = path
+        if tool == "grep" and (inp.get("output_mode") or name == "Grep"):
+            c["mode"] = inp.get("output_mode") or "files_with_matches"  # Claude's default, unlike OpenCode's grep
         pt = inp.get("patchText") or inp.get("patch_text") or inp.get("patch") or ""
         files = re.findall(r"\*\*\* (?:Add|Update|Delete) File: (.+)", str(pt))
         if files:
@@ -210,11 +216,33 @@ def compact_call(name: str | None, inp) -> dict:
 
 
 def finish_call(c: dict, out: str, ok: bool) -> None:
-    """The output half: its size, success and the few facts the rules need."""
+    """The output half: size, success, listing/empty vs content evidence, and the few target facts the rules need."""
     out = out or ""
     c["out_len"] = len(out.encode())
     c["ok"] = bool(ok)
     tool, verb = c["tool"], c.get("verb", "")
+    if tool in FILE_READ or tool in SHELL:
+        text = out.strip()
+        if not text or re.fullmatch(r"(?:No (?:files|matches)(?: found)?[.!]?|Found 0 (?:files|matches)|\(no output\))", text, re.I):
+            c["read_result"] = "empty"
+        elif tool in FILE_LIST or re.search(r"^Read directory\b|<type>directory</type>", text):
+            c["read_result"] = "listing"
+        elif tool in ("read", "view") and re.search(r"^Read file\b|<type>file</type>", text):
+            c["read_result"] = "content"
+        elif tool == "grep":
+            # A native Claude Grep result can be names or counts. OpenCode's grep returns numbered matching lines.
+            if c.get("mode") in ("files_with_matches", "count") or re.match(r"Found \d+ files?\b", text):
+                c["read_result"] = "listing"
+            else:
+                c["read_result"] = "content"
+        if tool in SHELL:
+            # git grep REV -- . / recursive grep have no source filename in argv. Keep ONLY the paths of observed
+            # numbered code hits / diff headers, not the output text. Reader/mode checks still happen in shell_kind.
+            paths = re.findall(r"(?m)^(?:[^:\n ]+:)?([^:\n]+\.\w+):\d+[:-]", out)
+            paths += [b for _a, b in re.findall(r"(?m)^diff --git a/(.+?) b/(.+)$", out)]
+            paths = sorted({p for p in paths if SRC_EXT.search(p) or DOC_RX.search(p)})
+            if paths:
+                c["shown_paths"] = paths
     if tool == "wf.node" and verb == "read" and out.startswith("[name:"):
         # a read from the note's head: '[name: not editable] [ap:X] TITLE …' (a windowed read starts mid-note)
         c["head"] = out[:300]
@@ -628,25 +656,277 @@ def path_kind(path: str) -> str:
     return "other"
 
 
-# Shell commands are the heuristic part: a write is recognised by a redirect/copy/tee target inside a repository, or
-# an in-place sed/perl/git apply/python write run from a repository folder; a read by a read verb (cat, sed -n, grep,
-# rg, awk, git show/diff …) given an explicit repository source path. Quoted strings and heredoc bodies are blanked
-# first, so `awk 'NR>=4990'` is no redirect; checksums, counts and `git diff --stat` are not reads.
+# Shell commands remain heuristic, always flagged at B1. Write parsing blanks quotes/heredocs so awk comparisons
+# aren't redirects. Read parsing keeps quoted file arguments and inspects Python -c/heredoc bodies without running
+# them: paths must feed a file-content read and that content must reach print/stdout (not just a count/hash/listing).
 SH_WRITE_RX = re.compile(r"(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-pi|git\s+(?:apply|checkout\s+--|restore|am)\b|patch\s+-p)"
                          r"|\bwrite_text\(|\.write\(|open\([^)]*['\"][wa]b?\+?['\"]")
 SH_REDIRECT_RX = re.compile(r"(?<![0-9&])>>?\s*([^\s;&|<>]+)")
 SH_COPY_RX = re.compile(r"(?:^|[;&|]\s*)(?:cp|mv|install|rsync)\s+(?:-\S+\s+)*\S+\s+(\S+)")
 SH_TEE_RX = re.compile(r"\btee\s+(?:-a\s+)?(\S+)")
-SH_READ_RX = re.compile(r"(?:^|[;&|(]\s*|\$\()(?:cat|sed\s+-n|grep|rg|awk|nl|less|git\s+(?:show|grep|diff|"
-                        r"blame|log\s+-p)|ast\.parse|read_text)\b|\bast\.parse\(|\.read_text\(")
 SH_TEST_RX = re.compile(r"run_tests\.py|pytest|py_compile|npm\s+(?:run\s+)?test|node\s+--test|build_agent_kit\.py\s+--check")
 SH_DELEGATE_RX = re.compile(r"oc_seat\.sh|oc\.sh\s+seat")
 SH_PROBE_RX = re.compile(r"^\s*(?:cd\s+\S+\s*&&\s*)?(?:pwd|git\s+(?:status|rev-parse|branch|log|ls-remote|remote)|ls)\b")
 SH_GIT_COMMIT_RX = re.compile(r"\bgit\s+(?:add|commit)\b")
+PYTHON_RX = re.compile(r"(?:.*/)?python(?:3(?:\.\d+)?)?(?:\.exe)?$")
+HEREDOC_RX = re.compile(r"(?m)^([^\n]*?)<<-?\s*(['\"]?)(\w+)\2([^\n]*)\n(.*?)^\t*\3[ \t]*$", re.S)
 
 
-def shell_kind(cmd: str, workdir: str) -> tuple[str, str]:
-    """(category, note) for one shell command: delegate | src-edit? | scratch | test | src-read? | probe | other."""
+def shell_argv(words: list[str]) -> list[str]:
+    """Unwrap timeout/env/command prefixes, without interpreting assignments or executing anything."""
+    words = words[:]
+    while words:
+        name = words[0].rsplit("/", 1)[-1]
+        if name == "timeout":
+            words.pop(0)
+            while words and words[0].startswith("-"):
+                option = words.pop(0)
+                if option in ("-k", "--kill-after", "-s", "--signal") and words:
+                    words.pop(0)
+            if words:
+                words.pop(0)  # duration
+        elif name == "env":
+            words.pop(0)
+            while words and (words[0].startswith("-") or "=" in words[0]):
+                option = words.pop(0)
+                if option in ("-u", "--unset", "-C", "--chdir") and words:
+                    words.pop(0)
+        elif name == "command":
+            words.pop(0)
+        else:
+            break
+    return words
+
+
+def shell_commands(cmd: str) -> tuple[list[list[str]], list[str]]:
+    """Simple shell commands and inline Python bodies; never execute/eval shell or Python. Heredocs are not argv."""
+    scripts = []
+    bodies = {}
+    summaries = {"cmp", "wc", "stat", "ls", "sha256sum", "md5sum"}
+
+    def heredoc(m):
+        marker = f"__OC_HEREDOC_{len(bodies)}__"
+        bodies[marker] = m[5]
+        return m[1] + " " + marker + m[4]  # retain the header's pipe/redirect; its body is not shell argv
+
+    bare = HEREDOC_RX.sub(heredoc, cmd)
+    try:
+        lex = shlex.shlex(bare, posix=True, punctuation_chars=";&|()\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        commands, pipeline, words = [], [], []
+        hidden = 0
+
+        def flush():
+            if words:
+                pipeline.append(words[:])
+                words.clear()
+            # A source stream consumed by a checksum/comparison/count never reaches the model as source.
+            consumer = shell_argv(pipeline[-1]) if pipeline else []
+            if consumer and consumer[0].rsplit("/", 1)[-1] not in summaries:
+                commands.extend(pipeline)
+            pipeline.clear()
+
+        for word in lex:
+            if hidden:
+                hidden += word.count("(") - word.count(")") if all(ch in "()" for ch in word) else 0
+                continue
+            consumer = shell_argv(words) if word == "(" else []
+            if consumer and consumer[0].rsplit("/", 1)[-1] in summaries:
+                hidden = 1  # cmp <(git diff ...) exposes comparison results, not the nested diff
+                continue
+            if word and all(ch in ";&|()\n" for ch in word):
+                if word == "|":
+                    if words:
+                        pipeline.append(words[:])
+                        words.clear()
+                else:
+                    flush()
+            else:
+                words.append(word)
+        flush()
+    except ValueError:
+        return [], scripts
+    commands = [shell_argv(w) for w in commands]
+    commands = [w for w in commands if w]
+    for words in commands:
+        if PYTHON_RX.fullmatch(words[0]):
+            scripts.extend(bodies[w] for w in words if w in bodies)
+            if "-c" in words:
+                n = words.index("-c")
+                if n + 1 < len(words):
+                    scripts.append(words[n + 1])
+    return commands, scripts
+
+
+def python_source_read(script: str, resolve) -> tuple[str, str]:
+    """Conservative literal/data-flow trace for printed Python file windows (Path.read_text, open().read/readlines).
+
+    Values carry literal path candidates separately from source text. Loops/containers, line slices, joins and f-strings
+    preserve text; len/hash/AST summaries don't become source. Unsupported output transforms or dynamic read paths
+    produce an uncertain candidate, not a guessed B1. Dynamic conditional output is uncertain too; literal false
+    branches don't expose source. This is deliberately not a Python interpreter.
+    """
+    if not re.search(r"\.(?:read_text|read|readlines)\s*\(", script) or not re.search(r"\bprint\s*\(|stdout|stderr", script):
+        return "", ""
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError, RecursionError):
+        if re.search(r"read_text\(|\.read(?:lines)?\(", script) and re.search(r"print\(|stdout", script):
+            return "src-read-unknown", "unparsed Python file read/output"
+        return "", ""
+    env = {}
+    shown = set()
+    conditional = 0
+    empty = (set(), set())
+
+    def merge(values):
+        vals = list(values)
+        return (set().union(*(v[0] for v in vals)), set().union(*(v[1] for v in vals))) if vals else empty
+
+    def bind(target, value):
+        if conditional:
+            value = set(), ({"?"} if value[1] else set())
+        for name in ast.walk(target):
+            if isinstance(name, ast.Name):
+                env[name.id] = value
+
+    def value(node):
+        if isinstance(node, ast.Constant):
+            return ({node.value}, set()) if isinstance(node.value, str) else empty
+        if isinstance(node, ast.Name):
+            return env.get(node.id, empty)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
+            left, right = value(node.left), value(node.right)
+            if left[1] or right[1]:
+                return set(), left[1] | right[1]  # source-derived text isn't a literal filename
+            literals = {(a.rstrip("/") + "/" + b.lstrip("/")) if isinstance(node.op, ast.Div) else a + b
+                        for a in left[0] for b in right[0]}
+            return literals, left[1] | right[1]
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            for gen in node.generators:
+                bind(gen.target, value(gen.iter))
+            return value(node.value) if isinstance(node, ast.DictComp) else value(node.elt)
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+            receiver = value(node.func.value) if isinstance(node.func, ast.Attribute) else empty
+            args = merge(value(a) for a in node.args)
+            if name in ("Path", "open"):
+                return args[0], set()
+            if name == "cwd" and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "Path":
+                return {resolve(".")}, set()
+            if name in ("read_text", "read", "readlines"):
+                paths = receiver[0]
+                src = {resolve(p) for p in paths if path_kind(resolve(p)) == "repo-src" and SRC_EXT.search(p)}
+                return set(), src or ({"?"} if not paths else set())
+            if name in ("len", "hash", "sum", "any", "all", "index", "rindex", "find", "rfind", "count") or name.startswith(("sha", "md5")) \
+                    or name in ("digest", "hexdigest", "stat", "exists", "parse"):
+                return empty
+            combined = merge((receiver, args))
+            if name == "print" or (name == "write" and isinstance(node.func, ast.Attribute)
+                                   and ast.unparse(node.func.value) in ("sys.stdout", "sys.stderr")):
+                shown.update({"?"} if conditional and args[1] else args[1])
+                return empty
+            if name in ("splitlines", "split", "join", "strip", "rstrip", "lstrip", "items", "keys", "values",
+                        "enumerate", "list", "tuple", "sorted", "str", "format"):
+                return combined
+            return set(), ({"?"} if combined[1] else set())  # an unknown call's string arguments aren't its return path
+        if isinstance(node, ast.Attribute):
+            return empty  # .name/.suffix etc. are metadata, not file contents
+        if isinstance(node, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
+            return empty  # booleans/comparisons of text are not that text
+        return merge(value(child) for child in ast.iter_child_nodes(node))
+
+    def walk(nodes):
+        nonlocal conditional
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                v = value(node.value)
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    bind(target, v)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                bind(node.target, value(node.iter))
+                walk(node.body)
+                walk(node.orelse)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    v = value(item.context_expr)
+                    if item.optional_vars:
+                        bind(item.optional_vars, v)
+                walk(node.body)
+            elif isinstance(node, ast.If):
+                if isinstance(node.test, ast.Constant):
+                    walk(node.body if node.test.value else node.orelse)
+                else:
+                    conditional += 1
+                    walk(node.body)
+                    walk(node.orelse)
+                    conditional -= 1
+            elif isinstance(node, ast.Expr):
+                value(node.value)
+
+    walk(tree.body)
+    sources = shown - {"?"}
+    if sources:
+        return "src-read?", f"Python prints source {sorted(sources)[0][-60:]}"
+    return ("src-read-unknown", "Python file output has a dynamic path, condition or unsupported transform") if shown else ("", "")
+
+
+def shell_source_read(commands: list[list[str]], resolve, shown_paths: tuple[str, ...]) -> tuple[str, str]:
+    """Content readers with explicit source arguments or observed code-hit/diff paths; never listing/count modes."""
+    uncertain = ("", "")
+    for words in commands:
+        if not words:
+            continue
+        name = words[0].rsplit("/", 1)[-1].removesuffix(".exe")
+        args = words[1:]
+        if name == "git":
+            if args[:1] == ["-C"] and len(args) > 2:
+                folder, args = args[1], args[2:]
+                local_resolve = lambda p: folder.rstrip("/") + "/" + p
+            else:
+                local_resolve = resolve
+            if not args or args[0] not in ("show", "diff", "grep", "blame", "log"):
+                continue
+            name, args = args[0], args[1:]
+            if name == "log" and "-p" not in args:
+                continue
+            if any(a.split("=", 1)[0] in ("--stat", "--shortstat", "--numstat", "--name-only", "--name-status",
+                                          "--summary", "--check", "--exit-code", "--quiet", "-s") for a in args):
+                continue
+        else:
+            local_resolve = resolve
+            if name not in ("cat", "sed", "grep", "rg", "awk", "nl", "less", "head", "tail"):
+                continue
+        if name in ("grep", "rg") and any(a in ("--files", "--files-with-matches", "--files-without-match", "--count",
+                                               "--count-matches", "--quiet") or re.fullmatch(r"-[^-]*[lLcq][^-]*", a)
+                                               for a in args):
+            continue
+        # sed/awk/grep's program/pattern is not a filename. Quoted paths remain intact after shlex.
+        candidates = [a for a in args if not a.startswith("-")]
+        if name in ("sed", "awk", "grep", "rg") and candidates:
+            candidates = candidates[1:]
+        for arg in candidates + list(shown_paths):
+            if name == "show" and ":" in arg and not re.match(r"^[A-Za-z]:[/\\]", arg):
+                arg = arg.split(":", 1)[1]  # git show REV:path
+            p = local_resolve(arg)
+            if path_kind(p) == "repo-src" and SRC_EXT.search(p):
+                return "src-read?", f"shell read {p[-60:]}"
+        if name in ("grep", "rg") and not shown_paths and any(
+                path_kind(local_resolve(p)) == "repo-src" and not SRC_EXT.search(p) for p in candidates):
+            uncertain = "src-read-unknown", "shell content search has no observed or explicit source-file path"
+    return uncertain
+
+
+# @beacon[
+#   id=oc-telemetry@shell_kind,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Memoized shell classification without execution: quoted source arguments, observed git-grep/diff paths (timeout/env wrappers too) and printed Python file windows are heuristic reads; listings/counts/comparisons/docs/scratch aren't. Opaque output stays uncertain; tool edits outrank shell writes.,
+# ]
+@lru_cache(maxsize=4096)
+def shell_kind(cmd: str, workdir: str, shown_paths: tuple[str, ...] = ()) -> tuple[str, str]:
+    """(category, note) for a shell command; source reads/writes are heuristic, opaque Python output is uncertain."""
     c = cmd or ""
     m = re.match(r"\s*cd\s+(\S+)", c)
     cwd = (m.group(1).strip("'\"") if m else "") or workdir or ""
@@ -676,22 +956,32 @@ def shell_kind(cmd: str, workdir: str) -> tuple[str, str]:
     heredoc_cat = re.search(r"cat\s+>>?\s*(\S+)\s*<<", c)
     if heredoc_cat and path_kind(resolve(heredoc_cat.group(1))) == "scratch":
         return "scratch", "scratch script written"
+    commands, scripts = shell_commands(c)
+    if any((PYTHON_RX.fullmatch(words[0]) or words[0].rsplit("/", 1)[-1] in ("pytest", "npm", "node")
+            or words[0].endswith("run_tests.py")) and SH_TEST_RX.search(" ".join(words)) for words in commands):
+        # Numbered test diagnostics can look like grep hits. A runner plus tail/cat of its log isn't source recon.
+        return "test", ""
+    uncertain = ("", "")
+    for script in scripts:
+        kind, note = python_source_read(script, resolve)
+        if kind == "src-read?":
+            return kind, note
+        if kind:
+            uncertain = kind, note
+    kind, note = shell_source_read(commands, resolve, shown_paths)
+    if kind:
+        return kind, note
+    if uncertain[0]:
+        return uncertain
     if SH_TEST_RX.search(c):
         return "test", ""
-    reads = re.sub(r"git\s+diff\s+[^;&|]*--(?:stat|name-only|check|exit-code|quiet)[^;&|]*", " ", bare)
-    reads = re.sub(r"\b(?:sha256sum|md5sum|cmp|stat|ls|wc)\b[^;&|]*", " ", reads)
-    if SH_READ_RX.search(reads):
-        paths = [resolve(t) for t in re.findall(r"(?<![\w>=])((?:/|\.{0,2}/?)?[\w./-]+\.\w{1,5})\b", reads)]
-        src = [p for p in paths if path_kind(p) == "repo-src" and SRC_EXT.search(p)]
-        if src:
-            return "src-read?", f"shell read {src[0][-60:]}"
     if SH_PROBE_RX.search(c) or SH_GIT_COMMIT_RX.search(c):
         return "probe", ""
     return "other", ""
 
 
 def base_category(c: dict) -> tuple[str, str]:
-    """The context-free category of one call: src-read · src-read? · src-edit · src-edit? · doc-read · wf-read ·
+    """The context-free category of one call: src-read · src-read? · src-read-unknown · src-edit · src-edit? · doc-read · wf-read ·
     wf-mut (resolved by target in classify) · test · probe · scratch · delegate · ctx · other."""
     tool = c["tool"]
     if tool == "context_status":
@@ -715,8 +1005,12 @@ def base_category(c: dict) -> tuple[str, str]:
             return "wf-mut", ""
         return "wf-read", ""
     if tool in FILE_READ:
+        if not c.get("ok", True) or c.get("read_result") in ("empty", "listing") or tool in FILE_LIST:
+            return "probe", "no source contents (failed/empty read or names only)"
         path = c.get("path", "")
         k = path_kind(path)
+        if tool in ("read", "view") and k == "repo-src" and c.get("read_result") != "content" and not SRC_EXT.search(path):
+            return "probe", "directory or unrecognised file type (no source-content evidence)"
         return {"repo-src": ("src-read", path[-60:]), "repo-doc": ("doc-read", path[-60:]),
                 "scratch": ("scratch", "")}.get(k, ("other", path[-60:]))
     if tool in FILE_EDIT:
@@ -727,7 +1021,10 @@ def base_category(c: dict) -> tuple[str, str]:
             return "src-edit", (paths[0] if paths else "")[-60:]
         return "scratch", "scratch write"
     if tool in SHELL:
-        return shell_kind(c.get("cmd", ""), c.get("wd", ""))
+        kind, note = shell_kind(c.get("cmd", ""), c.get("wd", ""), tuple(c.get("shown_paths", [])))
+        if kind in ("src-read?", "src-read-unknown") and (not c.get("ok", True) or c.get("read_result") == "empty"):
+            return "probe", "no source contents returned"
+        return kind, note
     return "other", tool
 
 
@@ -740,12 +1037,14 @@ REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
 #   id=oc-telemetry@classify,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One call's telemetry category in context (target-based, never keywords): a Workflowy mutation is a report write when its target is own (socket, job root, created children, socket/leg/human-account/register titles), delegation for a helper socket, else real work; source vs doc vs scratch by path; shell by parsing (base_category, shell_kind).,
+#   comment=Target-based telemetry: own-subtree mutations are reports and helper sockets are delegation; file reads require source contents (not empty searches/listings), docs/scratch stay separate, shell/Python reads use flagged parsing and observed code paths (base_category, shell_kind).,
 # ]
 def classify(c: dict, ctx: dict) -> tuple[str, str]:
     """One call's category in its context: a Workflowy mutation is report writing when its target is the worker's own
     (the socket, the leg's job root, what they created, a node titled as a socket / leg / human account / register),
-    delegation when it is a helper's socket, and real work otherwise; a read of a helper's socket is its result."""
+    delegation when it is a helper's socket, and real work otherwise; a read of a helper's socket is its result.
+    Source reads exclude listings/empty results; parsed shell/Python output and observed code paths stay heuristic
+    or uncertain, never confused with test-runner diagnostics."""
     cat, note = base_category(c)
     h = c.get("h", {})
     if c["tool"].startswith("wf.") and c.get("verb") in ("read", "point.read", "search") \
@@ -829,9 +1128,10 @@ def point(call: tuple | None, how: str = "") -> dict | None:
 #   id=oc-telemetry@analyze_segment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Places one job segment's boundaries from its classified calls: first source read (shell-parsed flagged), first real edit (tool edits outrank shell parsing), first own write after the last file edit (earlier report writes flagged, the prep gap kept); growth by activity, largest items, helper notes.,
+#   comment=Places job boundaries: first source contents (shell-parsed flagged; uncertain earlier output flagged without guessing), first real edit (tools outrank shell), first own write after the last file edit (earlier reports flagged); prep gap, activity growth, largest items and helpers.,
 # ]
 def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> dict:
+    """Place boundaries from classified calls, retaining uncertain earlier source candidates as review flags."""
     seg = {"index": None, "start_idx": steps[a]["i"], "end_idx": steps[b - 1]["i"], "follow_up": a > 0,
            "t_start": steps[a]["t"], "t_end": max(s["t"] for s in steps[a:b]) or steps[a]["t"],
            "flags": [], "categories": {}}
@@ -884,6 +1184,10 @@ def analyze_segment(steps: list[dict], a: int, b: int, ctx: dict, sid: str) -> d
     elif b2:
         b1, b1_how = b2, "= first edit"
         flags.append((NOTE, "no_read_before_edit", "no source read before the first edit (source recon phase empty)"))
+    for candidate in calls:
+        if candidate[3] == "src-read-unknown" and candidate[0] <= (b1[0] if b1 else b2i):
+            flags.append((REVIEW, "b1_uncertain", f"possible earlier source output at #{candidate[0]} ({candidate[4]}); "
+                                                "B1 is not guessed from an opaque command"))
     reports = [c for c in calls if c[3] == "report"]
     file_edits = [c for c in calls if c[3] in ("src-edit", "src-edit?")]
     last_edit = file_edits[-1][0] if file_edits else (b2[0] if b2 else -1)

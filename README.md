@@ -157,6 +157,10 @@ database with `mode=ro`, native transcripts); **no Workflowy calls**.
 Context is occupancy in **KT** (input + cache read + cache write of the response issuing the boundary call):
 start-up = at the first source read, edit@ = the first real edit, report@ = the first write to the worker's own
 socket subtree after its last file edit. Minutes are loading / source recon / implementation / finalization.
+Source means contents, not glob/ls/find filenames, directory listings or empty/failed searches. Printed Python
+`-c`/heredoc file windows (including guarded output), `git show REV:path` and observed `git grep` code hits
+(timeout/env wrappers included) count at the issuing call. Shell-derived boundaries remain ⚑; unresolved content
+searches, dynamic Python paths/conditions or unsupported output transforms get `b1_uncertain` without guessing B1.
 A follow-up job in the same session shows `carried` context, never start-up. ⚑ counts review flags (a boundary
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
 (`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
@@ -164,9 +168,9 @@ flag. `--json` is the same data, one record per segment plus a roll-up (schema `
 Only implementers are classified; other roles are listed as not supported yet. Roles come from the session title,
 the socket's title or its `session_role:` line; a leg's job root from its socket's first paragraph.
 Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
-reads only new messages: a whole program takes ~1 s uncached, well under 0.5 s cached. Rules and evidence: the
+reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
-(frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze`, see the test's docstring).
+(frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
 
 ## Quick-run model selection
 
