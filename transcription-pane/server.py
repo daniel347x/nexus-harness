@@ -52,6 +52,7 @@ from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCod
 from claude_live import ClaudeFacade  # noqa: E402
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
+from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
@@ -66,6 +67,7 @@ TOOL_SELECTION_LIMIT = 32 * 1024
 TOOL_UPSTREAM_LIMIT = 16 * 1024 * 1024
 TOOL_PART_LIMIT = 8 * 1024 * 1024
 _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
+_opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
@@ -400,7 +402,7 @@ def tool_backend_json(path):
 #   id=opc-pane@ToolMailbox,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One source-discriminated held-call mailbox: native reader witnesses and unchanged OpenCode association, shared click/close revisions and bounded selected reads without body caching.,
+#   comment=One held-call mailbox for CodeNomad and both pane viewers: reader-owned Claude/OpenCode witnesses share click/close revisions and the unchanged bounded selected-record reader, never bodies.,
 # ]
 class ToolMailbox:
     def __init__(self):
@@ -543,6 +545,43 @@ class ToolMailbox:
                 self.revision += 1
                 self.association_cache = None
                 return {"epoch": self.epoch, "revision": self.revision, "selection": copy.deepcopy(selected)}
+
+    # @beacon[
+    #   id=opc-pane@ToolMailbox.accept_opencode,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Pane OpenCode Inspect revalidates server-owned session/message/tool facts outside the mailbox lock; shared Close, revision and deliberate-click watermark win over late validation.,
+    # ]
+    def accept_opencode(self, d, reader):
+        fields = {"schemaVersion", "backend", "id", "messageId", "partIndex", "callRef", "fileEpoch",
+                  "selectorId", "sequence", "observedAt"}
+        from opencode_programs import SESSION_ID
+        if (not isinstance(d, dict) or set(d) != fields or type(d.get("schemaVersion")) is not int or
+                d["schemaVersion"] != 1 or d.get("backend") != "opencode" or
+                not isinstance(d.get("id"), str) or SESSION_ID.fullmatch(d["id"]) is None or
+                any(not safe_ref(d.get(k)) for k in ("messageId", "callRef", "fileEpoch", "selectorId")) or
+                type(d.get("partIndex")) is not int or not 0 <= d["partIndex"] <= 2**53 - 1):
+            raise ReaderError(400, "schema", "invalid OpenCode Inspect object or fields")
+        seq, observed, selector = d["sequence"], d["observedAt"], d["selectorId"]
+        if (type(seq) is not int or not 1 <= seq <= 2**53 - 1 or type(observed) is not int or
+                not 0 < observed <= min(2**53 - 1, (time.time() + 5) * 1000)):
+            raise ReaderError(400, "schema", "invalid OpenCode Inspect observation")
+        with self.lock:
+            epoch, revision = self.epoch, self.revision
+        selected = reader.witness(**{k: d[k] for k in ("id", "messageId", "partIndex", "callRef", "fileEpoch")})
+        selected.update(selectorId=selector, sequence=seq, observedAt=observed)
+        with self.lock:
+            self._check(epoch, revision)
+            if observed <= self.cleared_at:
+                raise ReaderError(409, "stale-epoch", "OpenCode Inspect was observed before Close; click again")
+            old_time, old_selector, old_seq = self.watermark
+            if observed < old_time or (observed == old_time and (selector != old_selector or seq <= old_seq)):
+                raise ReaderError(409, "stale-epoch", "stale OpenCode Inspect observation")
+            self.watermark = (observed, selector, seq)
+            self.selection = copy.deepcopy(selected)
+            self.revision += 1
+            self.association_cache = None
+            return {"epoch": self.epoch, "revision": self.revision, "selection": copy.deepcopy(selected)}
 
     def clear(self, epoch, revision):
         with self.lock:
@@ -851,11 +890,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    # @beacon[
+    #   id=opc-pane@Handler._json,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Serialize JSON and selected OpenCode tool envelopes without continuation fields; the operational state span is forwarded byte-for-byte for the existing inspector and raw Copy.,
+    # ]
     def _json(self, code: int, obj, cors: bool | str = False):
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
+            # Only the outer envelope is projected: a tool input key/string named
+            # providerState is ordinary recorded input and remains byte-identical.
+            fields = wire_members(obj.wire)
+            part_wire = ("{" + ",".join(json.dumps(k) + ":" + v for k, v in fields.items()
+                                         if k not in PROVIDER_FIELDS) + "}"
+                         if PROVIDER_FIELDS.intersection(fields) else obj.wire)
             text = json.dumps({k: v for k, v in obj.items() if k != "part"}, ensure_ascii=False, separators=(",", ":"))
-            text = text[:-1] + ',"part":' + obj.wire + '}'
+            text = text[:-1] + ',"part":' + part_wire + '}'
         else:
             text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
         self._send(code, text.encode("utf-8"), cors=cors)
@@ -1244,13 +1295,40 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar's OpenCode reads, same-origin GET only: /api/opencode/programs (program-tree rows), /api/opencode/glance?id=ses_… (one session's status and last few text messages) and /api/opencode/turns?id=ses_… (its first/last turn times, for the row times line and hover); bounded and validated, OpenCode's password stays server-side.,
+    #   comment=Same-origin OpenCode programs/glance/turns and full event rows via authenticated GETs; POST Inspect alone admits a reader-witnessed tool into the existing shared mailbox, never Send or control.,
     # ]
     def _opencode_route(self, path, query):
         try:
             self._claude_origin()
+            reader = getattr(self.server, "opencode_conversation", _opencode_conversation)
+            if path == "/api/opencode/inspect":
+                if self.command != "POST":
+                    raise ReaderError(405, "method", "OpenCode Inspect requires POST")
+                if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                    raise ReaderError(403, "origin", "pane same-origin JSON Inspect only")
+                d = self._bounded_json(TOOL_SELECTION_LIMIT)
+                return self._json(200, {"schemaVersion": 1, "backend": "opencode", "ok": True,
+                                        **_tools.accept_opencode(d, reader)})
             if self.command != "GET":
-                raise ReaderError(405, "method", "read-only OpenCode sidebar route")
+                raise ReaderError(405, "method", "read-only OpenCode route")
+            if path == "/api/opencode/events":
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
+                    if (set(q) - {"id", "fileEpoch", "cursor", "fromSeq"} or "id" not in q or
+                            any(len(v) != 1 or not v[0] for v in q.values())):
+                        raise ValueError()
+                    args = {k: v[0] for k, v in q.items()}
+                    if "fromSeq" in args:
+                        if re.fullmatch(r"[0-9]{1,16}", args["fromSeq"]) is None:
+                            raise ValueError()
+                        args["fromSeq"] = int(args["fromSeq"])
+                except ValueError:
+                    raise ReaderError(400, "schema", "invalid OpenCode events query schema") from None
+                result = reader.events(**args)
+                body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(body) > TOOL_PART_LIMIT:
+                    raise ReaderError(413, "response-limit", "OpenCode events exceed 8 MiB; not cropped")
+                return self._send(200, body)
             programs = getattr(self.server, "opencode_programs", _opencode_programs)
             if path == "/api/opencode/programs":
                 if query:
@@ -1271,6 +1349,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ReaderError(404, "missing", "unknown OpenCode sidebar route")
         except ReaderError as e:
             return self._json(e.code, {"schemaVersion": 1, "backend": "opencode", "status": e.status, "error": str(e)})
+        except ToolError as e:
+            return self._json(e.code, {"schemaVersion": 1, "backend": "opencode",
+                                     "status": {400: "schema", 403: "origin", 404: "missing", 409: "stale-epoch", 413: "response-limit"}.get(e.code, "read-failure"),
+                                     "error": str(e)})
+        except (OSError, ValueError, UnicodeError):
+            return self._json(502, {"schemaVersion": 1, "backend": "opencode", "status": "read-failure",
+                                    "error": "OpenCode conversation unavailable or unreadable"})
 
     # @beacon[
     #   id=opc-pane@Handler._usage_route,

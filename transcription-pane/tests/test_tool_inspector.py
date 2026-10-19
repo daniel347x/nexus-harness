@@ -198,6 +198,67 @@ class ClaudeMailboxTests(unittest.TestCase):
         self.assertFalse(first.is_alive() or other.is_alive())
         self.assertEqual(sorted(errors), [409, 409])  # both captured revision1 before Close
 
+    def test_all_three_admissions_share_watermark_revision_and_unchanged_read(self):
+        from test_opencode_conversation import SID, Wire
+        from opencode_conversation import OpenCodeConversation
+        wire=Wire(); reader=OpenCodeConversation(wire.request)
+        page=reader.events(id=SID,fromSeq=0)
+        call=next(r["calls"][0] for r in page["events"] if r["calls"])
+        click={"schemaVersion":1,"backend":"opencode","id":SID,"messageId":call["messageId"],
+               "partIndex":call["partIndex"],"callRef":call["callRef"],"fileEpoch":page["fileEpoch"],
+               "selectorId":"oc-viewer","sequence":1,"observedAt":1000001}
+        self.box.accept_claude(self.click,self.reader)
+        self.box.accept_opencode(click,reader)
+        self.assertEqual(self.box.revision,2)
+        self.assertEqual(self.box.selection["backend"],"opencode")
+        self.assertIsNone(self.box.selection["association"]["callId"])
+        def request(path):
+            data=wire.request(path,10,raw=True).decode()
+            body=pane.wire_members(data)["data"]
+            return pane.WireRecord(json.loads(body),body) if "/message/" in path else json.loads(body)
+        read=self.box.read_record(self.box.epoch,self.box.revision,request)
+        self.assertEqual(read["part"]["id"],"prt_real")
+        self.box.accept(selection(observedAt=1000002))
+        self.assertEqual(self.box.revision,3)
+        with self.assertRaises(pane.ReaderError): self.box.accept_opencode(click,reader)
+        self.box.accept_opencode({**click,"observedAt":1000003,"sequence":2},reader)
+        self.assertEqual(self.box.revision,4)
+        with self.assertRaises(pane.ReaderError): self.box.accept_claude(self.click,self.reader)
+        self.box.accept_claude({**self.click,"observedAt":1000004,"sequence":2},self.reader)
+        self.assertEqual(self.box.revision,5)
+        self.assertEqual(self.box.selection["backend"],"claude")
+
+    def test_opencode_close_newer_click_during_validation_and_cleared_at(self):
+        from test_opencode_conversation import SID, Wire
+        from opencode_conversation import OpenCodeConversation
+        for action in ("close","codenomad","claude","opencode"):
+            with self.subTest(action=action):
+                wire=Wire(); reader=OpenCodeConversation(wire.request)
+                page=reader.events(id=SID,fromSeq=0); call=next(r["calls"][0] for r in page["events"] if r["calls"])
+                click={"schemaVersion":1,"backend":"opencode","id":SID,"messageId":call["messageId"],
+                       "partIndex":call["partIndex"],"callRef":call["callRef"],"fileEpoch":page["fileEpoch"],
+                       "selectorId":"oc-viewer","sequence":1,"observedAt":1000001}
+                self.box=pane.ToolMailbox(); self.box.accept_claude(self.click,self.reader)
+                original=reader.witness
+                def during(**kwargs):
+                    value=original(**kwargs)
+                    if action=="close": self.box.clear(self.box.epoch,self.box.revision)
+                    elif action=="codenomad": self.box.accept(selection(observedAt=1000002))
+                    elif action=="claude": self.box.accept_claude({**self.click,"observedAt":1000002,"sequence":2},self.reader)
+                    else:
+                        with patch.object(reader,"witness",side_effect=original):
+                            self.box.accept_opencode({**click,"observedAt":1000002,"sequence":2},reader)
+                    return value
+                with patch.object(reader,"witness",side_effect=during), self.assertRaises(pane.ToolError):
+                    self.box.accept_opencode(click,reader)
+                self.assertEqual(self.box.revision,2)
+                if action=="close": self.assertIsNone(self.box.selection)
+                else: self.assertEqual(self.box.selection["observedAt"],1000002)
+        with patch.object(pane.time,"time",return_value=1000.004):
+            self.box.clear(self.box.epoch,self.box.revision)
+            with self.assertRaises(pane.ReaderError): self.box.accept_opencode({**click,"observedAt":1000003},reader)
+            self.assertIsNone(self.box.selection)
+
 
 class MailboxTests(unittest.TestCase):
     def setUp(self):

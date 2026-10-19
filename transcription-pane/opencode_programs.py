@@ -3,8 +3,8 @@
 The pane lists the OpenCode sessions that belong to a program (Conductors, seats, helpers, workers and the subagent
 children under them), so a mixed program reads as one tree beside its Claude Code sessions, and the freestanding quick
 workers and helpers a Manager starts with no program (stamped `quick`), which sit in the sidebar's quick-worker section
-beside the Claude ones. Warm forks and any other session are not listed. Reading a transcript stays CodeNomad's job: a
-glance is the session's status, outcome, model, cost and its last few text messages.
+beside the Claude ones. Warm forks and any other session are not listed. This module supplies glances (status, outcome,
+model, cost and the last few text messages); opencode_conversation supplies the full conversation rows separately.
 
 Every read goes through the pane server with OpenCode's Basic auth added here (never sent to the browser), with short
 timeouts and size bounds; the Claude rows never wait on it (the browser asks separately), and a failure is reported
@@ -45,26 +45,38 @@ SEAT_TITLE = re.compile(r"^\s*\[ap:([A-Z0-9]{6})\](?:-(\d{3}))?\s*▸\s*(⚡\s*q
 class Unavailable(Exception):
     """OpenCode did not answer usably (down, slow, refused, malformed or oversized)."""
 
+    def __init__(self, message, *, code=502, status="read-failure"):
+        super().__init__(message)
+        self.code, self.status = code, status
 
-def default_request(path: str, timeout: float):
-    """GET one OpenCode path with the server-side Basic auth → the unwrapped JSON (bounded read)."""
+
+# @beacon[
+#   id=opc-pane@default_request,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=One authenticated bounded OpenCode GET; parsed callers keep their envelope and raw=True retains the same response bytes for conversation snapshots.,
+# ]
+def default_request(path: str, timeout: float, *, raw=False):
+    """GET bounded JSON, or its exact bytes with raw=True, through the same server-held auth."""
     from oc_client import OPENCODE_BASE, auth_header  # the one OpenCode client: base URL + password
     req = urllib.request.Request(OPENCODE_BASE + path, method="GET",
                                  headers={"Authorization": auth_header(), "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(READ_LIMIT + 1)
+            body = resp.read(READ_LIMIT + 1)
     except urllib.error.HTTPError as e:
-        raise Unavailable(f"OpenCode GET {path.split('?', 1)[0]}: HTTP {e.code}") from None
+        raise Unavailable(f"OpenCode GET {path.split('?', 1)[0]}: HTTP {e.code}",
+                          code=404 if e.code == 404 else 502,
+                          status="missing" if e.code == 404 else "read-failure") from None
     except Exception as e:  # noqa: BLE001
         raise Unavailable(f"OpenCode unreachable: {str(e)[:160]}") from None
-    if len(raw) > READ_LIMIT:
-        raise Unavailable("OpenCode response exceeds 16 MiB; not cropped")
+    if len(body) > READ_LIMIT:
+        raise Unavailable("OpenCode response exceeds 16 MiB; not cropped", code=413, status="response-limit")
     try:
-        parsed = json.loads(raw) if raw else None
+        parsed = json.loads(body) if body else None
     except ValueError:
         raise Unavailable("OpenCode answered with invalid JSON") from None
-    return parsed
+    return body if raw else parsed
 
 
 def _core(value) -> str | None:
