@@ -235,5 +235,56 @@ class LaunchRoutes(unittest.TestCase):
         self.assertNotIn('launch', [m for m, _ in self.host.calls])
 
 
+class ListingHost(FakeHost):
+    """FakeHost plus the host inventory, so a fresh launch can be read back from the list."""
+    def call(self, method, **params):
+        if method == 'list':
+            self.calls.append((method, params))
+            return [dict(record) for record in self.records.values()]
+        return super().call(method, **params)
+
+
+class PhoneLaunchRoute(LaunchRoutes):
+    """The phone's ＋ New Manager reaches the desktop's own routes under /m's remote-origin policy."""
+    ORIGIN, AUTHORITY, LOGIN = 'https://pane.example.ts.net', 'pane.example.ts.net', 'dan@example.test'  # fixture only
+
+    def setUp(self):
+        super().setUp()
+        self.host = ListingHost()
+        self.reader.client = self.httpd.claude_launch_client = self.host
+
+    def phone(self, **extra):
+        return {'Host': self.AUTHORITY, 'Origin': self.ORIGIN, 'Tailscale-User-Login': self.LOGIN,
+                'Sec-Fetch-Site': 'same-origin', **extra}
+
+    def test_the_phone_origin_launches_through_the_desktop_route_and_lists_the_new_manager_before_any_message(self):
+        # Remote OFF: the Serve origin is refused like every other guarded route, nothing launches.
+        self.assertEqual(self.request('/api/claude/launch-defaults', headers=self.phone())[0], 403)
+        self.assertEqual(self.request('/api/claude/launch-manager', 'POST', self.body(), self.phone())[0], 403)
+        self.assertEqual(self.host.calls, [])
+        config = Path(self.temp.name) / 'pane-remote.json'
+        config.write_text(json.dumps({'origin': self.ORIGIN, 'login': self.LOGIN}), encoding='utf-8')
+        self.httpd.remote_origin_policy = server.load_remote_policy(config)
+        # Remote ON: the same policy as /m and its Send, wrong identity still refused.
+        self.assertEqual(self.request('/api/claude/launch-manager', 'POST', self.body(),
+                                      self.phone(**{'Tailscale-User-Login': 'someone@else.test'}))[0], 403)
+        status, defaults = self.request('/api/claude/launch-defaults', headers=self.phone())
+        self.assertEqual(status, 200, defaults)
+        self.assertTrue(defaults['name'].startswith('Manager-Session-'))
+        status, body = self.request('/api/claude/launch-manager', 'POST', self.body(), self.phone())
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body['executionId'], body['name'], body['sent']), ('cc-' + NEW, 'Manager-Session-183', False))
+        self.assertEqual([m for m, _ in self.host.calls].count('launch'), 1)
+        # The phone's own Manager list: the new conversation is there at once, named, with
+        # the identity a phone Send needs, though it has no transcript or message yet.
+        status, listed = self.request('/api/claude/sessions?role=Manager', headers=self.phone())
+        self.assertEqual(status, 200, listed)
+        row, = [r for r in listed['sessions'] if r['executionId'] == 'cc-' + NEW]
+        self.assertEqual((row['source'], row['role'], row['uuid'], row['generation'], row['title']),
+                         ('host', 'Manager', NEW, 1, 'Manager-Session-183'))
+        self.assertTrue(row['targetRef'] and row['sessionRef'])
+        self.assertEqual([s['label'] for s in row['scopes']], ['main'])
+
+
 if __name__ == '__main__':
     unittest.main()

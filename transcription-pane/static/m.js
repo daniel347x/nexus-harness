@@ -12,7 +12,7 @@ const phoneManager = (() => {
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
     refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null, refineViewMode:'context', refineViewSeq:0,
     // Tool reading preferences: page-local, defaults after every reload, as on the desktop.
-    toolView:{input:'readable',output:'readable'}, wrap:true,
+    toolView:{input:'readable',output:'readable'}, wrap:true, launch:null,
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
@@ -120,7 +120,7 @@ const phoneManager = (() => {
     $('state').dataset.busy=String(working);
     $('state').textContent=!t ? (state.selected ? '' : 'Tap a Manager to read it') :
       (t.lifecycle === 'sleeping' ? 'Sleeping · Send reconnects this Manager' : working ? 'Working' :
-        t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle || 'Observing')+
+        t.lifecycle === 'live' ? (live ? 'Live · idle' : 'Live') : t.lifecycle === 'pending' ? 'Getting ready · Send waits for it' : t.lifecycle || 'Observing')+
       (live?.settings_unverified && !live?.settings_mismatch ? ' · settings unverified (Send still goes through)' : '')+
       (live?.settings_mismatch ? ' · '+(live.settings_gate?.disclosure || live.settings_disclosure || 'settings differ; Re-check settings reads the applied values') : '');
     $('send').disabled=state.sending;
@@ -150,7 +150,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLoadManagers,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Cold-loads and completes the host Manager inventory cursor chain newest first; refresh/reissued handles rebind only the saved same execution and never wake or select a successor.,
+  //   comment=Cold-loads and completes the host Manager inventory cursor chain newest first; refresh/reissued handles rebind only the saved same execution and never wake or select a successor; a ＋ New Manager launch is adopted (selected) the moment the list carries it, read every second until then.,
   // ]
   async function phoneLoadManagers() {
     if (state.listBusy) return;
@@ -172,7 +172,8 @@ const phoneManager = (() => {
         state.target=null; state.chat=null; renderState(); notice('Selected Manager is unavailable; retrying the same execution.',true,'read-status');
       }
       if (!rows.size) notice('No host-registered Claude Code Managers found.',false,'list-status');
-      state.nextList=Date.now()+5000;
+      if (state.launch?.phase === 'waiting') adoptLaunched(rows);
+      state.nextList=Date.now()+(state.launch?.phase === 'waiting' ? 1000 : 5000);
     } catch (e) {
       notice('Managers unavailable: '+e.message+' · retrying',true,'list-status');
       state.nextList=RESYNC.has(e.code) ? 0 : Date.now()+2000;
@@ -675,7 +676,11 @@ const phoneManager = (() => {
     if (record.executionId !== t.executionId || record.uuid !== t.uuid || record.role !== 'Manager' || record.previousGeneration !== t.generation ||
         !Number.isSafeInteger(record.generation) || record.generation < t.generation || typeof record.targetRef !== 'string' || !record.targetRef)
       throw new Error('Reconnect identity/generation mismatch; message not sent');
-    let live={...t,...record,source:'host',capabilities:{...t.capabilities,...record.capabilities}};
+    return awaitReady({...t,...record,source:'host',capabilities:{...t.capabilities,...record.capabilities}},witness,original,'Connecting to '+t.title);
+  }
+  // Observes the Send's Manager until its native input is ready: after a reconnect, or while a
+  // Manager is still starting (a fresh ＋ New Manager). An edit or another Manager cancels the Send.
+  async function awaitReady(live, witness, original, label) {
     for (;;) {
       guard(witness,original);
       try {
@@ -683,11 +688,11 @@ const phoneManager = (() => {
         guard(witness,original);
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
         if (writable(live)) { state.target=live; renderState(data); state.nextList=0; return live; }
-        notice('Connecting to '+t.title+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send');
+        notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send');
       } catch (e) {
         guard(witness,original);
         if (REFUSED.has(e.status)) throw e;
-        notice('Connecting to '+t.title+': '+e.message+' · observing, no message sent');
+        notice(label+': '+e.message+' · observing, no message sent');
       }
       await delay(2000);
     }
@@ -696,7 +701,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable.,
+  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable.,
   // ]
   async function phoneSend() {
     $('draft').classList.remove('m-refined');
@@ -716,19 +721,20 @@ const phoneManager = (() => {
       guard(witness,original);
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('Host Manager authority missing');
       t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
+      if (!writable(t) && data.lifecycle === 'pending') t=await awaitReady(t,witness,original,'Waiting for '+t.title+' to be ready');
       if (!writable(t)) throw new Error(t.reconnectBlocked || 'Manager native input is not ready; draft kept');
       const recoveryNote=retainOriginal(original), messageUuid=crypto.randomUUID();
       if (read(KEYS.send+messageUuid) !== null) throw new Error('Message UUID already has a journal; nothing sent');
       op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},
         messageUuid,original,submitted,createdAt:Date.now(),state:'pending',witness,
-        ...(busy(data.liveState) ? {steer:true} : {})};
+        ...(busy(t.liveState) ? {steer:true} : {})};
       saveJournal(op);
       // No await between the durable readback, final input witness and the sole POST.
       guard(witness,original); posted=true;
       const reply=await request('/api/claude/send',{...identity(t),messageUuid,original,submitted,...(op.steer ? {steer:true} : {})});
       phoneApplyReceipt(op,reply);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
-      if (data.liveState?.settings_unverified && !data.liveState?.settings_mismatch) notice($('status').textContent+' · settings unverified (Send still goes through)');
+      if (t.liveState?.settings_unverified && !t.liveState?.settings_mismatch) notice($('status').textContent+' · settings unverified (Send still goes through)');
     } catch (e) {
       if (op) {
         op.state=!posted || REFUSED.has(e.status) ? 'refused' : 'uncertain';
@@ -850,6 +856,89 @@ const phoneManager = (() => {
   // ⋯ More: the rarely used actions in a small menu above the button row.
   function setMoreMenu(open) {
     $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
+  }
+  // ＋ New Manager: the desktop's New Manager (app.js openNewManager / launchNewManager /
+  // adoptLaunchedManager), phone-sized: the same defaults route, the same one launch request and
+  // reply checks, the same lost-reply rule. The new Manager is selected in the chip row as soon as
+  // the list carries it, before it has any message; the first Send waits for it to be ready.
+  const LAUNCH_MS=150000, LAUNCH_WATCH_MS=10*60*1000;
+  function newStatus(value, error=false) { notice(value,error,'new-status'); }
+  function newChoice() { text($('new-choice'),($('new-model').value.trim() || 'claude-opus-5-5')+' · '+($('new-effort').value || 'high')); }
+  function setNewForm(open) { $('new-form').hidden=!open; $('new').setAttribute('aria-expanded',String(open)); }
+  function renderNewManager() {
+    const launching=state.launch?.phase === 'launching';
+    $('new-start').disabled=launching; text($('new-start'),launching ? 'Starting…' : 'Start');
+    $('new').dataset.busy=String(!!state.launch);
+  }
+  async function phoneOpenNewManager() {
+    setMoreMenu(false); setNewForm(true);
+    if (state.launch) return; // its own status line is already saying how the launch goes
+    newStatus('A fresh conversation with today’s Manager prompt. '+(state.target ? state.target.title+' keeps running untouched; ' : '')+'nothing is sent.');
+    try {
+      const d=await request('/api/claude/launch-defaults');
+      if (!$('new-name').value) $('new-name').value=typeof d.name === 'string' ? d.name : '';
+      if (typeof d.model === 'string' && !$('new-model').dataset.chosen) $('new-model').value=d.model;
+      if (typeof d.effort === 'string' && !$('new-effort').dataset.chosen) $('new-effort').value=d.effort;
+    } catch (e) { if (!$('new-name').value) newStatus('Suggested name unavailable ('+e.message+'); type one, e.g. Manager-Session-183.',true); }
+    newChoice();
+  }
+  // @beacon[
+  //   id=opc-pane@phoneLaunchManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone ＋ New Manager Start: the desktop's exact POST /api/claude/launch-manager with a browser-allocated UUID (a repeat or lost reply answers the first launch, never a second conversation) and its reply checks; the current Manager and the draft are untouched, and the list then adopts the new Manager.,
+  // ]
+  async function phoneLaunchManager() {
+    if (state.launch?.phase === 'launching') return;
+    // Free entry: any model the host's own launch rule accepts (a new release needs no phone change).
+    const name=$('new-name').value.trim(), model=$('new-model').value.trim() || 'claude-opus-5-5', effort=$('new-effort').value || 'high';
+    if (!name) return newStatus('Type a name first, e.g. Manager-Session-183.',true);
+    $('new-name').blur();
+    const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};
+    state.launch=launch; renderNewManager();
+    newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
+    try {
+      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:LAUNCH_MS});
+      if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
+      launch.phase='waiting';
+      newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+' · selecting it…');
+    } catch (e) {
+      if (e.status === 502 || e.name === 'AbortError') {
+        // The request may be with the host already; the browser UUID makes a repeat harmless.
+        launch.phase='waiting';
+        newStatus('No reply yet ('+e.message+'). If the launch went through, '+name+' appears in the list and is selected automatically.');
+      } else {
+        launch.phase='failed';
+        newStatus('New Manager not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
+      }
+    }
+    if (launch.phase === 'failed' && state.launch === launch) state.launch=null;
+    renderNewManager();
+    if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
+  }
+  // @beacon[
+  //   id=opc-pane@phoneAdoptLaunched,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Selects a ＋ New Manager launch in the chip row the moment the Manager list carries it, before it has any message (Send then waits for it to be ready); choosing another Manager meanwhile wins, and a launch that ended or never appears says so.,
+  // ]
+  function adoptLaunched(rows) {
+    const launch=state.launch, row=rows.get('cc-'+launch.uuid);
+    if (!row) {
+      if (Date.now()-launch.started > LAUNCH_WATCH_MS) {
+        state.launch=null; renderNewManager();
+        newStatus(launch.name+' did not appear in the Manager list; check: bash scripts/claude_host.sh call list',true);
+      }
+      return;
+    }
+    state.launch=null; renderNewManager(); $('new-name').value='';
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state))
+      return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
+    if (state.selectionRevision !== launch.selectionRevision)
+      return newStatus(launch.name+' is in the Manager list; it was not selected because you chose another Manager.');
+    newStatus(''); setNewForm(false);
+    void selectManager(row.executionId);
+    notice(launch.name+' is selected'+(writable(row) ? ' and ready for your first message.' : ' · starting up; your first Send waits until it is ready.'));
   }
   function closeRefineView() {
     state.refineViewSeq++; $('refine-sheet').hidden=true; document.body.classList.remove('m-sheet-open');
@@ -1139,7 +1228,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings), ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1160,11 +1249,16 @@ const phoneManager = (() => {
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
     $('rv-close').addEventListener('click',closeRefineView);
-    // The menu closes on any tap outside it; Escape closes the menu, then the View.
+    $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
+    $('new-close').addEventListener('click',()=>setNewForm(false));
+    $('new-form').addEventListener('submit',event=>{event.preventDefault(); void phoneLaunchManager();});
+    for (const id of ['new-model','new-effort']) for (const kind of ['input','change'])
+      $(id).addEventListener(kind,()=>{$(id).dataset.chosen='1'; newChoice();});
+    // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-sheet').hidden) closeRefineView();
+      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -1185,7 +1279,7 @@ const phoneManager = (() => {
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,state};
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,state};
 })();
 
 phoneManager.start();

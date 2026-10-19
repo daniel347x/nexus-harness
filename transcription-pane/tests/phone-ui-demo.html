@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|context|programs|programs-max|programs-collapsed|programs-running -->
+     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -80,22 +80,28 @@
     if(${JSON.stringify(shot)}==='chat-board')events.push(
       ev(12,'user','Knight to f3.\\n\\n🇧8️⃣🇨6️⃣ 🐴'),
       ev(13,'assistant','Both moves check out: **2. Nf3 Nc6**. White to move.\\n\\n\`\`\`fen\\nr1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\\nb8c6\\n\`\`\`\\n\\n**Moves:** 1. e4 e5 2. Nf3 Nc6'));
-    window.demo={store,A,B,C,calls,events,usage};
+    // ＋ New Manager: a launch is listed at once, still starting, with no message yet.
+    const launched=[],managers=()=>[A,B,C,...launched];
+    window.demo={store,A,B,C,calls,events,usage,launched};
     window.fetch=async(url,options={})=>{url=String(url);
       if(url==='https://openrouter.ai/api/v1/chat/completions')return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Please also show the running programs on the phone, read-only, as a second view.'}}]}));
       const u=new URL(url,'http://phone.fixture/'),q=Object.fromEntries(u.searchParams);let data;
-      if(u.pathname==='/api/claude/sessions')data=env({sessions:[A,C,B],hasMore:false,status:'complete'});
+      if(u.pathname==='/api/claude/sessions')data=env({sessions:[...launched,A,C,B],hasMore:false,status:'complete'});
+      else if(u.pathname==='/api/claude/launch-defaults')data=env({name:'Manager-Session-196',model:'claude-opus-5-5',effort:'high'});
+      else if(u.pathname==='/api/claude/launch-manager'){const b=JSON.parse(options.body);
+        launched.push({...row(b.nativeUuid,b.name,now,'pending'),state:'initializing',capabilities:{nativeInput:false,controls:false,reconnect:false}});
+        data=env({executionId:'cc-'+b.nativeUuid,uuid:b.nativeUuid,name:b.name,generation:1,state:'initializing',hostStarted:false,alreadyLaunched:false,warnings:[],sent:false});}
       else if(u.pathname==='/api/usage')data=usage;
-      else if(u.pathname==='/api/claude/events'){const t=[A,B,C].find(t=>t.sessionRef===q.sessionRef);
+      else if(u.pathname==='/api/claude/events'){const t=managers().find(t=>t.sessionRef===q.sessionRef);
         data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:1,fileEpoch:'epoch',
-          events:q.cursor||q.fromSeq?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
+          events:q.cursor||q.fromSeq||launched.includes(t)?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
       else if(u.pathname==='/api/claude/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
         data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputAvailability:'stored',outputAvailability:c.output===null?'missing':'stored',
           inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true,
           time:now-180,resultTime:c.status==='pending-or-missing'?null:now-97});}
-      else if(u.pathname==='/api/claude/state'){const t=[A,B,C].find(t=>t.executionId===q.executionId);
+      else if(u.pathname==='/api/claude/state'){const t=managers().find(t=>t.executionId===q.executionId);
         data=env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:t.uuid,source:'host',role:'Manager',capabilities:t.capabilities,lifecycle:t.lifecycle,
-          liveState:{native_session_state:'running',primary_turn_open:true}});}
+          liveState:launched.includes(t)?{native_session_state:'idle',primary_turn_open:false}:{native_session_state:'running',primary_turn_open:true}});}
       else if(u.pathname==='/api/claude/context'){const prose=events.filter(e=>e.text).map(e=>(e.kind==='user'?'[USER]':'[ASSISTANT]')+'\\n'+e.text);
         data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,turns:prose.length,text:prose.join('\\n\\n---\\n\\n')});}
       else throw new Error('offline fixture: '+url);
@@ -175,6 +181,13 @@
     box.setSelectionRange(box.value.indexOf('please'),box.value.indexOf('\n\nThen'));await api.refineView();
     check('view rendered',!!d.querySelector('#m-rv-body .rv-history .rv-text')&&!!d.querySelector('#m-rv-body .rv-after .rv-text'));
     if(shot==='refine-view-prompt'){d.querySelector('#m-rv-body .rv-switch [data-mode="prompt"]').click();await sleep(30);check('prompt shown',!d.querySelector('#m-rv-body .rv-prompt').hidden);}
+  }
+  if(shot.startsWith('new-manager')){
+    el('new').click();check('New Manager form open with its defaults',await until(()=>!el('new-form').hidden&&el('new-name').value==='Manager-Session-196'));
+    if(shot==='new-manager-options'){el('new-options').open=true;await sleep(30);}
+    if(shot==='new-manager-started'){el('new-start').click();
+      check('the new Manager is selected in the chip row before any message',await until(()=>el('managers').querySelector('[aria-pressed="true"]')?.textContent==='Manager-Session-196'&&
+        el('new-form').hidden&&el('read-status').textContent.startsWith('No prose messages')));}
   }
   if(shot==='context'){
     el('view-context').click();

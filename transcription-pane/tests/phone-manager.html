@@ -28,7 +28,9 @@
         event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
-      readouts:{},contextReads:[],usageReads:[],usage:null};
+      readouts:{},contextReads:[],usageReads:[],usage:null,launches:[],
+      // ＋ New Manager: the host lists a fresh launch at once, still starting and with no message yet.
+      newRow:(uuid,name)=>({...row(uuid,name,'2026-10-19T04:00:00Z','pending'),state:'initializing',capabilities:{nativeInput:false,controls:false,reconnect:false}})};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -50,7 +52,8 @@
             throw new DOMException('fixture site quota exceeded','QuotaExceededError');fixture.store.set(k,String(v));},
         removeItem:k=>fixture.store.delete(k)}});
       const env=x=>({schemaVersion:1,backend:'claude',...x});
-      const target=q=>[fixture.A,fixture.B].find(t=>t.executionId===q.executionId);
+      const managers=()=>[fixture.A,fixture.B,...fixture.launched||[]];
+      const target=q=>managers().find(t=>t.executionId===q.executionId);
       const identity=q=>env({targetRef:q.targetRef,executionId:q.executionId,generation:Number(q.generation),uuid:target(q)?.uuid,source:'host',role:'Manager'});
       const live=q=>({...identity(q),capabilities:target(q).capabilities,lifecycle:target(q).lifecycle,
         liveState:{...fixture.live,settings_mismatch:fixture.hold,settings_unverified:fixture.unverified||false}});
@@ -69,11 +72,11 @@
           data=env(q.cursor?{sessions:fixture.rows.slice(2),hasMore:false,status:'complete'}:{sessions:fixture.rows.slice(0,2),hasMore:true,nextCursor:'managers-page-2',status:'complete'});
         }else if(u.pathname==='/api/claude/events'){
           if(q.targetRef||!q.sessionRef||!q.scopeRef)throw new Error('wrong phone events authority');
-          const t=[fixture.A,fixture.B].find(t=>t.sessionRef===q.sessionRef);
+          const t=managers().find(t=>t.sessionRef===q.sessionRef),fresh=(fixture.launched||[]).includes(t);
           const past=q.fromSeq==='9007199254740991'; // the Context view's read: a page past the last row
           if(past)fixture.contextReads.push(q);
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:t.generation,
-            fileEpoch:'epoch',events:q.cursor||past?[]:fixture.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
+            fileEpoch:'epoch',events:q.cursor||past||fresh?[]:fixture.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
             ...(fixture.readouts[t.executionId]?{contextReadout:fixture.readouts[t.executionId]}:{}),...(past?{}:fixture.eventQueue.shift()||{})});
         }else if(u.pathname==='/api/usage'){
           fixture.usageReads.push(u.search);
@@ -86,7 +89,17 @@
           data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:fixture.toolInput??'{"command":"TOOL_SECRET TOOL_INPUT","n":9007199254740993}',
             output:fixture.toolOutput??'TOOL_OUTPUT <img src=x onerror=bad()>\\n雪',inputAvailability:'stored',outputAvailability:'stored',
             status:fixture.toolLive?'pending-or-missing':'stored',live:true,terminal:!fixture.toolLive,...(fixture.toolTimes||{})});
-        }else if(u.pathname==='/api/claude/state')data=live(q);
+        }else if(u.pathname==='/api/claude/state'){data=live(q);fixture.afterState?.(q);}
+        else if(u.pathname==='/api/claude/launch-defaults')data=env({name:'Manager-Session-186',model:'claude-opus-5-5',effort:'high',
+          models:['claude-opus-5-5','claude-fable-5-1'],efforts:['low','medium','high','xhigh','max']});
+        else if(u.pathname==='/api/claude/launch-manager'){
+          fixture.launches.push(body);
+          if(fixture.launchRefusal)return new Response(JSON.stringify(env({status:'refused',error:fixture.launchRefusal})),{status:409});
+          if(fixture.launchDefer)await new Promise(resolve=>fixture.launchRelease=resolve);
+          const fresh=fixture.newRow(body.nativeUuid,body.name);(fixture.launched=fixture.launched||[]).push(fresh);fixture.rows.push(fresh);
+          data=env({executionId:fresh.executionId,uuid:fresh.uuid,name:body.name,generation:1,state:'initializing',model:body.model,effort:body.effort,
+            hostStarted:false,alreadyLaunched:false,warnings:[],sent:false});
+        }
         else if(u.pathname==='/api/claude/context'){
           fixture.contexts.push(q);
           if(fixture.contextFailure)return new Response(JSON.stringify(env({status:'incomplete-context',error:'replay still draining'})),{status:409});
@@ -566,6 +579,66 @@
     await api.send();check('Send after Re-check succeeds and clears exact draft',box.value==='');
     edit('Storage failure keeps me.');phoneFixture.failStorage=(op,key)=>op==='set'&&key.startsWith('pane_m_v1:send:');const storageSends=phoneFixture.posts.length;await api.send();phoneFixture.failStorage=null;
     check('failed journal persistence prevents every Send POST',phoneFixture.posts.length===storageSends&&box.value==='Storage failure keeps me.');
+
+    // ＋ New Manager: the desktop's own launch routes from the chip row. The new Manager is selected
+    // before it has any message, and its first Send waits until it is ready.
+    const bar=el('chat').querySelector('.m-bar'),plus=el('new'),form=el('new-form'),nav=bar.querySelector('nav'),rect=n=>n.getBoundingClientRect();
+    const reconnectsBefore=phoneFixture.reconnects.length,defaultsReads=()=>phoneFixture.requests.filter(([u])=>u==='/api/claude/launch-defaults').length;
+    // A launch adopted while a list read was already running is picked up by the next read.
+    const settleLaunch=async()=>{await until(()=>api.state.launch?.phase!=='launching'&&!api.state.listBusy);if(api.state.launch)await api.loadManagers();};
+    check('＋ sits at the right end of the Manager row beside maximize, the chips keeping the space to its left ['+[rect(nav).width,rect(plus).width,rect(bar).width].join('; ')+']',
+      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-new|m-chat-max|m-new-form'&&rect(plus).width>=34&&rect(nav).right<=rect(plus).left&&
+      rect(plus).right<=rect(el('chat-max')).left&&rect(nav).width>rect(bar).width*.6&&form.hidden&&plus.getAttribute('aria-label')==='New Manager');
+    edit('My first message for the new Manager.');box.blur();
+    await click('new',()=>el('new-name').value==='Manager-Session-186');
+    check('tapping ＋ opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',
+      !form.hidden&&defaultsReads()===1&&el('new-model').value==='claude-opus-5-5'&&el('new-effort').value==='high'&&!el('new-options').open&&
+      el('new-choice').textContent==='claude-opus-5-5 · high'&&d.activeElement!==el('new-name')&&plus.getAttribute('aria-expanded')==='true'&&
+      rect(form).top>=rect(bar).bottom&&rect(form).left>=0&&rect(form).right<=w.innerWidth+0.5&&el('new-start').textContent==='Start');
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    const escapeClosed=form.hidden&&plus.getAttribute('aria-expanded')==='false';
+    await click('new',()=>!form.hidden&&defaultsReads()===2);
+    phoneFixture.launchRefusal='fixture host refused the launch';
+    await click('new-start',()=>phoneFixture.launches.length===1&&!api.state.launch);phoneFixture.launchRefusal=null;
+    check('a refused launch says why and changes nothing: the form stays open, the same Manager and draft (Escape closed it before)',escapeClosed&&!form.hidden&&
+      el('new-status').dataset.error==='true'&&el('new-status').textContent.includes('fixture host refused the launch')&&api.state.selected===A.executionId&&
+      box.value==='My first message for the new Manager.'&&!phoneFixture.launched&&!el('new-start').disabled);
+    const postsBeforeLaunch=phoneFixture.posts.length,controlsBeforeLaunch=phoneFixture.controls.length;
+    await click('new-start',()=>phoneFixture.launched?.length===1);await settleLaunch();
+    const fresh=phoneFixture.launched[0],launched=phoneFixture.launches.at(-1);
+    await until(()=>api.state.selected===fresh.executionId&&el('read-status').textContent==='No prose messages in this conversation yet.');
+    check('Start posts the desktop’s exact New Manager request once, with a fresh browser UUID; nothing is sent to anyone',
+      Object.keys(launched).sort().join('|')==='backend|effort|model|name|nativeUuid|schemaVersion'&&launched.schemaVersion===1&&launched.backend==='claude'&&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launched.nativeUuid)&&launched.nativeUuid!==phoneFixture.launches[0].nativeUuid&&
+      launched.name==='Manager-Session-186'&&launched.model==='claude-opus-5-5'&&launched.effort==='high'&&
+      phoneFixture.posts.length===postsBeforeLaunch&&phoneFixture.controls.length===controlsBeforeLaunch);
+    const chip=el('managers').querySelector('[aria-pressed="true"]');
+    check('the new Manager is selected in the chip row at once, before it has any message; form closed, draft kept ['+el('status').textContent+' | '+el('state').textContent+']',
+      chip?.textContent==='Manager-Session-186'&&el('managers').children[0]===chip&&form.hidden&&plus.getAttribute('aria-expanded')==='false'&&
+      api.state.target.executionId===fresh.executionId&&el('messages').children.length===0&&box.value==='My first message for the new Manager.'&&
+      el('status').textContent.startsWith('Manager-Session-186 is selected')&&el('status').textContent.includes('first Send waits')&&
+      el('state').textContent==='Getting ready · Send waits for it'&&el('new-name').value===''&&plus.dataset.busy==='false');
+    // The Manager gets ready while the Send is already waiting for it.
+    phoneFixture.afterState=q=>{
+      const shown=el('status').textContent;
+      if(q.executionId===fresh.executionId&&shown.startsWith('Waiting for Manager-Session-186 to be ready')){
+        phoneFixture.waitNotice=shown;fresh.lifecycle='live';fresh.state='ready';fresh.capabilities={nativeInput:true,controls:true,reconnect:true};}
+    };
+    const postsBeforeFirst=phoneFixture.posts.length;await api.send();phoneFixture.afterState=null;
+    const first=phoneFixture.posts.at(-1);
+    check('the first Send waits while the new Manager gets ready, then posts once to it and the exact ACK clears the box ['+(phoneFixture.waitNotice||'no wait shown')+']',
+      (phoneFixture.waitNotice||'').endsWith('edit or choose another Manager to cancel this Send')&&phoneFixture.posts.length===postsBeforeFirst+1&&
+      first.body.executionId===fresh.executionId&&first.body.generation===1&&first.body.targetRef===fresh.targetRef&&first.journalBeforePost&&
+      first.body.original==='My first message for the new Manager.'&&!first.body.steer&&box.value===''&&phoneFixture.reconnects.length===reconnectsBefore);
+    phoneFixture.launchDefer=true;await click('new',()=>!form.hidden&&el('new-name').value==='Manager-Session-186');
+    el('new-name').value='Manager-Session-187';await click('new-start',()=>phoneFixture.launchRelease);
+    check('while it starts, Start is disabled and says so',el('new-start').disabled&&el('new-start').textContent==='Starting…'&&plus.dataset.busy==='true');
+    await api.selectManager(A.executionId);phoneFixture.launchDefer=false;phoneFixture.launchRelease();
+    await until(()=>phoneFixture.launched.length===2);await settleLaunch();
+    check('choosing another Manager during a launch wins: the new one is listed, not selected',api.state.selected===A.executionId&&!api.state.launch&&
+      [...el('managers').children].some(n=>n.textContent==='Manager-Session-187')&&el('new-status').textContent.includes('not selected because you chose another Manager')&&
+      !el('new-start').disabled&&el('new-start').textContent==='Start');
+    el('new-close').click();check('Close folds the form away',form.hidden&&plus.getAttribute('aria-expanded')==='false');
 
     // Reload recovers an older-generation uncertain UUID, never repeats its POST.
     phoneFixture.mode='uncertain';phoneFixture.receiptMode='null';edit('Restore this exact box.');await api.send();

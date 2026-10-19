@@ -1292,8 +1292,22 @@ replace the PC's held inspector, and no collapsed tool fetches a body. The exist
 and all phone/Claude origin refusals are unchanged.
 
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
-It is not the desktop pane: no full held-tool inspector, native model controls, New Manager,
+It is not the desktop pane: no full held-tool inspector, native model controls,
 push notifications or offline/service-worker mode.
+
+**＋ New Manager** (the green ＋ at the right end of the Manager chips, beside maximize) is the
+desktop's New Manager at phone size. Its small form is pre-filled from the same
+`GET /api/claude/launch-defaults`: the next `Manager-Session-NNN` name and Opus 5.5 / high, with
+model and thinking folded under *Model and thinking*. **Start** posts the desktop's exact
+`POST /api/claude/launch-manager` with a UUID the phone allocates (see *New Manager, way-out
+controls and honest refusals*). Both routes already sat behind the same origin policy as `/m`
+and its Send, so the server is unchanged. The current Manager keeps running and nothing is sent.
+The new Manager is selected in the chip row as soon as the host lists it, before it has any
+message; if you chose another Manager meanwhile, your choice wins. Its state line reads *Getting
+ready · Send waits for it*. A Send while it is still starting waits until it is ready, as a Send
+to a sleeping Manager waits after its reconnect; editing the text or choosing another Manager
+cancels that Send. A refused launch keeps the form open with the host's reason. A lost reply
+keeps watching the list for that launch.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
 Running now, program → Conductors → workers → helpers, freestanding quick-worker trees, role
@@ -1455,16 +1469,21 @@ the ⋯ menu with read-only Re-check and What Refine sends (opened at the bottom
 a Full prompt equal to the request Refine then sends, a failed context read), the three maximize
 views and the Context view (the sliding view row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
-last-known context rule). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
+last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a
+refused launch, the exact launch request, the new Manager selected before any message, a first
+Send waiting for it to be ready, another Manager chosen mid-launch winning). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
 inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
 also as replayed iPhone touch taps (touch pointer events, then the pointer leaving every ancestor,
 with the click delivered only if the tapped row is still the one under the finger).
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
 configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
+`test_claude_launch.py` does the same for New Manager's two routes, then reads the new Manager
+back from `/api/claude/sessions?role=Manager` before it has any message.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Readable
 input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
-refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, Context, and
+refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
+form (folded and open) and the new Manager selected, Context, and
 Programs before, after one and after two taps of its control, from the offline fixture
 `phone-ui-demo.html`. On the desktop, `claude-voice.html` checks the Refine-context View's
 draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`
