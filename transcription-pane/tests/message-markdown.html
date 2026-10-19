@@ -72,6 +72,22 @@
     const hostile=d.createElement('div');w.opcMessageMarkdown.render(hostile,'hostile synthetic parser',true);
     check('real DOMPurify removes active tags/attributes and unsafe href before insertion',!hostile.querySelector('img,svg,script,[onclick],[onerror],a[href]')&&hostile.textContent.includes('ok'));
     f.parser.parse=realParse;
+    // Game boards: a ```fen block becomes a static board; anything unreadable stays code.
+    const fen='rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2';
+    api.reconcile([f.event(7,'Board:\n\n```fen\n'+fen+'\ne7e5\n```\n\nAfter.')],'delta','epoch');
+    const boardBody=api.state.rows.get('r7').prose,board=boardBody.querySelector('figure.opc-chess'),cells=board?.querySelectorAll('.opc-chess-grid > span')||[];
+    check('fen block renders a board in place of its code block, with prose around it',!!board&&!boardBody.querySelector('pre')&&boardBody.textContent.includes('Board:')&&boardBody.textContent.includes('After.'));
+    check('board has 64 squares, 32 pieces, a8 light, White pieces on rank 1, last move lit',cells.length===64&&board.querySelectorAll('b.pw').length===16&&board.querySelectorAll('b.pb').length===16&&
+      cells[0].classList.contains('lt')&&cells[56].textContent.startsWith('♜')&&cells[56].querySelector('b.pw')&&cells[60].querySelector('b.pw')?.textContent==='♚︎'&&
+      cells[12].classList.contains('last')&&cells[28].classList.contains('last')&&board.querySelectorAll('.last').length===2&&board.querySelector('figcaption')?.textContent==='Black to move · last move e7–e5');
+    check('board styles live once in the head, never inside the message',[...d.head.querySelectorAll('style')].filter(s=>s.textContent.includes('.opc-chess-grid')).length===1&&!boardBody.querySelector('style'));
+    const square=cells[0].getBoundingClientRect();
+    check('board squares are square and fit the message width',square.width>10&&Math.abs(square.width-square.height)<1.5&&board.getBoundingClientRect().width<=boardBody.getBoundingClientRect().width+0.5);
+    const bad=['```fen\nrnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP\n```','```fen\nrnbqkbnr/pppppppp/9/8/8/8/PPPPPPPP/RNBQKBNR w\n```','```fen\n<img src=x onerror="window.bad=1">/8/8/8/8/8/8/8\n```','```fen\n8/8/8/8/8/8/8/8 w\nnot-a-move\n```','```fen\n8/8/8/8/8/8/8/8 x\n```'];
+    api.reconcile(bad.map((text,i)=>f.event(800+i,text)),'delta','epoch');
+    check('unreadable fen blocks stay plain code blocks, hostile text inert',bad.every((text,i)=>{const p=api.state.rows.get('r'+(800+i)).prose;return !p.querySelector('figure')&&p.querySelector('pre code.language-fen')?.textContent===text.slice(7,-4)+'\n';})&&!api.state.rows.get('r802').prose.querySelector('img')&&!w.bad);
+    api.reconcile([f.event(810,'```text\n'+fen+'\n```\n\n`'+fen+'`')],'delta','epoch');
+    check('only a fen fence triggers a board: other fences and inline FEN stay text',!api.state.rows.get('r810').prose.querySelector('figure')&&!!api.state.rows.get('r810').prose.querySelector('pre code'));
     for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px table and code overflow stays inside viewer',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&getComputedStyle(prose.querySelector('pre')).overflowX==='auto'&&getComputedStyle(table).overflowX==='auto');}
     // Real viewer's automatic cold-tail drain, with many resident messages and a
     // final table/code reply replacing a streaming prefix on its last page.

@@ -158,6 +158,13 @@ stay complete plain text until final. Locally vendored Marked + DOMPurify escape
 source HTML and sanitize rendered markup; images stay text and links open in a
 new tab with noopener/noreferrer. Thinking and tool previews are unchanged; the
 inspector's own Markdown reading view is described with Readable text below. Display formatting never changes stored text or Refine context.
+**Game boards:** a fenced block in the language `fen` (one FEN line; an optional second line is
+the last move, e.g. `e7e5`, which is highlighted) renders as a static chessboard, White at the
+bottom, with a "Black to move" caption, in the desktop viewer and on the phone alike. The board is
+built after sanitization from DOM nodes and text only (CSS grid, Unicode pieces, no library); a
+block that does not parse stays the ordinary code block. Another game is one more renderer in the
+`boards` map of `message-markdown.js` (e.g. `sgf` for Go); a `pgn` block would need a move
+generator and is not drawn.
 Unchanged prose is not reparsed on polling/metadata updates. Activate with a pane
 page reload only (save unsaved dictation first); no pane/Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
@@ -1420,8 +1427,8 @@ stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rathe
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
 covers user/assistant tables/lists/code, malicious HTML/links, plain streaming to
-final Markdown, selection deferral, unchanged-body parse caching, narrow layout
-and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
+final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
+`fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
 the other eleven retained suites keep their existing virtual-time runner. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
@@ -1443,7 +1450,7 @@ with the click delivered only if the tapped row is still the one under the finge
 `test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
 configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
---out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool (an Edit's Readable
+--out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Readable
 input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, Context, and
 Programs before, after one and after two taps of its control, from the offline fixture

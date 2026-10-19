@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|context|programs|programs-max|programs-collapsed|programs-running -->
+     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|context|programs|programs-max|programs-collapsed|programs-running -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -76,6 +76,10 @@
       ev(10,'user','Great. Can I also see the running programs from the phone?'),
       ev(11,'assistant','Looking at the sidebar routes now.',{calls:[wire(calls.spec),wire(calls.write),wire(calls.routes),wire(calls.live)]}),
     ];
+    // The chess game in chat: a fen block drawn as a board by the shared Markdown renderer.
+    if(${JSON.stringify(shot)}==='chat-board')events.push(
+      ev(12,'user','Knight to f3.\\n\\n🇧8️⃣🇨6️⃣ 🐴'),
+      ev(13,'assistant','Both moves check out: **2. Nf3 Nc6**. White to move.\\n\\n\`\`\`fen\\nr1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3\\nb8c6\\n\`\`\`\\n\\n**Moves:** 1. e4 e5 2. Nf3 Nc6'));
     window.demo={store,A,B,C,calls,events,usage};
     window.fetch=async(url,options={})=>{url=String(url);
       if(url==='https://openrouter.ai/api/v1/chat/completions')return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Please also show the running programs on the phone, read-only, as a second view.'}}]}));
@@ -153,6 +157,10 @@
   if(shot==='tool-markdown')await openTool('mcp__workflowy__node',t=>t.querySelectorAll('pre.m-io')[1].querySelector('.inspector-md-rendered table'),t=>t.querySelectorAll('.m-io-head')[1]);
   if(shot==='tool-nowrap'){const tool=await openTool('grep',t=>t.querySelectorAll('pre.m-io')[1].textContent.includes('--final-accent'),t=>t.querySelectorAll('.m-io-head')[0]);
     [...tool.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Wrap').click();await sleep(30);check('wrap off',el('messages').classList.contains('m-nowrap'));}
+  if(shot==='chat-board'){const board=d.querySelector('.m-prose figure.opc-chess'),prose=board?.closest('.m-prose');
+    check('board drawn in the chat, 64 squares, within the message width',!!board&&board.querySelectorAll('.opc-chess-grid > span').length===64&&!prose.querySelector('pre')&&
+      board.getBoundingClientRect().width<=prose.getBoundingClientRect().width+0.5&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    reveal(prose);}
   if(shot==='thinking'){const t=d.querySelector('.m-thinking');t.querySelector('summary').click();await sleep(30);reveal(t);}
   if(shot==='refined'||shot==='draft-max'){
     box.value='Dictated earlier and already clean.\n\nplease also show the running programs on the phone read only as a second view';box.dispatchEvent(new w.Event('input',{bubbles:true}));

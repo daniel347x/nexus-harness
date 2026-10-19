@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 
-SHOTS = ('chat', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
+SHOTS = ('chat', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'context', 'programs', 'programs-max',
          'programs-collapsed', 'programs-running')
 
