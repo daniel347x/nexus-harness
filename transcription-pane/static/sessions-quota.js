@@ -3,8 +3,8 @@
    the phone's Context view shows: the server single-flights `oc.sh usage --json` and bounds provider
    reads, so this page only polls the cache (every 60 s while the page is visible, sooner while a
    refresh is under way); clicking the row asks for a fresh reading (refresh=1, still server-bounded).
-   Each gauge shows the share USED (fills and turns green → orange → red); unknown is a grey "?",
-   never zero. The phone page never loads this file. */
+   Each gauge shows the share USED (fills and turns green → orange → red) and, in brackets, the time
+   until that window resets; unknown is a grey "?", never zero. The phone page never loads this file. */
 (() => {
   'use strict';
   const POLL_MS = 60000, PENDING_MS = 5000, RETRY_MS = 20000, TIMEOUT_MS = 12000, STALE_SECONDS = 300;
@@ -30,6 +30,13 @@
     const m = Math.max(0, Math.round(seconds / 60)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
     return d ? d + 'd ' + h + 'h' : h ? h + 'h' + (m % 60 ? ' ' + (m % 60) + 'm' : '') : (m % 60) + 'm';
   }
+  // The row's bracketed time to a window's reset: "4h 50m" under a day, "5d 3h" beyond (a zero minor unit
+  // is left out); minor is the part narrow rows drop. A passed or unknown reset shows nothing, never 0 or less.
+  function leftText(at, now) {
+    if (!Number.isFinite(at) || at <= now) return null;
+    const m = Math.ceil((at - now) / 60), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
+    return d ? {major: d + 'd', minor: h ? h + 'h' : ''} : h ? {major: h + 'h', minor: m % 60 ? m % 60 + 'm' : ''} : {major: m + 'm', minor: ''};
+  }
   const epoch = value => typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) / 1000 : NaN;
   // "resets 9:00 PM · in 2h 31m" (a weekday or date when it is not today), on the PC's clock.
   function resetText(at, now) {
@@ -44,14 +51,14 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota row's rule: one gauge per window an /api/usage snapshot reports (Claude five-hour/weekly/Fable weekly, every ChatGPT window); a provider with no or a failed reading, a missing percent, or a window that reset after the reading is a grey "?" (never zero); an old reading or ChatGPT's stale one stays visible but marked stale; tooltips carry used/left, reset time and freshness.,
+  //   comment=Sidebar quota row's rule: one gauge per window an /api/usage snapshot reports (Claude five-hour/weekly/Fable weekly, every ChatGPT window); a provider with no or a failed reading, a missing percent, or a window that reset after the reading is a grey "?" (never zero); a known figure carries the time left to its reset (left: major/minor, null when unknown); an old reading or ChatGPT's stale one stays visible but marked stale; tooltips carry used/left, reset time and freshness.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;
     const fresh = seconds => seconds === null ? 'not read yet' : 'read ' + ago(seconds);
     const refreshing = u?.refreshing ? ' · updating…' : '';
     const failed = u?.error || (u && fetchError) ? ' · last refresh failed: ' + String(u?.error || fetchError).slice(0, 160) : '';
-    const placeholders = (provider, why) => EXPECTED[provider].map(label => ({provider, key: label, label: shortLabel(label), percent: null,
+    const placeholders = (provider, why) => EXPECTED[provider].map(label => ({provider, key: label, label: shortLabel(label), percent: null, left: null,
       state: 'unknown', title: PROVIDERS[provider] + ' · ' + label + '\nunknown: ' + why}));
     if (!u) {
       const why = fetchError ? 'allotments unavailable: ' + fetchError : 'reading the allotments…';
@@ -61,14 +68,14 @@
       const label = String(w?.label || 'window'), resets = epoch(w?.resets_at);
       const head = PROVIDERS[provider] + (plan ? ' ' + plan : '') + ' · ' + label + ' window';
       const tail = [fresh(readAge) + refreshing + failed, 'Click the row to read the providers now.'];
-      const base = {provider, key: label, label: shortLabel(label)};
+      const base = {provider, key: label, label: shortLabel(label), left: null};
       if (!finite(w?.percent)) return {...base, percent: null, state: 'unknown', title: [head, 'unknown: the reading has no figure for this window', ...tail].join('\n')};
       const used = Math.max(0, Math.min(100, w.percent));
       if (Number.isFinite(resets) && resets <= now)
         return {...base, percent: null, state: 'unknown', title: [head, 'unknown: this window reset after the reading (' + percentText(used) +
           ' used before the reset); a fresh figure is on its way', ...tail].join('\n')};
       const old = readAge !== null && readAge > STALE_SECONDS;
-      return {...base, percent: used, state: stale || old ? 'stale' : 'known', title: [head,
+      return {...base, percent: used, left: leftText(resets, now), state: stale || old ? 'stale' : 'known', title: [head,
         percentText(100 - used) + ' left · ' + percentText(used) + ' used', resetText(resets, now), ...extra,
         ...(stale ? ['stale: the current reading is unavailable, this is the last one'] : old ? ['stale: this reading is old'] : []), ...tail].join('\n')};
     };
@@ -98,6 +105,8 @@
     if (g.percent === null) node.style.removeProperty('--quota-fill'); else node.style.setProperty('--quota-fill', g.percent.toFixed(1));
     node.querySelector('.quota-label').textContent = g.label;
     node.querySelector('.quota-pct').textContent = g.percent === null ? '?' : percentText(g.percent);
+    const left = node.querySelector('.quota-left'); left.hidden = !g.left;
+    left.firstChild.textContent = g.left ? g.left.major : ''; left.lastChild.textContent = g.left?.minor ? ' ' + g.left.minor : '';
     node.setAttribute('aria-label', g.title.split('\n').slice(0, 2).join(': '));
   }
   // Updated in place while the same windows are shown (a hovered tooltip survives a poll);
@@ -112,7 +121,8 @@
         group.append(el(doc, 'span', 'quota-provider', PROVIDERS[provider]));
         for (const g of own) {
           const node = el(doc, 'span', 'quota-gauge'); node.setAttribute('role', 'img'); node.dataset.key = g.key;
-          node.append(el(doc, 'span', 'quota-pie'), el(doc, 'span', 'quota-label'), el(doc, 'span', 'quota-pct'));
+          const left = el(doc, 'span', 'quota-left'); left.append(el(doc, 'span', 'quota-left-major'), el(doc, 'span', 'quota-left-minor'));
+          node.append(el(doc, 'span', 'quota-pie'), el(doc, 'span', 'quota-label'), el(doc, 'span', 'quota-pct'), left);
           group.append(node);
         }
         groups.push(group);
@@ -127,7 +137,7 @@
   //   id=opc-pane@createQuotaBar,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): polls the cached GET /api/usage every 60 s while visible (5 s while the server is refreshing, 20 s after a failure), a click or Enter asks refresh=1 (server-bounded), repaints every 30 s so freshness and passed resets stay true.,
+  //   comment=Desktop sidebar quota row (sessions.html #quota-bar, never the phone): polls the cached GET /api/usage every 60 s while visible (5 s while the server is refreshing, 20 s after a failure), a click or Enter asks refresh=1 (server-bounded), repaints every 30 s so freshness, the bracketed time left and passed resets stay true.,
   // ]
   function createQuotaBar(bar, {fetch = globalThis.fetch, doc = bar.ownerDocument} = {}) {
     const state = {usage: null, receivedAt: 0, error: null, busy: false, timer: 0, due: 0};
@@ -163,6 +173,6 @@
     return {read, render};
   }
 
-  globalThis.opcQuotaBar = Object.freeze({quotaGauges, shortLabel});
+  globalThis.opcQuotaBar = Object.freeze({quotaGauges, shortLabel, leftText});
   if (typeof document !== 'undefined' && document.getElementById('quota-bar')) createQuotaBar(document.getElementById('quota-bar'));
 })();

@@ -4,7 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 // The desktop sidebar's quota row: its gauge rule, run without a page (no document: nothing polls).
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions-quota.js'),'utf8');
 const ctx={};vm.runInNewContext(source,ctx);
-const {quotaGauges,shortLabel}=ctx.opcQuotaBar;
+const {quotaGauges,shortLabel,leftText}=ctx.opcQuotaBar;
 const NOW=1792438401;
 const reading=(over={})=>({schemaVersion:1,backend:'usage',now:NOW,status:'ready',refreshing:false,observedAt:NOW-20,ageSeconds:20,error:null,chatgptAgeSeconds:20,
   claude:{ok:true,plan:'default_claude_max_20x',windows:[
@@ -60,4 +60,26 @@ test('a window without a figure is ?, and any further ChatGPT window gets its ow
   assert.deepEqual(brief(quotaGauges(u,NOW)),[['claude','5h',56,'known'],['claude','wk',null,'unknown'],['claude','Fable',4,'known'],
     ['chatgpt','5h',12,'known'],['chatgpt','wk',70,'known']]);
   assert.deepEqual(['five-hour','weekly','Fable weekly','Opus weekly','five-hour burst',''].map(l=>shortLabel(l)),['5h','wk','Fable','Opus','5h burst','?']);
+});
+
+test('each known gauge carries the time to its reset: h m under a day, d h beyond; passed or unknown is nothing',()=>{
+  const left=gauges=>plain(gauges.map(g=>g.left&&[g.left.major,g.left.minor]));
+  assert.deepEqual(left(quotaGauges(reading(),NOW)),[['1h',''],['6d',''],['6d',''],['5d','']]);
+  const at=s=>plain(leftText(NOW+s,NOW));
+  assert.deepEqual([at(4*3600+50*60),at(5*86400+3*3600),at(2*3600),at(20*3600+5*60),at(30),at(42*60)],
+    [{major:'4h',minor:'50m'},{major:'5d',minor:'3h'},{major:'2h',minor:''},{major:'20h',minor:'5m'},{major:'1m',minor:''},{major:'42m',minor:''}]);
+  assert.deepEqual([leftText(NOW,NOW),leftText(NOW-60,NOW),leftText(NaN,NOW)],[null,null,null]);
+  const u=reading();u.claude.windows[0].resets_at=new Date((NOW-60)*1000).toISOString();delete u.claude.windows[1].resets_at;u.claude.windows[2].percent=null;
+  assert.deepEqual(left(quotaGauges(u,NOW)),[null,null,null,['5d','']]);
+  assert.deepEqual(left(quotaGauges(null,NOW)),[null,null,null,null]);
+  const stale=quotaGauges(reading({chatgpt:{...reading().chatgpt,ok:false,stale:true}}),NOW);
+  assert.deepEqual(left(stale)[3],['5d','']);
+});
+
+test('narrow rows give up the bracketed time first (short, then gone), then the provider words, then the window names',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
+  const width=sel=>+new RegExp('@container \\(max-width:(\\d+)px\\) \\{ \\.'+sel+' \\{ display:none').exec(css)[1];
+  const order=['quota-left-minor','quota-left','quota-provider','quota-label'].map(width);
+  assert.deepEqual(order,[...order].sort((a,b)=>b-a));
+  assert.equal(new Set(order).size,4);
 });

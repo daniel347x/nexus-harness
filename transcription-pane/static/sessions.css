@@ -130,7 +130,7 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 #claude-new-status[data-state=error] { color:var(--error-text); }
 #sessions-notice { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-notice[hidden] { display:none; }
-/* quota row: one line, full width; narrow lists drop the provider words, then the window names (all on hover) */
+/* quota row: one line, full width; narrow lists shorten then drop the bracketed time left, then the provider words, then the window names (all on hover) */
 .quota-bar { container-type:inline-size; display:flex; align-items:center; gap:8px; margin:0 0 5px; padding:2px 6px; min-height:19px;
   border:1px solid var(--quota-border); border-radius:4px; background:var(--quota-bg); color:var(--quota-text);
   font-size:var(--quota-fs); line-height:1.3; white-space:nowrap; overflow:hidden; cursor:pointer; user-select:none; }
@@ -144,14 +144,19 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 .quota-pie { flex:none; width:var(--quota-pie); height:var(--quota-pie); border-radius:50%; box-shadow:0 0 0 1px var(--gauge-ring);
   background:conic-gradient(var(--quota-color) calc(var(--quota-fill, 0) * 1%), var(--gauge-rest) 0); }
 .quota-pct { color:var(--quota-color); font-weight:600; font-variant-numeric:tabular-nums; }
+.quota-left { color:var(--quota-provider); font-variant-numeric:tabular-nums; }
+.quota-left::before { content:'('; } .quota-left::after { content:')'; }
 .quota-gauge[data-state=unknown] .quota-pie { background:var(--gauge-unknown); opacity:.55; }
 .quota-gauge[data-state=unknown] .quota-pct { color:var(--text-faint); }
 .quota-gauge[data-state=stale] { opacity:.6; }
 .quota-gauge[data-state=stale] .quota-pie { box-shadow:0 0 0 1px var(--quota-stale-ring); }
 .quota-bar[data-busy=true] .quota-pie { animation:quota-reading 1.2s ease-in-out infinite alternate; }
 @keyframes quota-reading { to { opacity:.45; } }
-@container (max-width:250px) { .quota-provider { display:none; } .quota-group + .quota-group { padding-left:6px; } }
-@container (max-width:205px) { .quota-label { display:none; } .quota-group { gap:5px; } }
+/* measured natural widths (two-digit figures, + slack): brackets shorten to "(4h)"/"(5d)", then go, then the provider words, then the window names */
+@container (max-width:490px) { .quota-left-minor { display:none; } }
+@container (max-width:405px) { .quota-left { display:none; } }
+@container (max-width:320px) { .quota-provider { display:none; } .quota-group + .quota-group { padding-left:6px; } }
+@container (max-width:255px) { .quota-label { display:none; } .quota-group { gap:5px; } }
 .side-bar { display:flex; gap:4px; align-items:center; margin-bottom:4px; }
 .side-bar select { flex:1; min-width:0; font-size:12px; padding:3px 4px; }
 button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
