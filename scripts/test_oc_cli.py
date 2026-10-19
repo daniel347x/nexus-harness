@@ -608,6 +608,7 @@ class SeatBaseIdentity(unittest.TestCase):
         self.S = oc_seat
         # never touch the live server from these tests: no seat busy on any socket; ids resolve to themselves
         for name, fake in (("busy_seats_on_socket", lambda socket: (True, [])), ("resolve_sid", lambda h, *a, **k: h),
+                           ("SocketRunNumber", lambda socket: None),
                            ("socket_name", lambda socket: "Implementer · fixture task")):
             p = patch.object(oc_seat, name, side_effect=fake, create=True)
             p.start()

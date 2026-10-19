@@ -10,7 +10,7 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,storage}={}) {
+function fixture(transport,{opencode,storage,sidebarOnly=false}={}) {
   const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[];let selection=null,clock=null;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
@@ -25,7 +25,7 @@ function fixture(transport,{opencode,storage}={}) {
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
   }
   const el=id=>{if(!nodes.has(id)){const node=new Node();node.id=id;nodes.set(id,node);}return nodes.get(id);};
-  const doc={hidden:false,activeElement:null,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
+  const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
   if(storage)doc.defaultView={localStorage:storage};
   let mail=env({epoch:'mail',revision:1,selection:null});
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
@@ -691,6 +691,20 @@ print(json.dumps(titles,ensure_ascii=False))`;
   await g.api.list();await g.api.ocList();
   assert.ok(find(g.el('sessions-list'),'session-item').some(n=>n.textContent.startsWith('Quick worker:[ap:SOCKET] · implementer · U8 · seat session names')));
   assert.match(find(g.el('sessions-list'),'oc-item')[0].textContent,/Quick worker:\[ap:SOCKET\] · findings auditor · Findings · wave 62a475b/);
+});
+
+for(const sidebarOnly of [false,true])test(`stored socket-run suffixes survive both backends in the ${sidebarOnly?'phone Programs':'desktop'} sidebar`,async()=>{
+  const tail='[ap:SOCKET] · IMPLEMENTER · task · #8',title='[ap:PROG01]-008 ▸ ⚡ quick worker · '+tail;
+  const c=cond(1,'PROG01',8),s=seat(2,{program:'PROG01',kind:'seat',quick:true,conductorN:8,title},
+    {lifecycle:'live',state:'ready'});
+  const f=fixture(sessionsOf(c,s),{sidebarOnly,opencode:()=>ocEnv([ocRow('numbered',{
+    program:'PROG01',kind:'seat',quick:true,conductorN:8,busy:true,title:title.replace('#8','#9')})])});
+  assert.equal(f.api.shortTitle(title),tail);
+  await f.api.list();await f.api.ocList();
+  const names=()=>find(f.el('sessions-list'),'name-text').map(n=>n.textContent);
+  assert.ok(names().includes(tail));assert.ok(names().includes(tail.replace('#8','#9')));
+  await f.api.list();await f.api.ocList();
+  assert.ok(names().includes(tail));assert.ok(names().includes(tail.replace('#8','#9')));
 });
 
 // ---------------------------------------------------------------- round 8: Open in CodeNomad, live programs first

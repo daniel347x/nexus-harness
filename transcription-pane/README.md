@@ -316,6 +316,17 @@ and after an observed launch/readiness transition. A **divider** between the lis
 conversation sets the list's width (drag it, or focus it and use Left/Right, Home/End; 16–70 % of
 the page, default 34 %, remembered in this browser).
 
+Fresh worker and seat launches (`oc_seat quick`, `dispatch`, and worker/lead forks) append **` · #2`,
+` · #3`, … per socket** to the stored title; the first run stays unnumbered. OpenCode and Claude runs
+share the series across Conductors. The launcher takes the highest stored suffix, counting legacy
+unnumbered runs in creation order, from both all-time histories—not the sidebar's age-filtered rows.
+It prefetches during existing launch preparation and never waits or retries for numbering: an unreadable
+or still-pending history warns and launches unnumbered. Helpers and warm bases are unchanged. Existing
+titles are not backfilled or renamed; same-session follow-ups and Claude process resumes keep their title.
+Both the desktop sidebar and phone Programs show the stored suffix without new browser/server code;
+no restart or page reload is needed for future launches. This is best-effort sequential-launch numbering,
+not a reservation registry for concurrent forced launches or completely deleted history.
+
 **Programs nested (round 7).** Every program session sits in one tree per program: the program row
 (title from its newest Conductor without the `[ap:CORE]-00N ·` prefix; `[ap:CORE] · from
 Manager-Session-NNN · N sessions`; a green dot while any member runs) → its Conductor sessions by

@@ -21,7 +21,8 @@ from test_oc_claude import FakeHost, done_receipt, eid_of, live
 
 @pytest.fixture(autouse=True)
 def socket_names(monkeypatch):
-    """No start test may ask the live Workflowy daemon for its optional title hint."""
+    """Optional title enrichment stays offline; numbering has its own all-path suite."""
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
         "Implementer · fixture task", "session_role: IMPLEMENTER\n", ""))

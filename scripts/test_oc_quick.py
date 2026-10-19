@@ -240,6 +240,9 @@ class ModelSelection(unittest.TestCase):
 
 class RuntimeAdmission(unittest.TestCase):
     def setUp(self):
+        numbering = patch.object(oc_seat, "SocketRunNumber", return_value=None)  # no cosmetic live history reads
+        numbering.start()
+        self.addCleanup(numbering.stop)
         self.model = {"providerID": "openai", "id": "gpt-6.1-sol-fast", "modelID": "gpt-6.1-sol", "enabled": True,
                       "body": {"service_tier": "priority"}, "variants": [{"id": v} for v in oc_seat.VARIANTS]}
         self.ref = parse_model_ref("openai/gpt-6.1-sol-fast#high")

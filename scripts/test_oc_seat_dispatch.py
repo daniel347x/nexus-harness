@@ -26,7 +26,8 @@ CLAUDE_CAST = ("opus55", "opus55-xhigh", "opus55-max", "opus5", "fable51", "fabl
 
 @pytest.fixture(autouse=True)
 def socket_names(monkeypatch):
-    """Optional title enrichment never reaches the live Workflowy daemon from an offline start."""
+    """Optional title enrichment stays offline; numbering has its own all-path suite."""
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
         "Implementer · fixture task", "dispatch:\n  role: IMPLEMENTER\n", ""))

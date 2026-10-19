@@ -42,7 +42,8 @@ PATHS = [
 def runtime(monkeypatch):
     """Record starts without touching a daemon, a host store or an OpenCode session."""
     seen = {"titles": [], "reads": [], "sent": [], "name": "⚡ QUICK · IMPLEMENTER · U8 · seat session names",
-            "note": "dispatch:\n  role: IMPLEMENTER\n", "ancestors": ""}
+            "note": "dispatch:\n  role: IMPLEMENTER\n", "ancestors": "", "sessions": [], "claude": [],
+            "history_reads": []}
 
     def name(socket):
         seen["reads"].append(socket)
@@ -75,6 +76,17 @@ def runtime(monkeypatch):
         "model": "claude-opus-5-5", "effort": "high", "model_ref": "anthropic/claude-opus-5-5#high"})
     monkeypatch.setattr(oc_seat, "guard_socket", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "busy_seats_on_socket", lambda *a: (True, []))
+    real_number = oc_seat.SocketRunNumber
+    monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: real_number(socket, spawn=lambda work: work()))
+
+    def history(backend):
+        seen["history_reads"].append(backend)
+        if isinstance(seen[backend], Exception):
+            raise seen[backend]
+        return seen[backend]
+
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: history("sessions"))
+    monkeypatch.setattr(oc_seat.oc_claude, "sessions_on_socket", lambda socket: history("claude"))
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "validate_cast_runtime", lambda *a, **k: None)
     monkeypatch.setattr(oc_seat, "wait_quick_mcp", lambda: None)
@@ -367,3 +379,140 @@ def test_program_source_is_bounded_no_resolve_or_full_prompt_and_context_failure
     assert calls == [("node", "read", {"node_handle": "[ap:SOCKET]", "max_lines": 80}),
                      ("node", "ancestors", {"node_handle": "[ap:SOCKET]"})]
     assert "remediation context unknown" in capsys.readouterr().out
+
+
+def old_oc_run(sid, created, title="legacy task", socket="[ap:SOCKET]", kind="seat", conductor=1):
+    return {"id": sid, "time": {"created": created * 1000}, "title": title,
+            "metadata": {"socket": socket, "kind": kind, "conductor_n": conductor}}
+
+
+def old_claude_run(sid, created, title="legacy task", socket="[ap:SOCKET]", kind="seat", conductor=1):
+    return {"id": sid, "created": created, "title": title, "socket": socket, "kind": kind,
+            "labels": {"conductor_n": conductor}}
+
+
+@pytest.mark.parametrize("path,marker", PATHS)
+def test_seven_legacy_runs_number_the_next_fresh_run_but_never_helpers(runtime, path, marker):
+    runtime["sessions"] = [old_oc_run(f"ses_{n}", n, conductor=15 + n // 3) for n in range(1, 5)]
+    runtime["claude"] = [old_claude_run(f"cc-{n}", n, conductor=17) for n in range(5, 8)]
+    start_path(runtime, path)
+    role = "" if "helper" in path else "IMPLEMENTER · "
+    suffix = "" if "helper" in path else " · #8"
+    assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · {role}implementer · U8 · seat session names{suffix}"]
+    assert runtime["history_reads"] == ([] if "helper" in path else ["sessions", "claude"])
+
+
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "quick-fork", "fork"])
+def test_programless_runs_gain_only_the_number_and_explicit_title_bytes_survive(runtime, path):
+    runtime["sessions"] = [old_oc_run("ses_old", 1)]
+    detail = "Keep  ·  every @word #99"
+    start_path(runtime, path, program=None, title=detail)
+    assert runtime["titles"][0].endswith(" · " + detail + " · #2")
+
+
+def test_number_uses_highest_stamp_not_history_count_or_conductor_number():
+    oc = [old_oc_run("ses_last", 3, "task · #27", conductor=3)]
+    cc = [old_claude_run("cc-old", 2, "task · #24", conductor=2)]
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc, cc) == 28
+    # Removing old runs cannot lower a surviving high stamp; a new Conductor starts no new series.
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc, []) == 28
+
+
+def test_new_cross_backend_continuations_keep_their_stored_title_after_legacy_history_disappears(runtime):
+    runtime["sessions"] = [old_oc_run(f"ses_{n}", n) for n in range(1, 8)]
+    start_path(runtime, "quick")
+    first = runtime["titles"][-1]
+    assert first.endswith(" · #8")
+    runtime["sessions"] = [old_oc_run("ses_new", 8, first, conductor=8)]
+    start_path(runtime, "quick-claude")
+    assert runtime["titles"] == [first, first.removesuffix(" · #8") + " · #9"]
+    runtime["claude"] = [old_claude_run("cc-new", 9, runtime["titles"][-1], conductor=9)]
+    runtime["sessions"] = []
+    start_path(runtime, "quick")
+    assert runtime["titles"][0] == first
+    assert runtime["titles"][-1].endswith(" · #10")
+
+
+@pytest.mark.parametrize("stamped_backend", ["opencode", "claude"])
+@pytest.mark.parametrize("legacy_after", [False, True])
+def test_legacy_runs_advance_at_creation_position_with_mixed_timestamp_units(stamped_backend, legacy_after):
+    oc_time, cc_time = (1, 2) if (stamped_backend == "opencode") == legacy_after else (2, 1)
+    oc = [old_oc_run("ses_z", oc_time, "task · #7" if stamped_backend == "opencode" else "task")]
+    cc = [old_claude_run("cc-a", cc_time, "task · #7" if stamped_backend == "claude" else "task")]
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc, cc) == (9 if legacy_after else 8)
+
+
+def test_number_is_per_socket_deduplicated_and_only_recognises_the_stamped_suffix():
+    first = old_oc_run("ses_a", 1, "round #99")
+    oc = [old_oc_run("ses_other", 2, "other · #9000", socket="[ap:OTHER1]"), first, first,
+          old_oc_run("ses_helper", 3, "helper · #999", kind="helper"),
+          old_oc_run("ses_base", 4, "warm · #888", kind="warm")]
+    cc = [old_claude_run("cc-other", 2, "other · #9000", socket="[ap:OTHER2]")]
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc, cc) == 2
+    assert oc_seat.next_socket_run_number("[ap:NEWONE]", oc, cc) == 1
+    # Use the same AP-core equivalence as the existing socket listing.
+    assert oc_seat.next_socket_run_number("SOCKET", oc, cc) == 2
+
+
+def test_creation_ties_and_inventory_order_are_deterministic():
+    oc = [old_oc_run("ses_b", 1, "task · #7"), old_oc_run("ses_a", 1)]
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc, []) == 8
+    assert oc_seat.next_socket_run_number("[ap:SOCKET]", oc[::-1], []) == 8
+
+
+@pytest.mark.parametrize("backend", ["sessions", "claude"])
+@pytest.mark.parametrize("path", ["quick", "quick-claude", "dispatch", "dispatch-claude", "fork", "quick-fork"])
+def test_either_unreadable_history_warns_but_launches_with_the_old_title(runtime, capsys, backend, path):
+    runtime["sessions"] = [old_oc_run("ses_old", 1, "task · #7")]
+    runtime["claude"] = [old_claude_run("cc-old", 2, "task · #8")]
+    runtime[backend] = OSError("unavailable")
+    start_path(runtime, path)
+    assert runtime["titles"][0].endswith("[ap:SOCKET] · IMPLEMENTER · implementer · U8 · seat session names")
+    assert len(runtime["sent"]) == (0 if "claude" in path else 1)  # the fake Claude start acknowledged its prompt
+    assert "launching unnumbered" in capsys.readouterr().out
+
+
+def test_pending_numbering_never_waits_and_late_completion_cannot_rename_a_stored_title(monkeypatch, capsys):
+    queued = []
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [old_oc_run("ses_old", 1)])
+    monkeypatch.setattr(oc_seat.oc_claude, "sessions_on_socket", lambda socket: [])
+    sequence = oc_seat.SocketRunNumber("[ap:SOCKET]", spawn=queued.append)
+    monkeypatch.setattr(sequence.ready, "wait", lambda *a, **k: pytest.fail("numbering waited on launch"))
+    stored = sequence.stamp("original title")
+    assert stored == "original title"
+    assert "histories still being read; launching unnumbered" in capsys.readouterr().out
+    queued[0]()
+    assert sequence.ready.is_set() and sequence.number == 2
+    assert stored == "original title"  # no late update, rename or background write
+
+
+def test_numbering_prefetch_is_daemonised_and_failure_to_spawn_does_not_refuse(monkeypatch, capsys):
+    threads = []
+
+    class Thread:
+        def __init__(self, **kw):
+            threads.append(kw)
+
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(oc_seat.threading, "Thread", Thread)
+    sequence = oc_seat.SocketRunNumber("[ap:SOCKET]")
+    assert threads[0]["daemon"] is True
+    assert sequence.stamp("old title") == "old title"
+    assert "history read could not start (RuntimeError); launching unnumbered" in capsys.readouterr().out
+
+
+def test_all_time_claude_reader_is_used_not_the_lossy_socket_listing_wrapper(monkeypatch):
+    calls = []
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    monkeypatch.setattr(oc_seat, "claude_sessions_on_socket", lambda socket: pytest.fail("lossy history wrapper"))
+
+    def read(socket):
+        calls.append(socket)
+        return [old_claude_run("cc-old", 1, "task · #7")]
+
+    monkeypatch.setattr(oc_seat.oc_claude, "sessions_on_socket", read)
+    sequence = oc_seat.SocketRunNumber("[ap:SOCKET]", spawn=lambda work: work())
+    assert sequence.stamp("old title") == "old title · #8"
+    assert calls == ["[ap:SOCKET]"]
