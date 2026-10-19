@@ -377,15 +377,15 @@
     //   id=opc-pane@rowTimes,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The second parenthetical on a session row's status line, right of its models: "(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)", its own first and latest turn in Eastern time; an end not known yet reads "—"; nothing at all while neither is known. Wraps only between its two halves, so a narrow list moves it down instead of cutting the models or a time.,
+    //   comment=The "(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)" parenthetical in Eastern time: on a session row's status line right of its models (its own first and latest turn), and on a program row's meta line (its sessions' earliest start and latest end, from programFacts); an end not known yet reads "—"; nothing at all while neither is known. Wraps only between its two halves, so a narrow list moves it down instead of cutting the models or a time.,
     // ]
-    function rowTimes(firstAt,lastAt,hover) {
+    function rowTimes(firstAt,lastAt,hover,basis='Its own first and latest turn (a prompt, answer, tool call or result), Eastern time') {
       const first=easternStamp(firstAt),last=easternStamp(lastAt);
       if(!first && !last)return null;
       // Two unbreakable halves: a row too narrow for the whole wraps between them, never inside a time.
       const span=element('span',undefined,'session-times');
       span.append(element('span','(first '+(first || '—')+' ·','times-part'),element('span',' '),element('span','last '+(last || '—')+')','times-part'));
-      span.title=hover+'\nIts own first and latest turn (a prompt, answer, tool call or result), Eastern time';
+      span.title=hover+'\n'+basis;
       return span;
     }
     const dollars=value=>typeof value==='number' && Number.isFinite(value) && value>=0?'$'+value.toFixed(value<1?3:2):null;
@@ -603,7 +603,7 @@
     //   id=opc-pane@programFacts,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints, first-turn age fading over the host-reported list window, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
+    //   comment=One fresh program aggregate from listed members only: honest Claude/OpenCode endpoints (the program row's first/last parenthetical and hover), first-turn age fading over the host-reported list window, and a square-root duration scale capped at four days. Unknown endpoints stay unknown; no reads or carried state.,
     // ]
     function programFacts(members,now,listWindowDays) {
       const stamp=v=>typeof v==='number' && Number.isFinite(v) && v>0 && Number.isFinite(new Date(v*1000).getTime())?v:null;
@@ -1267,8 +1267,14 @@
         meters.append(count,duration,age);title.append(meters);
         // Reserve the live dot's existing width on quiet roots too, without restyling that dot.
         if(!p.live){const tail=element('span',undefined,'program-meter-tail');tail.setAttribute('aria-hidden','true');title.append(tail);}
-        head.append(toggle,title,element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'program-meta'));
-        head.title=turnTimes(facts.firstAt,facts.lastAt,facts.why)+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
+        // The meta line, then the program's first and latest turn as on a session row: the hover's own
+        // facts (no read), so it fills in on the refresh that completes them and is absent while neither is known.
+        const meta=element('span',undefined,'program-meta'),hover=turnTimes(facts.firstAt,facts.lastAt,facts.why);
+        meta.append(element('span',['[ap:'+p.core+']',p.managerSession?'from Manager-Session-'+p.managerSession:null,p.count+' session'+(p.count===1?'':'s'),p.conductorListed?null:'Conductor not listed'].filter(Boolean).join(' · '),'meta-status'));
+        const times=rowTimes(facts.firstAt,facts.lastAt,hover,'The earliest first turn and the latest turn across its listed sessions, Eastern time\n'+basis);
+        if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
+        head.append(toggle,title,meta);
+        head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
         if(open){const kids=element('div',undefined,'tree-children'),byFirst=new Map(runs.map(run=>[run.members[0].key,run]));

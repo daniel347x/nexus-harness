@@ -372,8 +372,10 @@ for a known duration) with a short label (`40m`, `9.3h`, `1.6d`), and age from t
 first-turn age, from today's title colour to the dim second line's colour at the host's list window
 (`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
 that readable floor beyond the window. A missing/invalid window or unknown start leaves the name's
-original colour. The age label and dim second line are unchanged. The root hover starts
-with the program's first/latest times on two lines, keeping its old text below. These are recomputed
+original colour. The age label is unchanged. The dim second line ends with the program's first/latest
+times in the session rows' parenthetical, `(first … ET · last … ET)`, wrapping the same way (desktop and
+phone; nothing while neither is known), and the root hover starts with them on two lines, keeping its
+old text below. These are recomputed
 once per inventory from listed members: Claude's own `turnFacts.firstAt`/`lastAt` (creation stamp
 estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt,idleAt)` as a turn-time
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint

@@ -584,7 +584,7 @@ test('a mixed program reads as one tree: a Claude Conductor and lead seat with O
   const program=find(f.el('sessions-list'),'program')[0],head=program.children[0];
   assert.ok(program.classList.contains('active-program'),'an active program carries the outline');
   assert.equal(find(head,'name-text')[0].textContent,'Pane round 7: programs');assert.equal(find(head,'program-fold')[0].textContent,'⊟');
-  assert.equal(find(head,'program-meta')[0].textContent,'[ap:UHZREM] · from Manager-Session-184 · 4 sessions');
+  assert.equal(find(find(head,'program-meta')[0],'meta-status')[0].textContent,'[ap:UHZREM] · from Manager-Session-184 · 4 sessions');
   assert.ok(program.classList.contains('live'),'a busy OpenCode member keeps the program live (open)');
   const words=find(program,'role-word').map(n=>n.textContent);assert.deepEqual(words,['Conductor:','Lead seat:','Helper:','Worker:']);
   const names=find(program,'name-text').map(n=>n.textContent);assert.deepEqual(names.slice(1),['-001','[ap:VRF26N]','[ap:WB93JF]','recheck (d)']);
@@ -1016,6 +1016,25 @@ test('Dan: every Claude row shows its first and latest turn right of its models,
    assert.equal(child.children[1].textContent,'manager-quick · Opus 5.5 · high');
    assert.equal(child.children[2].textContent,'(first 2026-07-04 19:02 ET · last 2026-07-04 19:09 ET)');
 });
+test('Dan: a program row shows its sessions\' earliest first and latest last turn on its meta line, like a session row; an end not read yet is —, nothing known shows nothing, and it fills in on the refresh',async()=>{
+  const facts=(firstAt,lastAt,status='complete')=>({status,records:4,models:['claude-opus-5-5'],levels:['high'],modelsComplete:status==='complete',levelsComplete:status==='complete',
+    ...(firstAt?{firstAt}:{}),...(lastAt?{lastAt}:{})});
+  const c=cond(1,'TIMES1',1,{turnFacts:facts(at('2026-10-09T01:14:00Z'),at('2026-10-12T15:00:00Z'))});
+  let s=seat(2,{program:'TIMES1',kind:'seat',quick:true,conductorN:1,conductorId:cc(1),title:'[ap:TIMES1]-001 ▸ ⚡ quick worker · job'},{turnFacts:facts(at('2026-10-10T12:00:00Z'),null,'scanning')});
+  const bare=cond(3,'TIMES2',1,{turnFacts:undefined,createdAt:undefined});
+  let rows=[c,s,bare];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined);
+  f.setNow(Date.parse('2026-10-19T04:00:00Z'));await f.api.list();
+  const meta=core=>find(f.el('sessions-list'),'program-meta').find(n=>n.textContent.includes('[ap:'+core+']'));
+   assert.deepEqual(meta('TIMES1').children.map(n=>n.className),['meta-status',undefined,'session-times'],'the facts, then the times: each its own wrap unit');
+   assert.ok(meta('TIMES1').classList.contains('meta-times'));
+   assert.equal(find(meta('TIMES1'),'session-times')[0].textContent,'(first 2026-10-08 21:14 ET · last —)','a member still being read leaves the end unknown');
+   assert.match(find(meta('TIMES1'),'session-times')[0].title,/^First: Thu Oct 8, 9:14 PM ET\nlast turn: unknown \(1 transcript still being read\)\nThe earliest first turn and the latest turn across its listed sessions/);
+   assert.equal(find(meta('TIMES2'),'session-times').length,0,'nothing known: no placeholder');assert.ok(!meta('TIMES2').classList.contains('meta-times'));
+  // The transcript is read: the next refresh fills the end in, the latest across the program.
+  s={...s,turnFacts:facts(at('2026-10-10T12:00:00Z'),at('2026-10-19T03:52:40Z'))};rows=[c,s,bare];await f.api.list();
+   assert.equal(find(meta('TIMES1'),'session-times')[0].textContent,'(first 2026-10-08 21:14 ET · last 2026-10-18 23:52 ET)');
+});
 test('Eastern time is DST-correct on both boundaries of 2026',async()=>{
   const rows=[['2026-03-08T06:59:00Z','2026-03-08T07:00:00Z','Sun Mar 8, 1:59 AM ET','Sun Mar 8, 3:00 AM ET'],     // spring forward: 1:59 EST, then 3:00 EDT
     ['2026-11-01T05:30:00Z','2026-11-01T06:30:00Z','Sun Nov 1, 1:30 AM ET','Sun Nov 1, 1:30 AM ET']]                  // fall back: 1:30 EDT, then 1:30 EST again
@@ -1058,7 +1077,7 @@ test('U9.B1: every count edge uses the same listed count as program-meta and one
     const head=find(f.el('sessions-list'),'program-head')[0],meter=find(head,'program-meter-count')[0];
     assert.equal(meter?.textContent,String(count),'visible count at '+count);
     assert.equal(meter.dataset.bucket,String(bucket),'log edge at '+count);assert.equal(find(meter,'program-count-block').length,bucket);
-    assert.match(find(head,'program-meta')[0].textContent,new RegExp(' · '+count+' session'+(count===1?'':'s')+' · Conductor not listed$'));
+    assert.match(find(find(head,'program-meta')[0],'meta-status')[0].textContent,new RegExp(' · '+count+' session'+(count===1?'':'s')+' · Conductor not listed$'));
     assert.match(meter.title,new RegExp('^'+count+' listed sessions'));
   }
 });

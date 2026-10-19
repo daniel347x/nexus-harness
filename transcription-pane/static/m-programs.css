@@ -28,6 +28,7 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .program-title { flex-wrap: wrap; gap: 3px; }
 .phone-programs .program-title > .name-text { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
 .phone-programs .program-meta { white-space: normal; overflow-wrap: anywhere; }
+.phone-programs .program-meta.meta-times > .meta-status { display: inline; white-space: normal; }
 .phone-programs .program-meters { margin-left: auto; }
 .phone-programs #sessions-list h3 { white-space: normal; padding-block: 6px; }
 .phone-programs .section-active { padding: 2px 4px; }

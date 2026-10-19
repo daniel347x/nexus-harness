@@ -237,6 +237,10 @@ body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-progr
 .session-item .session-meta.meta-times { white-space:normal; text-overflow:clip; }
 .session-meta.meta-times > .meta-status,.session-meta.meta-times > .session-models { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
 .session-meta.meta-times > .meta-status,.session-meta.meta-times > .session-models { white-space:pre; } /* each keeps its leading space */
+/* A program row's meta line wraps the same way: its facts keep their ellipsis, the times move down whole. */
+.program-head .program-meta.meta-times { white-space:normal; text-overflow:clip; }
+.program-meta.meta-times > .meta-status { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; }
+.program-meta > .session-times { color:var(--program-meta); }
 .session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
 .session-times > .times-part { white-space:nowrap; }
 .child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
