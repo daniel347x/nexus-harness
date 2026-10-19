@@ -1207,8 +1207,9 @@ you will actually use it: a Home Screen app or another browser may have separate
 need its own import. Do not clear site data to troubleshoot a Send.
 
 The page immediately lists **Claude Code host-registered Managers only**, live or sleeping,
-newest created first, and keeps refreshing. It is one screen: **Chat | Programs** at the top, a
-one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
+newest created first, and keeps refreshing. It is one screen: **Chat · Programs · Context** at
+the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
+rather than squeezing it), a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its four buttons at the bottom. Refine
 setup, Last original and Send receipts are one scroll below.
@@ -1238,7 +1239,7 @@ replace the PC's held inspector, and no collapsed tool fetches a body. The exist
 and all phone/Claude origin refusals are unchanged.
 
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
-It is not the desktop pane: no full held-tool inspector, context View, native model controls, New Manager,
+It is not the desktop pane: no full held-tool inspector, Refine-context View, native model controls, New Manager,
 push notifications or offline/service-worker mode.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
@@ -1249,7 +1250,31 @@ views never changes your Manager or draft. It reads the existing `/api/claude/se
 `/api/claude/subagents` and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
 mode, not a copied program renderer: no conversation, targeting, rename, launch or CodeNomad
-focus actions are wired there. Only local display fold/filter choices change.
+focus actions are wired there. Only local display fold/filter choices change. On the phone a tap
+anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
+them; reopening restores each inner row's own saved open state. A Claude row with no tree under
+it toggles its native subagents; an OpenCode row with sessions under it keeps its glance on a
+small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞: **Collapse** closes every top-level
+row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
+home sections as ⊟ does, keeping Running now open; **Show running** then opens only what is busy
+or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
+freestanding tree, with only the sections that draw that work left open.
+
+**Context** shows, one line each, the desktop's context gauge, percent and `current / allowed`
+(e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
+subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
+share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
+percent and when it resets. A Manager's figure is the desktop's own `contextReadout` (the last
+completed model call, never a guess); the view reads it every 10 s from an exact-execution
+`/api/claude/events` page that starts past the last row, so no rows travel, and the open
+conversation's own pages keep the selected Manager's figure fresh. A newer unknown read keeps the
+last measured figure, marked as such. The allotments come from read-only **`GET /api/usage`**,
+under the same origin policy as `/m`: the server answers from one cached `oc.sh usage --json`
+reading and refreshes it single-flight in the background (an ordinary poll after 2 minutes;
+opening the view or **Refresh** after 30 seconds; never more often than every 30 seconds, failures
+included), so the page never hammers the providers. The account hash is not sent. The footer
+gives the reading's age, turning amber with the failure when it is over 5 minutes old or a refresh
+failed; a provider's own stale snapshot says so.
 
 Chat, the text box and Programs each have their own **maximize** icon (four outward corners).
 The text box fills the visible phone screen with just its compact button row and status line
@@ -1359,12 +1384,16 @@ colours, tool bars (sizes, preview, exact/readable input, Copy, live refresh), t
 the growing text box, all four real buttons (Paste placement and selection included), selection
 Refine → journaled Send → exact clear, failure/cancel/edit safety, uncertain receipt-only
 recovery/reload, sleeping reconnect, busy steer, settings-unverified, conditional release,
-read-only Re-check and the three maximize views. `phone-programs.html` loads the actual
-`/m-programs.html` sidebar with inert reads. `test_phone_remote.py` covers `/m`, `/m/` and
-`/m-programs.html` accepted with the configured Serve headers and refused with remote OFF.
+read-only Re-check, the three maximize views and the Context view (the sliding view row, gauges
+from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
+last-known context rule). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
+inert reads, including row taps with saved inner states and the two-tap Collapse / Show running.
+`test_phone_remote.py` covers `/m`, `/m/`, `/m-programs.html` and `/api/usage` accepted with the
+configured Serve headers and refused with remote OFF, plus the usage cache's single-flight and gap.
 For a look at the phone page itself, `python3 transcription-pane/tests/capture_phone_shots.py
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, an open tool, thinking, a
-refined passage, each maximize view and Programs from the offline fixture `phone-ui-demo.html`.
+refined passage, each maximize view, Context, and Programs before, after one and after two taps
+of its control, from the offline fixture `phone-ui-demo.html`.
 
 History checks: `node --test transcription-pane/tests/claude-sessions.test.cjs`
 and isolated `tests/claude-sessions.html` at16000ms virtual time. The real-DOM fixture

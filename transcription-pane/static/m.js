@@ -10,7 +10,8 @@ const phoneManager = (() => {
   const DEFAULT_MODELS = {anthropic:'claude-opus-5-5', openrouter:'anthropic/claude-opus-5.5', deepinfra:'zai-org/GLM-5.2'};
   const state = {managers:[], target:null, selected:null, selectionRevision:0, draftRevision:0, page:crypto.randomUUID(),
     journals:new Map(), receiptBusy:new Set(), badJournals:new Map(), chat:null, listBusy:false, pollBusy:false, sending:false, checking:false,
-    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null};
+    refineAbort:null, follow:true, nextList:0, config:new Map(), view:'chat', maximized:null,
+    contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -457,7 +458,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery.,
+  //   comment=Reads exact-execution tail/delta/continuations and preceding prose behind tool-only tails; keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-execution stale recovery; each page's context figure also feeds the Context view.,
   // ]
   async function phoneReadChat() {
     const chat=state.chat; if (!chat || chat.busy || !chat.sessionRef || !chat.scopeRef) return;
@@ -476,6 +477,7 @@ const phoneManager = (() => {
         throw new Error('Conversation Manager identity mismatch');
       if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resync('conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
+      rememberContext(chat.executionId,data.contextReadout);
       chat.fileEpoch=data.fileEpoch; chat.sessionRef=data.sessionRef; chat.scopeRef=data.scopeRef;
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore ? data.nextCursor : null;
       const scroll=$('conversation'), top=scroll.scrollTop;
@@ -807,6 +809,157 @@ const phoneManager = (() => {
     } catch (e) { notice('Settings re-check failed: '+e.message+' · nothing was changed',true); }
     finally { state.checking=false; await observeState(); renderState(); }
   }
+  // Context view: the desktop's context gauge for each live Manager (and the selected one), and
+  // Dan's subscription allotments from the pane's cached `oc.sh usage --json` reading.
+  const CONTEXT_MS=10000, USAGE_MS=15000, USAGE_PENDING_MS=3000, USAGE_STALE_SECONDS=300;
+  // Tokens as the desktop's context line reads them: 294246 -> 294K, 1000000 -> 1M.
+  const tokenCount=value => value >= 1000000 ? (Math.round(value/100000)/10)+'M' : value >= 1000 ? Math.round(value/1000)+'K' : String(value);
+  function contextRows() {
+    return state.managers.filter(t=>t.executionId === state.selected || !['sleeping','ended'].includes(t.lifecycle))
+      .sort((a,b)=>Number(b.executionId === state.selected)-Number(a.executionId === state.selected));
+  }
+  // The desktop gauge's rule: keep the last measured figure for the conversation; a newer
+  // unknown read keeps its reason beside it, never a guess.
+  function rememberContext(executionId, readout) {
+    if (!readout || typeof readout !== 'object' || typeof readout.state !== 'string') return;
+    const measured=readout.state === 'measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens >= 0;
+    state.contexts.set(executionId,{last:measured ? readout : state.contexts.get(executionId)?.last || null,newest:readout});
+  }
+  // @beacon[
+  //   id=opc-pane@phoneReadContexts,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Context view: reads each live (or selected) Manager's desktop contextReadout every 10 s from an exact-execution events page that starts past the last row (no rows, the same figure the desktop gauge shows); the open chat's own pages feed it too.,
+  // ]
+  async function phoneReadContexts() {
+    const now=Date.now();
+    await Promise.all(contextRows().map(async t=>{
+      const scopeRef=(t.scopes?.find(s=>s.label === 'main') || t.scopes?.[0])?.scopeRef;
+      if (!t.sessionRef || !scopeRef || state.contextBusy.has(t.executionId) || now < (state.contextNext.get(t.executionId) || 0)) return;
+      state.contextBusy.add(t.executionId);
+      try {
+        const data=await request('/api/claude/events?'+new URLSearchParams({sessionRef:t.sessionRef,scopeRef,fromSeq:String(Number.MAX_SAFE_INTEGER)}));
+        if (data.source !== 'host' || data.role !== 'Manager' || data.executionId !== t.executionId) throw new Error('context identity mismatch');
+        rememberContext(t.executionId,data.contextReadout);
+      } catch (e) {
+        state.contexts.set(t.executionId,{last:state.contexts.get(t.executionId)?.last || null,newest:{state:'unavailable',reason:e.message}});
+        if (RESYNC.has(e.code)) state.nextList=0; // reissued handles arrive with the next Manager list
+      } finally { state.contextBusy.delete(t.executionId); state.contextNext.set(t.executionId,Date.now()+CONTEXT_MS); }
+    }));
+    renderContext();
+  }
+  // @beacon[
+  //   id=opc-pane@phoneReadUsage,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Context view: reads the pane's cached subscription allotments (GET /api/usage, refresh=1 when the view opens or Refresh is tapped; the server bounds provider reads), sooner while a refresh is under way.,
+  // ]
+  async function phoneReadUsage(force=false) {
+    if (state.usageBusy || (!force && Date.now() < state.usageNext)) return;
+    state.usageBusy=true;
+    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),12000);
+    try {
+      const response=await fetch('/api/usage'+(force ? '?refresh=1' : ''),{cache:'no-store',signal:controller.signal});
+      const data=JSON.parse(await response.text());
+      if (!response.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP '+response.status);
+      state.usage={...data,receivedAt:Date.now()}; state.usageError=null;
+    } catch (e) { state.usageError=e.name === 'AbortError' ? 'the pane did not answer' : e.message; }
+    finally {
+      clearTimeout(timer); state.usageBusy=false;
+      state.usageNext=Date.now()+(state.usage?.refreshing ? USAGE_PENDING_MS : USAGE_MS);
+    }
+    renderContext();
+  }
+  function percentText(value) { return Number.isFinite(value) ? Math.round(value)+'%' : '—'; }
+  function ago(seconds) {
+    return seconds < 45 ? 'just now' : seconds < 90 ? '1 min ago' : seconds < 3600 ? Math.round(seconds/60)+' min ago' :
+      seconds < 86400 ? (Math.round(seconds/360)/10)+' h ago' : Math.round(seconds/86400)+' d ago';
+  }
+  function span(seconds) {
+    const m=Math.max(0,Math.round(seconds/60)), d=Math.floor(m/1440), h=Math.floor(m%1440/60);
+    return d ? d+'d '+h+'h' : h ? h+'h'+(m%60 ? ' '+(m%60)+'m' : '') : (m%60)+'m';
+  }
+  // "resets 9:00 PM · in 2h 31m" (a weekday or date when it is not today), from the PC's clock.
+  function resetText(value, now, recorded=false) {
+    const at=typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value)/1000 : NaN;
+    if (!Number.isFinite(at)) return 'reset time unknown';
+    const date=new Date(at*1000), days=(at-now)/86400, today=new Date(now*1000).toDateString() === date.toDateString();
+    const when=date.toLocaleString([],today ? {hour:'numeric',minute:'2-digit'} : days < 6 ? {weekday:'short',hour:'numeric',minute:'2-digit'} :
+      {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+    return (recorded ? 'recorded reset ' : 'resets ')+when+(at > now ? ' · in '+span(at-now) : '');
+  }
+  function windowLabel(label) { const text=String(label || 'window').replace(/^five-hour\b/,'5-hour'); return text[0].toUpperCase()+text.slice(1); }
+  function planLabel(plan) { const max=/max_(\d+)x/i.exec(plan || ''); return max ? 'Max '+max[1]+'×' : plan || ''; }
+  function meterNode({fill=null,known='true',dot=null,label,sub='',percent='',amount='',selected=false,flag='',title=''}) {
+    const node=element('div',undefined,'m-meter'), main=element('span',undefined,'m-meter-main'), figures=element('span',undefined,'m-meter-figures');
+    let lead;
+    if (dot !== null) { lead=element('span',undefined,'m-dot-state'); lead.dataset.on=String(dot); }
+    else {
+      lead=element('span',undefined,'m-gauge'); lead.dataset.known=fill === null && known === 'true' ? 'false' : known;
+      if (fill !== null) lead.style.setProperty('--gauge-fill',Math.max(0,Math.min(100,fill)).toFixed(1));
+      lead.setAttribute('role','img'); lead.setAttribute('aria-label',label+': '+(percent || 'unknown'));
+    }
+    main.append(element('span',label,'m-meter-label'));
+    for (const line of [sub].flat()) if (line) main.append(element('span',line,'m-meter-sub'));
+    if (percent) figures.append(element('span',percent,'m-meter-percent'));
+    if (amount) figures.append(element('span',amount,'m-meter-amount'));
+    node.append(lead,main,figures);
+    if (selected) node.dataset.selected='true';
+    if (flag) node.dataset.flag=flag;
+    if (title) node.title=title;
+    return node;
+  }
+  function noteNode(value, flag='') { const node=element('div',value,'m-note'); if (flag) node.dataset.flag=flag; return node; }
+  // Rebuilt only when what it shows changed, so a once-a-second tick never churns the DOM.
+  function fillMeters(container, nodes) {
+    const key=nodes.map(n=>n.outerHTML).join('');
+    if (container.renderKey !== key) { container.replaceChildren(...nodes); container.renderKey=key; }
+  }
+  function managerMeter(t) {
+    const known=state.contexts.get(t.executionId), r=known?.last, newest=known?.newest, selected=t.executionId === state.selected;
+    const label=t.title || t.executionId, sleeping=t.lifecycle === 'sleeping' ? 'sleeping · ' : '';
+    if (!r) return meterNode({known:'false',label,selected,percent:'—',
+      sub:sleeping+(newest ? 'no figure yet'+(newest.reason ? ': '+String(newest.reason).slice(0,120) : '') : 'reading…')});
+    const tokens=r.occupancy_tokens, window=Number.isSafeInteger(r.window_tokens) && r.window_tokens > 0 ? r.window_tokens : null;
+    const share=window ? Math.min(100,100*tokens/window) : null, stale=newest !== r && newest?.state !== 'measured';
+    const at=Number.isFinite(r.measured_at) && r.measured_at > 0 ? ' · as of '+clockTime(r.measured_at) : '';
+    return meterNode({known:window ? 'true' : 'tokens',fill:share,label,selected,percent:share === null ? '—' : Math.round(share)+'%',
+      amount:tokenCount(tokens)+' / '+(window ? tokenCount(window) : '?'),
+      sub:sleeping ? 'sleeping' : stale ? 'last known figure · newest read unknown' : '', flag:stale ? 'stale' : '',
+      title:'Context '+tokens.toLocaleString('en-US')+' tokens'+(window ? ' of '+window.toLocaleString('en-US')+' ('+share.toFixed(1)+'%)' : ' · window unknown')+at+
+        ' · last completed model call (input + cache)'+(stale && newest?.reason ? ' · newest read: '+String(newest.reason).slice(0,120) : '')});
+  }
+  function renderContext() {
+    if (state.view !== 'context') return;
+    fillMeters($('context-managers'),contextRows().map(managerMeter));
+    const u=state.usage, now=u ? u.now+(Date.now()-u.receivedAt)/1000 : Date.now()/1000;
+    const claude=u?.claude, chatgpt=u?.chatgpt, waiting=!u ? (state.usageError ? 'Allotments unavailable: '+state.usageError : 'Reading allotments…') : 'Reading allotments…';
+    text($('claude-plan'),claude?.ok ? planLabel(claude.plan) : ''); text($('chatgpt-plan'),chatgpt?.plan || '');
+    const claudeNodes=!claude ? [noteNode(waiting)] : claude.ok ? [
+      ...(claude.windows || []).map(w=>meterNode({fill:Number.isFinite(w.percent) ? w.percent : null,label:windowLabel(w.label),percent:percentText(w.percent),
+        sub:[resetText(w.resets_at,now),w.allowance_percent_of_weekly != null ? 'up to '+percentText(w.allowance_percent_of_weekly)+' of weekly · '+
+          percentText(w.used_percent_of_weekly)+' of weekly used' : '']})),
+      ...(claude.extra_usage_enabled ? [noteNode('Extra usage is on')] : [])] :
+      [noteNode('Unavailable: '+(claude.error || 'unknown'),'error'),...(u.claudeFrameLine ? [noteNode('Last host frame (no Fable figure): '+u.claudeFrameLine)] : [])];
+    fillMeters($('claude'),claudeNodes);
+    const stale=!!chatgpt?.stale, chatgptAge=Number.isFinite(u?.chatgptAgeSeconds) ? u.chatgptAgeSeconds+(Date.now()-u.receivedAt)/1000 : null;
+    const chatgptNodes=!chatgpt ? [noteNode(waiting)] : chatgpt.ok || stale ? [
+      ...(stale ? [noteNode('Stale: last reading '+(chatgptAge === null ? 'of unknown age' : ago(chatgptAge))+' · current reading unavailable: '+(chatgpt.error || 'unknown'),'warn')] : []),
+      ...(chatgpt.limit_reached ? [noteNode('Limit reached','error')] : []),
+      ...(chatgpt.windows || []).map(w=>meterNode({fill:Number.isFinite(w.percent) ? w.percent : null,label:windowLabel(w.label),percent:percentText(w.percent),
+        sub:resetText(w.resets_at,now,stale),flag:stale ? 'stale' : ''})),
+      ...Object.entries(chatgpt.models || {}).map(([name,m])=>meterNode({dot:m?.available === true,label:name,flag:stale ? 'stale' : '',
+        sub:stale ? 'historical availability only' : m?.available === true ? 'available now' : m?.available === false ?
+          'not available'+(m.available_at ? ' until '+resetText(m.available_at,now).replace(/^resets /,'') : '') : 'availability unknown'})),
+      ...(chatgpt.notes || []).map(note=>noteNode(String(note)))] : [noteNode('Unavailable: '+(chatgpt.error || 'unknown'),'error')];
+    fillMeters($('chatgpt'),chatgptNodes);
+    const age=Number.isFinite(u?.ageSeconds) ? u.ageSeconds+(Date.now()-u.receivedAt)/1000 : null;
+    const old=age !== null && age > USAGE_STALE_SECONDS, failed=u?.error || (u && state.usageError);
+    $('usage-status').parentNode.dataset.stale=String(!!(old || failed));
+    text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
+      age === null ? (failed ? 'Not read: '+failed : '') :
+      (old ? 'Reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+(failed ? ' · last refresh failed: '+failed : ''));
+  }
   async function poll() {
     if (state.pollBusy) return;
     state.pollBusy=true;
@@ -815,17 +968,21 @@ const phoneManager = (() => {
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts();
+      if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); return; }
       await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
   }
   function showPhoneView(view) {
     setMaximized(null);
     state.view=view;
-    $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs';
-    for (const name of ['chat','programs']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
+    $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
+    for (const name of ['chat','programs','context']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
+    $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
+    if (view !== 'chat') $('draft').blur();
     if (view === 'programs') {
-      $('draft').blur();
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
+    } else if (view === 'context') {
+      state.contextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(true); void poll();
     } else { state.nextList=0; void poll(); }
   }
   function updatePhoneViewport() {
@@ -908,7 +1065,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires four actions, Latest, a lazy read-only desktop program sidebar and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires four actions, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar, context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -919,7 +1076,8 @@ const phoneManager = (() => {
     restoreJournals(); showSetup(); fitDraft(); setMaximized(null);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
-    for (const view of ['chat','programs']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
+    for (const view of ['chat','programs','context']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
+    $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
@@ -941,7 +1099,8 @@ const phoneManager = (() => {
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
-    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,poll,pollReceipts,releaseSend,showView:showPhoneView,state};
+    paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,poll,pollReceipts,releaseSend,showView:showPhoneView,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,state};
 })();
 
 phoneManager.start();

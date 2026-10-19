@@ -210,6 +210,82 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(calls, before)
         self.assertEqual(self.host.writes, [])
 
+    def test_phone_usage_route_has_the_phone_origin_policy_and_answers_from_its_cache(self):
+        runs = []
+
+        def run():
+            runs.append(1)
+            return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'five-hour', 'kind': 'session', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}]},
+                    'chatgpt': {'ok': True, 'plan': 'pro', 'windows': [{'label': 'weekly', 'percent': 41, 'resets_at': 1792400000}],
+                                'models': {'astra': {'available': True, 'available_at': None}}, 'account_key': 'a' * 64,
+                                'observed_at': 1000.0, 'age_seconds': 0, 'stale': False},
+                    'claude_frame_line': None}
+
+        # Synchronous start: the reading is in place before the response is written. Never the real tool.
+        self.httpd.usage_readings = server.UsageReadings(run=run, start=lambda work: work())
+        route = '/api/usage'
+        self.assertEqual(self.request(route, self.headers())[0], 403)
+        self.assertEqual(runs, [])
+        code, headers, data = self.request(route, [('Host', f'127.0.0.1:{self.port}')])
+        self.assertEqual((code, data['backend'], data['status']), (200, 'usage', 'ready'))
+        self.assertEqual(len(runs), 1)
+        self.enable()
+        for site in (None, 'same-origin', 'none'):
+            code, headers, data = self.request(route, self.headers(site=site))
+            self.assertEqual(code, 200, data)
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            self.assertEqual(data['claude']['windows'][0]['percent'], 23)
+            self.assertEqual(data['chatgpt']['models'], {'astra': {'available': True, 'available_at': None}})
+            self.assertNotIn('account_key', data['chatgpt'])
+        self.assertEqual(len(runs), 1, 'a fresh cached reading never re-reads the providers')
+        self.assertEqual(self.request(route + '?refresh=1', self.headers())[0], 200)
+        self.assertEqual(len(runs), 1, 'refresh=1 still honours the minimum gap')
+        self.assertEqual(self.request(route + '?refresh=2', self.headers())[0], 400)
+        self.assertEqual(self.request(route + '?x=1', self.headers())[0], 400)
+        self.assertEqual(self.request(route, self.headers(), 'POST', {})[0], 405)
+        self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                       self.headers(site='same-site'), self.headers(origin='https://foreign.invalid'),
+                       self.headers() + [('Tailscale-User-Login', LOGIN)]):
+            self.assertEqual(self.request(route, fields)[0], 403)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(self.host.writes, [])
+
+    def test_usage_readings_refresh_once_at_a_time_keep_the_last_good_reading_and_respect_the_gap(self):
+        now, started, results = [1000.0], [], []
+        readings = server.UsageReadings(run=lambda: results.pop(0)() if callable(results[0]) else results.pop(0),
+                                        clock=lambda: now[0], start=started.append)
+        good = {'claude': {'ok': True, 'windows': []}, 'chatgpt': {'ok': False, 'stale': True, 'age_seconds': 600, 'account_key': 'x'}}
+        first = readings.snapshot()
+        self.assertEqual((first['status'], first['refreshing'], len(started)), ('loading', True, 1))
+        readings.snapshot(force=True)
+        self.assertEqual(len(started), 1, 'one refresh at a time')
+        results.append(good)
+        started.pop(0)()
+        now[0] += 10
+        ready = readings.snapshot()
+        self.assertEqual((ready['status'], ready['ageSeconds'], ready['chatgptAgeSeconds'], ready['refreshing']), ('ready', 10.0, 610.0, False))
+        self.assertNotIn('account_key', ready['chatgpt'])
+        self.assertEqual(started, [], 'a 10 s reading is fresh')
+        now[0] += 25
+        readings.snapshot(force=True)
+        self.assertEqual(len(started), 1, 'an opened view refreshes a reading older than FORCE_SECONDS')
+
+        def fail():
+            raise RuntimeError('usage endpoint: HTTP 500')
+
+        results.append(fail)
+        started.pop(0)()
+        failed = readings.snapshot(force=True)
+        self.assertEqual((failed['status'], failed['error'], failed['claude']['ok']), ('ready', 'usage endpoint: HTTP 500', True))
+        self.assertEqual(started, [], 'a failure waits out MIN_GAP before the next attempt')
+        now[0] += server.UsageReadings.MIN_GAP
+        readings.snapshot(force=True)
+        self.assertEqual(len(started), 1)
+        results.append(['not', 'a', 'reading'])
+        started.pop(0)()
+        self.assertEqual(readings.snapshot()['error'], 'usage tool returned an unexpected reading')
+
     def test_phone_preview_uses_the_same_remote_policy_and_exact_shared_file(self):
         route = '/tool-preview-core.js'
         core = Path(__file__).resolve().parents[2] / 'chrome-extension/codenomad-session-watcher/tool-preview-core.js'

@@ -21,8 +21,7 @@
             <option value="base">Base sessions only</option><option value="history">Other history only</option>
             <option value="unknown">Unknown host role only</option>
           </select>
-          <button id="sessions-collapse" class="icon" title="Collapse programs and home sections; keep Running now" aria-label="Collapse programs and home sections">⊟</button>
-          <button id="sessions-expand" class="icon" title="Expand all programs" aria-label="Expand all programs">⊞</button>
+          <button id="sessions-cycle" type="button" data-next="collapse">Collapse</button>
           <button id="sessions-refresh" class="icon" title="Refresh the session list" aria-label="Refresh the session list">⟳</button>
         </div>
         <p id="sessions-notice" role="status" hidden></p>

@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|tool|thinking|refined|draft-max|chat-max|programs|programs-max -->
+     ?shot=chat|tool|thinking|refined|draft-max|chat-max|context|programs|programs-max|programs-collapsed|programs-running -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
@@ -31,6 +31,17 @@
       sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}],title,createdAt,lifecycle,
       capabilities:{nativeInput:lifecycle==='live',controls:lifecycle==='live',reconnect:true}});
     const A=row(uuid,'Manager-Session-194 · phone page round 2',now-3600,'live'),B=row(uuid2,'Manager-Session-193 · Workflowy curation',now-90000,'sleeping');
+    const C=row('33333333-3333-4333-8333-333333333333','Manager-Session-195 · estate audit',now-7200,'live');
+    const readout=(tokens,extra={})=>({state:'measured',occupancy_tokens:tokens,window_tokens:1000000,measured_at:now-40,source:'host completed model call',...extra});
+    const readouts={[A.executionId]:readout(412345),[B.executionId]:readout(233000,{measured_at:now-90000}),[C.executionId]:readout(781200)};
+    const iso=s=>new Date(s*1000).toISOString();
+    const usage={schemaVersion:1,backend:'usage',now,status:'ready',refreshing:false,observedAt:now-70,ageSeconds:70,error:null,chatgptAgeSeconds:70,
+      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[
+        {label:'five-hour',kind:'session',percent:41,resets_at:iso(now+9060)},
+        {label:'weekly',kind:'weekly_all',percent:63,resets_at:iso(now+50400)},
+        {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(now+50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},
+      chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:now+4.4*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
+        limit_reached:false,source:'wham/usage · Codex login (auto-refresh)',observed_at:now-70,age_seconds:0,stale:false,notes:[]},claudeFrameLine:null};
     const call=(id,name,entries,extra={})=>{const input=JSON.stringify(Object.fromEntries(entries));
       return {block:1,id,name,callRef:'call-'+id,inputBytes:new TextEncoder().encode(input).length,outputBytes:null,status:'stored',previewData:preview(entries),input,...extra};};
     const calls={
@@ -60,18 +71,19 @@
       ev(10,'user','Great. Can I also see the running programs from the phone?'),
       ev(11,'assistant','Looking at the sidebar routes now.',{calls:[wire(calls.routes),wire(calls.live)]}),
     ];
-    window.demo={store,A,B,calls,events};
+    window.demo={store,A,B,C,calls,events,usage};
     window.fetch=async(url,options={})=>{url=String(url);
       if(url==='https://openrouter.ai/api/v1/chat/completions')return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Please also show the running programs on the phone, read-only, as a second view.'}}]}));
       const u=new URL(url,'http://phone.fixture/'),q=Object.fromEntries(u.searchParams);let data;
-      if(u.pathname==='/api/claude/sessions')data=env({sessions:[A,B],hasMore:false,status:'complete'});
-      else if(u.pathname==='/api/claude/events'){const t=[A,B].find(t=>t.sessionRef===q.sessionRef);
+      if(u.pathname==='/api/claude/sessions')data=env({sessions:[A,C,B],hasMore:false,status:'complete'});
+      else if(u.pathname==='/api/usage')data=usage;
+      else if(u.pathname==='/api/claude/events'){const t=[A,B,C].find(t=>t.sessionRef===q.sessionRef);
         data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:1,fileEpoch:'epoch',
-          events:q.cursor?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
+          events:q.cursor||q.fromSeq?[]:t===A?events:events.slice(0,1),eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',contextReadout:readouts[t.executionId]});}
       else if(u.pathname==='/api/claude/tool-record'){const c=Object.values(calls).find(c=>c.callRef===q.callRef);
         data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:c.input,output:c.output,inputAvailability:'stored',outputAvailability:c.output===null?'missing':'stored',
           inputBytes:c.inputBytes,outputBytes:c.outputBytes,status:c.status,live:c.status==='pending-or-missing',terminal:c.status!=='pending-or-missing',inputFinal:true});}
-      else if(u.pathname==='/api/claude/state'){const t=[A,B].find(t=>t.executionId===q.executionId);
+      else if(u.pathname==='/api/claude/state'){const t=[A,B,C].find(t=>t.executionId===q.executionId);
         data=env({targetRef:q.targetRef,executionId:q.executionId,generation:1,uuid:t.uuid,source:'host',role:'Manager',capabilities:t.capabilities,lifecycle:t.lifecycle,
           liveState:{native_session_state:'running',primary_turn_open:true}});}
       else if(u.pathname==='/api/claude/context')data=env({status:'stored',targetRef:q.targetRef,targetRevision:Number(q.targetRevision),source:'host',executionId:A.executionId,generation:1,text:'[USER] context'});
@@ -99,6 +111,10 @@
         lineage:{program:'MCI012',kind:'conductor',conductorN:2,managerSession:'190',title:'[ap:MCI012]-002 · MCI ledger audit'}}),
       seat(7,{displayRole:'quick-worker',lifecycle:'ended',createdAt:now-80000,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep',
         lineage:{program:null,kind:'seat',quick:true,title:'[ap:FREE01]-001 ▸ ⚡ quick worker · README sweep'}}),
+      seat(8,{displayRole:'quick-worker',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · colour audit (done)',
+        lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(3),title:'[ap:UED2ON]-003 ▸ ⚡ quick worker · colour audit (done)'}}),
+      seat(9,{role:'helper',displayRole:'helper',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)',
+        lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(8),title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)'}}),
     ];
     const oc=[{id:'ses_phonehelp1',program:'UED2ON',kind:'helper',quick:true,parentSeat:'cc-'+id(4),conductorN:3,title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · screenshot sweep',
       busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
@@ -117,7 +133,7 @@
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
   const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok});
   const api=w.demo.api;
-  await until(()=>el('managers').children.length===2);
+  await until(()=>el('managers').children.length===3);
   await api.selectManager(w.demo.A.executionId);
   check('conversation rendered',await until(()=>el('messages').querySelector('table')));
   const box=el('draft'),toolNamed=name=>[...d.querySelectorAll('.m-tool')].find(n=>n.textContent.includes(name));
@@ -131,12 +147,23 @@
   }
   if(shot==='draft-max'){el('draft-max').click();await sleep(30);}
   if(shot==='chat-max'){el('chat-max').click();await sleep(30);}
+  if(shot==='context'){
+    el('view-context').click();
+    check('context gauges and allotments rendered',await until(()=>el('context-managers').querySelectorAll('.m-meter').length===2&&
+      !el('context-managers').textContent.includes('reading')&&el('claude').querySelectorAll('.m-meter').length===3&&el('chatgpt').querySelectorAll('.m-meter').length===2));
+  }
   if(shot.startsWith('programs')){
     const programs=el('programs-frame');
     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[programsMock,records,previews,sessionsJs]);
     el('view-programs').click();await new Promise(r=>programs.onload=r);
     check('programs listed',await until(()=>programs.contentDocument.querySelector('.program')));
     if(shot==='programs-max'){el('programs-max').click();await sleep(30);}
+    if(shot==='programs-collapsed'||shot==='programs-running'){
+      const pd=programs.contentDocument,cycle=pd.getElementById('sessions-cycle'),has=t=>pd.getElementById('sessions-list').textContent.includes(t);
+      check('the tree starts open, quiet branch included',has('palette sweep'));
+      cycle.click();check('first tap closes the top level',await until(()=>!has('palette sweep')&&cycle.textContent==='Show running'));
+      if(shot==='programs-running'){cycle.click();check('second tap shows only what is running',await until(()=>has('browser checks')&&has('screenshot sweep')&&!has('palette sweep')&&cycle.textContent==='Collapse'));}
+    }
   }
   await sleep(200);
   const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot,checks});document.body.append(report);

@@ -7,6 +7,9 @@
   --thinking-bg: #1a1e27; --thinking-border: #2f3745; --thinking-header: #868e9c; --thinking-text: #cbd1da;
   --running-bg: rgba(233,196,121,.16); --running-border: #e9c479; --running-text: #f0d39a;
   --size-cold: #8f97a4; --size-hot: #ff6b61;
+  /* The desktop status bar's context gauge (sessions.css), copied exactly: green until 40%, orange by 58%, red by 78%. */
+  --gauge-green:#3fcf7a; --gauge-orange:#f0a030; --gauge-red:#ff4d4d; --gauge-rest:#3a4352; --gauge-unknown:#5b6372; --gauge-ring:#8392aa;
+  --gauge-green-until:40; --gauge-orange-at:58; --gauge-red-at:78;
   /* phone surfaces */
   --line: #394254; --control: #202837; --control-border: #59667d; --dim: #b8c2d4; --faint: #7d8594; --link: #9ac3ff;
   --live-dot: #4fd98a; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -28,9 +31,13 @@ button:disabled { opacity: .5; cursor: default; }
 #m-page { max-width: 900px; margin: auto; padding: 0 max(10px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 #m-app { height: 100vh; height: 100svh; min-height: 460px; display: flex; flex-direction: column; gap: 8px;
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
-#m-chat-view, #m-programs { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
-#m-views { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
-#m-views button { flex: 1; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
+#m-chat-view, #m-programs, #m-context { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+/* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
+   past three or four they slide sideways instead of squeezing. */
+#m-views { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
+  overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
+#m-views::-webkit-scrollbar { display: none; }
+#m-views button { flex: 1 0 104px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
 .m-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .m-bar > nav { flex: 1; min-width: 0; }
@@ -159,6 +166,39 @@ button:disabled { opacity: .5; cursor: default; }
 #m-setup-status, #m-receipts { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .875rem; }
 #m-extras textarea { resize: vertical; }
 textarea[readonly] { background: #181e2a; }
+
+/* Context: one line per meter — the desktop's gauge, what it measures, the percent and its figures. */
+#m-context { overflow-y: auto; overscroll-behavior: contain; gap: 0; padding: 2px 2px 8px; }
+.m-section { display: flex; align-items: baseline; gap: 8px; margin: 14px 2px 6px; font-size: 12.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: #9aa6b8; }
+.m-section:first-child { margin-top: 4px; }
+.m-plan { font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--faint); }
+.m-meters { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }
+.m-meter { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; column-gap: 11px; align-items: center; padding: 9px 12px; }
+.m-meter + .m-meter, .m-meters > .m-note { border-top: 1px solid #262d3a; }
+.m-meter-main { min-width: 0; }
+.m-meter-label { display: block; font-size: 15px; font-weight: 600; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-meter-sub { display: block; margin-top: 1px; font-size: 12.5px; line-height: 1.3; color: var(--dim); overflow-wrap: anywhere; }
+.m-meter-figures { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.m-meter-percent { display: block; font-size: 17px; font-weight: 700; line-height: 1.2; }
+.m-meter-amount { display: block; font-size: 12.5px; color: var(--dim); }
+.m-meter[data-selected="true"] { box-shadow: inset 3px 0 0 #91baff; }
+.m-meter[data-selected="true"] .m-meter-label { color: #fff; }
+.m-meter[data-flag="stale"] .m-meter-sub { color: var(--running-text); }
+.m-gauge { width: 20px; height: 20px; border-radius: 50%; box-shadow: 0 0 0 1px var(--gauge-ring);
+  --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
+    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
+  background: conic-gradient(var(--gauge-color) calc(var(--gauge-fill, 0) * 1%), var(--gauge-rest) 0); }
+.m-gauge[data-known="false"] { background: var(--gauge-unknown); opacity: .55; }
+.m-gauge[data-known="tokens"] { background: repeating-conic-gradient(var(--gauge-unknown) 0 10deg, var(--gauge-rest) 10deg 20deg); }
+.m-dot-state { width: 9px; height: 9px; justify-self: center; border-radius: 50%; background: var(--live-dot); }
+.m-dot-state[data-on="false"] { background: var(--running-border); }
+.m-note { padding: 7px 12px; font-size: 12.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
+.m-note[data-flag="warn"] { color: var(--running-text); background: var(--running-bg); }
+.m-note[data-flag="error"] { color: #ffbdad; }
+.m-meters:empty::before { content: 'Nothing to show yet'; padding: 9px 12px; font-size: 13px; color: var(--faint); }
+.m-usage-foot { display: flex; align-items: center; gap: 10px; margin: 10px 2px 0; font-size: 12.5px; color: var(--faint); }
+.m-usage-foot > span { flex: 1; min-width: 0; }
+.m-usage-foot[data-stale="true"] > span { color: var(--running-text); }
 
 /* Programs: the desktop sidebar page, read-only, in a frame of its own */
 #m-programs-frame { flex: 1 1 0; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #151820; }

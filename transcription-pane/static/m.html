@@ -16,6 +16,7 @@
         <div id="m-views" role="group" aria-label="Phone views">
           <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
           <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+          <button id="m-view-context" type="button" aria-pressed="false">Context</button>
         </div>
       </header>
       <div id="m-chat-view">
@@ -48,6 +49,16 @@
         <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
           <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
         <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
+      </section>
+      <section id="m-context" aria-label="Context and allotments" hidden>
+        <h2 class="m-section">Manager context</h2>
+        <div id="m-context-managers" class="m-meters"></div>
+        <h2 class="m-section">Claude Max <span id="m-claude-plan" class="m-plan"></span></h2>
+        <div id="m-claude" class="m-meters"></div>
+        <h2 class="m-section">ChatGPT <span id="m-chatgpt-plan" class="m-plan"></span></h2>
+        <div id="m-chatgpt" class="m-meters"></div>
+        <div class="m-usage-foot"><span id="m-usage-status" role="status"></span>
+          <button id="m-usage-refresh" type="button" class="m-small" title="Read the allotments again now">Refresh</button></div>
       </section>
     </div>
     <section id="m-extras" aria-label="Refine setup and recovery">

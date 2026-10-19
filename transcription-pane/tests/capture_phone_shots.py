@@ -15,7 +15,8 @@ import threading
 import time
 import uuid
 
-SHOTS = ('chat', 'tool', 'thinking', 'refined', 'draft-max', 'chat-max', 'programs', 'programs-max')
+SHOTS = ('chat', 'tool', 'thinking', 'refined', 'draft-max', 'chat-max', 'context', 'programs', 'programs-max',
+         'programs-collapsed', 'programs-running')
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):

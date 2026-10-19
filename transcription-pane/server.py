@@ -19,6 +19,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/focus-request         the current request and its state (pane, or a CodeNomad page with ?watcherId=)
   POST /api/focus-request/claim   CodeNomad text/plain compare-and-claim {nonce, watcherId, visible}
   POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
+  GET  /api/usage[?refresh=1]     the phone Context view's cached subscription allotments (oc_usage.py --json);
+                                  same origin policy as /m, read-only
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -125,6 +128,75 @@ class PaneActivity:
 
 
 _activity = PaneActivity()
+
+
+# @beacon[
+#   id=opc-pane@UsageReadings,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The phone Context view's subscription allotments: one cached `oc_usage.py --json` reading (Claude Max windows incl. Fable, ChatGPT windows and model availability), refreshed single-flight in a background thread at most every MIN_GAP seconds; a request never waits on the providers and never receives tokens or the account hash.,
+# ]
+class UsageReadings:
+    FRESH_SECONDS = 120  # an ordinary poll refreshes a reading older than this
+    FORCE_SECONDS = 30   # opening the Context view (refresh=1) refreshes a reading older than this
+    MIN_GAP = 30         # never start provider reads more often than this, failures included
+    TIMEOUT = 90         # two provider reads of up to 20 s each, plus the host-frame fallback
+    SCRIPT = HERE.parent / "scripts" / "oc_usage.py"
+
+    def __init__(self, run=None, clock=time.time, start=None):
+        self.run, self.clock, self.lock = run or self._run_script, clock, threading.Lock()
+        self.start = start or (lambda work: threading.Thread(target=work, name="usage-refresh", daemon=True).start())
+        self.reading, self.observed_at, self.error, self.refreshing, self.attempted_at = None, None, None, False, None
+
+    def _run_script(self):
+        # The same command Dan runs (`oc.sh usage --json`); it may renew Codex OAuth near expiry,
+        # which is why one refresh runs at a time.
+        result = subprocess.run([sys.executable, str(self.SCRIPT), "--json"], stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=self.TIMEOUT)
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            raise RuntimeError(f"usage tool exited {result.returncode} without a JSON reading") from None
+
+    def _refresh(self):
+        try:
+            data = self.run()
+            if not isinstance(data, dict) or not isinstance(data.get("claude"), dict) or not isinstance(data.get("chatgpt"), dict):
+                raise RuntimeError("usage tool returned an unexpected reading")
+            frame = data.get("claude_frame_line")
+            reading = {"claude": data["claude"], "chatgpt": {k: v for k, v in data["chatgpt"].items() if k != "account_key"},
+                       "claudeFrameLine": frame if isinstance(frame, str) else None}
+            with self.lock:
+                self.reading, self.observed_at, self.error = reading, self.clock(), None
+        except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
+            with self.lock:
+                self.error = (str(error) or type(error).__name__)[:300]
+        finally:
+            with self.lock:
+                self.refreshing = False
+
+    def snapshot(self, force=False):
+        now = self.clock()
+        with self.lock:
+            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
+            due = age is None or age >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
+            begin = due and not self.refreshing and (self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
+            if begin:
+                self.refreshing, self.attempted_at = True, now
+        if begin:
+            self.start(self._refresh)  # outside the lock: the refresh takes it to publish its reading
+        with self.lock:
+            age = None if self.observed_at is None else max(0.0, now - self.observed_at)
+            reading = copy.deepcopy(self.reading) or {}
+            chatgpt = reading.get("chatgpt") or {}
+            chatgpt_age = chatgpt.get("age_seconds") if isinstance(chatgpt.get("age_seconds"), (int, float)) else None
+            return {"schemaVersion": 1, "backend": "usage", "now": now,
+                    "status": "ready" if self.reading else "loading" if self.refreshing else "unavailable",
+                    "refreshing": self.refreshing, "observedAt": self.observed_at, "ageSeconds": age, "error": self.error,
+                    "chatgptAgeSeconds": None if age is None or chatgpt_age is None else chatgpt_age + age, **reading}
+
+
+_usage = UsageReadings()
 
 
 def configured_claude_reader():
@@ -1201,6 +1273,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"schemaVersion": 1, "backend": "opencode", "status": e.status, "error": str(e)})
 
     # @beacon[
+    #   id=opc-pane@Handler._usage_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/usage for the phone Context view: the same origin decision as /m (_claude_origin), no query but refresh=1, answered at once from the UsageReadings cache (which may start one background refresh).,
+    # ]
+    def _usage_route(self, query):
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only usage route")
+            if query not in ("", "refresh=1"):
+                raise ReaderError(400, "schema", "usage takes no query except refresh=1")
+            return self._json(200, getattr(self.server, "usage_readings", _usage).snapshot(force=query == "refresh=1"))
+        except ReaderError as e:
+            return self._json(e.code, {"schemaVersion": 1, "backend": "usage", "status": e.status, "error": str(e)})
+
+    # @beacon[
     #   id=opc-pane@Handler._focus_route,
     #   slice_labels=opc-pane,opc-codenomad-tools,
     #   kind=ast,
@@ -1313,6 +1402,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._tool_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/opencode/"):
             return self._opencode_route(parsed.path, parsed.query)
+        if parsed.path == "/api/usage":
+            return self._usage_route(parsed.query)
         if parsed.path in FOCUS_PATHS:
             return self._focus_route(parsed.path, parsed.query)
         if self.path == "/api/send":
@@ -1386,6 +1477,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, envelope(status="origin", error="Claude routes grant no cross-origin preflight"))
         if urlsplit(self.path).path.startswith("/api/opencode/"):
             return self._json(403, {"error": "OpenCode sidebar routes grant no cross-origin preflight"})
+        if urlsplit(self.path).path == "/api/usage":
+            return self._json(403, {"error": "usage route grants no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if urlsplit(self.path).path in FOCUS_PATHS:

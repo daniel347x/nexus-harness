@@ -37,7 +37,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar renderer also powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring.,
+  //   comment=One desktop sidebar renderer also powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it and one two-tap Collapse / Show running control replaces ⊟ ⊞.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -749,6 +749,45 @@
       }
       inventory();
     }
+    // @beacon[
+    //   id=opc-pane@cyclePhoneTree,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The phone Programs view's one two-tap control. First tap: every top-level row closes (programs, freestanding trees, root rows' native lists) with every inner open state kept, and the home sections fold as the desktop ⊟ does (Running now stays open). Second tap: only what is busy or waiting opens, by the desktop's fold-to-active rule (minimalOpen) applied to every program and freestanding tree, and only the sections that draw that work stay open.,
+    // ]
+    function cyclePhoneTree() {
+      const tree=state.tree;if(!tree)return;
+      if(state.treeCycle!=='collapsed') {
+        const tops=tree.forest.top.filter(it=>it.children.length).map(it=>it.key);
+        setLineageOpen([...tree.programs.map(p=>p.key),...tops],false);
+        for(const p of tree.programs)if(activeOverlay(p))setViewOpen(p.key,false,p);
+        if(tops.length && activeOverlay(tree.forest))setViewOpen(tops,false,tree.forest);
+        const inner=new Set([...tree.programs.flatMap(p=>p.members),...tree.forest.members.filter(it=>it.parent)].filter(it=>it.backend==='claude').map(it=>it.row.sessionRef));
+        for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
+        for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
+        if(tree.forest.members.length)state.sections.collapsed.add(QUICK_SECTION.key);
+        for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
+        state.treeCycle='collapsed';
+      } else {
+        for(const p of tree.programs){
+          const runs=conductorRuns(p),keys=programKeys(p,runs);
+          for(const run of runs)for(const member of run.members)state.unfolded.delete(member.key);
+          setLineageOpen(keys,minimalOpen);if(activeOverlay(p))setViewOpen(keys,minimalOpen,p);
+        }
+        const forestKeys=tree.forest.members.filter(it=>it.children.length).map(it=>it.key);
+        if(forestKeys.length){setLineageOpen(forestKeys,minimalOpen);if(activeOverlay(tree.forest))setViewOpen(forestKeys,minimalOpen,tree.forest);}
+        for(const key of state.groupKeys || [])if(state.activeGroups?.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
+        state.treeCycle='running';
+      }
+      state.sections.collapsed.delete('programs:running');storeSections();
+      inventory();cycleLabel();
+    }
+    function cycleLabel() {
+      const button=$('sessions-cycle');if(!button)return;
+      const running=state.treeCycle==='collapsed';
+      button.textContent=running?'Show running':'Collapse';button.dataset.next=running?'running':'collapse';
+      button.title=running?'Open only what is busy or waiting: the smallest tree that shows it':'Close every top-level row and fold the home sections (Running now stays); inner rows keep their state';
+    }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
     function reveal(row) {
@@ -893,7 +932,7 @@
       state.ocTurns.set(r.id,{...t,loading});
       return loading;
     }
-    function ocItem(it,crumb=null,treeHidden=false) {
+    function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
       const button=element('button',undefined,'session-open');button.type='button';
@@ -907,13 +946,20 @@
       button.append(meta);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
-      const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,'Click for a glance under this row; read the whole transcript in CodeNomad.'].filter(Boolean).join('\n');
+      const how=sidebarOnly && tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Click for a glance under this row; read the whole transcript in CodeNomad.';
+      const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
       const hover=()=>void ocTurns(r).then(()=>{button.title=title();});
       button.onpointerenter=hover;button.onfocus=hover;
       button.setAttribute('aria-expanded',String(open));
       button.onclick=()=>void toggleGlance(r.id); // a glance only: the conversation view never changes
       item.append(button);
+      // Phone: a row with sessions under it opens or closes them; its glance moves to a small chip.
+      if(sidebarOnly && tap) {
+        button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));
+        const chip=element('span','💬','oc-glance-chip');chip.title=(open?'Close':'Open')+' a glance at this OpenCode session';
+        chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,()=>void toggleGlance(r.id));item.append(chip);
+      }
       if(open)item.append(glanceBox(r.id));
       return item;
     }
@@ -921,7 +967,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit conversation and rename actions.,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit conversation and rename actions, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -995,8 +1041,14 @@
       // Inside each program group, live programs still lead (programBlock order below).
       const rank=g=>g.key==='programs:running'?-1:g.key==='managers'?0:g.key==='programs:full'?1:g.key==='programs:quick'?2:g.key==='folder:quick-worker'?3:g.key==='folder:manager-sessions'?4:5;
       const ordered=[...groups.values()].sort((a,b)=>rank(a)-rank(b));
+      // The phone's "Show running" opens exactly the sections that draw active work in full
+      // (everything else has a stub at home while Running now shows it).
+      if(sidebarOnly){state.groupKeys=ordered.map(g=>g.key);
+        state.activeGroups=new Set(ordered.filter(g=>filter==='all'?g.key==='programs:running':
+          g.entries.some(e=>activityOf(e.key).any) || (g.programs || []).some(p=>activityOf(p.key).any)).map(g=>g.key));}
       // freestanding: a node outside any program (no program row above it names its Manager Session).
-      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest}={}) {
+      // tap (phone only): {open,toggle} of the tree under this row; a tap anywhere on the row toggles it.
+      function item(row,{node=null,crumb=null,inActive=false,activityKey=node?.key || 'r:'+identityOf(row),treeHidden=false,freestanding=!!node?.home.forest,tap=null}={}) {
         const item=element('div',undefined,'session-item'),key=row.sessionRef,isWatched=watchedRow===row,twin=row.source==='host'?twins.get(row.uuid):null;
         const entry=activityOf(activityKey),kids=nested.get(key) || [],cached=state.childCache.get(key);
         const canExpand=role(row)!=='subagent' && (row.capabilities?.subagents===true || kids.length || isWatched);
@@ -1051,15 +1103,18 @@
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>void browse(twin));item.append(link);
         }
+        const toggleNative=()=>{
+          if(isWatched){if(state.collapsed.has(key))state.collapsed.delete(key);else state.collapsed.add(key);}
+          else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
+          inventory();
+        };
+        // Phone: the whole row opens or closes what is under it (its tree first, else its native subagents).
+        if(sidebarOnly && (tap || canExpand)){pressable(open,tap?tap.toggle:toggleNative);open.setAttribute('aria-expanded',String(tap?tap.open:expanded));}
         if(canExpand) {
           const known=isWatched?state.children.length:cached?.rows ? new Set([...cached.rows,...kids].map(r=>r.sessionRef)).size:kids.length;
           const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
           toggle.setAttribute('aria-expanded',String(expanded));if(known)toggle.title+=' ('+known+')';
-          pressable(toggle,()=>{
-            if(isWatched){if(state.collapsed.has(key))state.collapsed.delete(key);else state.collapsed.add(key);}
-            else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
-            inventory();
-          });
+          pressable(toggle,toggleNative);
           item.append(toggle);
           if(expanded && isWatched && block){block.hidden=false;delete block.dataset.detached;item.append(block);placed=true;}
           else if(expanded) {
@@ -1076,12 +1131,13 @@
       function treeNode(it,entry) {
         const box=element('div',undefined,'tree-node'),kids=it.children,open=kids.length?viewOpen(it.key,true,entry):false;
         if(it.lin.kind==='conductor')unfolded.add(it.key);
+        const tap=kids.length?{open,toggle:()=>{setViewOpen(it.key,!open,entry);inventory();}}:null;
         if(kids.length) {
           state.treeDefaults.set(it.key,true);
           const toggle=element('span',open?'▾':'▸','tree-toggle');toggle.title=(open?'Hide':'Show')+' the '+kids.length+' session'+(kids.length===1?'':'s')+' it started';
-          toggle.setAttribute('aria-expanded',String(open));pressable(toggle,()=>{setViewOpen(it.key,!open,entry);inventory();});box.append(toggle);
+          toggle.setAttribute('aria-expanded',String(open));pressable(toggle,tap.toggle);box.append(toggle);
         }
-        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open}):(shown++,ocItem(it,null,!!kids.length && !open)));
+        box.append(it.backend==='claude'?item(it.row,{node:it,treeHidden:!!kids.length && !open,tap}):(shown++,ocItem(it,null,!!kids.length && !open,tap)));
         if(open){const sub=element('div',undefined,'tree-children');for(const kid of kids)sub.append(treeNode(kid,entry));box.append(sub);}
         return box;
       }
@@ -2590,6 +2646,7 @@
       $('sessions-refresh').onclick=()=>{void list();void ocList();};
       if($('sessions-collapse'))$('sessions-collapse').onclick=()=>setAllPrograms(false);
       if($('sessions-expand'))$('sessions-expand').onclick=()=>setAllPrograms(true);
+      if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       sideDivider();
       $('sessions-role').onchange=inventory;
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
@@ -2661,7 +2718,7 @@
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
       inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
-      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,setSidebarHover};
+      reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {

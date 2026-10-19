@@ -27,7 +27,8 @@
       events:[event(10,'user','Please show **the plan**.'),event(11,'assistant','| Work | State |\n| --- | --- |\n| Phone | Ready |\n\n<script>bad()<\/script>'),
         event(12,'assistant','Before the tool, **Manager prose**.',{calls:[call('secret-tool','TOOL_SECRET TOOL_INPUT')],
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
-        event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[]};
+        event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
+      readouts:{},contextReads:[],usageReads:[],usage:null};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -69,8 +70,15 @@
         }else if(u.pathname==='/api/claude/events'){
           if(q.targetRef||!q.sessionRef||!q.scopeRef)throw new Error('wrong phone events authority');
           const t=[fixture.A,fixture.B].find(t=>t.sessionRef===q.sessionRef);
+          const past=q.fromSeq==='9007199254740991'; // the Context view's read: a page past the last row
+          if(past)fixture.contextReads.push(q);
           data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:t.executionId,generation:t.generation,
-            fileEpoch:'epoch',events:q.cursor?[]:fixture.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',...(fixture.eventQueue.shift()||{})});
+            fileEpoch:'epoch',events:q.cursor||past?[]:fixture.events,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete',
+            ...(fixture.readouts[t.executionId]?{contextReadout:fixture.readouts[t.executionId]}:{}),...(past?{}:fixture.eventQueue.shift()||{})});
+        }else if(u.pathname==='/api/usage'){
+          fixture.usageReads.push(u.search);
+          if(!fixture.usage)return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture refused'}),{status:403});
+          data={...fixture.usage,now:fixture.now/1000};
         }else if(u.pathname==='/api/claude/tool-record'){
           fixture.toolReads.push(q);
           if(fixture.toolFailure)return new Response(JSON.stringify(env({status:'read-failure',error:'fixture tool read failed'})),{status:502});
@@ -260,6 +268,72 @@
     el('view-chat').click();await until(()=>!api.state.pollBusy);el('view-programs').click();el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('returning to Chat restores both panes, reuses the sidebar iframe, and makes no Send/control/reconnect',api.state.view==='chat'&&!el('chat-view').hidden&&el('programs').hidden&&
       phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
+    const settle=async(name,fn)=>{try{await until(fn);}catch(_){throw new Error(name+' did not settle · '+JSON.stringify({view:api.state.view,ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads,managers:el('context-managers').textContent,claude:el('claude').textContent,chatgpt:el('chatgpt').textContent,errors:phoneFixture.errors,status:el('usage-status').textContent}));}};
+    const views=[...el('views').querySelectorAll('button')],meters=id=>[...el(id).querySelectorAll('.m-meter')];
+    check('three primary views at a thumb-sized fixed minimum width; the row slides sideways rather than squeezing more',
+      views.map(n=>n.textContent).join('|')==='Chat|Programs|Context'&&views.every(n=>n.getBoundingClientRect().width>=103)&&
+      w.getComputedStyle(el('views')).overflowX==='auto'&&w.getComputedStyle(views[0]).flexShrink==='0'&&el('context').hidden&&phoneFixture.usageReads.length===0);
+    const iso=s=>new Date(phoneFixture.now+s*1000).toISOString(),nowSeconds=()=>phoneFixture.now/1000;
+    phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:412345,window_tokens:1000000,measured_at:nowSeconds()-40};
+    phoneFixture.readouts[B.executionId]={state:'measured',occupancy_tokens:5000,window_tokens:1000000,measured_at:nowSeconds()-9000};
+    phoneFixture.usage={schemaVersion:1,backend:'usage',status:'ready',refreshing:false,observedAt:nowSeconds()-70,ageSeconds:70,error:null,chatgptAgeSeconds:70,
+      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[{label:'five-hour',kind:'session',percent:41,resets_at:iso(9060)},
+        {label:'weekly',kind:'weekly_all',percent:45,resets_at:iso(50400)},
+        {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},
+      chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:nowSeconds()+4.5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
+        limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[]},claudeFrameLine:null};
+    const ctxBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
+    el('view-context').click();
+    await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&meters('chatgpt').length===2);
+    const managerLine=meters('context-managers')[0];
+    check('Context opens its own view: one line per live or selected Manager with the desktop gauge, percent and current / allowed; no Send, control or reconnect',
+      api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&el('extras').hidden&&
+      el('view-context').getAttribute('aria-pressed')==='true'&&meters('context-managers').length===1&&
+      managerLine.querySelector('.m-meter-label').textContent==='Newest Manager'&&managerLine.dataset.selected==='true'&&
+      managerLine.querySelector('.m-meter-amount').textContent==='412K / 1M'&&managerLine.querySelector('.m-gauge').dataset.known==='true'&&
+      managerLine.querySelector('.m-gauge').style.getPropertyValue('--gauge-fill')==='41.2'&&
+      [phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===ctxBefore);
+    check('the figure comes by the desktop path: one exact-execution events page that starts past the last row (no rows), never for a sleeping unselected Manager',
+      phoneFixture.contextReads.length===1&&phoneFixture.contextReads[0].sessionRef===A.sessionRef&&phoneFixture.contextReads[0].scopeRef===A.scopes[0].scopeRef&&
+      phoneFixture.contextReads[0].fromSeq==='9007199254740991'&&!phoneFixture.contextReads[0].targetRef&&!phoneFixture.contextReads[0].cursor);
+    const claudeText=meters('claude').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent).join('|');
+    check('Claude Max shows its five-hour, weekly and Fable weekly windows, each with its percent and when it resets ['+claudeText+']',
+      claudeText==='5-hour 41%|Weekly 45%|Fable weekly 40%'&&el('claude-plan').textContent==='Max 20×'&&phoneFixture.usageReads[0]==='?refresh=1'&&
+      meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('resets ')&&meters('claude')[0].querySelector('.m-meter-sub').textContent.endsWith(' · in 2h 31m')&&
+      meters('claude')[1].querySelector('.m-meter-sub').textContent.endsWith(' · in 14h')&&
+      meters('claude')[2].querySelectorAll('.m-meter-sub')[1]?.textContent==='up to 50% of weekly · 20% of weekly used');
+    check('ChatGPT shows its weekly window and Astra availability; the reading’s age is a quiet footer',
+      meters('chatgpt')[0].querySelector('.m-meter-percent').textContent==='39%'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.endsWith(' · in 4d 12h')&&
+      meters('chatgpt')[1].querySelector('.m-meter-label').textContent==='gpt-6-astra'&&meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='available now'&&
+      meters('chatgpt')[1].querySelector('.m-dot-state').dataset.on==='true'&&el('chatgpt-plan').textContent==='promax'&&
+      el('usage-status').textContent==='Updated 1 min ago'&&el('usage-status').parentNode.dataset.stale==='false');
+    phoneFixture.usage={...phoneFixture.usage,ageSeconds:900,error:'usage tool exited 1 without a JSON reading',chatgptAgeSeconds:10800,
+      claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'5h 41% · 7d 45%',
+      chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
+        models:{'gpt-6-astra':{available:false,available_at:nowSeconds()+3600}}}};
+    const usageReads=phoneFixture.usageReads.length;
+    el('usage-refresh').click();await settle('usage refresh',()=>phoneFixture.usageReads.length===usageReads+1&&el('claude').textContent.includes('HTTP 500'));
+    check('a stale or failed reading says so: its age, the failure, the provider’s own stale snapshot and the host-frame fallback',
+      phoneFixture.usageReads.at(-1)==='?refresh=1'&&el('usage-status').parentNode.dataset.stale==='true'&&
+      el('usage-status').textContent==='Reading is 15 min old · last refresh failed: usage tool exited 1 without a JSON reading'&&
+      el('claude').querySelector('.m-note[data-flag=error]')?.textContent==='Unavailable: usage endpoint: HTTP 500'&&el('claude').textContent.includes('Last host frame (no Fable figure): 5h 41% · 7d 45%')&&
+      el('chatgpt').querySelector('.m-note[data-flag=warn]')?.textContent==='Stale: last reading 3 h ago · current reading unavailable: usage endpoint returned no rate-limit object'&&
+      meters('chatgpt')[0].dataset.flag==='stale'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.startsWith('recorded reset ')&&
+      meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='historical availability only');
+    phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
+    phoneFixture.now+=11000;await api.readContexts();
+    check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',
+      meters('context-managers')[0].querySelector('.m-meter-percent').textContent==='41%'&&meters('context-managers')[0].dataset.flag==='stale'&&
+      meters('context-managers')[0].querySelector('.m-meter-sub').textContent==='last known figure · newest read unknown');
+    api.state.contexts.clear();phoneFixture.now+=11000;await api.readContexts();
+    check('with no figure yet the line says so, with the reader’s reason and a grey gauge — never a guess',
+      meters('context-managers')[0].querySelector('.m-meter-percent').textContent==='—'&&meters('context-managers')[0].querySelector('.m-gauge').dataset.known==='false'&&
+      meters('context-managers')[0].querySelector('.m-meter-sub').textContent.startsWith('no figure yet: no matching-generation host call'));
+    phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:500000,window_tokens:1000000,measured_at:nowSeconds()};
+    const contextReads=phoneFixture.contextReads.length;
+    el('view-chat').click();await settle('chat context',()=>api.state.contexts.get(A.executionId)?.last?.occupancy_tokens===500000&&!api.state.pollBusy);
+    check('back in Chat the view is as it was, and the open conversation’s own pages keep the selected Manager’s figure fresh with no extra read',
+      api.state.view==='chat'&&el('context').hidden&&!el('chat-view').hidden&&phoneFixture.contextReads.length===contextReads&&box.value==='Maximize keeps this exact draft 雪');
     const mf=JSON.parse(manifest);check('standalone manifest starts at /m without service worker',mf.start_url==='/m'&&mf.scope==='/m'&&mf.display==='standalone'&&!app.includes('serviceWorker'));
     edit('Send needs no Refine key.');await click('send',()=>!api.state.sending&&box.value==='');
     check('actual Send works before any Refine key or setup',phoneFixture.posts.at(-1).body.original==='Send needs no Refine key.'&&!phoneFixture.store.has('refine_openrouter_api_key'));
@@ -460,7 +534,7 @@
       el('status').dataset.error==='true'&&el('status').textContent.includes('storage is full or unavailable')&&el('status').textContent.includes('Copy your draft')&&
       el('status').textContent.includes('do not clear site data while any Send is unresolved'));
     phoneFixture.quota=null;
-    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url==='https://openrouter.ai/api/v1/chat/completions'));
+    check('all transports stayed inert and actual scripts had no uncaught errors',phoneFixture.errors.length===0&&phoneFixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')||url==='https://openrouter.ai/api/v1/chat/completions'));
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.every(x=>x.passed));

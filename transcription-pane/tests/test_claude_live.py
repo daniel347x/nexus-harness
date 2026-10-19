@@ -861,6 +861,12 @@ class LiveTests(unittest.TestCase):
         delta = self.page({'sessionRef': page['sessionRef'], 'scopeRef': page['scopeRef'], 'cursor': page['deltaCursor']})
         self.assertEqual(delta['contextReadout']['occupancy_tokens'], 298875)
         self.assertGreater(delta['contextReadout']['measured_at'], readout['measured_at'])
+        # The phone Context view's read: a fresh page that starts past the last row carries the
+        # same figure, the same exact execution and no rows.
+        phone = self.page({**self.address(), 'fromSeq': 2**53 - 1})
+        self.assertEqual((phone['events'], phone['executionId'], phone['role']), ([], EX, 'Manager'))
+        self.assertEqual(phone['contextReadout']['occupancy_tokens'], 298875)
+        self.assertEqual(phone['contextReadout']['window_tokens'], 1000000)
 
     def test_measured_tokens_survive_a_stream_without_a_reported_window(self):
         base = Path(self.temp.name)

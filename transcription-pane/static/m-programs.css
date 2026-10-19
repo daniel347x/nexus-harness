@@ -6,6 +6,13 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs aside { padding: 0; max-height: none; }
 .phone-programs .side-bar select { font-size: 16px; min-height: 40px; }
 .phone-programs button.icon { min-width: 36px; min-height: 40px; font-size: 20px; }
+/* One two-tap control: Collapse, then Show running (the smallest tree showing what is busy or waiting). */
+.phone-programs #sessions-cycle { flex: none; min-width: 112px; min-height: 40px; padding: 0 12px; font-size: 15px; font-weight: 600; white-space: nowrap; border-radius: 7px; }
+.phone-programs #sessions-cycle[data-next="running"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
+/* A tap anywhere on a row with sessions under it opens or closes them. */
+.phone-programs .session-open[role="button"], .phone-programs .oc-item > .session-open { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.phone-programs .oc-glance-chip { position: absolute; top: 4px; right: 3px; width: 26px; line-height: 30px; text-align: center; font-size: 15px; cursor: pointer; user-select: none; border-radius: 4px; opacity: .8; }
+.phone-programs .oc-glance-chip[aria-expanded="true"] { opacity: 1; background: var(--surface-3); }
 .phone-programs .session-item > .session-open { padding: 7px 28px 7px 20px; }
 .phone-programs .session-item .session-name { white-space: normal; flex-wrap: wrap; }
 .phone-programs .session-name > .name-text { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
