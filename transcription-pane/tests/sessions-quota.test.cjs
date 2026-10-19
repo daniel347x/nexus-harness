@@ -1,0 +1,63 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+// The desktop sidebar's quota row: its gauge rule, run without a page (no document: nothing polls).
+const source=fs.readFileSync(path.join(__dirname,'../static/sessions-quota.js'),'utf8');
+const ctx={};vm.runInNewContext(source,ctx);
+const {quotaGauges,shortLabel}=ctx.opcQuotaBar;
+const NOW=1792438401;
+const reading=(over={})=>({schemaVersion:1,backend:'usage',now:NOW,status:'ready',refreshing:false,observedAt:NOW-20,ageSeconds:20,error:null,chatgptAgeSeconds:20,
+  claude:{ok:true,plan:'default_claude_max_20x',windows:[
+    {label:'five-hour',kind:'session',percent:56,resets_at:new Date((NOW+3600)*1000).toISOString()},
+    {label:'weekly',kind:'weekly_all',percent:3,resets_at:new Date((NOW+6*86400)*1000).toISOString()},
+    {label:'Fable weekly',kind:'weekly_scoped',percent:4,resets_at:new Date((NOW+6*86400)*1000).toISOString(),allowance_percent_of_weekly:50,used_percent_of_weekly:2}],
+    opus_separate:false,extra_usage_enabled:false},
+  chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:70,resets_at:NOW+5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
+    limit_reached:false,stale:false,notes:[]},claudeFrameLine:null,...over});
+// The vm's arrays have their own prototypes: compare plain copies.
+const plain=value=>JSON.parse(JSON.stringify(value));
+const brief=gauges=>plain(gauges.map(g=>[g.provider,g.label,g.percent,g.state]));
+
+test('a ready reading shows one gauge per reported window, used share, left and reset on hover',()=>{
+  const gauges=quotaGauges(reading(),NOW);
+  assert.deepEqual(brief(gauges),[['claude','5h',56,'known'],['claude','wk',3,'known'],['claude','Fable',4,'known'],['chatgpt','wk',70,'known']]);
+  assert.match(gauges[0].title,/^Claude Max 20× · five-hour window\n44% left · 56% used\nresets .* · in 1h\nread just now\nClick the row/);
+  assert.match(gauges[2].title,/up to 50% of weekly · 2% of weekly used/);
+  assert.match(gauges[3].title,/^GPT promax · weekly window\n30% left · 70% used\n[\s\S]*gpt-6-astra: available now/);
+});
+
+test('no reading yet, or a failed read, is a grey ? in every expected place, never zero',()=>{
+  for (const [u,why] of [[null,/reading the allotments/],[null,/allotments unavailable: the pane did not answer/]]) {
+    const gauges=quotaGauges(u,NOW,String(why).includes('pane') ? 'the pane did not answer' : null);
+    assert.deepEqual(brief(gauges),[['claude','5h',null,'unknown'],['claude','wk',null,'unknown'],['claude','Fable',null,'unknown'],['chatgpt','wk',null,'unknown']]);
+    assert.match(gauges[0].title,why);
+  }
+});
+
+test('one provider unavailable greys only its own gauges',()=>{
+  const gauges=quotaGauges(reading({claude:{ok:false,error:'HTTP 429'}}),NOW);
+  assert.deepEqual(brief(gauges),[['claude','5h',null,'unknown'],['claude','wk',null,'unknown'],['claude','Fable',null,'unknown'],['chatgpt','wk',70,'known']]);
+  assert.match(gauges[0].title,/Claude allotments unavailable: HTTP 429/);
+  const gpt=quotaGauges(reading({chatgpt:{ok:false,stale:false,error:'no login'}}),NOW);
+  assert.deepEqual(brief(gpt).slice(3),[['chatgpt','wk',null,'unknown']]);
+});
+
+test('stale and old readings stay visible but marked; a window that reset after the reading is ?',()=>{
+  const stale=quotaGauges(reading({chatgpt:{...reading().chatgpt,ok:false,stale:true,error:'timeout'},chatgptAgeSeconds:4000}),NOW);
+  assert.deepEqual(brief(stale)[3],['chatgpt','wk',70,'stale']);
+  assert.match(stale[3].title,/stale: the current reading is unavailable[\s\S]*read 1.1 h ago/);
+  const old=quotaGauges(reading({ageSeconds:900,chatgptAgeSeconds:900,error:'usage tool exited 1'}),NOW);
+  assert.deepEqual(plain(old.map(g=>g.state)),['stale','stale','stale','stale']);
+  assert.match(old[0].title,/stale: this reading is old\nread 15 min ago · last refresh failed: usage tool exited 1/);
+  const reset=reading();reset.claude.windows[0].resets_at=new Date((NOW-60)*1000).toISOString();
+  const passed=quotaGauges(reset,NOW);
+  assert.deepEqual(brief(passed)[0],['claude','5h',null,'unknown']);
+  assert.match(passed[0].title,/reset after the reading \(56% used before the reset\)/);
+});
+
+test('a window without a figure is ?, and any further ChatGPT window gets its own gauge',()=>{
+  const u=reading();u.claude.windows[1].percent=null;u.chatgpt.windows.unshift({label:'five-hour',percent:12,resets_at:NOW+7200});
+  assert.deepEqual(brief(quotaGauges(u,NOW)),[['claude','5h',56,'known'],['claude','wk',null,'unknown'],['claude','Fable',4,'known'],
+    ['chatgpt','5h',12,'known'],['chatgpt','wk',70,'known']]);
+  assert.deepEqual(['five-hour','weekly','Fable weekly','Opus weekly','five-hour burst',''].map(l=>shortLabel(l)),['5h','wk','Fable','Opus','5h burst','?']);
+});

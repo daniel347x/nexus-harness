@@ -18,6 +18,7 @@
 </div>
 <div id="claude-new-status" role="status"></div>
 </section>
+<div id="quota-bar" class="quota-bar" role="button" tabindex="0" aria-label="Subscription allotments used (Claude, ChatGPT); activate to read the providers now" title="Subscription allotments used · click to read the providers now"></div>
 <div class="side-bar"><select id="sessions-role" aria-label="Show sessions of one role" title="Show only sessions of one role, across the whole list"><option value="all">Show: every session</option><option value="manager">Managers only</option><option value="conductor">Conductors only</option><option value="lead-seat">Lead seats only</option><option value="quick-worker">Quick workers only</option><option value="helper">Helpers only</option><option value="worker">Workers only</option><option value="subagent">Native subagents only</option><option value="base">Base sessions only</option><option value="history">Other history only (no known role)</option><option value="unknown">Unknown host role only</option></select>
 <button id="sessions-collapse" class="icon" title="Collapse every program and home section; keep Running now visible" aria-label="Collapse programs and home sections">⊟</button>
 <button id="sessions-expand" class="icon" title="Expand every program and the sessions under it" aria-label="Expand all programs">⊞</button>
@@ -70,5 +71,5 @@
 </section>
 </main>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
-<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/sessions.js"></script>
+<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script>
 </body></html>

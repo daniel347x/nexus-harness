@@ -78,6 +78,12 @@
   --reconnect-attention-bg:#4a2a14; --reconnect-attention-border:#ff9b6b;
   /* ＋ New Manager at the top of the session list */
   --new-manager-bg:#173326; --new-manager-border:#3f9e6a; --new-manager-text:#9fe3bb;
+  /* quota row under New Manager (sessions-quota.js): share of each subscription allotment USED.
+     Same smooth color rule and colors as the context gauge, on its own thresholds: green until
+     --quota-green-until (%), fully orange at --quota-orange-at, fully red at --quota-red-at. */
+  --quota-pie:11px; --quota-fs:10.5px; --quota-text:#a3aab6; --quota-provider:#7d8594;
+  --quota-bg:#1a1f28; --quota-border:#2c3442; --quota-sep:#2f3745; --quota-stale-ring:#a3864a;
+  --quota-green-until:50; --quota-orange-at:75; --quota-red-at:90;
   /* new program-root cells only; existing program names, metadata and controls keep their theme */
   --program-meter-fs:10px; --program-meter-count-width:7ch; --program-meter-duration-width:9ch; --program-meter-age-width:5ch; --program-meter-gap:6px; --program-meter-live-space:13px;
   --program-meter-text:#a3aab6; --program-meter-block:#91accb; --program-meter-yellow:#c9aa65;
@@ -124,6 +130,28 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 #claude-new-status[data-state=error] { color:var(--error-text); }
 #sessions-notice { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--text-2); }
 #sessions-notice[hidden] { display:none; }
+/* quota row: one line, full width; narrow lists drop the provider words, then the window names (all on hover) */
+.quota-bar { container-type:inline-size; display:flex; align-items:center; gap:8px; margin:0 0 5px; padding:2px 6px; min-height:19px;
+  border:1px solid var(--quota-border); border-radius:4px; background:var(--quota-bg); color:var(--quota-text);
+  font-size:var(--quota-fs); line-height:1.3; white-space:nowrap; overflow:hidden; cursor:pointer; user-select:none; }
+.quota-bar:empty::before { content:'allotments …'; color:var(--quota-provider); }
+.quota-group { display:flex; align-items:center; gap:7px; min-width:0; }
+.quota-group + .quota-group { border-left:1px solid var(--quota-sep); padding-left:8px; }
+.quota-provider { color:var(--quota-provider); }
+.quota-gauge { display:inline-flex; align-items:center; gap:3px;
+  --quota-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--quota-fill, 0) - var(--quota-orange-at)) / (var(--quota-red-at) - var(--quota-orange-at)), 1) * 100%),
+    color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--quota-fill, 0) - var(--quota-green-until)) / (var(--quota-orange-at) - var(--quota-green-until)), 1) * 100%), var(--gauge-green))); }
+.quota-pie { flex:none; width:var(--quota-pie); height:var(--quota-pie); border-radius:50%; box-shadow:0 0 0 1px var(--gauge-ring);
+  background:conic-gradient(var(--quota-color) calc(var(--quota-fill, 0) * 1%), var(--gauge-rest) 0); }
+.quota-pct { color:var(--quota-color); font-weight:600; font-variant-numeric:tabular-nums; }
+.quota-gauge[data-state=unknown] .quota-pie { background:var(--gauge-unknown); opacity:.55; }
+.quota-gauge[data-state=unknown] .quota-pct { color:var(--text-faint); }
+.quota-gauge[data-state=stale] { opacity:.6; }
+.quota-gauge[data-state=stale] .quota-pie { box-shadow:0 0 0 1px var(--quota-stale-ring); }
+.quota-bar[data-busy=true] .quota-pie { animation:quota-reading 1.2s ease-in-out infinite alternate; }
+@keyframes quota-reading { to { opacity:.45; } }
+@container (max-width:250px) { .quota-provider { display:none; } .quota-group + .quota-group { padding-left:6px; } }
+@container (max-width:205px) { .quota-label { display:none; } .quota-group { gap:5px; } }
 .side-bar { display:flex; gap:4px; align-items:center; margin-bottom:4px; }
 .side-bar select { flex:1; min-width:0; font-size:12px; padding:3px 4px; }
 button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
