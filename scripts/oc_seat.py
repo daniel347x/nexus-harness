@@ -1019,7 +1019,7 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handle: str |
     """The one message a QUICK PROGRAM's fork worker receives ([ap:XUWU84], the fork route). It carries the Manager's
     whole conversation and the Manager's own system prompt, so it is told first that it is no longer the Manager: no
     Manager duties, its job note is its assignment and its authority, cross-check the current Project Map (when the
-    program names one), a PARTIAL at its target, the result in the job note."""
+    program names one), a PARTIAL in a leg child at its target, the final result where the job says."""
     prog = f" for program {program}" if program else ""
     cross = (f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
              "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
@@ -1030,13 +1030,15 @@ def fork_prompt(*, sid: str, socket: str, program: str | None, map_handle: str |
             "Residue or Board, write no .oc_config.json, launch, steer, seal or restart nothing, and resume none of the "
             "earlier tasks in that conversation. "
             f"Your job is the note of {socket}: read it in full now. It is your assignment and your authority; where it "
-            "differs from anything earlier, it wins. If it already holds a PARTIAL and a `## Continuation`, you are "
-            "continuing someone's work: start where the PARTIAL says, don't redo what is committed, and make your "
-            "`## Result` cover the whole job. "
+            "differs from anything earlier, it wins. If it is a `↪ Leg` child, it is your continuation: read the brief "
+            "and latest cumulative report it names, start where that report stopped, don't redo what is committed, "
+            "and make the final result cover the whole job. "
             + cross +
             "Then do the job. You may start `manager-quick` helpers for legwork, as the Manager does. Check "
-            "`context_status` as you go; at your target, write a PARTIAL into the job note (what is done, what remains, "
-            "exactly where you stopped) and stop. Write your result under `## Result` in the job note, and the "
+            "`context_status` as you go; at your target, write `## PARTIAL` in your leg child (on the job itself, "
+            "create `⏸ Leg 1 · PARTIAL · ‹stopped at›` beneath it), whole-job state first (what is done, what remains, "
+            "exactly where you stopped), never appended to the brief, and stop. Write your final `## Result` where "
+            "the job note says (the job itself unless it names another output), and the "
             "`🗣️ For the human` child if the job asks for one; end with one line: done, partial or failed, and the job "
             "handle.")
 
@@ -2034,9 +2036,9 @@ def seat_context(msgs: list[dict], model_id: str, window: int | None = None,
 
 
 def follow_up_prompt(sid: str, socket: str) -> str:
-    return (f"FOLLOW-UP from your conductor (session {sid}). Your earlier work is above; this is a new job in the same "
-            f"session. First read {FOLLOW_UP_CLAUSE} and check your context with context_status before anything else. "
-            f"Then read the continuation at the bottom of your socket {socket} and follow it.")
+    return (f"FOLLOW-UP from your conductor (session {sid}). Your earlier work is above; the named child is this run's "
+            f"instruction. First read {FOLLOW_UP_CLAUSE} and check your context with context_status before anything else. "
+            f"Then read your current job or leg socket {socket} and follow it.")
 
 
 # @beacon[

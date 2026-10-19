@@ -300,8 +300,8 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
     (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`,
     `quick-fable51-‹level›`).
-  - **A follow-up** to an idle script-started worker, in its own session (a second job, or a retry
-    after a transient failure, with a continuation written at the bottom of its socket):
+  - **A follow-up** to an idle script-started worker, in its own session (a further job or a
+    continuation): pass the new job/leg child's handle; track and wait by the session id:
     `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.
 - **Waiting: in the background, then end your turn.**
   1. Record the dispatch first, as your instructions require (ConductorState `in_flight`, or a
