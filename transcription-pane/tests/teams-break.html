@@ -103,6 +103,10 @@
     const slots = () => all('.tb-slot'), slot = i => ({check: slots()[i].querySelector('input'), pick: slots()[i].querySelector('select')});
     check('ten speaker slots, each a checkbox and a dropdown of the known names', slots().length === 10 &&
       [...slot(0).pick.options].map(o => o.textContent).join('|') === '—|Dan|Pat|＋ Add new…' && slot(1).pick.value === 'Pat' && slot(1).check.checked);
+    const shade = node => { const s = w.getComputedStyle(node); return [s.backgroundColor, s.color]; }, popover = shade(dlg());
+    check('every dropdown and its list are opaque in the popover colours (never a white list under light text)',
+      all('select, option').length === 10 * 5 && all('select, option').every(node => String(shade(node)) === String(popover)) &&
+      !/transparent|rgba\(0, 0, 0, 0\)/.test(popover[0]));
     slot(1).check.click();
     check('unticking a slot drops its radio and the toggle note', all('.tb-radio').length === 1 && checkedName() === 'Dan' && q('.tb-auto').textContent === '' &&
       f.store.get('teams_message_active_speakers') === JSON.stringify([true, false, false, false, false, false, false, false, false, false]));

@@ -59,3 +59,12 @@ test('Refine keeps break blocks verbatim: the default system prompt says so', ()
   assert.match(system, /TEAMS MESSAGE BREAKS: copy every block from a `===MESSAGE_BREAK===` line through its `===END_BREAK===`\n  line EXACTLY as written/);
   assert.ok(system.indexOf('TEAMS MESSAGE BREAKS') < system.indexOf('- OUTPUT MARKDOWN'));
 });
+
+test('speaker dropdowns are legible: select and every option carry the popover colours, never transparent', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../static/teams-break.css'), 'utf8');
+  const rule = /\.teams-break select, \.teams-break option \{([^}]*)\}/.exec(css);
+  assert.ok(rule, 'one rule styles the select and its options');
+  assert.match(rule[1], /background-color: var\(--tb-bg\)/);
+  assert.match(rule[1], /color: var\(--tb-text\)/);
+  assert.match(css, /dialog\.teams-break \{[^}]*color-scheme: dark/);
+});
