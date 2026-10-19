@@ -37,7 +37,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar renderer also powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it and one two-tap Collapse / Show running control replaces ⊟ ⊞.,
+  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it and one two-tap Collapse / Show running control replaces ⊟ ⊞.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
