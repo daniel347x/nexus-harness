@@ -49,6 +49,10 @@ How a session finds its place, in order:
      `[ap:PROG]-NNN ▸ seat|warm · …`. Program known but conductor not → under the program, "conductor unknown".
   4. UNATTRIBUTED — everything else: counted by name prefix; busy or recently active ones listed.
 
+The program snapshot (not --program, not --no-worktrees) ends with 🌳 Git worktrees: every linked worktree of the
+three repositories in WORKTREE_REPOS, whether its HEAD is in main (ancestry or `git cherry`), dirty or clean, its
+owner if known (else UNKNOWN), and for a landed clean one the exact `git worktree remove` command. Advisory only.
+
 --to-dock writes the new snapshot FIRST, then deletes every previous snapshot OF THE SAME MODE (direct children of
 the Dock whose title matches the mode's prefix). Snapshots are transitory — deleted, never completed (Dan,
 Manager-Session-055). Nothing else in the Dock is touched. Never hand-edit a snapshot; regenerate it.
@@ -74,9 +78,11 @@ import argparse
 import asyncio
 import json
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -901,6 +907,149 @@ def forest(progs: list[Program], rest: list[dict], status: dict[str, str], seale
     return out
 
 
+# ----------------------------------------------------------------------------- git worktrees (advisory)
+
+
+REPOS_ROOT = "/mnt/e/__daniel347x/__Dan_Root/__repos"
+WORKTREE_REPOS = ("opencode-companion", "workflowy-nexus-mcp-tools", "samplemealplan")   # fixed: never a filesystem hunt
+WORKTREE_MAIN = "main"
+GIT_TIMEOUT_S = 30
+
+
+def _git(cwd: str, *args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def parse_worktree_list(text: str) -> list[dict]:
+    """`git worktree list --porcelain` → one dict per checkout (the first is the primary): worktree, HEAD, branch
+    (short name, or None when detached), plus any bare/detached/locked/prunable flags as keys."""
+    out: list[dict] = []
+    for block in text.strip().split("\n\n"):
+        d: dict = {}
+        for line in block.splitlines():
+            key, _, val = line.partition(" ")
+            d[key] = val
+        if "worktree" in d:
+            b = d.get("branch")
+            d["branch"] = b.removeprefix("refs/heads/") if b else None
+            out.append(d)
+    return out
+
+
+def landed_state(primary: str, head: str) -> tuple[str, bool]:
+    """Is this HEAD's work in main? Ancestry first; failing that, `git cherry`, so a branch whose commits were
+    rebased onto main (patch-equivalent, different ids) still counts as landed."""
+    r = _git(primary, "merge-base", "--is-ancestor", head, WORKTREE_MAIN)
+    if r is not None and r.returncode == 0:
+        return "in main", True
+    c = _git(primary, "cherry", WORKTREE_MAIN, head)
+    if c is None or c.returncode != 0:
+        return "? (git cherry failed)", False
+    marks = [ln[:1] for ln in c.stdout.splitlines() if ln.strip()]
+    unique = marks.count("+")
+    if not unique and marks:
+        return f"in main by patch ({len(marks)} rebased commit(s))", True
+    return f"not in main: {unique} unique commit(s)", False
+
+
+def dirty_state(path: str) -> tuple[str, bool]:
+    if not Path(path).is_dir():
+        return "missing on disk", False
+    r = _git(path, "status", "--porcelain=v1")
+    if r is None or r.returncode != 0:
+        return "? (git status failed)", False
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    untracked = sum(1 for ln in lines if ln.startswith("??"))
+    tracked = len(lines) - untracked
+    if not lines:
+        return "clean", True
+    return " + ".join(x for x in (f"{tracked} modified" if tracked else "",
+                                  f"{untracked} untracked path(s)" if untracked else "") if x), False
+
+
+def worktree_owner(path: str, sessions: list[dict]) -> str:
+    """The OpenCode session(s) whose folder is this worktree, else UNKNOWN (ownership is recorded by whoever created
+    the worktree, in its job; it is never guessed from transcripts)."""
+    owners = []
+    for s in sessions:
+        d = (s.get("location") or {}).get("directory") or s.get("directory") or ""
+        if d and (d == path or d.startswith(path.rstrip("/") + "/")):
+            owners.append(f"`{s['id']}` {_clean_title(s.get('title') or '')[:40]}".rstrip())
+    return " · ".join(owners[:3]) or "UNKNOWN"
+
+
+# @beacon[
+#   id=oc_sessions@worktree_rows,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Advisory git-worktree inventory for the snapshot: every linked worktree of the three configured repositories (WORKTREE_REPOS) with branch, landed in main (ancestry or git cherry patch-equivalence), dirty/clean, owning session or UNKNOWN, and the exact `git worktree remove` command for a landed clean one. Read-only: shows, never removes.,
+# ]
+def worktree_rows(sessions: list[dict], repos: tuple[str, ...] = WORKTREE_REPOS,
+                  root: str = REPOS_ROOT) -> tuple[list[dict], list[str]]:
+    """(rows, errors): one row per LINKED worktree (never the primary checkout), a few git calls each, run in
+    parallel. Advisory only: nothing here removes, prunes or refuses anything."""
+    jobs: list[tuple[str, str, dict]] = []
+    errors: list[str] = []
+    for name in repos:
+        primary = f"{root}/{name}"
+        r = _git(primary, "worktree", "list", "--porcelain")
+        if r is None or r.returncode != 0:
+            errors.append(f"{name}: git worktree list failed ({(r.stderr.strip() if r else 'timeout')[:120]})")
+            continue
+        jobs += [(name, primary, w) for w in parse_worktree_list(r.stdout)[1:]]
+
+    def one(job: tuple[str, str, dict]) -> dict:
+        name, primary, w = job
+        path, head = w["worktree"], w.get("HEAD", "")
+        landed, in_main = landed_state(primary, head) if head else ("? (no HEAD)", False)
+        if "prunable" in w:                                    # git's own word: the checkout is gone or broken
+            dirty, clean = "prunable: no checkout (`git worktree prune` clears the record)", False
+        else:
+            dirty, clean = dirty_state(path)
+        removable = in_main and clean
+        return {"repo": name, "primary": primary, "path": path, "branch": w["branch"] or f"detached {head[:8]}",
+                "head": head[:8], "landed": landed, "in_main": in_main, "dirty": dirty, "clean": clean,
+                "locked": "locked" in w, "owner": worktree_owner(path, sessions),
+                "command": f'git -C "{primary}" worktree remove "{path}"' if removable else None}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = list(pool.map(one, jobs))
+    return rows, errors
+
+
+def worktrees_tree(rows: list[dict], errors: list[str]) -> dict | None:
+    """ONE node: the advisory worktree table in its note, the removal commands for landed clean ones beneath it."""
+    if not rows and not errors:
+        return None
+    n_rm = sum(1 for w in rows if w["command"])
+    table = ["| repo | worktree | branch · HEAD | in main? | state | owner |", "|---|---|---|---|---|---|"]
+    for w in rows:
+        table.append(f"| {w['repo']} | `{w['path']}` | `{w['branch']}` · `{w['head']}` | {w['landed']} | "
+                     f"{w['dirty']}{' · 🔒 locked' if w['locked'] else ''} | {w['owner']} |")
+    cmds = [w["command"] for w in rows if w["command"]]
+    note = ("**Advisory: shown here, never removed by this script.** Every linked worktree of "
+            + ", ".join(f"`{r}`" for r in WORKTREE_REPOS) + ". *In main*: HEAD is an ancestor of `main`, or every "
+            "commit `git cherry main HEAD` lists has landed by patch. *Clean* counts tracked edits and untracked "
+            "files, not ignored ones (`tmp/` …), which `git worktree remove` deletes: keep any evidence first. "
+            "A landed, clean worktree may still be in use (a new checkout starts at main's HEAD): whoever owns it "
+            "removes it once its work and readers are done, or records why it stays.\n\n" + "\n".join(table)
+            + ("\n\n## Landed and clean: the removal command, for the owner\n\n```bash\n" + "\n".join(cmds) + "\n```"
+               if cmds else "")
+            + ("\n\n## Not read\n\n" + "\n".join(f"- {e}" for e in errors) if errors else ""))
+    console = []
+    for w in rows:
+        console.append(f"   {w['repo']} · {w['path'].rsplit('/', 1)[-1]} · {w['branch']} · {w['landed']} · {w['dirty']}"
+                       f" · owner {w['owner']}")
+        if w["command"]:
+            console.append(f"      $ {w['command']}")
+    return {"name": f"🌳 Git worktrees · {len(rows)} linked · {n_rm} landed and clean", "note": note,
+            "_console": console + [f"   ⚠️ {e}" for e in errors]}
+
+
 def etchable(d: dict) -> dict:
     """Strip console-only keys: node.etch rejects any unknown field with zero writes."""
     out = {k: v for k, v in d.items() if k in ("name", "note")}
@@ -1486,7 +1635,7 @@ async def write_shelves_snapshot(args: argparse.Namespace) -> int:
 #   id=oc_sessions@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Entry point of the OpenCode snapshot: text view by default; --to-dock writes into the 📸 OpenCode SNAPSHOTS Dock.,
+#   comment=Entry point of the OpenCode snapshot: text view by default; --to-dock writes into the 📸 OpenCode SNAPSHOTS Dock. Program mode (unscoped) ends with the advisory 🌳 Git worktrees section unless --no-worktrees.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description="OpenCode snapshot: OpenCode sessions grouped by program")
@@ -1545,6 +1694,8 @@ def main() -> int:
                          "(an unattributed session id is listed in the Unattributed note); comma-separated or repeated")
     ap.add_argument("--report-chars", type=int, default=REPORT_CHARS, help=f"cap per human report in a Workers & seats note (default {REPORT_CHARS})")
     ap.add_argument("--no-reports", action="store_true", help="skip reading human reports (faster; sections show status only)")
+    ap.add_argument("--no-worktrees", action="store_true",
+                    help="skip the advisory 🌳 Git worktrees section (linked worktrees of the configured repositories)")
     a = ap.parse_args()
     a.program = split_handles(a.program) or None   # --program: a list of program handles, or None for all
     if a.modal:
@@ -1612,6 +1763,8 @@ def main() -> int:
         asyncio.run(attach_reports([p for p in progs if p not in live_hidden], expand_sealed, {p.core for p in full}))
     trees = forest(progs, rest, status, expand_sealed, a.report_chars, a.recent_sealed, show_cores,
                    a.show_persisted, show_sids, recent_live)
+    if not (a.program or a.no_worktrees) and (wt := worktrees_tree(*worktree_rows(sessions))):
+        trees.append(wt)
     print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (a.to_dock and a.quiet):
