@@ -1533,7 +1533,7 @@ class ClaudeFacade:
     def _record_ref(self, idx, row):
         return self._ref('record', (idx.execution, idx.epoch, row['origin']))
 
-    def _calls(self, idx, row):
+    def _calls(self, idx, row, times=False):
         calls = []
         for call in row['calls']:
             status_call, output = join_status(call)
@@ -1542,6 +1542,10 @@ class ClaudeFacade:
             calls.append({key: call[key] for key in ('block', 'id', 'name', 'inputBytes', 'previewData')})
             calls[-1].update(callRef=cref, outputBytes=output['outputBytes'] if output else None,
                              status=status_call)
+            if times:
+                # As the call's snapshot states them (display only: how long it took, on its row); the result's row
+                # comes from the rows this read already holds when it can.
+                calls[-1].update(time=row.get('time'), resultTime=self._result_time(idx, output, reuse=True) if output else None)
         return calls
 
     def _event(self, idx, row, cache, turns=None):
@@ -1597,7 +1601,7 @@ class ClaudeFacade:
         return {**facts, 'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
                 'kind': row['kind'], 'scope': row['scope'], 'status': status,
                 'text': prose if size is None or size <= BODY_LIMIT else None,
-                'textBytes': size, 'calls': self._calls(idx, row), 'orphanResults': [],
+                'textBytes': size, 'calls': self._calls(idx, row, times=True), 'orphanResults': [],
                 'thinking': thinking, 'partial': row['status'] == 'partial',
                 'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
                 'generation': row['generation'], 'provenance': 'host-durable-feed',
@@ -1921,7 +1925,7 @@ class ClaudeFacade:
                         if body_size > PAGE_LIMIT - 64 * 1024:
                             value = self._limit_event(value, body_size)
                         value['seq'] = number
-                    summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row)]
+                    summary = [{'recordRef': self._record_ref(idx, row), **call} for call in self._calls(idx, row, times=True)]
                     size = len(json.dumps([value, summary], ensure_ascii=False).encode())
                     if len(updates) >= PAGE_EVENTS or used + size > PAGE_LIMIT - 64 * 1024:
                         # Do not publish a cursor which silently loses earlier replacements.
@@ -2644,10 +2648,10 @@ class ClaudeFacade:
                 liveState=self._live_state(state), time=row.get('time'), resultTime=result_time,
                 provenance='host-durable-feed', outputProvenance='native model-facing tool_result; diagnostic payload is not output')
 
-    def _result_time(self, idx, output):
+    def _result_time(self, idx, output, reuse=False):
         """The time of the row a tool result arrived in (display only: how long the call took); unknown → None."""
         try:
-            row = self._row_origin(idx, output['frame']) if isinstance(idx, RowsIndex) else idx.by_origin.get(output['frame'])
+            row = self._row_origin(idx, output['frame'], reuse=reuse) if isinstance(idx, RowsIndex) else idx.by_origin.get(output['frame'])
         except (ReaderError, RowsUnavailable, KeyError, TypeError):
             return None
         stamp = row.get('time') if isinstance(row, dict) else None

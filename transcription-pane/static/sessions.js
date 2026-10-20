@@ -2371,8 +2371,9 @@
         let call=row.calls.find(x=>x.id===c.id && x.block===c.block);
         if(!call){
           const button=element('button',undefined,'tool-bar');button.type='button';
+          // How long it took, then its stored input and output sizes.
           const sizes=element('span',undefined,'tool-sizes');
-          sizes.append(element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
+          sizes.append(element('span',undefined,'tool-time'),element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
           button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
           call={node:button};
         }
@@ -2382,7 +2383,10 @@
         text(button.children[0],`${c.name} · ${status}`);
         const previewSignature=JSON.stringify([c.name,c.previewData]);
         if(call.previewSignature!==previewSignature){text(button.children[1],opcToolPreview.preview(c.previewData,c.name,{descriptor:true}));call.previewSignature=previewSignature;}
-        for(const [i,name,value] of [[0,'In',c.inputBytes],[1,'Out',c.outputBytes]]) {
+        // The call's total time, as its opened view says it (callDuration): none while it runs or when unknown.
+        const took=Number.isFinite(c.time) && Number.isFinite(c.resultTime)?globalThis.opcToolReading?.callDuration?.(c.time*1000,c.resultTime*1000) || '':'';
+        const time=button.children[2].children[0];text(time,took);time.hidden=!took;time.title=took?'Took '+took+': from the call to its stored result':'';
+        for(const [i,name,value] of [[1,'In',c.inputBytes],[2,'Out',c.outputBytes]]) {
           const caption=button.children[2].children[i],known=count(value,name+' bytes');text(caption,name+' stored: '+opcToolText.size(known));
           caption.title='KiB = 1024 UTF-8 bytes of retained raw Copy, not tokens or lost originals';opcToolText.emphasizeToolSize(caption,known);
           // The shared gradient stays; the top of the scale (100 KiB+, 200 KiB+) is lifted further here.
@@ -2815,7 +2819,7 @@
         callStatus(update.status);
         const event=events.find(x=>x.recordRef===update.recordRef) || JSON.parse(row.signature),entry=event.calls.find(c=>c.id===update.id&&c.block===update.block);
         entry.status=update.status;entry.outputBytes=count(update.outputBytes,'outputBytes');
-        for(const name of ['previewData','inputBytes'])if(Object.hasOwn(update,name))entry[name]=update[name];
+        for(const name of ['previewData','inputBytes','time','resultTime'])if(Object.hasOwn(update,name))entry[name]=update[name];
         if(!events.includes(event))events.push(event);
       }
       if(events.length)reconcile(events,'summary',state.epoch);

@@ -177,7 +177,9 @@ const history=helper('claude-sessions.test.cjs',"test('real page"),inspector=hel
         with patch.object(self.httpd.claude_reader,'snapshot',side_effect=AssertionError('no per-row snapshot')):
             code,_,delta = self.request('/api/claude/events?'+urlencode({**args,'cursor':initial['deltaCursor'],'fileEpoch':initial['fileEpoch']}))
         self.assertEqual(code,200)
-        self.assertEqual(delta['summaryUpdates'],[{'recordRef':initial['events'][0]['recordRef'],'block':0,'id':'call','status':'stored','outputBytes':len(output.encode())}])
+        # The call's and its result's record times ride along (none recorded here), for the row's total time.
+        self.assertEqual(delta['summaryUpdates'],[{'recordRef':initial['events'][0]['recordRef'],'block':0,'id':'call','status':'stored','outputBytes':len(output.encode()),
+                                                   'time':None,'resultTime':None}])
         self.assertNotIn(output,json.dumps(delta))
 
     def test_append_inside_summary_adapter_window_cannot_change_frozen_delta_leaf(self):

@@ -43,7 +43,10 @@
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:now+4.4*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
         limit_reached:false,source:'wham/usage · Codex login (auto-refresh)',observed_at:now-70,age_seconds:0,stale:false,notes:[]},claudeFrameLine:null};
     const call=(id,name,entries,extra={})=>{const input=JSON.stringify(Object.fromEntries(entries));
-      return {block:1,id,name,callRef:'call-'+id,inputBytes:new TextEncoder().encode(input).length,outputBytes:null,status:'stored',previewData:preview(entries),input,...extra};};
+      // A finished call carries its time and its result's (the row's total time); a running one only its own.
+      const done=!extra.status || extra.status==='stored',took=[2.4,14,83][id.length%3];
+      return {block:1,id,name,callRef:'call-'+id,inputBytes:new TextEncoder().encode(input).length,outputBytes:null,status:'stored',previewData:preview(entries),input,
+        time:now-300,resultTime:done?now-300+took:null,...extra};};
     const calls={
       grep:call('grep','Bash',[['command',"grep -n -- '--final' transcription-pane/static/sessions.css"],['description','Find the desktop red']],{outputBytes:212,
         output:"34:  --final-accent:#ff6b61; --final-bg:rgba(255,107,97,.085); --final-border:rgba(255,107,97,.5); --final-label:#ff9a92;\\n361:.history-event.turn-final { background:var(--final-bg); }"}),

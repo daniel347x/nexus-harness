@@ -289,7 +289,7 @@
   //   id=opc-pane@callTimeText,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=An opened tool call's time line, desktop inspector and phone tool view alike: "2026-10-18 23:52:07 ET · took 1m 23s" (Eastern, DST-correct, 24-hour); the duration only when the stored records carry both the call's time and its result's, never for a call still running; unknown start → empty.,
+  //   comment=An opened tool call's time line, desktop inspector and phone tool view alike: "2026-10-18 23:52:07 ET · took 1m 23s" (Eastern, DST-correct, 24-hour); the duration (callDuration, also on the collapsed rows) only when the stored records carry both the call's time and its result's, never for a call still running; unknown start → empty.,
   // ]
   function callTimeText(startMs, endMs) {
     if (!Number.isFinite(startMs) || startMs <= 0) return '';
@@ -300,12 +300,17 @@
         hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(startMs))) p[x.type] = x.value;
       stamp = `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ET`;
     } catch (_) { return ''; }
-    if (!Number.isFinite(endMs) || endMs < startMs) return stamp;
+    const took = callDuration(startMs, endMs);
+    return took ? stamp + ' · took ' + took : stamp;
+  }
+  // How long a call took, as its opened view says it ("8.3s", "1m 23s"; the collapsed rows show it too): only for a
+  // sane stored start and end, never for a call still running.
+  function callDuration(startMs, endMs) {
+    if (!Number.isFinite(startMs) || startMs <= 0 || !Number.isFinite(endMs) || endMs < startMs) return '';
     const ms = endMs - startMs, s = Math.round(ms / 1000), two = n => String(n).padStart(2, '0');
-    const took = ms < 10000 ? (ms / 1000).toFixed(1) + 's' : s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + two(s % 60) + 's' :
+    return ms < 10000 ? (ms / 1000).toFixed(1) + 's' : s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + two(s % 60) + 's' :
       Math.floor(s / 3600) + 'h ' + two(Math.floor(s / 60) % 60) + 'm ' + two(s % 60) + 's';
-    return stamp + ' · took ' + took;
   }
   globalThis.opcToolReading = Object.freeze({ prettyJSON, markdownLike, numberedNote, readingView, snapshotViews, regionView,
-    paint, forget: element => painted.delete(element), readerSelecting, callTimeText });
+    paint, forget: element => painted.delete(element), readerSelecting, callTimeText, callDuration });
 })();

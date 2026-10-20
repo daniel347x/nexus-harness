@@ -1685,8 +1685,10 @@ class ClaudeReader:
         for call in record.calls:
             status, result = self._join(index, record, call, selected)
             cref = self._ref("call", (identity, record.uuid, call["block"], call["id"]))
+            # time/resultTime as the call's snapshot states them (display only: how long it took, on its row).
             calls.append({**call, "callRef": cref, "status": status,
-                          "outputBytes": result[1]["outputBytes"] if result else None})
+                          "outputBytes": result[1]["outputBytes"] if result else None,
+                          "time": record.time, "resultTime": getattr(result[0], "time", None) if result else None})
         orphans = [b["id"] for b in record.results if not any(c["id"] == b["id"] for r in selected for c in r.calls)]
         facts = {}
         if record.kind == "assistant":

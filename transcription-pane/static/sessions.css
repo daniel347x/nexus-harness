@@ -510,6 +510,8 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .tool-title { grid-column:1; grid-row:1; overflow-wrap:anywhere; font-size:var(--fs-small); color:var(--tool-title); font-weight:600; }
 .tool-preview { grid-column:1 / -1; grid-row:2; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:var(--preview-lines,3); overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.4 var(--mono); color:var(--tool-preview); }
 .tool-sizes { grid-column:2; grid-row:1; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; align-items:baseline; }
+/* The call's total time, left of its sizes, in their size and their cold color. */
+.tool-time { font-size:var(--size-fs); color:var(--size-cold); white-space:nowrap; font-variant-numeric:tabular-nums; }
 .tool-size { font-size:calc(var(--size-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); color:color-mix(in srgb,var(--size-cold), var(--size-hot) var(--tool-size-warmth,0%)); white-space:nowrap; }
 .tool-size[data-tier=large] { font-size:calc(var(--size-large-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:650; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }

@@ -901,7 +901,10 @@ the next click replaces the call. Its thin head row names the tool and the call'
 stored records carry its end too (OpenCode `state.time.end`; Claude: its result's record time, on the host
 feed the arrival of the frame carrying its result, so measured from the call's shown time, which on the host is
 its message's start); a call still running shows no duration (`opcToolReading.callTimeText`, shared with the
-phone). Unfolding it shows the source details, read status and **refresh**.
+phone). The same duration (`callDuration`) stands on every collapsed tool bar, desktop and phone, just left of
+its In/Out sizes: each call in a conversation page carries `time`/`resultTime` exactly as its snapshot states
+them (Claude reader, host feed from the rows in hand, OpenCode part times), so no bar reads a snapshot for it.
+Unfolding it shows the source details, read status and **refresh**.
 On small windows the page can scroll rather than squash dictation or the reading regions to nothing.
 No incoming selection steals focus.
 
@@ -1361,7 +1364,7 @@ the desktop viewer's turn colours (copied exactly from `sessions.css`): your mes
 (`#3fcf7a`), the Manager's final answer red (`#ff6b61`), Manager prose inside a working round
 (a tool call follows it before your next message) the desktop's dim orange, and each tool call a
 compact gentle-blue bar (amber while pending, red-bordered on error). A bar shows the tool name,
-the shared In/Out stored sizes and the desktop's shared argument preview as `key: value` pairs.
+the call's total time (as below), the shared In/Out stored sizes and the desktop's shared argument preview as `key: value` pairs.
 Tap it to read the stored input and output in small scrollers, each with **Copy** (the exact
 stored text), through the desktop inspector's own reading view (the same `tool-reading.js`; see
 *Persistent selected-tool inspector*). Each region has a **Readable · Pretty · Raw** switch, the

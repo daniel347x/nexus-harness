@@ -307,6 +307,8 @@ class ReaderTests(unittest.TestCase):
         call = [c for e in page["events"] for c in e["calls"]][0]
         snap = self.reader.snapshot(call["callRef"], page["fileEpoch"])
         self.assertEqual((snap["time"], snap["resultTime"]), (1792026129.0, 1792026212.5))
+        # The collapsed row carries the same two times, so it shows how long the call took without a snapshot read.
+        self.assertEqual((call["time"], call["resultTime"]), (snap["time"], snap["resultTime"]))
 
     def test_reused_tool_id_across_branches_not_global_join(self):
         rows = [record(1), record(2, 1, "assistant", [{"type": "tool_use", "id": "same", "name": "tool", "input": "A"}]),

@@ -7,7 +7,7 @@
 (async()=>{
   const shot=new URLSearchParams(location.search).get('shot')||'collapsed';
   const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-  const [html,js,css,md,marked,purify]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js','vendor/marked.umd.js','vendor/purify.min.js'].map(read));
+  const [html,js,css,md,marked,purify,reading]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js','vendor/marked.umd.js','vendor/purify.min.js','tool-reading.js'].map(read));
   const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
   const mock=`
@@ -28,7 +28,9 @@
     const kids={m214:[child('k1',live,'manager-quick','Pane UI pass, round 1'),child('k2',live,'Explore','Find every caller of reconcile()'),child('k3',live,'general-purpose','Run the browser suites')],
       m209:[child('k4',hist,'manager-quick','Compare the two designs side by side')]};
     let n=0;const ev=(kind,text,extra={})=>({recordRef:'r'+(++n),uuid:'0000'+String(n).padStart(4,'0')+'-77aa-4bbb-8ccc-'+String(n).padStart(12,'0'),kind,status:'stored',text,calls:[],thinking:[],time:now-1900+n*45,...extra});
-    const call=(name,args,inB,outB,status='stored')=>({callRef:'c'+n+name.length,block:0,id:'t'+n,name,status,previewData:obj(args),inputBytes:inB,outputBytes:outB});
+    // A finished call carries its time and its result's (the row's total time); a running one only its own.
+    const call=(name,args,inB,outB,status='stored')=>({callRef:'c'+n+name.length,block:0,id:'t'+n,name,status,previewData:obj(args),inputBytes:inB,outputBytes:outB,
+      time:now-1900+n*45,resultTime:status==='stored'?now-1900+n*45+[1.4,12,83,6.3][n%4]:null});
     const think=(text,availability='stored',streaming=false)=>[{blockIndex:0,text,availability,streaming}];
     const events=[
       ev('user','Manager-Session-214. Please run the pane UI pass on the right pane: collapse the top, add a follow toggle, and color the turns. Report back when the suites are green.'),
@@ -113,7 +115,7 @@
   const safe=t=>t.replace(/<\/script/gi,'<\\/script');
   const app=js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.demo.api=history;');
   const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('<body>','<body class="embedded">')
-    .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(app)}<\/script></body>`);
+    .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(reading)}<\/script><script>${safe(app)}<\/script></body>`);
   const frame=document.getElementById('pane');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);
    const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms));
    await sleep(150);const api=w.demo.api;

@@ -333,6 +333,8 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(result['snapshot']['output'], 'stored\nresult 🌈0')
         # The call's row time and its result's row time: how long the call took (display only).
         self.assertEqual(result['snapshot']['resultTime'] - result['snapshot']['time'], 60.0)
+        # The page's call rows carry the same two times (the collapsed row's total time), read from rows in hand.
+        self.assertEqual((calls[0]['time'], calls[0]['resultTime']), (result['snapshot']['time'], result['snapshot']['resultTime']))
         self.assertEqual(result['provenance'], 'host-durable-feed')
         self.assertEqual(result['snapshot']['inputBytes'], len(lexical.encode()))
         self.assertEqual(len(ack['selection']['identity']), 14)

@@ -141,6 +141,8 @@ button:disabled { opacity: .5; cursor: default; }
 .m-tool.failed .m-tool-flag { color: #ff9a92; }
 .m-tool-sizes { display: flex; gap: 8px; white-space: nowrap; }
 .m-size { font-size: calc(11.5px + var(--tool-size-lift, 0px) * .75); color: color-mix(in srgb, var(--size-cold), var(--size-hot) var(--tool-size-warmth, 0%)); }
+/* The call's total time, left of its sizes, in their size and their cold color. */
+.m-took { font-size: 11.5px; color: var(--size-cold); font-variant-numeric: tabular-nums; }
 .m-tool-preview { grid-column: 1 / -1; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 1px;
   font: 12px/1.4 var(--mono); color: var(--tool-preview); white-space: normal; overflow-wrap: anywhere; }
 .m-tool-preview .m-k { color: #7f8a9c; }

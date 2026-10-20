@@ -293,6 +293,15 @@
     phoneFixture.eventQueue.push({events:[],eventUpdates:[{...withCall,recordRef:'new-reference',partial:false,text:'Completed **answer**.'}]});await api.readChat();
     check('eventUpdates and partial-to-final replace the same row with Markdown',el('messages').lastElementChild===article&&article.querySelector('strong')?.textContent==='answer'&&el('messages').querySelectorAll('article').length===5);
     check('final prose keeps tool input in its separate collapsed preview',!article.querySelector('.m-prose').textContent.includes('STREAM_TOOL_INPUT')&&article.querySelector('.m-tool-preview').textContent.includes('STREAM_TOOL_INPUT'));
+    // Dan: each call's total time on its collapsed row, left of its sizes, as its opened view says it.
+    check('a call still running shows no total time on its row',article.querySelector('.m-took').hidden&&article.querySelector('.m-took').textContent==='');
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[{...withCall,recordRef:'new-reference',partial:false,text:'Completed **answer**.',
+      calls:[{...withCall.calls[0],status:'stored',outputBytes:12,time:1792008603,resultTime:1792008686}]}]});await api.readChat();
+    const took=article.querySelector('.m-took'),tookBox=took.parentNode,inSize=tookBox.querySelector('.m-size');
+    check('a finished call shows its total time on its collapsed row, left of its sizes on the same line, in their size ('+took.textContent+')',
+      !took.hidden&&took.textContent==='1m 23s'&&tookBox.className==='m-tool-sizes'&&tookBox.firstElementChild===took&&
+      took.getBoundingClientRect().right<=inSize.getBoundingClientRect().left&&Math.abs(took.getBoundingClientRect().top-inSize.getBoundingClientRect().top)<2&&
+      w.getComputedStyle(took).fontSize==='11.5px'&&inSize.textContent.startsWith('in '));
     phoneFixture.eventQueue.push({events:[event(200,'assistant','',{calls:[call('tool','ONLY_TOOL_TAIL')]})]},
       {events:[event(198,'user','Earlier latest question.'),event(199,'assistant','Earlier latest **answer**.')],hasMore:true,nextCursor:'already-seen-tail'});
     await api.selectManager(A.executionId);await until(()=>el('messages').textContent.includes('Earlier latest answer.'));

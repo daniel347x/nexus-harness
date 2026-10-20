@@ -401,7 +401,9 @@ const phoneManager = (() => {
     const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
     const name=element('span',undefined,'m-tool-name'), flag=element('span',undefined,'m-tool-flag'), sizes=element('span',undefined,'m-tool-sizes');
     const preview=element('span',undefined,'m-tool-preview'), inSize=element('span',undefined,'m-size'), outSize=element('span',undefined,'m-size');
-    line.append(name,flag); sizes.append(inSize,outSize); summary.append(line,sizes,preview);
+    // How long it took, then its stored input and output sizes.
+    const took=element('span',undefined,'m-took'); took.hidden=true;
+    line.append(name,flag); sizes.append(took,inSize,outSize); summary.append(line,sizes,preview);
     const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span','Not read yet','m-tool-status');
     const wrap=element('button','Wrap','m-small m-wrap'); wrap.type='button'; wrap.setAttribute('aria-pressed',String(state.wrap));
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
@@ -423,7 +425,7 @@ const phoneManager = (() => {
       body.append(head,caption,view); io[kind]={size,modes,copy,caption,view,choices:new Set()};
     }
     node.append(summary,body);
-    Object.assign(call,{node,name,flag,inSize,outSize,preview,status,io});
+    Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,io});
     node.addEventListener('toggle',()=>{
       if (!node.open) return;
       call.reveal=true; phoneReadTool(chat,call); revealTool(call);
@@ -519,6 +521,9 @@ const phoneManager = (() => {
       text(call.name,data.name || 'Tool');
       text(call.flag,data.status === 'stored' ? '' : CALL_FLAGS[data.status] || data.status || 'unknown');
       call.node.classList.toggle('pending',PENDING.has(data.status)); call.node.classList.toggle('failed',data.status === 'error');
+      // Its total time, as its opened view says it (callDuration): none while it runs or when unknown.
+      const took=Number.isFinite(data.time) && Number.isFinite(data.resultTime) ? opcToolReading.callDuration(data.time*1000,data.resultTime*1000) : '';
+      text(call.took,took); call.took.hidden=!took;
       sizeLabel(call.inSize,'in',data.inputBytes); sizeLabel(call.outSize,'out',data.outputBytes);
       const signature=JSON.stringify([data.name,data.previewData]);
       if (signature !== call.previewSignature) { call.preview.replaceChildren(...previewNodes(data)); call.previewSignature=signature; }

@@ -208,7 +208,9 @@
                 },
                 "callRef": 1,
                 "outputBytes": 14,
-                "status": "stored"
+                "status": "stored",
+                "time": 1800000001,
+                "resultTime": 1800000019
               }
             ],
             "orphanResults": [],
@@ -551,7 +553,9 @@
                 },
                 "callRef": 3,
                 "outputBytes": null,
-                "status": "ambiguous"
+                "status": "ambiguous",
+                "time": 1800000002,
+                "resultTime": null
               }
             ],
             "orphanResults": [],
@@ -630,7 +634,9 @@
                 },
                 "callRef": 7,
                 "outputBytes": 6,
-                "status": "stored"
+                "status": "stored",
+                "time": 1800000005,
+                "resultTime": 1800000006
               },
               {
                 "block": 1,
@@ -647,7 +653,9 @@
                 },
                 "callRef": 8,
                 "outputBytes": 5,
-                "status": "error"
+                "status": "error",
+                "time": 1800000005,
+                "resultTime": 1800000006
               },
               {
                 "block": 2,
@@ -664,7 +672,9 @@
                 },
                 "callRef": 9,
                 "outputBytes": null,
-                "status": "pending-or-missing"
+                "status": "pending-or-missing",
+                "time": 1800000005,
+                "resultTime": null
               }
             ],
             "orphanResults": [],
@@ -734,7 +744,9 @@
                 },
                 "callRef": 12,
                 "outputBytes": null,
-                "status": "not-final-fragment"
+                "status": "not-final-fragment",
+                "time": 1800000007,
+                "resultTime": null
               }
             ],
             "orphanResults": [],
@@ -3964,7 +3976,9 @@
                 },
                 "callRef": 125,
                 "outputBytes": null,
-                "status": "pending-or-missing"
+                "status": "pending-or-missing",
+                "time": 1800000014,
+                "resultTime": null
               }
             ],
             "orphanResults": [],

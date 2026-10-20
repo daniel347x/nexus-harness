@@ -340,12 +340,15 @@ class ApiTests(unittest.TestCase):
                          [call["callRef"], page["fileEpoch"], call["status"], call["inputBytes"], call["outputBytes"]])
         self.assertEqual([snap[k] for k in ("backend", "toolName", "inputAvailability", "outputAvailability", "live", "terminal", "time", "resultTime")],
                          ["opencode", "subagent", "stored", "stored", True, True, 1792390003.0, 1792390005.0])
+        # The collapsed row carries the same two times (its total time); a running call has no result time.
+        self.assertEqual((call["time"], call["resultTime"]), (snap["time"], snap["resultTime"]))
         self.assertNotIn(b"TEST_SENTINEL", raw)
         running = next(c for r in page["events"] for c in r["calls"] if c["status"] == "pending-or-missing")
         code, live, _, _ = self.tool_record(page, running)
         self.assertEqual(code, 200)
         self.assertEqual([live[k] for k in ("status", "output", "outputAvailability", "live", "terminal", "resultTime", "inputFinal")],
                          ["pending-or-missing", None, "pending-or-missing", True, False, None, True])
+        self.assertIsNone(running["resultTime"])
         self.assertEqual(json.loads(live["input"]), {"command": "work"})
         self.assertIsNone(pane._tools.selection)  # the desktop's held inspector is untouched
         self.assertTrue(all(method == "GET" for method, _, _ in self.upstream_calls))

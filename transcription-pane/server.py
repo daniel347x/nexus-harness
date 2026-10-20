@@ -1062,7 +1062,8 @@ class Handler(BaseHTTPRequestHandler):
                     status, joined = reader._join(index, record, call, selected)
                     updates.append({"recordRef": reader._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
                                     "block": call["block"], "id": call["id"], "status": status,
-                                    "outputBytes": joined[1]["outputBytes"] if joined else None})
+                                    "outputBytes": joined[1]["outputBytes"] if joined else None,
+                                    "time": record.time, "resultTime": getattr(joined[0], "time", None) if joined else None})
             reader._stable(index)
             result["summaryUpdates"] = updates
 

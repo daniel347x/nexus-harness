@@ -6,6 +6,7 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
+const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
 const PAGE=JSON.parse(fs.readFileSync(path.join(__dirname,'opencode-conversation-events.json'),'utf8'));
 const SID=PAGE.sessionRef,EPOCH=PAGE.fileEpoch,CHILD='ses_child000001';
 const clone=v=>JSON.parse(JSON.stringify(v));
@@ -84,7 +85,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance}={}) {
         else if(url.startsWith('/api/opencode/turns'))data={schemaVersion:1,backend:'opencode',status:'unavailable',id:'x',error:'offline'};
         else throw new Error('unexpected offline request '+url);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,timers,parent,origin,box:value=>box=value,advance:(ms=3001)=>time+=ms,now:()=>time,flush,
@@ -291,6 +292,12 @@ test('U1\'s frozen 26-row page: every row is present and labelled; quiet markers
   const sizes=find(r[5].node,'tool-size').map(n=>n.textContent);
   assert.deepEqual(sizes,['In stored: '+f.ctx.opcToolText.size(62),'Out stored: '+f.ctx.opcToolText.size(56)]);
   assert.equal(find(r[25].node,'tool-size')[1].textContent,'Out stored: '+f.ctx.opcToolText.size(null),'unknown output stays unknown');
+  // Dan: each call's total time on its collapsed row, left of its sizes, as its opened view says it (callDuration);
+  // a call still running shows none.
+  const time=find(r[5].node,'tool-time')[0];
+  assert.equal(time.textContent,'2.0s');assert.equal(time.hidden,false);assert.equal(time.parentNode.children.indexOf(time),0,'left of the sizes');
+  assert.equal(time.textContent,f.ctx.opcToolReading.callTimeText(1792390003000,1792390005000).split(' · took ')[1],'the opened view\'s own value');
+  assert.equal(find(r[25].node,'tool-time')[0].textContent,'');assert.equal(find(r[25].node,'tool-time')[0].hidden,true);
 });
 
 test('limits stay visible: an over-limit row keeps its position and unavailable-body line; a 413 page is a visible refusal, not an empty view',async()=>{

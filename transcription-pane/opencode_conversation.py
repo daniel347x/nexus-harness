@@ -215,6 +215,18 @@ def call_status(state):
             "completed": "stored", "error": "error"}.get(status, "unknown · " + str(status or "missing"))
 
 
+def call_times(message, part, status):
+    """A tool part's (time, resultTime) in seconds, shared by its row and its snapshot (display only: how long the
+    call took): the part's creation, else its message's; its completion only once the call is over."""
+    times = object_value(part.get("time"))
+    started, ended = number(times.get("created")), number(times.get("completed"))
+    if started is None:
+        started = number(object_value(message.get("time")).get("created"))
+    terminal = status in ("stored", "error") or settled(message)
+    return (started / 1000 if started is not None else None,
+            ended / 1000 if ended is not None and terminal else None)
+
+
 def input_preview(state_wire):
     raw = raw_members(state_wire).get("input")
     if raw is None:
@@ -257,11 +269,12 @@ def message_rows(session_id, source):
                 snapshot = snapshot_text(state_wire)
                 status = call_status(state)
                 child = object_value(state.get("metadata")).get("sessionID") if p.get("name") == "subagent" else None
+                started, ended = call_times(m, p, status)
                 row.update(partial=state.get("status") in ("streaming", "running"), calls=[{
                     "callRef": call_ref(session_id, mid, i, p["id"]), "block": i, "id": p["id"],
                     "name": string_value(p.get("name")) or "unknown tool", "status": status,
                     "previewData": input_preview(state_wire), "inputBytes": snapshot["inputBytes"],
-                    "outputBytes": snapshot["outputBytes"], "messageId": mid, "partIndex": i,
+                    "outputBytes": snapshot["outputBytes"], "time": started, "resultTime": ended, "messageId": mid, "partIndex": i,
                     "childSessionId": child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None}])
             else:
                 label = "malformed tool · no unique part id" if typ == "tool" else "unknown part · " + str(typ or "unknown")
@@ -692,11 +705,9 @@ class OpenCodeConversation:
             snap = snapshot_text(state_wire)
             if (snap["inputBytes"] or 0) + (snap["outputBytes"] or 0) > self.response_limit:
                 raise ReaderError(413, "body-limit", f"OpenCode tool snapshot exceeds {self.response_limit} bytes; not cropped")
-            state, times = object_value(p.get("state")), object_value(p.get("time"))
+            state = object_value(p.get("state"))
             status, stored = call_status(state), snap["hasOutput"] or snap["hasError"]
-            started, ended = number(times.get("created")), number(times.get("completed"))
-            if started is None:
-                started = number(object_value(m.get("time")).get("created"))
+            started, ended = call_times(m, p, status)
             terminal = status in ("stored", "error") or settled(m)
             return {"schemaVersion": 1, "backend": "opencode", "source": "opencode", "sessionRef": id,
                     "callRef": callRef, "fileEpoch": index.epoch, "toolName": string_value(p.get("name")) or "unknown tool",
@@ -705,5 +716,4 @@ class OpenCodeConversation:
                     "inputAvailability": "stored" if snap["hasInput"] else "missing",
                     "outputAvailability": "stored" if stored else status, "caption": "stored", "artifactRef": None,
                     "provenance": "opencode-v2", "inputFinal": state.get("status") != "streaming", "live": True,
-                    "terminal": terminal, "time": started / 1000 if started is not None else None,
-                    "resultTime": ended / 1000 if ended is not None and terminal else None}
+                    "terminal": terminal, "time": started, "resultTime": ended}
