@@ -61,7 +61,7 @@
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
-      listAnchor:null, listHint:null, listTouch:false, listScrolledAt:0, listOwnTop:null, listSettle:null };
+      listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -1248,13 +1248,13 @@
     // keys that survive redraws and section moves; the anchor is the first few rows at or below the top of
     // the visible list, each with its distance from that top. A program head is measured at its program's
     // own top (where it sits in the list), so a head stuck at the top is never a passive anchor.
-    const LIST_ANCHORS=6,LIST_SETTLE_MS=300;
+    const LIST_ANCHORS=6,LIST_SETTLE_MS=300,LIST_HOLD_MS=6000;
     function anchorBox(node) { return node.classList.contains('program-head')?node.parentNode:node; }
     // @beacon[
     //   id=opc-pane@listAnchor,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList).,
+    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList), at most LIST_HOLD_MS (a lost touch end never freezes the list; any click lands a held redraw at once).,
     // ]
     function listAnchor() {
       const scroller=$('sessions-scroll'),list=$('sessions-list');
@@ -1292,8 +1292,14 @@
       if(!node || !scroller?.getBoundingClientRect)return null;
       return {key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:node.getBoundingClientRect().top-scroller.getBoundingClientRect().top};
     }
-    // A finger on the list, or a scroll still moving (a flick's momentum), holds background redraws back.
-    function listBusy() { return state.listTouch || Date.now()-state.listScrolledAt<LIST_SETTLE_MS; }
+    // A finger on the list, or a scroll still moving (a flick's momentum), holds background redraws back, but never
+    // for long: a lost touch end must not freeze the list. A touch with no movement for LIST_HOLD_MS counts as lifted,
+    // and a redraw held for LIST_HOLD_MS goes ahead whatever the flags say.
+    function listBusy() {
+      const now=Date.now();
+      if(state.listHeldAt && now-state.listHeldAt>=LIST_HOLD_MS)return false;
+      return (state.listTouch && now-state.listTouchAt<LIST_HOLD_MS) || now-state.listScrolledAt<LIST_SETTLE_MS;
+    }
     function settleList() {
       if(state.listSettle)return;
       state.listSettle=setTimeout(()=>{state.listSettle=null;if(!state.inventoryDirty || state.renaming)return;if(listBusy())settleList();else inventory();},LIST_SETTLE_MS);
@@ -1302,9 +1308,9 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
-    function inventory() {
+    function inventory(now=false) {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
@@ -1330,9 +1336,10 @@
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       renderChildren();
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
-      // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests.
-      if(!state.listHint && listBusy()){state.inventoryDirty=true;settleList();return;}
-      state.inventoryDirty=false;state.teleWanted=new Map(); // the drawn tree rows' telemetry reads (teleFlush, below)
+      // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests,
+      // or once it has been held LIST_HOLD_MS.
+      if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
+      state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map(); // the drawn tree rows' telemetry reads (teleFlush, below)
       const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
@@ -1764,7 +1771,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting, failure retains the last complete inventory. Stamp the host snapshot when the read starts, so finishing a long history scan cannot overwrite newer activity. Missing settings disable root-name fading.,
+    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting (mid-walk it only adds sessions not listed yet, as their page arrives, so a new session never waits for a long or failing walk), failure retains the last complete inventory plus those additions. Stamp the host snapshot when the read starts, so finishing a long history scan cannot overwrite newer activity. Missing settings disable root-name fading.,
     // ]
     async function list() {
       state.inventoryBusy=true;
@@ -1785,8 +1792,15 @@
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
           if(++pages>=INVENTORY_PAGES && cursor)throw new Error('inventory longer than '+INVENTORY_PAGES+' server pages; showing what was read');
-          // The first scan fills the list as it arrives; a refresh replaces it only when complete.
+          // The first scan fills the list as it arrives; a refresh replaces it only when complete, but a session it has
+          // not listed yet is added as soon as its page arrives (new sessions come first; a walk can take a minute, or
+          // fail on a later page): nothing is removed or replaced until the walk completes.
           if(first && cursor){state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();}
+          else if(!first && cursor) {
+            const key=row=>(row.source || '')+':'+(row.executionId || row.uuid || row.sessionRef),known=new Set(state.inventory.map(key));
+            const fresh=data.sessions.filter(row=>!known.has(key(row)));
+            if(fresh.length){state.inventory=[...state.inventory,...fresh];inventory();}
+          }
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
         state.inventory=rows;state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
@@ -3238,16 +3252,27 @@
           if(state.listOwnTop===null || Math.abs(scroller.scrollTop-state.listOwnTop)>=1)state.listScrolledAt=Date.now();
           state.listOwnTop=null;rememberList();
         },{passive:true});
-        scroller.addEventListener('touchstart',()=>{state.listTouch=true;},{passive:true});
-        const lift=event=>{state.listTouch=(event.touches?.length || 0)>0;if(!state.listTouch){state.listScrolledAt=Date.now();if(state.inventoryDirty)settleList();}};
-        scroller.addEventListener('touchend',lift,{passive:true});scroller.addEventListener('touchcancel',lift,{passive:true});
+        const touched=()=>{state.listTouch=true;state.listTouchAt=Date.now();};
+        scroller.addEventListener('touchstart',touched,{passive:true});scroller.addEventListener('touchmove',touched,{passive:true});
+        // The touch's end is heard on the whole document (capture), not only on the list: it may end outside the list,
+        // or on a node a redraw replaced (its events never reach the list again). A hidden or left page lifts it too.
+        const lift=event=>{
+          if(!state.listTouch)return;
+          state.listTouch=(event?.touches?.length || 0)>0;
+          if(!state.listTouch){state.listScrolledAt=Date.now();if(state.inventoryDirty)settleList();}
+        };
+        for(const type of ['touchend','touchcancel'])doc.addEventListener?.(type,lift,{capture:true,passive:true});
+        doc.addEventListener?.('visibilitychange',()=>{if(doc.hidden)lift();});
+        for(const type of ['pagehide','blur'])view?.addEventListener?.(type,()=>lift());
         if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{restoreList(state.listAnchor);rememberList();});
           for(const child of scroller.children || [])observer.observe(child);}
       }
       // A deliberate action (a tap, a choice, a key) is never held back, and a tapped row is anchored first:
-      // it stays under the finger through the redraw it causes.
+      // it stays under the finger through the redraw it causes. A redraw still held when it is done lands at once,
+      // from the latest inventory.
       for(const type of ['click','change','keydown'])doc.addEventListener?.(type,event=>{
-        state.listHint={row:tappedAnchor(event.target)};setTimeout(()=>{state.listHint=null;},0);},true);
+        state.listHint={row:tappedAnchor(event.target)};
+        setTimeout(()=>{state.listHint=null;if(state.inventoryDirty && !state.renaming)inventory(true);},0);},true);
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};

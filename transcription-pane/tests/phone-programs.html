@@ -89,6 +89,7 @@
           fixture.sessionPages.push(q.cursor||'');
           if(q.cursor){
             if(q.cursor!=='phone-programs-2')throw new Error('unexpected inventory cursor '+q.cursor);
+            if(fixture.laterPageFails)return new Response('{}',{status:503});
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
           }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
         }else if(u.pathname==='/api/opencode/programs'){
@@ -525,6 +526,41 @@
     stuckHead.click();await until(()=>tree1()?.querySelector('.program-head').getAttribute('aria-expanded')==='false');
     const closedHead=tree1().querySelector('.program-head').getBoundingClientRect().top-scroller.getBoundingClientRect().top;
     check('tapping the stuck head closes the program and keeps its head where the finger was ('+Math.round(closedHead)+' px)',Math.abs(closedHead-stuckY)<2);
+    // A touch whose end never reaches the list (it ended outside it or on a replaced node, or the page was left
+    // mid-touch) must not freeze it: a deliberate tap redraws at once from the latest inventory, and a held
+    // background redraw lands within the cap, with no touchend ever sent.
+    const within=async(fn,ms)=>{const end=w.performance.now()+ms;while(w.performance.now()<end){if(fn())return true;await sleep(50);}return fn();};
+    const lostTouch=async(n,title)=>{
+      const row=seat2(n,{role:'conductor',displayRole:'conductor',title,liveState:{primary_turn_open:true},
+        lineage:{program:'TREE0'+n,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title}});
+      scroller.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
+      fx.extra.push(row);fx.delay=20;const pages=fx.sessionPages.length;$('sessions-refresh').click();
+      await until(()=>fx.sessionPages.length>=pages+2);await sleep(120);fx.delay=0;
+    };
+    const runningHas=text=>groupOf('Running now').textContent.includes(text);
+    await lostTouch(5,'[ap:TREE05]-001 · ⚡ A program that a Collapse tap shows at once');
+    check('precondition: a touch with no end holds the background redraw',!runningHas('a Collapse tap shows at once'));
+    const tapAt=w.performance.now();$('sessions-cycle').click();
+    check('a deliberate tap (Collapse) redraws at once from the latest inventory, whatever the touch state ('+Math.round(w.performance.now()-tapAt)+' ms)',
+      await within(()=>runningHas('a Collapse tap shows at once'),300));
+    $('sessions-cycle').click();await sleep(60);
+    await lostTouch(6,'[ap:TREE06]-001 · ⚡ A program that arrives while a lost touch holds the list');
+    const heldAt=w.performance.now();
+    check('precondition: held again under a new touch that never ends',!runningHas('while a lost touch holds the list'));
+    const landed=await within(()=>runningHas('while a lost touch holds the list'),9000);
+    check('a touch that never ends cannot freeze the list: the held redraw lands within the cap ('+Math.round(w.performance.now()-heldAt)+' ms), no touchend sent',
+      landed&&w.performance.now()-heldAt<7000);
+    scroller.dispatchEvent(new w.Event('touchend',{bubbles:true}));await sleep(400);
+    // A refresh walk is long on the live pane (72 pages, about 45 s) and may fail on a later page; a new session on
+    // its first page must not wait for the whole walk.
+    const lateTitle='[ap:TREE07]-001 · ⚡ A program listed on the first page of a walk that fails later';
+    fx.extra.push(seat2(7,{role:'conductor',displayRole:'conductor',title:lateTitle,liveState:{primary_turn_open:true},
+      lineage:{program:'TREE07',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title:lateTitle}}));
+    fx.laterPageFails=true;const pagesLate=fx.sessionPages.length;$('sessions-refresh').click();
+    await until(()=>fx.sessionPages.length>=pagesLate+2);await sleep(200);
+    check('a refresh whose later page fails still shows the new session its first page listed',
+      runningHas('first page of a walk that fails later')&&/List unavailable/.test($('sessions-status').textContent));
+    fx.laterPageFails=false;
     check('no error or rejection across the scroll-holding redraws',fx.errors.length===0);
   } catch(e) {
     checks.push({name:e.message,passed:false});
