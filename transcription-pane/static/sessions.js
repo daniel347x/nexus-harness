@@ -61,7 +61,7 @@
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
-      listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSettle:null };
+      listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -1290,18 +1290,21 @@
     //   id=opc-pane@listAnchor,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList), at most LIST_HOLD_MS (a lost touch end never freezes the list; any click lands a held redraw at once).,
+    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes, at a whole-pixel scroll position (WebKit drops the fraction), its leftover (listSlack) taken off the next capture so rounding never adds up across redraws; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList), at most LIST_HOLD_MS (a lost touch end never freezes the list; any click lands a held redraw at once).,
     // ]
     function listAnchor() {
       const scroller=$('sessions-scroll'),list=$('sessions-list');
       // At the very top, nothing is held: new rows simply appear above, as before.
       if(!scroller?.getBoundingClientRect || !list?.querySelectorAll || !scroller.clientHeight || !(scroller.scrollTop>0))return null;
       const top=scroller.getBoundingClientRect().top,bottom=top+scroller.clientHeight,rows=[];
+      // What the last restore could not place (whole-pixel scroll positions: restoreList) is taken off while the list is
+      // still where it put it, so each redraw aims at the place Dan was reading, never at the last rounding of it.
+      const slack=state.listSlackTop===scroller.scrollTop?state.listSlack:0;
       for(const node of list.querySelectorAll('[data-anchor]')) {
         const r=node.getBoundingClientRect();if(!r.height || r.bottom<=top)continue;
         if(r.top>=bottom || rows.length>=LIST_ANCHORS)break;
         const y=anchorBox(node).getBoundingClientRect().top;if(r.top>y+0.5)continue; // a stuck head
-        rows.push({key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:y-top});
+        rows.push({key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:y-top-slack});
       }
       return rows.length?rows:null;
     }
@@ -1318,8 +1321,13 @@
         const nodes=drawn.get(want.key) || (want.key.startsWith('stub:')?drawn.get(want.key.slice(5)):null);
         const node=nodes?.find(n=>n.closest('.session-group')?.dataset.group===want.group) || nodes?.[0];
         if(!node)continue;
-        const delta=anchorBox(node).getBoundingClientRect().top-scroller.getBoundingClientRect().top-want.y;
-        if(Math.abs(delta)>=0.5){scroller.scrollTop+=delta;state.listOwnTop=scroller.scrollTop;}
+        const top=scroller.getBoundingClientRect().top,delta=anchorBox(node).getBoundingClientRect().top-top-want.y;
+        // WebKit (iOS) keeps whole-pixel scroll positions and drops the fraction of any it is given, so each correction
+        // landed up to a pixel low and the next capture started from there: a creep. The position set is rounded, and
+        // what is left over at it (under a pixel) is remembered for the next capture (listAnchor).
+        if(Math.abs(delta)>=0.5){scroller.scrollTop=Math.round(scroller.scrollTop+delta);state.listOwnTop=scroller.scrollTop;}
+        const left=anchorBox(node).getBoundingClientRect().top-top-want.y;
+        state.listSlack=Math.abs(left)<1?left:0;state.listSlackTop=scroller.scrollTop;
         return;
       }
     }

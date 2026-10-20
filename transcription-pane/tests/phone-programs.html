@@ -541,6 +541,19 @@
     await redraw(()=>!groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
     check('the program going quiet (its rows leave Running now above, and land in its home section below) leaves the row being read in place',
       Math.abs(at()-y0)<1.5&&scroller.scrollTop<top2-40&&groupOf('Quick programs').textContent.includes('A program that starts while Dan reads'));
+    // WebKit (Chrome on iOS) keeps whole-pixel scroll positions and drops the fraction of any it is given, so each
+    // correction landed up to a pixel low and the next started from there: a creep. Emulated on the list's scroller here
+    // (Chrome keeps fractions), redraws growing and shrinking a row above must leave the row being read where it was.
+    const ownTop=Object.getOwnPropertyDescriptor(w.Element.prototype,'scrollTop');
+    Object.defineProperty(scroller,'scrollTop',{configurable:true,get(){return ownTop.get.call(this);},set(v){ownTop.set.call(this,Math.floor(v));}});
+    const yW=at(),altTitle='[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer, now a little longer',creep=[];
+    for(let i=0;i<8;i++) {
+      const title=i%2?grownTitle:altTitle;fx.rows.conductor.title=title;fx.rows.conductor.lineage={...fx.rows.conductor.lineage,title};
+      await redraw(()=>groupOf('Running now').textContent.includes('wraps to several more lines')===!!(i%2));creep.push(Math.round((at()-yW)*100)/100);
+    }
+    delete scroller.scrollTop;
+    check('with whole-pixel scroll positions (WebKit), eight redraws growing and shrinking a row above leave the row being read within a pixel, no creep ('+creep.join(' ')+')',
+      creep.every(x=>Math.abs(x)<1)&&Number.isInteger(scroller.scrollTop));
     // A finger on the list: nothing is redrawn under it; after the lift the redraw lands, the row still in place.
     const list=$('sessions-list'),firstGroup=list.firstElementChild;
     scroller.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
