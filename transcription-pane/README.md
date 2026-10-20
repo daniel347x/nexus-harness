@@ -1413,7 +1413,8 @@ then the call's date and time and, when stored, how long it took, exactly as the
 **Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to
-the newest message. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+the newest message, and is offered only while every part of the last item (message, thinking or
+tool call) is off screen, so it appears exactly when something below has not been seen. **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page, its first
 80 prose messages) and holds it still at the top, so the startup prompt can be copied with its ⧉;
 it never follows that page's continuation, and **↓ Latest** reopens the live newest window.

@@ -251,6 +251,23 @@
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
     el('latest').click();check('↓ Latest returns to the newest message and resumes following',el('latest').hidden&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
+    // Dan: Latest means "something new below"; parked over any part of the last item there is nothing to fetch.
+    const lastPiece=()=>[...el('messages').lastElementChild.children].filter(n=>!n.hidden&&n.getClientRects().length).at(-1);
+    const park=gap=>{conversation.scrollTop+=lastPiece().getBoundingClientRect().top-(conversation.getBoundingClientRect().bottom-gap);conversation.dispatchEvent(new w.Event('scroll'));};
+    phoneFixture.eventQueue.push({events:[event(18,'assistant','LONG_LAST answer line. '.repeat(120))]});await api.readChat();
+    park(20);
+    check('scrolled well up a long last message, its first line still on screen: following pauses and no ↓ Latest is offered',
+      lastPiece().textContent.startsWith('LONG_LAST')&&!api.state.follow&&el('latest').hidden);
+    park(-3);
+    check('the last item wholly off screen offers ↓ Latest',!api.state.follow&&!el('latest').hidden);
+    park(20);const parkedTop=conversation.scrollTop;
+    phoneFixture.eventQueue.push({events:[event(19,'assistant','NEW_BELOW arrived.')]});await api.readChat();
+    check('a new item arriving below a parked view offers ↓ Latest without moving the view',el('messages').lastElementChild.textContent.includes('NEW_BELOW')&&
+      !el('latest').hidden&&!api.state.follow&&conversation.scrollTop===parkedTop);
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[event(19,'assistant','')]});await api.readChat();
+    check('once that item is gone again, the visible last item withdraws ↓ Latest',!el('messages').textContent.includes('NEW_BELOW')&&el('latest').hidden);
+    phoneFixture.eventQueue.push({events:[],eventUpdates:[event(18,'assistant','')]});await api.readChat();
+    el('latest').click();
     phoneFixture.toolInput='{"file_path":"/tmp/雪.txt","old_string":"a\\nb","new_string":"c","replace_all":false}';refreshTool(tool);
     await until(()=>ios()[0].querySelector('.inspector-document'));
     check('Readable input is the desktop reading view: pretty JSON keeps every key, the multiline value is a document block with real newlines ['+captions()[0].textContent+']',

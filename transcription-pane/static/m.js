@@ -662,13 +662,29 @@ const phoneManager = (() => {
   }
   function followCheck() {
     const n=$('conversation'); state.follow=n.scrollHeight-n.clientHeight-n.scrollTop<32;
-    $('latest').hidden=(state.follow && !shown()?.start) || !shown()?.rows.size;
+    offerLatest(shown());
+  }
+  // ↓ Latest means "something below you has not been seen": offered only while every part of the
+  // last item (the last visible block of the last row: a message, its thinking or its last tool
+  // call) is off screen, so a view parked just above the end does not offer it, and anything new
+  // arriving below brings it back. After ⤒ First the newest window is not loaded, so it stays offered.
+  function offerLatest(chat) {
+    $('latest').hidden=!chat?.rows.size || (!chat.start && (state.follow || lastInView()));
+  }
+  function lastInView() {
+    const shows=node=>!node.hidden && node.getClientRects().length > 0;
+    let row=$('messages').lastElementChild;
+    while (row && !shows(row)) row=row.previousElementSibling;
+    if (!row) return true;
+    const last=[...row.children].filter(shows).at(-1) || row;
+    const r=last.getBoundingClientRect(), c=$('conversation').getBoundingClientRect();
+    return r.bottom-c.top > 1 && c.bottom-r.top > 1;
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill, summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
+  //   comment=Reads the conversation on screen through its reader (READERS: the Manager's exact execution, a viewed Claude session or a viewed OpenCode session): tail/delta/continuations and preceding prose behind tool-only tails (or, after ⤒ First, the one opening page from fromSeq 0, then holds still until ↓ Latest); keyed Markdown/tool/thinking rows keep their disclosures, desktop turn roles, paused scroll with a Latest pill (offered only while the last item is wholly off screen: offerLatest), summary-only tool completions and same-conversation stale recovery; a Manager page's context figure also feeds the Context view, a viewed page's busy state its state line.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -710,7 +726,7 @@ const phoneManager = (() => {
       // The opening page is read once; an index still being built is read again on the next poll.
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
       if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight; else scroll.scrollTop=top;
-      $('latest').hidden=(state.follow && !chat.start) || !chat.rows.size;
+      offerLatest(chat);
       notice(chat.start && chat.rows.size ? 'First messages · ↓ Latest returns to the newest.' : chat.seek ? 'Looking for the latest conversation before tool activity…' : data.status === 'indexing' ? 'Loading conversation…' :
         chat.rows.size ? '' : 'No prose messages in this conversation yet.',false,'read-status');
       // Keep the cold path quick, including a tail made entirely of tools. Yield between pages.
