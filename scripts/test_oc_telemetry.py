@@ -235,6 +235,24 @@ def test_pane_chain_keeps_each_phase_in_its_own_column_even_when_its_closing_mom
     r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 419_000}, "kind": "follow_up",
          "carried_tokens": 339_000, "flags": []}
     assert T.pane_chain(r) == "343 (0) → 376 (3) → — (8 min) → 419 KT ⚑0"
+    # The same run while it is still going: the growing context moves into the running (editing) column, in parentheses
+    # with its minutes so far, and the end column is a dash.
+    assert T.pane_chain(r, live=True) == "343 (0) → 376 (3) → (419 KT, 8 min) → — ⚑0"
+
+
+def test_mark_live_hands_the_live_run_its_live_line_and_every_other_run_its_finished_one():
+    seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 62_000}}, "t_start": 990_000, "tokens_start": 30_000,
+           "t_end": 1_660_000, "tokens_end": 186_000}
+    r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 186_000}, "kind": "fresh",
+         "carried_tokens": None, "flags": []}
+    done, live = T.pane_chain(r), T.pane_chain(r, live=True)
+    assert live == "62.0 (0) → (186 KT, 11 min) → — → — ⚑0"
+    entry = {"lastT": 1_660_000, "segments": [{"short": done, "shortDone": done, "shortLive": live},
+                                              {"short": done, "shortDone": done, "shortLive": live}]}
+    now = T.mark_live(entry, 1_660_000 + 1000)["segments"]
+    assert [s["short"] for s in now] == [done, live] and [s["live"] for s in now] == [False, True]
+    later = T.mark_live(entry, 1_660_000 + T.RECENT_MS + 1000)["segments"]
+    assert [s["short"] for s in later] == [done, done] and not any(s["live"] for s in later)
 
 
 def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():

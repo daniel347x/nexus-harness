@@ -1598,14 +1598,18 @@ def basic_records(s: dict, steps: list[dict]) -> list[dict]:
     return out
 
 
-def pane_chain(r: dict) -> str:
+def pane_chain(r: dict, live: bool = False) -> str:
     """An implementer run's row text (the pane's alone; the CLI line is cut_line): the four moments start-up → edit →
     report → end (KT), and column k always carries phase k's minutes in brackets (loading · reading the code · making
     the changes · writing the report), even when the moment that would close it is still a dash: a phase whose closing
     moment never came runs on to the next one that did (phases()), and its minutes stay in its own column, so a live
     run shows "343 (0) → 376 (3) → — (8 min) → 419 KT" (editing, eight minutes so far). The last bracket carries
     "min"; then ⚑. A follow-up run reads the same: its own moments, its first bracket the time from the follow-up's
-    arrival to its first source read (no carried context)."""
+    arrival to its first source read (no carried context).
+
+    live (the run is still going): the latest context is not an end yet, it is growing inside the running phase, so it
+    moves into that phase's column, wholly in parentheses with the phase's minutes so far, and the end column is a
+    dash: "343 (0) → 376 (3) → (419 KT, 8 min) → —". The running phase is the one after the last moment reached."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     bd, ph = r["boundaries"], r["phases"]
@@ -1615,6 +1619,12 @@ def pane_chain(r: dict) -> str:
     for name, _start in PHASES:
         ms = ((ph or {}).get(name) or {}).get("ms")
         brackets.append(minutes(ms) if ms is not None else None)
+    if live:
+        running = 1 + max((i for i, m in enumerate(moments[:3]) if bd.get(m)), default=-1)
+        so_far = f"{n(r['end']['tokens'])} KT" + (f", {brackets[running]} min" if brackets[running] is not None else "")
+        parts = [v + (f" ({b})" if b is not None else "") for v, b in zip(values[:running], brackets[:running])]
+        parts += [f"({so_far})"] + ["—"] * (len(moments) - running - 1)
+        return f"{' → '.join(parts)} ⚑{len(r['flags'])}"
     last = max((i for i, b in enumerate(brackets) if b is not None), default=None)
     parts = [v + (f" ({b}{' min' if i == last else ''})" if b is not None else "")
              for i, (v, b) in enumerate(zip(values, brackets))]
@@ -1644,9 +1654,11 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
     segs = []
     for r in recs:
         full, short = pane_texts(r)
+        short_live = pane_chain(r, live=True) if "boundaries" in r and short is not None else short
         segs.append({"key": r["key"], "segment": r["segment"], "kind": r["kind"], "label": r["label"],
                      "tStart": r["start"]["t"] or None, "tEnd": r["end"]["t"] or None,
                      "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full, "short": short,
+                     "shortLive": short_live, "shortDone": short,
                      "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
                      "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],
                      "live": False})
@@ -1656,10 +1668,16 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
 
 
 def mark_live(entry: dict, now_ms: int) -> dict:
-    """A copy whose last segment is live when the session was active within RECENT_MS (its numbers are 'so far')."""
+    """A copy whose last segment is live when the session was active within RECENT_MS (its numbers are 'so far'); the
+    live segment's row line is its live form (the latest context in the running phase's column, pane_chain)."""
     live = bool(entry.get("lastT")) and now_ms - entry["lastT"] < RECENT_MS
     segs = entry["segments"]
-    return {**entry, "segments": [{**x, "live": live and n == len(segs) - 1} for n, x in enumerate(segs)]}
+    out = []
+    for n, x in enumerate(segs):
+        now = live and n == len(segs) - 1
+        short = x.get("shortLive") if now and x.get("shortLive") else x.get("shortDone", x.get("short"))
+        out.append({**x, "live": now, "short": short})
+    return {**entry, "segments": out}
 
 
 def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]]) -> dict[str, dict]:
