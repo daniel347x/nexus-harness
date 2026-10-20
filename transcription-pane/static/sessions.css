@@ -111,7 +111,8 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
 [role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:var(--error-text); }
 
 /* ------------------------------------------------------------------ sidebar */
-#sessions-scroll { flex:1 1 auto; min-height:0; overflow:auto; }
+/* overflow-anchor:none: the list keeps its own reading position across redraws (sessions.js listAnchor); iOS WebKit has no native one. */
+#sessions-scroll { flex:1 1 auto; min-height:0; overflow:auto; overflow-anchor:none; }
 .session-stub { color:var(--stub-text); font-size:var(--fs-micro); padding:3px 6px 3px 20px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .program > .program-head { position:sticky; top:0; z-index:1; }
 .program > .program-head:not(:hover) { background:var(--bg); }

@@ -58,7 +58,7 @@ test('T2.7: sidebar markup pins above its own scroll container and program heads
   assert.match(html,/<div class="side-top">[\s\S]*<div id="sessions-pinned" hidden><\/div>\s*<\/div>\s*<div id="sessions-scroll">/);
   assert.match(html,/<div id="sessions-scroll">\s*<details class="mini-more" id="sessions-info">[^]*?<\/details>\s*<div id="sessions-list"><\/div>\s*<\/div>/);
   assert.match(css,/aside \{ display:flex; flex-direction:column; overflow:hidden; font-size:var\(--side-fs\); padding-right:2px; \}/);
-  assert.match(css,/#sessions-scroll \{ flex:1 1 auto; min-height:0; overflow:auto; \}/);
+  assert.match(css,/#sessions-scroll \{ flex:1 1 auto; min-height:0; overflow:auto; overflow-anchor:none; \}/);
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/);
   assert.match(css,/\.program > \.program-head:not\(:hover\) \{ background:var\(--bg\); \}/);
   assert.match(css,/\.program-head:hover \{ background:var\(--side-item-hover\); \}/);

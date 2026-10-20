@@ -60,7 +60,8 @@
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(),
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
-      sections:storedSections(), activeOnly:new Map(), unfolded:new Set() };
+      sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
+      listAnchor:null, listHint:null, listTouch:false, listScrolledAt:0, listOwnTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}
@@ -583,6 +584,7 @@
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       if(readable(row)){button.classList.add('readable');button.append(readChip(claudeOpen(row,desc || type)));}
+      button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
       if(!sidebarOnly)button.onclick=()=>void browse(row);return button;
     }
     // Phone Programs only: Read › asks the phone page around this frame to open the session read-only
@@ -1152,7 +1154,7 @@
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
       const item=element('div',undefined,'session-item oc-item');item.classList.toggle('active',entry.own==='busy');item.classList.toggle('glancing',open);
-      const button=element('button',undefined,'session-open');button.type='button';
+      const button=element('button',undefined,'session-open');button.type='button';button.dataset.anchor=it.key;
       const line=nameLine(roleName,nodeName(it),entry.own==='waiting'?'Waiting (best effort): idle, while a session started under it is busy. '+OC_WAITING_NOTE:null);
       const badge=rollupBadge(entry,{treeHidden,agentsHidden:false});if(badge)line.append(badge);button.append(line);
       item.classList.toggle('in-active-program',!!crumb && it.home.active===true);
@@ -1200,15 +1202,71 @@
         button.onclick=()=>void openOpenCode(r);
         item.append(button,glanceChip());
       }
-      const detail=teleDetail(r.id,entry.own!=='quiet');if(detail)item.append(detail);
-      if(open)item.append(glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
+      const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
+      if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
       return item;
+    }
+    // ------------------------------------------------------------- the list's reading position
+    // Every redraw replaces the whole list, which leaves the browser's own scroll anchoring nothing to hold
+    // (and iOS WebKit, Chrome on iOS included, has none), so the list keeps its own: rows carry data-anchor
+    // keys that survive redraws and section moves; the anchor is the first few rows at or below the top of
+    // the visible list, each with its distance from that top. A program head is measured at its program's
+    // own top (where it sits in the list), so a head stuck at the top is never a passive anchor.
+    const LIST_ANCHORS=6,LIST_SETTLE_MS=300;
+    function anchorBox(node) { return node.classList.contains('program-head')?node.parentNode:node; }
+    // @beacon[
+    //   id=opc-pane@listAnchor,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The sidebar list's own scroll anchoring (desktop and phone Programs; iOS WebKit has none and a whole-list redraw defeats the browser's): captures the first visible data-anchor rows and their offsets; restoreList puts the first one still drawn back after each inventory() swap and on ResizeObserver changes; a tapped row anchors first (listHint) and background redraws wait under a finger or a moving scroll (settleList).,
+    // ]
+    function listAnchor() {
+      const scroller=$('sessions-scroll'),list=$('sessions-list');
+      // At the very top, nothing is held: new rows simply appear above, as before.
+      if(!scroller?.getBoundingClientRect || !list?.querySelectorAll || !scroller.clientHeight || !(scroller.scrollTop>0))return null;
+      const top=scroller.getBoundingClientRect().top,bottom=top+scroller.clientHeight,rows=[];
+      for(const node of list.querySelectorAll('[data-anchor]')) {
+        const r=node.getBoundingClientRect();if(!r.height || r.bottom<=top)continue;
+        if(r.top>=bottom || rows.length>=LIST_ANCHORS)break;
+        const y=anchorBox(node).getBoundingClientRect().top;if(r.top>y+0.5)continue; // a stuck head
+        rows.push({key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:y-top});
+      }
+      return rows.length?rows:null;
+    }
+    // Remembered while the list is on screen (a hidden list keeps the last one for when it shows again).
+    function rememberList() { if($('sessions-scroll')?.clientHeight)state.listAnchor=listAnchor(); }
+    // The first anchor still drawn goes back to its distance from the top; a stub that gave way to its
+    // entry is found as the entry. A tapped row (state.listHint) goes first: it stays under the finger.
+    function restoreList(rows) {
+      const scroller=$('sessions-scroll'),list=$('sessions-list');
+      if(!rows || !scroller?.getBoundingClientRect || !list?.querySelectorAll || !scroller.clientHeight)return;
+      const drawn=new Map();
+      for(const node of list.querySelectorAll('[data-anchor]')){const key=node.dataset.anchor;if(!drawn.has(key))drawn.set(key,[]);drawn.get(key).push(node);}
+      for(const want of rows) {
+        const nodes=drawn.get(want.key) || (want.key.startsWith('stub:')?drawn.get(want.key.slice(5)):null);
+        const node=nodes?.find(n=>n.closest('.session-group')?.dataset.group===want.group) || nodes?.[0];
+        if(!node)continue;
+        const delta=anchorBox(node).getBoundingClientRect().top-scroller.getBoundingClientRect().top-want.y;
+        if(Math.abs(delta)>=0.5){scroller.scrollTop+=delta;state.listOwnTop=scroller.scrollTop;}
+        return;
+      }
+    }
+    function tappedAnchor(target) {
+      const scroller=$('sessions-scroll'),node=target?.closest?.('#sessions-list [data-anchor]');
+      if(!node || !scroller?.getBoundingClientRect)return null;
+      return {key:node.dataset.anchor,group:node.closest('.session-group')?.dataset.group,y:node.getBoundingClientRect().top-scroller.getBoundingClientRect().top};
+    }
+    // A finger on the list, or a scroll still moving (a flick's momentum), holds background redraws back.
+    function listBusy() { return state.listTouch || Date.now()-state.listScrolledAt<LIST_SETTLE_MS; }
+    function settleList() {
+      if(state.listSettle)return;
+      state.listSettle=setTimeout(()=>{state.listSettle=null;if(!state.inventoryDirty || state.renaming)return;if(listBusy())settleList();else inventory();},LIST_SETTLE_MS);
     }
     // @beacon[
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1236,6 +1294,8 @@
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       renderChildren();
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
+      // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests.
+      if(!state.listHint && listBusy()){state.inventoryDirty=true;settleList();return;}
       state.inventoryDirty=false;state.teleWanted=new Map(); // the drawn tree rows' telemetry reads (teleFlush, below)
       const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
@@ -1340,9 +1400,9 @@
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));
         open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
-        open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
+        open.dataset.role=role(row);open.dataset.anchor=activityKey;open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
-        const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail)item.append(detail);
+        const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
         if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
@@ -1427,7 +1487,7 @@
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
         head.append(toggle,title,meta);
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
-        head.setAttribute('aria-expanded',String(open));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
+        head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
         if(open){const kids=element('div',undefined,'tree-children'),byFirst=new Map(runs.map(run=>[run.members[0].key,run]));
           for(let i=0;i<p.top.length;i++){
@@ -1435,7 +1495,7 @@
             if(!run){kids.append(treeNode(it,entry));continue;}
             const expanded=viewOpen(run.key,false,entry),first=run.members[0],last=run.members.at(-1);
             const label=expanded?'▾':'▸ Conductors -'+String(first.lin.conductorN).padStart(3,'0')+' – -'+String(last.lin.conductorN).padStart(3,'0');
-            const ribbon=element('div',label,'conductor-fold');ribbon.title=expanded?'Fold these quiet Conductors':'Show these quiet Conductors';ribbon.setAttribute('aria-expanded',String(expanded));
+            const ribbon=element('div',label,'conductor-fold');ribbon.title=expanded?'Fold these quiet Conductors':'Show these quiet Conductors';ribbon.setAttribute('aria-expanded',String(expanded));ribbon.dataset.anchor=run.key;
             pressable(ribbon,()=>{if(expanded)for(const member of run.members)state.unfolded.delete(member.key);setViewOpen(run.key,!expanded,entry);inventory();});kids.append(ribbon);
             if(expanded)for(const member of run.members)kids.append(treeNode(member,entry));i+=run.members.length-1;
           }
@@ -1448,7 +1508,7 @@
       const entrySelected=entry=>entry.row?isSelected(entry.row):(entry.crumb?[entry.node]:subtree(entry.node)).some(memberSelected);
       function foot(group,total,limit,page,unit) {
         if(!(total>limit || limit>page))return null;
-        const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);
+        const node=element('div',undefined,'group-foot'),hidden=Math.max(0,total-limit);node.dataset.anchor='foot:'+group.key;
         if(hidden){const more=element('button','Show '+Math.min(page,hidden)+' more of '+hidden+' older '+(unit?unit+' ':'')+'in this group','link');more.type='button';
           more.onclick=()=>{state.groupShown.set(group.key,limit+page);inventory();};node.append(more);}
         if(limit>page){const fewer=element('button','Show only the newest '+page,'link');fewer.type='button';
@@ -1456,18 +1516,19 @@
         return node;
       }
       // Stubs are plain text only: the entry's sole interactive row is already drawn at the top.
-      const stub=(name,place)=>element('div','↑ '+name+' · '+(place==='pinned'?'pinned':'shown')+' at top','session-stub');
+      const stub=(name,place,key)=>{const node=element('div','↑ '+name+' · '+(place==='pinned'?'pinned':'shown')+' at top','session-stub');node.dataset.anchor='stub:'+key;return node;};
       // One entry: a flattened node under its breadcrumb, a freestanding tree, or a flat root row. At home, an
       // entry drawn in Running now (or pinned) leaves its stub instead.
       const drawEntry=(entry,groupKey)=>{
         const it=entry.node;
         if(entry.crumb){if(it.lin.kind==='conductor')unfolded.add(it.key);
           return it.backend==='claude'?item(it.row,{crumb:entry.crumb,inActive:it.home.active===true,activityKey:it.key,freestanding:!!it.home.forest}):(shown++,ocItem(it,entry.crumb));}
-        if(filter==='all' && groupKey!=='programs:running' && placements.get(entry.key)!=='home')return stub(it?nodeName(it):displayName(entry.row),placements.get(entry.key));
+        if(filter==='all' && groupKey!=='programs:running' && placements.get(entry.key)!=='home')return stub(it?nodeName(it):displayName(entry.row),placements.get(entry.key),entry.key);
         return it?treeNode(it,{...entry,groupKey}):item(entry.row);
       };
       for(const group of ordered) {
         const box=element('div',undefined,'session-group'),heading=element('h3'),running=group.key==='programs:running' && filter==='all';
+        box.dataset.group=group.key;heading.dataset.anchor='h:'+group.key;
         const sessions=sessionsIn(group.entries);
         const count=running?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
           sessions?sessions+' session'+(sessions===1?'':'s'):null].filter(Boolean).join(' · '):
@@ -1500,7 +1561,7 @@
         if(group.programs && filter==='all') {
           const programs=group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
           const limit=Math.max(PROGRAM_PAGE,state.groupShown.get(group.key) || 0);
-          programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p))box.append(!running && placements.get(p.key)!=='home'?stub(p.title,placements.get(p.key)):programBlock(p,group.key));});
+          programs.forEach((p,i)=>{if((i<limit || selectedIn(p)) && includeEntry(p))box.append(!running && placements.get(p.key)!=='home'?stub(p.title,placements.get(p.key),p.key):programBlock(p,group.key));});
           const more=foot(group,programs.length,limit,PROGRAM_PAGE,'programs');if(more)box.append(more);
         } else {
           const list=group.entries,limit=Math.max(GROUP_PAGE,state.groupShown.get(group.key) || 0);
@@ -1511,8 +1572,11 @@
         if(running)for(const entry of group.entries)if(!isManager(entry))box.append(drawEntry(entry,group.key));
         fragment.append(box);
       }
+      // The rows being read keep their place on screen across the swap (listAnchor), whatever moved above them.
+      const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
+      restoreList(reading);rememberList();
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
@@ -3128,6 +3192,25 @@
       const hover=on=>event=>{if(!sidebarOnly || event?.pointerType==='mouse')setSidebarHover(on);};
       $('sessions-scroll')?.addEventListener?.('pointerenter',hover(true));
       $('sessions-scroll')?.addEventListener?.('pointerleave',hover(false));
+      // The list's own scroll anchoring (listAnchor): remembered on every scroll, background redraws held back
+      // under a finger or a moving scroll (settleList), and in-place growth or shrinking (a row's times
+      // arriving, a resize) put back by the ResizeObserver before paint.
+      const scroller=$('sessions-scroll');
+      if(scroller?.addEventListener) {
+        scroller.addEventListener('scroll',()=>{
+          if(state.listOwnTop===null || Math.abs(scroller.scrollTop-state.listOwnTop)>=1)state.listScrolledAt=Date.now();
+          state.listOwnTop=null;rememberList();
+        },{passive:true});
+        scroller.addEventListener('touchstart',()=>{state.listTouch=true;},{passive:true});
+        const lift=event=>{state.listTouch=(event.touches?.length || 0)>0;if(!state.listTouch){state.listScrolledAt=Date.now();if(state.inventoryDirty)settleList();}};
+        scroller.addEventListener('touchend',lift,{passive:true});scroller.addEventListener('touchcancel',lift,{passive:true});
+        if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{restoreList(state.listAnchor);rememberList();});
+          for(const child of scroller.children || [])observer.observe(child);}
+      }
+      // A deliberate action (a tap, a choice, a key) is never held back, and a tapped row is anchored first:
+      // it stays under the finger through the redraw it causes.
+      for(const type of ['click','change','keydown'])doc.addEventListener?.(type,event=>{
+        state.listHint={row:tappedAnchor(event.target)};setTimeout(()=>{state.listHint=null;},0);},true);
       if($('subagents-refresh'))$('subagents-refresh').onclick=()=>{state.childPaged=false;void children();};
       if($('subagents-more'))$('subagents-more').onclick=()=>void children(state.childNext);
       $('sessions-refresh').onclick=()=>{void list();void ocList();};

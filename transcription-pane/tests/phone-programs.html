@@ -7,7 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){/* the iframe may still be parsing */}await sleep(5);}return false;};
   const fx=window.phonePrograms={requests:[],errors:[],store:new Map(),storage:[],clipboardWrites:[],channels:[],channelPosts:[],
-    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],teleReads:[],previewCalls:0,glanceText:'all done.',rows:{}};
+    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],teleReads:[],previewCalls:0,glanceText:'all done.',rows:{},extra:[],teleExtra:''};
   let w=null,d=null,diagnostics=null;
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -83,13 +83,14 @@
       const teleEntry=(sid,role,phases,segments)=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role,roleSource:'title',phases,unit:phases?'U01':null,lastT:1,segments});
       window.fetch=async(url,options={})=>{
         url=String(url);fixture.requests.push([url,options.method||'GET']);
+        if(fixture.delay)await new Promise(r=>setTimeout(r,fixture.delay)); // a real network answers in a later task
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);let data=null;
         if(u.pathname==='/api/claude/sessions'){
           fixture.sessionPages.push(q.cursor||'');
           if(q.cursor){
             if(q.cursor!=='phone-programs-2')throw new Error('unexpected inventory cursor '+q.cursor);
             data=env({sessions:[quietBranch,quietLeaf,freeWorker,freeHelper,twin,history,runningChild],hasMore:false,status:'complete'});
-          }else data=env({sessions:[manager,conductor,worker,helper],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
+          }else data=env({sessions:[manager,conductor,worker,helper,...fixture.extra],hasMore:true,nextCursor:'phone-programs-2',status:'complete',listWindowDays:7,diagnostics:[]});
         }else if(u.pathname==='/api/opencode/programs'){
           fixture.ocReads++;data=ocv({status:'complete',error:null,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
         }else if(u.pathname==='/api/opencode/glance'){
@@ -103,7 +104,7 @@
         }else if(u.pathname==='/api/telemetry'){
           fixture.teleReads.push(u.search);const sessions={};
           if(q.program==='TREE01'){
-            sessions['cc-'+uuid(2)]=teleEntry('cc-'+uuid(2),'CONDUCTOR',false,[teleSeg('context 35.6 → 522 KT · 126 min')]);
+            sessions['cc-'+uuid(2)]=teleEntry('cc-'+uuid(2),'CONDUCTOR',false,[teleSeg('context 35.6 → 522 KT · 126 min'+fixture.teleExtra)]);
             sessions['cc-'+uuid(3)]=teleEntry('cc-'+uuid(3),'IMPLEMENTER',true,[teleSeg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',
               '50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min',{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})]);
             sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min',{live:true})]);
@@ -438,6 +439,67 @@
     check('the phone wrote only its two display preferences and never a PC or phone-Manager key',
       sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections')&&
       !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===1);
+
+    // The reading position holds while the list redraws around it. Dan reads on Chrome for iOS (WebKit): no
+    // native scroll anchoring may be relied on, and a whole-list redraw would defeat it anyway.
+    frame.style.height='460px';await sleep(60);
+    const scroller=$('sessions-scroll'),reading=()=>itemOf('Manager with native subagents').querySelector('.session-open');
+    const at=()=>reading().getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+    const redraw=async done=>{const pages=fx.sessionPages.length;$('sessions-refresh').click();return until(()=>fx.sessionPages.length>=pages+2&&done());};
+    check('the list does not lean on the browser\'s scroll anchoring (WebKit has none): its own anchoring is the only one',
+      w.getComputedStyle(scroller).overflowAnchor==='none');
+    scroller.scrollTop+=at()-60;await sleep(60);
+    const y0=at(),top0=scroller.scrollTop;
+    check('precondition: scrolled down to read the Manager row ('+Math.round(top0)+' px), Running now above it',
+      top0>150&&Math.abs(y0-60)<2&&groupOf('Running now').getBoundingClientRect().bottom<=itemOf('Manager with native subagents').getBoundingClientRect().top);
+    const seat2=(n,extra)=>({source:'host',role:'worker',displayRole:'worker',uuid:'000000'+n+'-0000-4000-8000-000000000000',executionId:'cc-000000'+n+'-0000-4000-8000-000000000000',
+      generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,scopes:[{scopeRef:'scope-'+n,label:'main'}],title:'Session '+n,createdAt:1000+n,lifecycle:'live',capabilities:{},liveState:{},...extra});
+    const newTitle='[ap:TREE02]-001 · ⚡ A program that starts while Dan reads further down';
+    const newConductor=seat2(31,{role:'conductor',displayRole:'conductor',title:newTitle,liveState:{primary_turn_open:true},
+      lineage:{program:'TREE02',kind:'conductor',conductorN:1,quickProgram:true,managerSession:'198',entryAction:'start',title:newTitle}});
+    const newWorker=seat2(32,{displayRole:'quick-worker',title:'[ap:TREE02]-001 ▸ ⚡ quick worker · its first seat, busy too',liveState:{primary_turn_open:true},
+      lineage:{program:'TREE02',kind:'seat',quick:true,conductorN:1,parentSeat:newConductor.executionId,title:'[ap:TREE02]-001 ▸ ⚡ quick worker · its first seat, busy too'}});
+    fx.extra.push(newConductor,newWorker);
+    await redraw(()=>!!itemOf('its first seat, busy too'));
+    check('a new busy program drawn into Running now, above the row being read, leaves that row where it was on screen',
+      Math.abs(at()-y0)<1.5&&scroller.scrollTop>top0+40&&groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
+    const grownTitle='[ap:TREE01]-001 · ⚡ Phone programs: one sidebar renderer, now with a much longer name that wraps to several more lines on a phone';
+    fx.rows.conductor.title=grownTitle;fx.rows.conductor.lineage={...fx.rows.conductor.lineage,title:grownTitle};
+    const top1=scroller.scrollTop;
+    await redraw(()=>groupOf('Running now').textContent.includes('wraps to several more lines'));
+    check('a row above that grows (a longer name wrapping to more lines) leaves the row being read in place',
+      Math.abs(at()-y0)<1.5&&scroller.scrollTop>top1+10);
+    fx.teleExtra=' · and a telemetry line long enough to change its height';fx.rows.conductor.turnFacts={...fx.rows.conductor.turnFacts,lastAt:1792300900};
+    const teleBefore=fx.teleReads.length;
+    await redraw(()=>fx.teleReads.length>teleBefore&&[...d.querySelectorAll('.tele-full')].some(n=>n.textContent.includes('long enough to change')));
+    await sleep(60);
+    check('telemetry re-read for a row above (its own redraw) leaves the row being read in place',Math.abs(at()-y0)<1.5);
+    newConductor.liveState={primary_turn_open:false};newWorker.liveState={primary_turn_open:false};
+    const top2=scroller.scrollTop;
+    await redraw(()=>!groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
+    check('the program going quiet (its rows leave Running now above, and land in its home section below) leaves the row being read in place',
+      Math.abs(at()-y0)<1.5&&scroller.scrollTop<top2-40&&groupOf('Quick programs').textContent.includes('A program that starts while Dan reads'));
+    // A finger on the list: nothing is redrawn under it; after the lift the redraw lands, the row still in place.
+    const list=$('sessions-list'),firstGroup=list.firstElementChild;
+    scroller.dispatchEvent(new w.Event('touchstart',{bubbles:true}));
+    newConductor.liveState={primary_turn_open:true};fx.delay=20;
+    const pagesTouch=fx.sessionPages.length;$('sessions-refresh').click();
+    await until(()=>fx.sessionPages.length>=pagesTouch+2);await sleep(120);fx.delay=0;
+    check('while a finger is on the list, a refresh does not rebuild the rows under it',list.firstElementChild===firstGroup&&
+      !groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
+    scroller.dispatchEvent(new w.Event('touchend',{bubbles:true}));
+    await until(()=>groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
+    check('after the lift the deferred redraw lands, and the row being read stays put',Math.abs(at()-y0)<1.5);
+    // A tap on a program head stuck at the top of the list (Dan is inside the program): it closes, and stays in view at the top.
+    const tree1=()=>[...groupOf('Running now').querySelectorAll(':scope > .program')].find(p=>p.textContent.includes('one sidebar renderer'));
+    scroller.scrollTop+=tree1().querySelector('.tree-children').getBoundingClientRect().top-scroller.getBoundingClientRect().top+40;await sleep(60);
+    const stuckHead=tree1().querySelector('.program-head'),stuckY=stuckHead.getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+    check('precondition: the program head is stuck at the top while its rows scroll under it',
+      Math.abs(stuckY)<2&&tree1().getBoundingClientRect().top<scroller.getBoundingClientRect().top-30);
+    stuckHead.click();await until(()=>tree1()?.querySelector('.program-head').getAttribute('aria-expanded')==='false');
+    const closedHead=tree1().querySelector('.program-head').getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+    check('tapping the stuck head closes the program and keeps its head where the finger was ('+Math.round(closedHead)+' px)',Math.abs(closedHead-stuckY)<2);
+    check('no error or rejection across the scroll-holding redraws',fx.errors.length===0);
   } catch(e) {
     checks.push({name:e.message,passed:false});
     try{diagnostics={status:d?d.getElementById('sessions-status')?.textContent:null,filter:d?d.getElementById('sessions-filter-status')?.textContent:null,

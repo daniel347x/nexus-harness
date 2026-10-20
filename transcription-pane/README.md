@@ -420,7 +420,7 @@ first** (round 8): within a group running programs lead, then newest. **Running 
 every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
-so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. Every active program carries one complete tan rectangle, including its own root row when
+so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group, under that group's normal paging; home counts still include it. Running now lists Managers first, then programs, then other sessions. While the pointer is over the list, lifted entries stay there until it leaves; new activity still appears. A program's header sticks at the top of the scrolling list while its tree is on screen. The list holds its reading position through every refresh: whatever is added, removed or resized above the rows on screen (a program starting or going quiet in Running now, a longer name or telemetry line), those rows stay where they are, and a tapped row stays under the pointer. It is the list's own anchoring (`listAnchor` in `sessions.js`; the browser's is off, since a whole-list redraw defeats it and iOS WebKit has none). Every active program carries one complete tan rectangle, including its own root row when
 collapsed or expanded; it paints above the sticky header, so an old dim name still visibly runs
 (the row outlines when the Show filter flattens the tree are unchanged). Waiting Claude rows, Managers included, show a small **waiting** flag:
 hover for each background task's shared compact command preview and “waiting, not blocked”. Recorded
@@ -1436,7 +1436,7 @@ display fold/filter choices change. On the phone a tap
 anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
 them; reopening restores each inner row's own saved open state. Rows are tap targets, not
 selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
-touch lift is a pointer leaving, and rebuilding the list then swallowed the tap). A Claude row with no tree under
+touch lift is a pointer leaving, and rebuilding the list then swallowed the tap). It holds its reading position through refreshes like the desktop list, and a refresh waits while a finger is on the list or a flick is still moving (Chrome on iOS is WebKit too). A Claude row with no tree under
 it toggles its native subagents; an OpenCode row with sessions under it keeps its glance on a
 small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
 by tap count rather than read from what is open): **Collapse** closes every top-level
