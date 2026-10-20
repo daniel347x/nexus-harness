@@ -216,17 +216,25 @@ def test_pane_row_text_is_the_cli_line_without_its_identity_and_a_short_boundary
     assert T.pane_texts(s2)[1].startswith(f"281 ({loading}) → ") and "carried" not in T.pane_texts(s2)[1]
     n05 = segs(classify("ses_eb1ad5175ffeKqOFhVnJxF3IFB"), "ses_eb1ad5175ffeKqOFhVnJxF3IFB")[0]
     assert T.pane_texts(n05)[0] == "start-up 159 KT · edit@— · report@272 KT · end 285 KT · 2/6/—/3 min · ⚑0 (no edit)"
-    # No edit: the reading stretch ran on to the report, so its 6 minutes sit beside the report moment.
-    assert T.pane_texts(n05)[1] == "159 (2) → — → 272 (6) → 285 KT (3 min) ⚑0"
+    # No edit: the reading stretch ran on to the report, and its 6 minutes stay in their own column (under the dash for
+    # the edit that never came); no edit means no editing minutes beside the report.
+    assert T.pane_texts(n05)[1] == "159 (2) → — (6) → 272 → 285 KT (3 min) ⚑0"
 
 
-def test_pane_chain_runs_a_stretch_with_no_end_of_its_own_on_to_the_next_moment_that_happened():
-    # Read code at 62 KT, never edited or reported: the 11 reading minutes belong beside the last reply (186 KT).
+def test_pane_chain_keeps_each_phase_in_its_own_column_even_when_its_closing_moment_never_came():
+    # Read code at 62 KT, never edited or reported: the 11 reading minutes stay in the reading column, under the dash.
     seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 62_000}}, "t_start": 990_000, "tokens_start": 30_000,
            "t_end": 1_660_000, "tokens_end": 186_000}
     r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 186_000}, "kind": "fresh",
          "carried_tokens": None, "flags": [{"code": "x", "text": "y"}]}
-    assert T.pane_chain(r) == "62.0 (0) → — → — → 186 KT (11 min) ⚑1"
+    assert T.pane_chain(r) == "62.0 (0) → — (11 min) → — → 186 KT ⚑1"
+    # Live, editing, no report yet: the editing minutes are in the editing column, not under the last reply.
+    seg = {"boundaries": {"first_source_read": {"t": 1_000_000, "tokens": 343_000},
+                          "first_edit": {"t": 1_180_000, "tokens": 376_000}},
+           "t_start": 990_000, "tokens_start": 339_000, "t_end": 1_660_000, "tokens_end": 419_000}
+    r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 419_000}, "kind": "follow_up",
+         "carried_tokens": 339_000, "flags": []}
+    assert T.pane_chain(r) == "343 (0) → 376 (3) → — (8 min) → 419 KT ⚑0"
 
 
 def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():

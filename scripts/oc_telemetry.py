@@ -1600,23 +1600,24 @@ def basic_records(s: dict, steps: list[dict]) -> list[dict]:
 
 def pane_chain(r: dict) -> str:
     """An implementer run's row text (the pane's alone; the CLI line is cut_line): the four moments start-up → edit →
-    report → end (KT), each with the minutes of the stretch that ended there in brackets: phases() runs a stretch whose
-    own end never happened on to the next moment that did, so its minutes sit beside that moment
-    ("62.0 (0) → — → — → 186 KT (11 min)"); then ⚑. A follow-up run reads the same: its own moments, its first bracket
-    the time from the follow-up's arrival to its first source read (no carried context)."""
+    report → end (KT), and column k always carries phase k's minutes in brackets (loading · reading the code · making
+    the changes · writing the report), even when the moment that would close it is still a dash: a phase whose closing
+    moment never came runs on to the next one that did (phases()), and its minutes stay in its own column, so a live
+    run shows "343 (0) → 376 (3) → — (8 min) → 419 KT" (editing, eight minutes so far). The last bracket carries
+    "min"; then ⚑. A follow-up run reads the same: its own moments, its first bracket the time from the follow-up's
+    arrival to its first source read (no carried context)."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     bd, ph = r["boundaries"], r["phases"]
     moments = ("first_source_read", "first_edit", "first_report_write", "end")
-    names = {key: name for name, key in PHASES}
-    pts = ["start", *(k for k in moments[:3] if bd.get(k)), "end"]
-    mins = {q: minutes(((ph or {}).get(names[p]) or {}).get("ms")) for p, q in zip(pts, pts[1:])}
-    parts = []
-    for m in moments:
-        part = f"{n(r['end']['tokens'])} KT" if m == "end" else n((bd.get(m) or {}).get("tokens"))
-        if m in mins:
-            part += f" ({mins[m]} min)" if m == "end" else f" ({mins[m]})"
-        parts.append(part)
+    values = [f"{n(r['end']['tokens'])} KT" if m == "end" else n((bd.get(m) or {}).get("tokens")) for m in moments]
+    brackets = []
+    for name, _start in PHASES:
+        ms = ((ph or {}).get(name) or {}).get("ms")
+        brackets.append(minutes(ms) if ms is not None else None)
+    last = max((i for i, b in enumerate(brackets) if b is not None), default=None)
+    parts = [v + (f" ({b}{' min' if i == last else ''})" if b is not None else "")
+             for i, (v, b) in enumerate(zip(values, brackets))]
     return f"{' → '.join(parts)} ⚑{len(r['flags'])}"
 
 
