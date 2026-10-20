@@ -53,6 +53,7 @@
       inventory:[], listWindowDays:null, liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
+      hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
@@ -419,14 +420,16 @@
     //   id=opc-pane@liveOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one listed/polled host-record merge: a newer selected poll wins, else a newer watched-parent poll; other rows keep their listed evidence.,
+    //   comment=The one host-record merge: host-only activity reads bypass the long native inventory scan; newer selected or watched-parent polls still win. Compare inventory observation time, not when its history scan finally finishes; match execution and generation.,
     // ]
     function liveOf(row) {
       if(!row)return {};
-      const listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})};
-      if(state.session?.sessionRef===row.sessionRef && state.liveState && (state.liveStateAt||0)>=(state.inventoryAt||0))return {...listed,...state.liveState};
+      let listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})},at=state.inventoryAt||0;
+      const observed=state.hostActivity.get(row.executionId),fresh=observed?.row;
+      if(row.source==='host' && fresh && fresh.generation===row.generation && observed.at>=at){listed={...listed,...fresh.liveState};at=observed.at;}
+      if(state.session?.sessionRef===row.sessionRef && state.liveState && (state.liveStateAt||0)>=at)return {...listed,...state.liveState};
       if(state.childParent && role(state.childParent)!=='subagent' && role(row)!=='subagent' && identityOf(state.childParent)===identityOf(row) &&
-          state.parentLive && (state.parentLiveAt||0)>=(state.inventoryAt||0))return {...listed,...state.parentLive};
+          state.parentLive && (state.parentLiveAt||0)>=at)return {...listed,...state.parentLive};
       return listed;
     }
     // @beacon[
@@ -1661,12 +1664,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting, failure retains the last complete inventory. Missing settings disable root-name fading, never invent a window.,
+    //   comment=Reads the WHOLE session inventory and its first-page host list-window setting; first scan fills as it arrives, refresh atomically swaps rows and setting, failure retains the last complete inventory. Stamp the host snapshot when the read starts, so finishing a long history scan cannot overwrite newer activity. Missing settings disable root-name fading.,
     // ]
     async function list() {
       state.inventoryBusy=true;
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
-      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length;let cursor=null,pages=0,status='',listWindowDays=null;
+      const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
         do {
           const data=await json('/api/claude/sessions'+(cursor?'?cursor='+encodeURIComponent(cursor):''),{signal:state.listAbort.signal});
@@ -1676,6 +1679,8 @@
           for(const row of data.sessions) {
             if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
           }
+          // A restart reissues store handles: activity must not wait for the history tail to adopt this one.
+          if(pages===0)state.hostStoreRef=data.sessions.find(row=>row.source==='host')?.storeRef || null;
           if(pages===0)listWindowDays=typeof data.listWindowDays==='number' && Number.isFinite(data.listWindowDays) && data.listWindowDays>0?data.listWindowDays:null;
           rows.push(...data.sessions);diagnostics.push(...(Array.isArray(data.diagnostics)?data.diagnostics:[]));status=data.status;
           cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
@@ -1684,7 +1689,7 @@
           if(first && cursor){state.inventory=rows.slice();state.listWindowDays=listWindowDays;state.listPartial=true;inventory();}
           if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
         } while(cursor);
-        state.inventory=rows;state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=Date.now();inventory();
+        state.inventory=rows;state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
         message('sessions-status',`${status} · ${rows.length} sessions · the whole inventory (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration){
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
@@ -1693,6 +1698,32 @@
         message('sessions-status','List unavailable: '+e.message+(state.inventory.length?' · the last list read stays shown':'')+' · ⟳ starts a new scan.',true);}}
       if(generation===state.listGeneration){
         state.inventoryBusy=false;state.inventoryNextPoll=Date.now()+(state.listRetry>0 && state.listRetry<4?500:10000);controls();}
+    }
+    // @beacon[
+    //   id=opc-pane@pollHostActivity,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Refresh listed Claude sessions' activity every ten visible seconds through the existing host-only inventory query, independently of the whole native-history scan. Complete paged observations only; failure or a missing row keeps its prior evidence, never guesses idle; no session controls or membership changes.,
+    // ]
+    async function pollHostActivity() {
+      const store=state.hostStoreRef || state.inventory.find(row=>row.source==='host')?.storeRef;
+      if(!ref(store) || state.hostActivityBusy)return;
+      state.hostActivityBusy=true;
+      const rows=[],seen=new Set(),at=Date.now();let cursor=null,pages=0;
+      try {
+        do {
+          const data=await json('/api/claude/sessions?storeRef='+encodeURIComponent(store)+(cursor?'&cursor='+encodeURIComponent(cursor):''));envelope(data);
+          if(!Array.isArray(data.sessions) || data.sessions.length>100 || (data.hasMore && !ref(data.nextCursor)))throw new Error('invalid inventory page');
+          if(data.hasMore && (data.nextCursor===cursor || seen.has(data.nextCursor)))throw new Error('inventory cursor did not advance');
+          for(const row of data.sessions)if(!ref(row.sessionRef) || !Array.isArray(row.scopes))throw new Error('invalid session identity');
+          rows.push(...data.sessions);cursor=data.hasMore?data.nextCursor:null;if(cursor)seen.add(cursor);
+          if(++pages>=INVENTORY_PAGES && cursor)throw new Error('host inventory longer than '+INVENTORY_PAGES+' server pages');
+          if(cursor)await new Promise(resolve=>setTimeout(resolve,0));
+        } while(cursor);
+        for(const row of rows)if(row.source==='host')state.hostActivity.set(row.executionId,{row,at});
+        inventory();
+      } catch(_) { /* An observer failure never turns a previously running session idle. */ }
+      finally {state.hostActivityBusy=false;state.hostActivityNextPoll=Date.now()+10000;}
     }
     function reset() {
       clearTimeout(state.targetAction?.timer);state.targetAction=null;
@@ -3020,7 +3051,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Refresh the shared inventory and OpenCode tree while visible; sidebar-only phone views do no conversation/target/mailbox polling, and the desktop keeps its tail indexing and viewport guards.,
+    //   comment=Refresh the shared inventory, independent host-only activity and OpenCode tree while visible; a slow native-history scan never holds Claude running marks stale. Sidebar-only phone views do no conversation/target/mailbox polling, and the desktop keeps its tail indexing and viewport guards.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -3028,6 +3059,7 @@
       try {
         // The whole-list refresh runs beside the conversation poll, never in front of it.
         if(!state.inventoryBusy && !state.renaming && Date.now()>=state.inventoryNextPoll)void list();
+        if(!state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
         if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
         if(sidebarOnly)return;

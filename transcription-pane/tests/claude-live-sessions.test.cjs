@@ -1488,6 +1488,71 @@ test('U1 an equal-size replacement native-child page rebuilds entries before ren
 
 // ---------------------------------------------------------------- U2: one placement, pinned Manager, lifted roots and home stubs
 const sidebarGroup=(f,label)=>f.el('sessions-list').children.find(g=>headingLabel(g.children[0])===label);
+test('finished Claude rows settle on the host cadence while a ten-minute native inventory refresh is still pending, desktop and phone',async()=>{
+  for(const sidebarOnly of [false,true]) {
+    const storeRef='host-store',newStoreRef='new-host-store',busy={primary_turn_open:true,pending_message_uuids:[],background_tasks:{}},idle={...busy,primary_turn_open:false};
+    const quick=seat(900,{}, {storeRef,lineage:undefined,title:'finished quick',state:'ready',lifecycle:'pending',liveState:busy}),
+      conductor=cond(901,'STATUS',1,{storeRef,state:'ready',lifecycle:'pending',liveState:busy}),
+      manager={...host,storeRef,sessionRef:'settled-manager',title:'finished Manager',state:'ready',lifecycle:'live',liveState:busy},
+      running=seat(902,{}, {storeRef,lineage:undefined,title:'still running',state:'ready',lifecycle:'pending',liveState:busy}),
+      pending=seat(906,{}, {storeRef,lineage:undefined,title:'Send unanswered',state:'ready',lifecycle:'pending',liveState:{...idle,pending_message_uuids:['input']}}),
+      waiting=seat(903,{}, {storeRef,lineage:undefined,title:'still waiting',state:'ready',lifecycle:'pending',liveState:{...idle,background_tasks:{bell:{task_type:'local_bash'}}}});
+    const rows=[quick,conductor,manager,running,pending,waiting];let slow=false,release,hostReads=0;
+    const f=fixture(url=>{
+      if(!url.startsWith('/api/claude/sessions'))return;
+      const q=new URLSearchParams(url.split('?')[1]);
+      if(q.get('storeRef')===newStoreRef){hostReads++;
+        // Exercise the complete host-only pagination; no native history is read here.
+        return q.get('cursor')==='host-page-2'?env({sessions:[running,pending,waiting],hasMore:false,status:'complete'}):
+          env({sessions:[{...quick,liveState:idle},{...conductor,liveState:idle},{...manager,liveState:idle}],hasMore:true,nextCursor:'host-page-2',status:'discovering'});
+      }
+      if(q.get('cursor')==='native-tail')return new Promise(resolve=>release=()=>resolve(env({sessions:[],hasMore:false,status:'complete'})));
+      return env({sessions:slow?rows.map(row=>({...row,storeRef:newStoreRef})):rows,hasMore:slow,nextCursor:slow?'native-tail':null,status:slow?'discovering':'complete'});
+    },{sidebarOnly});
+    f.setNow(100000);await f.api.list();assert.match(sidebarGroup(f,'Running now').textContent,/finished quick/);
+    slow=true;f.setNow(101000);const refresh=f.api.list();await f.flush();assert.equal(f.api.state.inventoryBusy,true);
+    f.setNow(111000);await f.api.poll();await f.flush();await f.flush();
+    const now=sidebarGroup(f,'Running now');assert.doesNotMatch(now.textContent,/finished quick|finished Manager|STATUS/);
+    assert.equal(hostReads,2);assert.equal(f.api.state.inventoryBusy,true,'activity must not wait for the history scan');
+    assert.match(now.textContent,/still running/);assert.match(now.textContent,/Send unanswered/);assert.match(now.textContent,/still waiting/);
+    assert.equal(find(now,'session-item').filter(n=>n.classList.contains('active')).length,2);
+    assert.equal(find(now,'waiting-flag').length,1);
+    assert.equal(f.api.state.inventory.length,6,'activity updates never remove sessions from the inventory');
+    assert.equal(f.requests.some(([url,opts])=>opts?.method==='POST' || !url.startsWith('/api/claude/sessions')),false);
+    // The old host snapshot arrives after ten minutes of native paging: it must not relight a finished turn.
+    f.setNow(701000);release();await refresh;
+    assert.doesNotMatch(sidebarGroup(f,'Running now').textContent,/finished quick|finished Manager|STATUS/);
+    assert.match(sidebarGroup(f,'Running now').textContent,/still running/);
+  }
+});
+test('host activity keeps positive running evidence on a failed or missing read, pauses hidden, and never overlaps',async()=>{
+  const storeRef='host-store',quick=seat(904,{}, {storeRef,lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:false}});
+  let mode='busy',release,reads=0;
+  const f=fixture(url=>{
+    const q=new URLSearchParams(url.split('?')[1]);
+    if(q.get('storeRef')!==storeRef)return env({sessions:[quick],hasMore:false,status:'complete'});
+    reads++;if(mode==='fail')throw new Error('offline');
+    if(mode==='hold')return new Promise(resolve=>release=()=>resolve(env({sessions:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false})));
+    return env({sessions:mode==='missing'?[]:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false,status:'complete'});
+  },{sidebarOnly:true});
+  f.setNow(100000);await f.api.list();f.api.state.inventoryNextPoll=Infinity;
+  await f.api.poll();await f.flush();assert.ok(sidebarGroup(f,'Running now'));
+  for(const next of ['fail','missing']){mode=next;f.setNow(f.api.state.hostActivityNextPoll);await f.api.poll();await f.flush();assert.ok(sidebarGroup(f,'Running now'),next+' is not idle evidence');}
+  mode='hold';f.setNow(f.api.state.hostActivityNextPoll);f.doc.hidden=true;const before=reads;
+  await f.api.poll();assert.equal(reads,before);f.doc.hidden=false;
+  await f.api.poll();await f.flush();await f.api.poll();assert.equal(reads,before+1);release();await f.flush();
+  assert.ok(sidebarGroup(f,'Running now'));
+});
+test('host activity uses the same generation and does not override a newer listed or selected observation',async()=>{
+  const quick=seat(905,{}, {lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(quick));
+  f.setNow(100000);await f.api.list();
+  const observed=(at,generation=quick.generation)=>f.api.state.hostActivity.set(quick.executionId,{at,row:{...quick,generation,liveState:{primary_turn_open:false}}});
+  observed(99999);f.api.inventory();assert.ok(sidebarGroup(f,'Running now'),'newer listed turn wins');
+  observed(100001,quick.generation+1);f.api.inventory();assert.ok(sidebarGroup(f,'Running now'),'another generation cannot settle this turn');
+  observed(100001);f.api.inventory();assert.equal(sidebarGroup(f,'Running now'),undefined);
+  Object.assign(f.api.state,{session:quick,liveState:{primary_turn_open:true},liveStateAt:100002});f.api.inventory();
+  assert.ok(sidebarGroup(f,'Running now'),'a newer selected-session observation still wins');
+});
 const assertStub=(group,text)=>{
   const stubs=find(group,'session-stub');assert.equal(stubs.length,1);const stub=stubs[0];
   assert.equal(stub.tag,'div');assert.equal(stub.textContent,text);assert.equal(stub.children.length,0);

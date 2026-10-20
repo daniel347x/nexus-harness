@@ -346,8 +346,12 @@ otherwise its recorded or seat title, otherwise a short UUID; the full UUID is o
 small copy button. **✎ Rename** (on hover and on the selected row) turns the name into an input:
 Enter or leaving it saves, Escape cancels, an empty name restores the automatic one; it writes the
 same display-only `session-names.json` as New Manager. A thin outline marks the entry (session or
-subagent) whose conversation is on screen. The whole list refreshes every ten seconds while visible,
-and after an observed launch/readiness transition. A **divider** between the list and the
+subagent) whose conversation is on screen. The whole list refreshes ten seconds after its preceding
+scan finishes while visible, and after an observed launch/readiness transition. Claude running/waiting
+marks refresh independently every ten seconds through the same API's host-only `storeRef` query:
+they never wait for the native-history pages to finish. A slow scan finishing later cannot overwrite
+that newer activity; failed or missing observations never guess a session idle. This is shared by the
+desktop sidebar and phone Programs view. A **divider** between the list and the
 conversation sets the list's width (drag it, or focus it and use Left/Right, Home/End; 16–70 % of
 the page, default 34 %, remembered in this browser).
 
