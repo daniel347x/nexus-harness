@@ -229,7 +229,7 @@
     // Telemetry: oc.sh telemetry on every tree row, its own lines under the times line, one per run.
     const teleOf=node=>node?.querySelector('.session-open > .session-tele'),runs=t=>[...(t?.querySelectorAll('.tele-run') || [])].map(n=>n.textContent);
     await until(()=>!!teleOf(itemOf('a nested worker'))&&!!teleOf(ocHelperRow())&&!!teleOf(itemOf('freestanding, outside any program')));
-    const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>runs(t).some(r=>r.endsWith('context 35.6 → 522 KT · 126 min')));
+    const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>runs(t).some(r=>r.includes('context 35.6 → 522 KT · 126 min')));
     const timesOf=t=>t?.previousElementSibling?.querySelector('.session-times'),inside=(n,box)=>{const r=n.getBoundingClientRect();return r.left>=box.left-0.5&&r.right<=box.right+0.5;};
     check('telemetry: one read for the program and one for the freestanding tree; it starts on its own line directly under the times line, in the same (brighter) gray and size as the times',
       fx.teleReads.includes('?program=TREE01')&&fx.teleReads.some(x=>x.startsWith('?sid='))&&!!condTele&&
@@ -237,17 +237,33 @@
       condTele.getBoundingClientRect().top>=timesOf(condTele).getBoundingClientRect().bottom-0.5&&
       w.getComputedStyle(condTele).color===w.getComputedStyle(timesOf(condTele)).color&&
       w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(timesOf(condTele)).fontSize);
-    const wTele=teleOf(itemOf('a nested worker')),wOpen=wTele.parentNode.getBoundingClientRect(),wRuns=[...wTele.querySelectorAll('.tele-run')];
-    const unitsWhole=t=>[...t.querySelectorAll('.tele-unit')].every(n=>n.getClientRects().length===1&&inside(n,t.parentNode.getBoundingClientRect()));
-    check('a session resumed twice shows three lines, oldest first, each resume marked ↪ with its own moments and every bracket, no "carried" ('+runs(wTele).join(' | ')+')',
-      JSON.stringify(runs(wTele))===JSON.stringify(['50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2','↪ 488 (1) → 490 (0) → 512 (8) → 520 KT (2 min) ⚑0','↪ 527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1'])&&
-      !wTele.textContent.includes('carried')&&wRuns.every((n,i)=>i===0||n.getBoundingClientRect().top>=wRuns[i-1].getBoundingClientRect().bottom-0.5));
-    check('at 390 px a line too long for the row wraps between its moments, never inside one, inside its row, nothing cut',
-      unitsWhole(wTele)&&inside(wTele,wOpen)&&wTele.scrollWidth<=wTele.clientWidth+1);
-    const oTele=teleOf(ocHelperRow());
-    check('a live row says "so far" first (the busy Conductor too); an OpenCode row keeps its times on its line and its telemetry under it; a Conductor shows only context and wall clock',
-      JSON.stringify(runs(condTele))==='["so far · context 35.6 → 522 KT · 126 min"]'&&JSON.stringify(runs(oTele))==='["so far · 61.2 (1) → — → — → 120 KT (2 min) ⚑0"]'&&!!timesOf(oTele)&&
+    const wTele=teleOf(itemOf('a nested worker')),wOpen=wTele.parentNode.getBoundingClientRect();
+    // A run has no box of its own in the grid (display:contents): its cells are the grid items (flex items when the row wraps).
+    const box=n=>n.getBoundingClientRect(),runsOf=t=>[...t.querySelectorAll('.tele-run')];
+    const leavesOf=n=>[...n.querySelectorAll('.tele-mark,.tele-cell,.tele-arrow,.tele-flag,.tele-tail')];
+    const cellsWhole=t=>leavesOf(t).every(n=>n.getClientRects().length===1&&inside(n,t.parentNode.getBoundingClientRect()));
+    const lines=n=>new Set(leavesOf(n).map(x=>Math.round(box(x).top))).size;
+    const ordered=t=>runsOf(t).every((n,i,all)=>i===0||Math.min(...leavesOf(n).map(x=>box(x).top))>=Math.max(...leavesOf(all[i-1]).map(x=>box(x).bottom))-0.5);
+    // The columns: every run's k-th cell (its mark, each moment, each arrow, the ⚑) starts at the same x.
+    const columns=t=>{const r=runsOf(t).map(n=>[...n.querySelectorAll('.tele-mark,.tele-cell,.tele-arrow,.tele-flag')].map(x=>box(x).left));
+      return r.length>1&&r.every(x=>x.length===r[0].length&&x.every((v,i)=>Math.abs(v-r[0][i])<0.75));};
+    // A moment never parts from the arrow (or ⚑) after it.
+    const pairsWhole=t=>[...t.querySelectorAll('.tele-unit')].every(u=>lines(u)===1);
+    const W_RUNS=['▶️ 50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2','↪️ 488 (1) → 490 (0) → 512 (8) → 520 KT (2 min) ⚑0','↪️ 527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1'];
+    check('a session resumed twice shows three lines, oldest first, the first opened by ▶️ and each resume by ↪️, each with its own moments and every bracket, no "carried" ('+runs(wTele).join(' | ')+')',
+      JSON.stringify(runs(wTele))===JSON.stringify(W_RUNS)&&!wTele.textContent.includes('carried')&&ordered(wTele));
+    check('its columns line up from line to line: each run\'s mark, moments, arrows and ⚑ start at the same x ('+(wTele.classList.contains('tele-wrap')?'wrapped':'grid')+')',columns(wTele));
+    check('at 390 px nothing is cut: every cell whole and inside its row, no moment apart from its arrow',
+      cellsWhole(wTele)&&inside(wTele,wOpen)&&wTele.scrollWidth<=wTele.clientWidth+1&&pairsWhole(wTele));
+    const oTele=teleOf(ocHelperRow()),tailOf=t=>t.querySelector('.tele-tail');
+    const after=(a,b)=>box(b).top>=box(a).bottom-0.5||(Math.abs(box(b).top-box(a).top)<1&&box(b).left>=box(a).right-0.5);
+    check('a live row ends its line "so far", after the ⚑, in the running color (the busy Conductor too); an OpenCode row keeps its times on its line and its telemetry under it; a Conductor shows only context and wall clock',
+      JSON.stringify(runs(condTele))==='["▶️ context 35.6 → 522 KT · 126 min so far"]'&&JSON.stringify(runs(oTele))==='["▶️ 61.2 (1) → — → — → 120 KT (2 min) ⚑0 so far"]'&&!!timesOf(oTele)&&
+      after(oTele.querySelector('.tele-flag'),tailOf(oTele))&&w.getComputedStyle(tailOf(oTele)).color==='rgb(240, 211, 154)'&&!wTele.querySelector('.tele-tail')&&
       condTele.title.includes('Conductor: phases are not classified for this role yet'));
+    check('the first run\'s mark and a resume\'s take the same cell: the moments after them start at the same x',
+      Math.abs(box(runsOf(wTele)[0].querySelector('.tele-cell')).left-box(runsOf(wTele)[1].querySelector('.tele-cell')).left)<0.75&&
+      box(runsOf(wTele)[0].querySelector('.tele-mark')).right<=box(runsOf(wTele)[0].querySelector('.tele-cell')).left+0.5);
     const helperShown=!!itemOf('waits on its Conductor');
     await click(wTele,()=>!!itemOf('a nested worker').querySelector('.tele-detail'));
     const teleDetail=itemOf('a nested worker').querySelector('.tele-detail');
@@ -257,16 +273,34 @@
       teleOf(itemOf('a nested worker')).getAttribute('aria-expanded')==='true'&&!!itemOf('waits on its Conductor')===helperShown);
     await click(teleOf(itemOf('a nested worker')),()=>!itemOf('a nested worker').querySelector('.tele-detail'));
     check('a second tap closes it',!itemOf('a nested worker').querySelector('.tele-detail')&&!!itemOf('waits on its Conductor')===helperShown);
+    const nested=()=>teleOf(itemOf('a nested worker'));
+    // Each redraw fits the rows' telemetry to the list's width (teleFit, before the reading position is put back). A width
+    // change alone, or the hidden frame shown again, fits them on the next frame (a ResizeObserver, an animation frame):
+    // rendering callbacks this virtual-time harness runs only now and then, so these checks redraw.
+    const redrawTele=async done=>{const pages=fx.sessionPages.length;$('sessions-refresh').click();return until(()=>fx.sessionPages.length>=pages+2&&done());};
     frame.style.width='900px';
-    await until(()=>teleOf(itemOf('a nested worker'))?.querySelector('.tele-run').getBoundingClientRect().height<20);
-    const wideTele=teleOf(itemOf('a nested worker'));
-    check('a wider list shows the same chain, each run on one line',
-      [...wideTele.querySelectorAll('.tele-run')].every(n=>n.getBoundingClientRect().height<20)&&runs(wideTele).length===3&&runs(wideTele)[0]==='50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2');
+    await redrawTele(()=>!nested().classList.contains('tele-wrap')&&runsOf(nested()).every(r=>lines(r)===1));
+    const wideTele=nested();
+    check('a wider list shows the same chain as one grid, each run on one line, the columns lined up',
+      !wideTele.classList.contains('tele-wrap')&&runsOf(wideTele).every(r=>lines(r)===1)&&JSON.stringify(runs(wideTele))===JSON.stringify(W_RUNS)&&columns(wideTele)&&
+      w.getComputedStyle(wideTele).display==='grid'&&w.getComputedStyle(wideTele).fontVariantNumeric==='tabular-nums');
     frame.style.width='290px';
-    await until(()=>teleOf(itemOf('a nested worker'))?.querySelector('.tele-run').getBoundingClientRect().height>20);
-    const tightTele=teleOf(itemOf('a nested worker'));
-    check('narrower still, it wraps rather than drop a bracket: every moment whole, inside the row',
-      runs(tightTele)[0]==='50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2'&&unitsWhole(tightTele)&&tightTele.scrollWidth<=tightTele.clientWidth+1);
+    await redrawTele(()=>nested().classList.contains('tele-wrap'));
+    const tightTele=nested();
+    check('narrower than its grid, the row wraps between moments rather than drop a bracket: every cell whole and inside the row, each moment with its arrow, and the runs still line up',
+      tightTele.classList.contains('tele-wrap')&&JSON.stringify(runs(tightTele))===JSON.stringify(W_RUNS)&&cellsWhole(tightTele)&&pairsWhole(tightTele)&&runsOf(tightTele).some(r=>lines(r)>1)&&
+      tightTele.scrollWidth<=tightTele.clientWidth+1&&columns(tightTele)&&ordered(tightTele)&&runsOf(tightTele).every(r=>lines(r)===lines(runsOf(tightTele)[0])));
+    // The phone's Programs frame hidden behind Chat: a redraw then cannot measure (Chrome lays out nothing there; WebKit
+    // may keep the frame's width, and then fits it as usual), and never fits on a zero width; shown again, they are fitted.
+    frame.style.display='none';await sleep(30);
+    await redrawTele(()=>nested()!==tightTele);
+    const hiddenTele=nested(),hiddenWidth=$('sessions-scroll').clientWidth;
+    check('a list drawn while hidden is never fitted on a zero width: with no layout its rows stay one grid, nothing stored (list width while hidden: '+hiddenWidth+')',
+      hiddenWidth?hiddenTele.classList.contains('tele-wrap')&&Number(hiddenTele.dataset.gridWidth)>hiddenTele.clientWidth:
+        !hiddenTele.classList.contains('tele-wrap')&&hiddenTele.dataset.gridWidth===undefined&&leavesOf(hiddenTele).every(n=>!n.style.minWidth));
+    frame.style.display='';await sleep(30);
+    await redrawTele(()=>nested().classList.contains('tele-wrap'));
+    check('shown again, its rows are fitted',nested().classList.contains('tele-wrap')&&nested().scrollWidth<=nested().clientWidth+1&&columns(nested())&&cellsWhole(nested()));
     frame.style.width='390px';await sleep(60);
 
     check('an OpenCode row with sessions under it toggles them on tap, so its glance sits on a 💬 chip; a leaf row has no chip',
@@ -459,10 +493,11 @@
       info.querySelector('summary').textContent==='list info · key to the telemetry'&&info.getBoundingClientRect().height<30);
     info.open=true;await sleep(30);
     const keyItems=[...key.querySelectorAll('ol > li')].map(li=>li.querySelector('b').textContent);
-    check('opened, it names the four moments in order, explains the bracketed minutes and the dash, and fits the phone without sideways scrolling',
+    check('opened, it names the four moments in order, the run marks (▶️ first, ↪️ resumed) and "so far", explains the bracketed minutes and the dash, and fits the phone without sideways scrolling',
       key.querySelector('h4').textContent==='Key to the telemetry data'&&keyItems.join('|')==='Start-up:|First edit:|Report:|End:'&&
       key.textContent.includes('The minutes in brackets say how long the stretch leading up to that moment took')&&
-      key.textContent.includes('62 (0) → — → — → 186 KT (11 min)')&&key.textContent.includes('A minute value of 0 means under half a minute')&&
+      key.textContent.includes('62 (0) → — → — → 186 KT (11 min)')&&key.textContent.includes('opened by a mark: ▶️ the agent\'s first run, ↪️ each follow-up message that resumed it')&&
+      key.textContent.includes('line up in columns from line to line, and so far ends the line of a run still going')&&key.textContent.includes('A minute value of 0 means under half a minute')&&
       key.getBoundingClientRect().height>300&&key.scrollWidth<=key.clientWidth+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
       w.getComputedStyle(key.querySelector('p')).fontSize==='12.5px');
     info.open=false;await sleep(30);

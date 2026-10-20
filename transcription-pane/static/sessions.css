@@ -283,12 +283,24 @@ body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-progr
 .session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
 .session-times > .times-part { white-space:nowrap; }
 .child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
-/* Telemetry (oc.sh telemetry) has its own lines under the times line, in the same gray and size: one line per run
-   (the fresh start, then each follow-up that resumed it, ↪), oldest first. A line too long for the row wraps between
-   its moments, never inside one, its continuation indented. On the phone a tap opens the whole account (.tele-detail). */
-.session-item .session-tele { display:block; color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; font-variant-numeric:tabular-nums; }
-.session-tele > .tele-run { display:block; padding-left:1.5em; text-indent:-1.5em; }
-.tele-run > .tele-unit { white-space:nowrap; }
+/* Telemetry (oc.sh telemetry) has its own lines under the times line, in the same gray and size: one line per run,
+   oldest first, each opened by its mark (▶️ the fresh start, ↪️ each follow-up that resumed it); "so far" ends the live
+   run's line. A row's runs are one grid, a column per cell (mark | moment → moment → moment → moment | ⚑ | so far), with
+   tabular figures, so the columns line up from line to line; the 1fr last column keeps the others at their own width.
+   A row too narrow for its grid wraps instead (.tele-wrap, sessions.js teleFit): each run's moments flow onto the lines
+   they need, between moments, never inside one, under the first; every cell keeps its grid column's width, so the runs
+   still line up. On the phone a tap opens the whole account (.tele-detail). */
+.session-item .session-tele { display:grid; grid-template-columns:repeat(var(--tele-cols,9),auto) 1fr; justify-content:start; align-items:baseline;
+  color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; font-variant-numeric:tabular-nums; }
+.session-tele .tele-run,.session-tele .tele-body,.session-tele .tele-unit { display:contents; }
+.session-tele :is(.tele-mark,.tele-cell,.tele-arrow,.tele-flag,.tele-tail) { white-space:pre; }
+.session-tele .tele-mark { grid-column:1; }
+.session-tele .tele-tail { grid-column:-2; padding-left:.25em; color:var(--running-text); }
+.session-item .session-tele.tele-wrap { display:block; }
+.session-tele.tele-wrap > .tele-run { display:flex; align-items:baseline; }
+.session-tele.tele-wrap .tele-mark { flex:none; }
+.session-tele.tele-wrap .tele-body { display:flex; flex-wrap:wrap; align-items:baseline; min-width:0; }
+.session-tele.tele-wrap .tele-unit { display:flex; align-items:baseline; }
 .tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }

@@ -57,7 +57,7 @@
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
-      tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(),
+      tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(),
@@ -1124,25 +1124,31 @@
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment: the fresh start, then each follow-up that resumed it, marked ↪), oldest first. An implementer run shows oc_telemetry's chain (each moment's KT with the minutes of the stretch that ended there in brackets, then ⚑); another role's run its context first → last KT and minutes. A long line wraps between moments, never inside one; "so far" leads the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
+    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment), oldest first, each opened by a mark in one cell (▶️ the fresh start, ↪️ each follow-up that resumed it). An implementer run shows oc_telemetry's chain (each moment's KT with the minutes of the stretch that ended there in brackets, then ⚑); another role's run its context first → last KT and minutes. The runs' cells (mark, each moment, each arrow, ⚑) are one grid, so they line up from line to line (teleFit wraps a row too narrow for it between moments, cells keeping their widths); "so far" ends the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
-      const block=element('span',undefined,'session-tele');let live=false;
+      const block=element('span',undefined,'session-tele');let live=false,cols=0;
       segs.forEach((seg,n)=>{
         const text=[seg?.short,seg?.full].find(t=>typeof t==='string' && t);
         if(!text)return;
         const now=n===segs.length-1 && (seg.live===true || busy),resumed=seg.kind==='follow_up';live=live || now;
         const run=element('span',undefined,'tele-run'+(resumed?' tele-resumed':''));run.dataset.run=String(seg.segment ?? n);
-        // Each moment (with the arrow after it) is one unit, so a line too long for the row wraps between moments.
-        const units=text.split(' → ');
-        units.forEach((unit,i)=>{
-          if(i)run.append(element('span',' '));
-          run.append(element('span',(i?'':(resumed?'↪ ':'')+(now?'so far · ':''))+unit+(i<units.length-1?' →':''),'tele-unit'));
+        // Cells: the mark, each moment, each arrow and the ⚑, one grid column each across the row's runs. A moment and the
+        // arrow (or ⚑) after it are one unit, so a row too narrow for the grid wraps between moments (teleFit).
+        const flag=/^(.*?)( ⚑\d+)$/.exec(text),moments=(flag?flag[1]:text).split(' → '),body=element('span',undefined,'tele-body');
+        run.append(element('span',(resumed?'↪️':'▶️')+' ','tele-mark'),body);
+        moments.forEach((moment,i)=>{
+          const unit=element('span',undefined,'tele-unit');unit.append(element('span',moment,'tele-cell'));
+          if(i<moments.length-1)unit.append(element('span',' → ','tele-arrow'));else if(flag)unit.append(element('span',flag[2],'tele-flag'));
+          body.append(unit);
         });
+        if(now){const unit=element('span',undefined,'tele-unit');unit.append(element('span',' so far','tele-tail'));body.append(unit);}
+        cols=Math.max(cols,2*moments.length+(flag?1:0));
         block.append(run);
       });
       if(!block.children.length)return null;
+      block.style.setProperty('--tele-cols',String(cols));
       block.title=teleText(entry,live);
       if(sidebarOnly){
         block.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
@@ -1150,19 +1156,49 @@
       }
       return block;
     }
+    // @beacon[
+    //   id=opc-pane@teleFit,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Fits each drawn row's telemetry grid (teleSpan) to its row: a grid wider than the row wraps instead (tele-wrap: each run's moments flow onto the lines they need, between moments, every cell keeping its grid column's width, so the runs still line up), and goes back to the grid once the row is wide enough. Reads, then writes; run on every list redraw before the reading position is restored, and when the list's width changes; a list not laid out (the phone's hidden Programs frame) is fitted on its first frame on screen (an animation frame, or the width observer).,
+    // ]
+    function teleFit(retry=false) {
+      // A list not laid out (the phone's Programs frame hidden behind Chat) cannot be measured. It is fitted on its first
+      // frame on screen: by an animation frame where the browser holds a hidden frame's back until it shows, else by the
+      // width observer (wire), which saw the list at zero width and sees it come back.
+      const scroller=$('sessions-scroll');
+      if(scroller && !scroller.clientWidth) {
+        if(!retry && !state.teleRetry && typeof view?.requestAnimationFrame==='function'){state.teleRetry=true;view.requestAnimationFrame(()=>{state.teleRetry=false;teleFit(true);});}
+        return;
+      }
+      const blocks=[],changes=[],leaves=run=>[...run.querySelectorAll('.tele-mark,.tele-cell,.tele-arrow,.tele-flag')];
+      for(const box of [$('sessions-pinned'),$('sessions-list')])if(box?.querySelectorAll)blocks.push(...box.querySelectorAll('.session-tele'));
+      for(const block of blocks) {
+        const room=block.clientWidth;if(!room)continue;
+        if(block.classList.contains('tele-wrap')){if(Number(block.dataset.gridWidth)<=room)changes.push({block});continue;}
+        if(block.scrollWidth<=room)continue;
+        const widest=[...block.children].map(leaves).reduce((a,b)=>b.length>a.length?b:a,[]);
+        changes.push({block,grid:block.scrollWidth,widths:widest.map(n=>n.getBoundingClientRect().width)});
+      }
+      for(const {block,grid,widths} of changes) {
+        block.classList.toggle('tele-wrap',!!widths);
+        if(widths)block.dataset.gridWidth=String(grid);else delete block.dataset.gridWidth;
+        for(const run of block.children)leaves(run).forEach((n,i)=>{n.style.minWidth=widths?.[i]?widths[i]+'px':'';});
+      }
+    }
     // The plain-words key to the rows' telemetry, in each page's "list info" block (desktop sidebar and phone Programs).
     // A paragraph is a string or a list of runs; a run is a string or [tag, text] (b, code).
     const TELE_KEY=[
       ['h','Key to the telemetry data'],
       ['p','The gray lines under each session\'s times show how much the agent was holding in its memory (its context) at four moments of its job, in thousands of tokens (KT), and how long each stretch took.'],
-      ['p',[['b','Each run gets its own line'],', oldest first. An agent resumed with a follow-up message gets one more line per follow-up, marked ↪: the four moments of that run alone, its first bracket the time from the follow-up\'s arrival to its first read of the code.']],
+      ['p',[['b','Each run gets its own line'],', oldest first, opened by a mark: ▶️ the agent\'s first run, ↪️ each follow-up message that resumed it (one more line per follow-up): the four moments of that run alone, its first bracket the time from the follow-up\'s arrival to its first read of the code. The numbers line up in columns from line to line, and ',['b','so far'],' ends the line of a run still going.']],
       ['h','The four numbers, in order:'],
       ['ol',[['Start-up:',' the context when the agent first read source code. Everything before this was loading: its instructions, the job and its materials.'],
         ['First edit:',' the context when it first changed the code (or, for a writing job, the page it is producing).'],
         ['Report:',' the context when it started writing its report, after its last edit.'],
         ['End:',' the context at its last reply.']]],
       ['p',[['b','The minutes in brackets'],' say how long the stretch leading up to that moment took: before the first number, loading; before the second, reading the code; before the third, making the changes; before the last, writing the report. A minute value of 0 means under half a minute.']],
-      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its latest line says "so far"), or not at all (an agent that never edited, or never wrote a report).']],
+      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its latest line ends "so far"), or not at all (an agent that never edited, or never wrote a report).']],
       ['p',[['b','When a moment never happened'],', the stretch before it had no end of its own, so its time runs on to the next moment that did happen. For example ',['code','62 (0) → — → — → 186 KT (11 min)'],': the agent read code from 62 KT and never edited or reported, so those 11 minutes are reading time up to its last reply at 186 KT.']],
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
       ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
@@ -1308,7 +1344,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory(now=false) {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1619,7 +1655,7 @@
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       $('sessions-pinned').replaceChildren(pinned);$('sessions-pinned').hidden=!$('sessions-pinned').children.length;
       $('sessions-list').replaceChildren(fragment);
-      restoreList(reading);rememberList();
+      teleFit();restoreList(reading);rememberList();
       if(block && !placed){block.hidden=!watched || !!watchedRow;block.dataset.detached='true';const aside=$('sessions-list').parentNode;if(aside && block.parentNode!==aside)aside.append(block);}
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
@@ -3269,7 +3305,10 @@
         doc.addEventListener?.('visibilitychange',()=>{if(doc.hidden)lift();});
         for(const type of ['pagehide','blur'])view?.addEventListener?.(type,()=>lift());
         if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{restoreList(state.listAnchor);rememberList();});
-          for(const child of scroller.children || [])observer.observe(child);}
+          for(const child of scroller.children || [])observer.observe(child);
+          // A new list width (a resize, the sidebar dragged, a hidden page shown) fits the rows' telemetry again (teleFit);
+          // the rows it changes are deeper than the scroller, so the observer above puts the reading position back.
+          new view.ResizeObserver(()=>{if(scroller.clientWidth!==state.teleWidth){state.teleWidth=scroller.clientWidth;teleFit();}}).observe(scroller);}
       }
       // A deliberate action (a tap, a choice, a key) is never held back, and a tapped row is anchored first:
       // it stays under the finger through the redraw it causes. A redraw still held when it is done lands at once,

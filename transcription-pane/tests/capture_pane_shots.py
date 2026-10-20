@@ -29,6 +29,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--size', default='1500,950')
+    parser.add_argument('--scale', default='1', help='device pixels per CSS pixel (2 for a sharp crop of small text)')
     parser.add_argument('--shots', nargs='+', choices=SHOTS, default=SHOTS)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
@@ -45,7 +46,7 @@ def main():
             target = out / ('right-pane-' + shot + '.png')
             result = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                                      '--hide-scrollbars', '--virtual-time-budget=6000', '--window-size=' + args.size,
-                                     '--user-data-dir=' + windows(profile), '--screenshot=' + windows(target), '--dump-dom',
+                                     '--force-device-scale-factor=' + args.scale, '--user-data-dir=' + windows(profile), '--screenshot=' + windows(target), '--dump-dom',
                                      f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/pane-ui-demo.html?shot={shot}'],
                                     capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
             target.with_suffix('.html').write_text(result.stdout, encoding='utf-8')

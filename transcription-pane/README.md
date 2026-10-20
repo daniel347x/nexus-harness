@@ -320,16 +320,21 @@ read after 30 s). An end not recorded, not read yet, or behind an unreadable rec
 **Telemetry** (`oc.sh telemetry`) starts on its own line directly under that times line on every program-tree row and
 every freestanding quick worker or helper, both backends, desktop and phone, in the same gray and size: **one line per
 run** (job segment: the fresh start, then each follow-up message that resumed the session), oldest first, so the live
-run is last; a resumed run's line starts with `↪`. An implementer run shows the chain
+run is last; each line opens with its mark in one cell, `▶️` the first run, `↪️` a resumed one. An implementer run shows the chain
 `50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2` (`oc_telemetry.pane_chain`; pane only): context in KT at the
 first source read, first edit, first own-socket write after the last edit and end, each with the minutes of the stretch
 that ended there in brackets; a stretch whose own end never happened runs on to the next moment that did
 (`62.0 (0) → — → — → 186 KT (11 min)`: read code, never edited or reported); ⚑ review flags. A resumed run's moments
-are its own, its first bracket the time from the follow-up's arrival to its first source read. A line too long for the
-row wraps between moments (each moment is one `nowrap` unit), never dropping a bracket. Any other role (Conductor,
+are its own, its first bracket the time from the follow-up's arrival to its first source read. **A row's lines line up
+in columns:** its runs are one CSS grid (`teleSpan`: a column for the mark, each moment, each arrow and the ⚑, tabular
+figures), each column as wide as its widest cell in whatever font the device uses. A row too narrow for its grid wraps
+instead (`teleFit`, on every redraw and whenever the list's width changes; a list drawn while hidden, the phone's
+Programs frame behind Chat, is fitted on its first frame on screen): each run's moments flow onto the lines they need,
+between moments, never inside one and never dropping a bracket, every cell keeping its column's width, so the runs
+still line up. Any other role (Conductor,
 helper, recon, auditor, or a session whose records name no role) shows `context 35.6 → 522 KT · 126 min` per run, its
 context at the run's first and last model response and its wall clock: phases are never guessed for a role the script
-does not classify. `so far · ` leads the live run's line alone, while the row is busy or waiting or the session was
+does not classify. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a
