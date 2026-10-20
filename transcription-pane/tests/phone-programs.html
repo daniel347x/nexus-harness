@@ -7,15 +7,16 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){/* the iframe may still be parsing */}await sleep(5);}return false;};
   const fx=window.phonePrograms={requests:[],errors:[],store:new Map(),storage:[],clipboardWrites:[],channels:[],channelPosts:[],
-    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],teleReads:[],previewCalls:0,glanceText:'all done.',rows:{},extra:[],teleExtra:''};
+    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],teleReads:[],previewCalls:0,glanceText:'all done.',rows:{},extra:[],teleExtra:'',
+    claudeGlanceReads:[],claudeGlanceText:'Checking the tree first.',claudeCall:null};
   let w=null,d=null,diagnostics=null;
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async u=>(await fetch(new URL(u,base))).text();
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
-    const [html,css,phoneCss,records,previews,js]=await Promise.all([
+    const [html,css,phoneCss,records,previews,toolReading,js]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
-      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('sessions.js')]);
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js')]);
     const mock=`
       const fixture=parent.phonePrograms;
       addEventListener('error',e=>fixture.errors.push('error: '+e.message));
@@ -100,6 +101,13 @@
           data=ocv({status:'complete',id:q.id,busy:row.busy===true,outcome:row.outcome||null,agent:row.agent||null,model:row.model||null,cost:row.cost||null,
             idleAt:row.idleAt||null,messages:[{role:'user',time:1792302000,chars:5,text:'go on'},
               {role:'assistant',time:1792302100,chars:fixture.glanceText.length,text:fixture.glanceText}]});
+        }else if(u.pathname==='/api/claude/glance'){
+          fixture.claudeGlanceReads.push(u.search);
+          data=env({status:'complete',uuid:q.uuid,model:'claude-opus-5-5',lastAt:1792302300,partial:false,
+            messages:[{role:'user',time:1792302000,chars:6,text:'go now'},{role:'assistant',time:1792302200,chars:fixture.claudeGlanceText.length,text:fixture.claudeGlanceText}],
+            call:fixture.claudeCall || {name:'Read',status:'stored',open:false,time:1792302250,resultTime:1792302251.4,
+              previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['file_path',{kind:'string',characters:11,jsonCharacters:13,head:'/mnt/e/x.py',tail:'/mnt/e/x.py'}]]}}},
+            read:{mode:'tail',bytes:1048576,window:1000,size:2000000,ms:3}});
         }else if(u.pathname==='/api/opencode/turns'){
           fixture.turnReads.push(q.id);data=ocv({status:'complete',id:q.id,firstAt:1792300000,lastAt:1792302000});
         }else if(u.pathname==='/api/telemetry'){
@@ -128,7 +136,10 @@
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style></head>')
       .replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[mock,records,previews,spy,js].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      .replace('</body>',()=>[mock,records,previews,spy,toolReading,
+        // The page's own history instance, for the one check that runs the open glances' refresh without waiting out its cadence.
+        js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
+        .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     w=frame.contentWindow;d=w.document;
     const $=id=>d.getElementById(id);
@@ -331,11 +342,42 @@
       ocHelperRow().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&fx.glanceReads.at(-1)==='ses_treehelp1');
     await click(ocHelperRow().querySelector('.session-open'),()=>!ocHelperRow().querySelector('.oc-glance'));
 
+    // A Claude row's glance, with the OpenCode row's gesture: a row with nothing under it is its own glance tap; a row
+    // with sessions (or native subagents) under it keeps that tap and carries the glance on a 💬 chip under its ⧉.
+    const oldRow=()=>itemOf('An old transcript with no host record'),glanceReqs=fx.requests.length;
+    check('a Claude row with nothing under it has no 💬 chip: a tap on the row is its glance',
+      !oldRow().querySelector('.session-glance-chip')&&oldRow().querySelector('.session-open').getAttribute('role')==='button'&&
+      oldRow().querySelector('.session-open').getAttribute('aria-expanded')==='false'&&!oldRow().querySelector('.claude-glance'));
+    await click(oldRow().querySelector('.session-open'),()=>oldRow()?.querySelector('.claude-glance .glance-call'));
+    const cg=oldRow().querySelector('.claude-glance');
+    check('tapping it opens its glance with one read of /api/claude/glance (its UUID, its folder as the hint): its messages, then its latest tool call with the conversation\'s own preview and total time, and Read conversation › — no rename, no target',
+      fx.requests.length===glanceReqs+1&&fx.claudeGlanceReads.join('|')==='?uuid=00000009-0000-4000-8000-000000000000&cwd=%2Fmnt%2Fe%2Frepos%2Fquick-worker%2Ftranscripts'&&
+      [...cg.querySelectorAll('.glance-msg .glance-text')].map(n=>n.textContent).join('|')==='go now|Checking the tree first.'&&
+      cg.querySelector('.glance-call-name').textContent==='Read'&&cg.querySelector('.glance-call-time').textContent==='1.4s'&&
+      cg.querySelector('.glance-call-preview').textContent.includes('/mnt/e/x.py')&&cg.querySelector('.glance-read')?.textContent==='Read conversation ›'&&
+      cg.querySelector('.glance-id').textContent==='00000009-0000-4000-8000-000000000000'&&!d.querySelector('.session-rename')&&
+      oldRow().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&oldRow().classList.contains('glancing'));
+    await click(oldRow().querySelector('.session-open'),()=>!oldRow().querySelector('.claude-glance'));
+    check('a second tap closes it with no further read',fx.claudeGlanceReads.length===1&&fx.requests.length===glanceReqs+1);
+    // A row with sessions under it: its tap still opens or closes them; the 💬 chip under its ⧉ is its glance.
+    const conductorItem=()=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.role-word')?.textContent==='Conductor:');
+    fx.claudeCall={name:'Bash',status:'pending-or-missing',open:true,time:Date.now()/1000-65,resultTime:null,
+      previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:9,jsonCharacters:11,head:'pytest -q',tail:'pytest -q'}]]}}};
+    const cChip=conductorItem().querySelector(':scope > .session-glance-chip'),cCopy=conductorItem().querySelector(':scope > .session-copy');
+    check('a Claude row with sessions under it carries the 💬 chip under its ⧉, inside the row, closed',
+      !!cChip&&cChip.getAttribute('aria-expanded')==='false'&&cChip.getBoundingClientRect().top>=cCopy.getBoundingClientRect().bottom-1&&
+      cChip.getBoundingClientRect().bottom<=conductorItem().querySelector('.session-open').getBoundingClientRect().bottom+1&&
+      conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true');
+    await click(cChip,()=>conductorItem()?.querySelector('.claude-glance .glance-call'));
+    const runningCall=conductorItem().querySelector('.claude-glance .glance-call');
+    check('the busy Conductor\'s 💬 opens its glance: its running call with the time so far, and its tree stays open',
+      runningCall.dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(runningCall.querySelector('.glance-call-time').textContent)&&
+      runningCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&/^busy/.test(conductorItem().querySelector('.claude-glance .glance-head').textContent)&&
+      conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!itemOf('a nested worker')&&fx.claudeGlanceReads.length===2);
+    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    fx.claudeCall=null;
     const before=fx.requests.length;
-    itemOf('An old transcript with no host record').querySelector('.session-open').click();await sleep(30);
-    check('tapping a Claude row with nothing under it is static text: no read, no rename control, no target — only its copy control',
-      fx.requests.length===before&&!d.querySelector('.session-rename')&&!itemOf('An old transcript with no host record').querySelector('.session-open').hasAttribute('role')&&
-      itemOf('Manager with native subagents').querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
+    check('a Claude row still offers its copy control',itemOf('Manager with native subagents').querySelector('.session-copy').getAttribute('aria-label')==='Copy session UUID');
     itemOf('Manager with native subagents').querySelector('.session-copy').click();await sleep(10);
     check('the copy control copies the UUID through the inert clipboard and makes no other request',
       fx.clipboardWrites.length===1&&fx.clipboardWrites[0]===fx.rows.manager.uuid&&fx.requests.length===before);
@@ -450,8 +492,8 @@
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry']);
-    check('every request the phone made was a read-only GET from the six shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
+    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance']);
+    check('every request the phone made was a read-only GET from the seven shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
       fx.channels.length===0&&fx.channelPosts.length===0);
@@ -495,9 +537,11 @@
     const keyItems=[...key.querySelectorAll('ol > li')].map(li=>li.querySelector('b').textContent);
     check('opened, it names the four moments in order, the run marks (▶️ first, ↪️ resumed) and "so far", explains the bracketed minutes and the dash, and fits the phone without sideways scrolling',
       key.querySelector('h4').textContent==='Key to the telemetry data'&&keyItems.join('|')==='Start-up:|First edit:|Report:|End:'&&
-      key.textContent.includes('The minutes in brackets say how long the stretch leading up to that moment took')&&
-      key.textContent.includes('62 (0) → — → — → 186 KT (11 min)')&&key.textContent.includes('opened by a mark: ▶️ the agent\'s first run, ↪️ each follow-up message that resumed it')&&
-      key.textContent.includes('line up in columns from line to line, and so far ends the line of a run still going')&&key.textContent.includes('A minute value of 0 means under half a minute')&&
+      key.textContent.includes('The minutes in brackets belong to the stretch that ends at that column\'s moment, always in the same column')&&
+      key.textContent.includes('343 (0) → 376 (3) → (419 KT, 8 min) → —')&&key.textContent.includes('Parentheses around a whole cell mean that stretch is still running')&&
+      key.textContent.includes('62 (0) → — (11 min) → — → 186 KT')&&key.textContent.includes('A dash means that moment hasn\'t happened yet (or never did).')&&
+      key.textContent.includes('opened by a mark: ▶️ the agent\'s first run, ↪️ each follow-up message that resumed it')&&
+      key.textContent.includes('line up in columns from line to line, and so far ends the line of a run still going')&&key.textContent.includes('A 0 means under half a minute')&&
       key.getBoundingClientRect().height>300&&key.scrollWidth<=key.clientWidth+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
       w.getComputedStyle(key.querySelector('p')).fontSize==='12.5px');
     info.open=false;await sleep(30);
@@ -541,6 +585,23 @@
     await redraw(()=>!groupOf('Running now').textContent.includes('A program that starts while Dan reads'));
     check('the program going quiet (its rows leave Running now above, and land in its home section below) leaves the row being read in place',
       Math.abs(at()-y0)<1.5&&scroller.scrollTop<top2-40&&groupOf('Quick programs').textContent.includes('A program that starts while Dan reads'));
+    // A glance open above the row being read re-reads on its own (its refresh, pollGlances, run here at once instead of
+    // after GLANCE_POLL_MS) and grows: that row stays put.
+    const runningConductor=()=>[...groupOf('Running now').querySelectorAll('.session-item')].find(n=>n.querySelector('.role-word')?.textContent==='Conductor:');
+    runningConductor().querySelector(':scope > .session-glance-chip').click();
+    await until(()=>!!runningConductor()?.querySelector('.claude-glance .glance-msg'));
+    scroller.scrollTop+=at()-y0;await sleep(60);
+    const yG=at(),readsG=fx.claudeGlanceReads.length;
+    check('precondition: a glance open in Running now, above the row being read',
+      Math.abs(yG-y0)<1.5&&runningConductor().getBoundingClientRect().bottom<=itemOf('Manager with native subagents').getBoundingClientRect().top);
+    fx.claudeGlanceText='A longer latest message '+'that wraps onto several more lines on a phone and grows the glance above the row being read. '.repeat(3);
+    fx.history.state.glanceNextPoll=0;await fx.history.pollGlances();
+    const grew=await until(()=>fx.claudeGlanceReads.length===readsG+1&&
+      !!runningConductor()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text')?.textContent.startsWith('A longer latest'));
+    check('the open glance re-reads by itself (one read) and grows above the row being read; that row stays where it was ('+Math.round((at()-yG)*100)/100+' px)',
+      grew&&Math.abs(at()-yG)<1.5);
+    runningConductor().querySelector(':scope > .session-glance-chip').click();await until(()=>!runningConductor()?.querySelector('.claude-glance'));
+    fx.claudeGlanceText='Checking the tree first.';scroller.scrollTop+=at()-y0;await sleep(60);
     // WebKit (Chrome on iOS) keeps whole-pixel scroll positions and drops the fraction of any it is given, so each
     // correction landed up to a pixel low and the next started from there: a creep. Emulated on the list's scroller here
     // (Chrome keeps fractions), redraws growing and shrinking a row above must leave the row being read where it was.

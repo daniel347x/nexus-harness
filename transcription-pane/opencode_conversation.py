@@ -323,6 +323,28 @@ def message_rows(session_id, source):
                   partial=False)]
 
 
+# @beacon[
+#   id=opc-pane@glance_call,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The glance's tool call (OpenCode): from a session's newest messages, newest first, the newest assistant step that made calls; its last call still open (no stored result, the step not settled) if any, else its last call; the same name, status, preview data and times as that call's conversation row (message_rows). Display only.,
+# ]
+def glance_call(session_id, sources):
+    """The running-or-latest tool call of a session from its newest messages (newest first), or None."""
+    for source in sources:
+        if source.data.get("type") != "assistant":
+            continue
+        calls = [call for row in message_rows(session_id, source) for call in row["calls"]]
+        if not calls:
+            continue
+        settled_step = settled(source.data)
+        for call in calls:
+            call["open"] = call["status"] not in ("stored", "error") and not settled_step
+        shown = next((c for c in reversed(calls) if c["open"]), calls[-1])
+        return {k: shown[k] for k in ("name", "status", "previewData", "time", "resultTime", "open")}
+    return None
+
+
 def receipt(steps, outcome):
     costs = [number(step.get("cost")) for step in steps if step.get("type") == "assistant" or
              step.get("type") == "compaction" and ("model" in step or "cost" in step or step.get("status") in ("completed", "failed"))]

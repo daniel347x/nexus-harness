@@ -9,6 +9,7 @@
     const [html,js,css]=await Promise.all(['sessions.html','sessions.js','sessions.css'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
+    const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times
     const mock=`
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0,mail:{epoch:'mail',revision:1,selection:null}};
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -32,7 +33,7 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
     check('production initializes without errors',w.fixture.errors.length===0);
@@ -177,6 +178,62 @@
       focusPosts.length===1&&focusPosts[0].sessionId==='ses_glance0001'&&focusPosts[0].directory==='/mnt/e/repos/quick-worker'&&
       /waiting for CodeNomad/.test(d.querySelector('.oc-glance .focus-status')?.textContent || '')&&d.querySelector('.oc-glance .focus-open').disabled===true&&
       api.state.session===selectedBefore&&api.state.generation===generationBefore);
+    // ---- glance parity: a Claude row's 💬 opens the same glance (its transcript's tail, read by the server), and both
+    // backends' glances show the running or latest tool call with the conversation row's own preview and time.
+    const claudeGlances=[];w.fixture.claudeGlance={schemaVersion:1,backend:'claude',status:'complete',uuid:lead.uuid,model:'claude-opus-5-5',lastAt:2012,partial:false,
+      messages:[{role:'user',time:2001,chars:6,text:'go now'},{role:'assistant',time:2010,chars:24,text:'Checking the tree first.'}],
+      call:{name:'Bash',status:'stored',open:false,time:2006,resultTime:2012.3,previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:6,jsonCharacters:8,head:'ls -la',tail:'ls -la'}]]}}},
+      read:{mode:'tail',bytes:1048576,window:1000,size:4000000,ms:4.1}};
+    const focusFetch=w.fetch;w.fetch=async(url,opts)=>{if(String(url).startsWith('/api/claude/glance?')){claudeGlances.push(String(url));return new Response(JSON.stringify(w.fixture.claudeGlance));}return focusFetch(url,opts);};
+    const leadItem=()=>[...d.querySelector('.program').querySelectorAll('.session-item')].find(i=>i.querySelector('.role-word')?.textContent==='Quick worker:');
+    const chip=leadItem().querySelector(':scope > .session-glance-chip'),copyChip=leadItem().querySelector(':scope > .session-copy');
+    check('glance parity: a Claude row has a 💬 chip under its ⧉, inside the row\'s right margin, closed',
+      chip?.textContent==='💬'&&chip.getAttribute('aria-expanded')==='false'&&chip.getBoundingClientRect().top>=copyChip.getBoundingClientRect().bottom-2&&
+      Math.abs(chip.getBoundingClientRect().right-copyChip.getBoundingClientRect().right)<2&&!leadItem().querySelector('.claude-glance'));
+    const generationNow=api.state.generation,sessionNow=api.state.session;
+    chip.click();await sleep(80);
+    const cg=()=>leadItem()?.querySelector('.claude-glance');
+    check('glance parity: the 💬 reads /api/claude/glance once for that UUID (its folder as the hint); the conversation view is untouched',
+      claudeGlances.length===1&&claudeGlances[0]==='/api/claude/glance?uuid='+lead.uuid+'&cwd=%2Fhome%2Fdan'&&!!cg()&&
+      api.state.session===sessionNow&&api.state.generation===generationNow&&
+      leadItem().querySelector(':scope > .session-glance-chip').getAttribute('aria-expanded')==='true'&&leadItem().classList.contains('glancing'));
+    check('glance parity: the Claude glance shows its messages as the OpenCode one does, its head the row\'s state, model and newest record, its UUID with copy, no CodeNomad button',
+      [...cg().querySelectorAll('.glance-msg .glance-text')].map(n=>n.textContent).join('|')==='go now|Checking the tree first.'&&
+      cg().querySelector('.glance-msg[data-role=assistant] .glance-who').textContent.startsWith('said')&&cg().querySelector('.glance-id').textContent===lead.uuid&&
+      /^idle · Opus 5\.5 · latest record /.test(cg().querySelector('.glance-head').textContent)&&!cg().querySelector('.focus-open')&&
+      getComputedStyle(cg().querySelector('.glance-msg[data-role=assistant]')).borderLeftColor!==getComputedStyle(d.querySelector('.oc-glance .glance-msg[data-role=assistant]')).borderLeftColor);
+    const callBox=()=>cg().querySelector('.glance-call');
+    check('glance parity: below the messages, the latest tool call: its name, the conversation row\'s own preview and its total time (callDuration)',
+      callBox()&&callBox().previousElementSibling===cg().querySelector('.glance-messages')&&callBox().querySelector('.glance-call-name').textContent==='Bash'&&
+      callBox().querySelector('.glance-call-preview').textContent===w.opcToolPreview.preview(w.fixture.claudeGlance.call.previewData,'Bash',{descriptor:true})&&
+      callBox().querySelector('.glance-call-preview').textContent.includes('ls -la')&&callBox().querySelector('.glance-call-time').textContent==='6.3s'&&
+      callBox().dataset.state==='done'&&getComputedStyle(callBox().querySelector('.glance-call-preview')).webkitLineClamp==='3');
+    // Its refresh: only open glances, one read each, and an unchanged answer redraws nothing.
+    const glanceNode=cg();api.state.glanceNextPoll=0;await api.pollGlances();
+    check('glance parity: the open glance re-reads on its own; an unchanged answer (its read timing aside) leaves the drawn glance in place',
+      claudeGlances.length===2&&cg()===glanceNode&&api.state.glanceNextPoll>Date.now()+10000);
+    w.fixture.claudeGlance={...w.fixture.claudeGlance,lastAt:2030,read:{mode:'growth',bytes:900,window:1900,size:4000900,ms:0.4},
+      call:{name:'Edit',status:'pending-or-missing',open:true,time:Date.now()/1000-65,resultTime:null,previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['file_path',{kind:'string',characters:6,jsonCharacters:8,head:'/a.txt',tail:'/a.txt'}]]}}}};
+    await api.pollGlances();
+    check('glance parity: a call with no result while the session is not busy says "no result yet", with no time',
+      claudeGlances.length===3&&cg()!==glanceNode&&callBox().querySelector('.glance-call-name').textContent==='Edit'&&callBox().dataset.state==='open'&&
+      callBox().querySelector('.glance-call-time').textContent==='no result yet');
+    lead.primary_turn_open=true;api.inventory();
+    check('glance parity: the same call while the session is busy is running, with its time so far',
+      callBox().dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(callBox().querySelector('.glance-call-time').textContent)&&
+      callBox().querySelector('.glance-who').textContent.startsWith('tool call running')&&/busy/.test(cg().querySelector('.glance-head').textContent));
+    lead.primary_turn_open=false;
+    leadItem().querySelector(':scope > .session-glance-chip').click();await sleep(50);
+    check('glance parity: the 💬 closes it, and a closed glance is never read again',!cg()&&(api.state.glanceNextPoll=0,await api.pollGlances(),claudeGlances.length===3));
+    // The OpenCode glance shows its call the same way (its busy fact decides running).
+    const ocCallFetch=w.fetch;w.fetch=async(url,opts)=>String(url).startsWith('/api/opencode/glance')?new Response(JSON.stringify({schemaVersion:1,backend:'opencode',status:'complete',id:'ses_glance0001',busy:true,
+      messages:[{role:'assistant',time:2006,chars:9,text:'all done.'}],call:{name:'bash',status:'pending-or-missing',open:true,time:Date.now()/1000-8.2,resultTime:null,
+      previewData:{schemaVersion:1,status:'available',value:{kind:'object',entries:[['command',{kind:'string',characters:9,jsonCharacters:11,head:'pytest -q',tail:'pytest -q'}]]}}}})):ocCallFetch(url,opts);
+    d.querySelector('.oc-glance .glance-foot button.link').click();await sleep(80);
+    const ocCall=d.querySelector('.oc-glance .glance-call');
+    check('glance parity: the OpenCode glance shows its running call the same way, its time so far',
+      ocCall?.dataset.state==='running'&&ocCall.querySelector('.glance-call-name').textContent==='bash'&&ocCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&
+      /^8\.\ds so far$/.test(ocCall.querySelector('.glance-call-time').textContent));
     w.fetch=oldFetch;
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);

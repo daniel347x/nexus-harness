@@ -178,10 +178,14 @@ class FakeOpenCode:
     def __init__(self, sessions=(), busy=(), messages=(), fail=None):
         self.sessions, self.busy, self.messages, self.fail, self.calls = list(sessions), set(busy), list(messages), fail, []
 
-    def __call__(self, path, timeout):
+    def __call__(self, path, timeout, *, raw=False):
         self.calls.append(path)
         if self.fail:
             raise Unavailable(self.fail)
+        answer = self.answer(path)
+        return json.dumps(answer).encode() if raw else answer   # raw=True: the response's exact bytes
+
+    def answer(self, path):
         if path.startswith('/api/session?'):
             return {'data': self.sessions, 'cursor': {}}
         if path == '/api/session/active':

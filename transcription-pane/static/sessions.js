@@ -11,6 +11,9 @@
   // Program tree: PROGRAM_PAGE programs per group behind its "show more"; expander choices (program,
   // Conductor, seat) persist by stable key; OpenCode program rows refresh every OC_POLL_MS on their own.
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000;
+  // A row's glance (💬, either backend) is read when it opens, then again every GLANCE_POLL_MS while it stays open (at
+  // most GLANCE_POLL_MAX open glances, one read at a time); never as part of the list's own reads.
+  const GLANCE_POLL_MS = 15000, GLANCE_POLL_MAX = 8, CLAUDE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
   // "Open in CodeNomad": the request's state is read every FOCUS_POLL_MS until it is done, failed or expired.
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
@@ -56,7 +59,7 @@
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
-      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
@@ -935,27 +938,51 @@
     //   id=opc-pane@openCodeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=An OpenCode row's 💬 chip (on the phone, a row tap without a tree) opens or closes an inline glance under it (status, outcome, model, cost, the last few text messages clipped, its ses_ id with copy); it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation (openOpenCode); on the phone the glance's Read conversation › opens it read-only in the phone's Chat.,
+    //   comment=A session row's 💬 chip (on the phone, a row tap with nothing under it) opens or closes an inline glance under it, the same for both backends: the newest text messages (clipped), the running tool call or else the latest one (the conversation's own compact preview and its time: glanceCall) and its id with copy; an OpenCode glance (/api/opencode/glance) also shows status, outcome, model and cost, a Claude glance (/api/claude/glance: its transcript's tail only) the row's busy/idle, model and newest record. Read when it opens and every GLANCE_POLL_MS while open (pollGlances), never with the list; it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation; on the phone the glance's Read conversation › opens it read-only in the phone's Chat.,
     // ]
-    async function toggleGlance(id) {
+    async function toggleGlance(id,cwd=null) {
       if(state.glances.has(id)){state.glances.delete(id);inventory();return;}
-      state.glances.set(id,{loading:true});inventory();await loadGlance(id);
+      state.glances.set(id,{loading:true,cwd});state.glanceNextPoll=Date.now()+GLANCE_POLL_MS;inventory();await loadGlance(id);
     }
-    async function loadGlance(id) {
-      const prior=state.glances.get(id);if(!prior)return;
-      state.glances.set(id,{...prior,loading:true});inventory();
+    // One read of an open glance: an OpenCode ses_ id, or a Claude session UUID (its folder only as the server's lookup
+    // hint). quiet (the open glances' refresh): no loading state, and a redraw only when what the glance shows changed.
+    async function loadGlance(id,quiet=false) {
+      const prior=state.glances.get(id);if(!prior || state.glanceBusy.has(id))return;
+      const claude=!id.startsWith('ses_'),backend=claude?'claude':'opencode';let next;
+      state.glanceBusy.add(id);
+      if(!quiet){state.glances.set(id,{...prior,loading:true});inventory();}
       try {
-        const data=await json('/api/opencode/glance?'+new URLSearchParams({id}));
-        if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || data.id!==id || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid OpenCode glance');
-        if(state.glances.has(id))state.glances.set(id,data.status==='complete'?{data}:{data:prior.data,error:data.error || 'unavailable'});
-      } catch(e) {if(state.glances.has(id))state.glances.set(id,{data:prior.data,error:e.message});}
-      inventory();
+        const data=await json(claude?'/api/claude/glance?'+new URLSearchParams({uuid:id,...(prior.cwd?{cwd:prior.cwd}:{})}):'/api/opencode/glance?'+new URLSearchParams({id}));
+        if(!data || data.schemaVersion!==1 || data.backend!==backend || (claude?data.uuid:data.id)!==id || (data.status==='complete' && !Array.isArray(data.messages)))throw new Error('invalid '+(claude?'Claude':'OpenCode')+' glance');
+        next=data.status==='complete'?{data}:{data:prior.data,error:data.error || 'unavailable'};
+      } catch(e) {next={data:prior.data,error:e.message};}
+      finally {state.glanceBusy.delete(id);}
+      const current=state.glances.get(id);if(!current)return; // closed meanwhile
+      const shown=g=>JSON.stringify([g.error || null,g.data?{...g.data,read:undefined}:null]);
+      next.cwd=prior.cwd;state.glances.set(id,next);
+      if(!quiet || shown(current)!==shown(next))inventory();
     }
+    // @beacon[
+    //   id=opc-pane@pollGlances,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The open glances' own refresh (desktop and phone, while the page is visible): every GLANCE_POLL_MS, one read at a time, at most GLANCE_POLL_MAX of them, each redrawing the list only when what it shows changed. Closed glances are never read; nothing here touches the inventory, activity or telemetry reads.,
+    // ]
+    async function pollGlances() {
+      if(state.glancePolling)return;
+      state.glancePolling=true;state.glanceNextPoll=Date.now()+GLANCE_POLL_MS;
+      try {for(const id of [...state.glances.keys()].slice(0,GLANCE_POLL_MAX))await loadGlance(id,true);}
+      finally {state.glancePolling=false;state.glanceNextPoll=Date.now()+GLANCE_POLL_MS;}
+    }
+    // who: {title,label} of the row; a Claude row adds its activity (busy decides "running") and its Read › session.
     function glanceBox(id,who=null) {
-      const g=state.glances.get(id) || {},d=g.data,box=element('div',undefined,'oc-glance'),head=element('div',undefined,'glance-head');
-      if(g.error)head.append(element('span','OpenCode unavailable: '+g.error+(d?' · showing the last glance':''),'glance-error'));
+      const claude=!id.startsWith('ses_'),g=state.glances.get(id) || {},d=g.data;
+      const box=element('div',undefined,claude?'claude-glance':'oc-glance'),head=element('div',undefined,'glance-head');
+      if(g.error)head.append(element('span',(claude?'Transcript unavailable: ':'OpenCode unavailable: ')+g.error+(d?' · showing the last glance':''),'glance-error'));
       else if(g.loading && !d)head.append(element('span','loading …'));
-      if(d)head.append(element('span',[d.busy?'busy':'idle',d.outcome?'outcome '+d.outcome:null,d.agent,shortModel(d.model),dollars(d.cost),d.idleAt && !d.busy?'idle since '+clock(d.idleAt):null].filter(Boolean).join(' · ')));
+      const busy=claude?who?.activity==='busy':d?.busy===true;
+      if(d)head.append(element('span',(claude?[who?.activity==='quiet' || !who?.activity?'idle':who.activity,modelName(d.model),d.lastAt?'latest record '+clock(d.lastAt):null]:
+        [d.busy?'busy':'idle',d.outcome?'outcome '+d.outcome:null,d.agent,shortModel(d.model),dollars(d.cost),d.idleAt && !d.busy?'idle since '+clock(d.idleAt):null]).filter(Boolean).join(' · ')));
       box.append(head);
       if(d) {
         const list=element('div',undefined,'glance-messages');
@@ -965,15 +992,38 @@
           line.title=(Number.isSafeInteger(m.chars)?m.chars.toLocaleString('en-US')+' characters':'')+(String(m.text).endsWith('…')?(sidebarOnly?' (shortened here; Read conversation › shows it whole)':' (shortened here; click the row for the whole conversation)'):'');list.append(line);
         }
         if(!d.messages.length)list.append(element('div','(no text messages yet)','glance-who'));
+        if(d.partial)list.append(element('div','(any earlier ones lie further back than a glance reads)','glance-who'));
         box.append(list);
+        if(d.call && typeof d.call==='object')box.append(glanceCall(d.call,busy));
       }
-      if(!sidebarOnly)box.append(focusLine(id,d));
+      if(!sidebarOnly && !claude)box.append(focusLine(id,d));
       const foot=element('div',undefined,'glance-foot'),copy=element('span','⧉','glance-copy'),refresh=element('button','refresh','link');
-      copy.title='Copy '+id;copy.setAttribute('aria-label','Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
+      copy.title='Copy '+id;copy.setAttribute('aria-label',claude?'Copy the session UUID':'Copy the OpenCode session id');pressable(copy,()=>copyText(copy,id));
       refresh.type='button';refresh.onclick=event=>{event?.stopPropagation?.();void loadGlance(id);};
       // Phone: the whole conversation opens read-only in Chat; desktop: the row itself opens it.
-      foot.append(element('span',id,'glance-id'),copy,refresh,sidebarOnly?readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read'):
-        element('span','· whole conversation: click the row','glance-who'));box.append(foot);
+      const read=!sidebarOnly?element('span','· whole conversation: click the row','glance-who'):
+        claude?(who?.open?readChip(who.open,'Read conversation ›','glance-read'):null):
+        readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read');
+      foot.append(element('span',id,'glance-id'),copy,refresh);if(read)foot.append(read);box.append(foot);
+      return box;
+    }
+    // The glance's tool call, either backend: the running one, else the latest; its name, the conversation row's own compact
+    // preview (opcToolPreview) and its time as the row says it (opcToolReading.callDuration): the total for a finished
+    // call, the time so far for one running now (no result yet while the session is busy), nothing when unknown.
+    function glanceCall(c,busy) {
+      const box=element('div',undefined,'glance-call'),running=c.open===true && busy;
+      const start=Number.isFinite(c.time)?c.time*1000:NaN,end=running?Date.now():Number.isFinite(c.resultTime)?c.resultTime*1000:NaN;
+      const took=globalThis.opcToolReading?.callDuration?.(start,end) || '',error=c.status==='error';
+      box.dataset.state=running?'running':c.open?'open':error?'error':'done';
+      box.append(element('span',(running?'tool call running':'latest tool call')+(clock(c.time)?' · '+clock(c.time):''),'glance-who'));
+      const bar=element('span',undefined,'glance-call-bar');bar.append(element('span',String(c.name || 'tool'),'glance-call-name'));
+      const time=running?(took?took+' so far':''):c.open?'no result yet':[error?'error':null,took].filter(Boolean).join(' · ');
+      if(time)bar.append(element('span',time,'glance-call-time'));
+      box.append(bar);
+      let preview='';try{preview=globalThis.opcToolPreview?.preview?.(c.previewData,c.name,{descriptor:true}) || '';}catch(_){preview='';}
+      if(preview)box.append(element('span',preview,'glance-call-preview'));
+      box.title=running?'Running now: '+(took?took+' so far, ':'')+'from the call to this read':c.open?'No result recorded yet':
+        took?'Took '+took+': from the call to its stored result':'Its time is not recorded';
       return box;
     }
     // The glance's "Open in CodeNomad" button and what became of the latest request for this session.
@@ -1124,7 +1174,7 @@
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment), oldest first, each opened by a mark in one cell (▶️ the fresh start, ↪️ each follow-up that resumed it). An implementer run shows oc_telemetry's chain (each moment's KT with the minutes of the stretch that ended there in brackets, then ⚑); another role's run its context first → last KT and minutes. The runs' cells (mark, each moment, each arrow, ⚑) are one grid, so they line up from line to line (teleFit wraps a row too narrow for it between moments, cells keeping their widths); "so far" ends the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
+    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment), oldest first, each opened by a mark in one cell (▶️ the fresh start, ↪️ each follow-up that resumed it). An implementer run shows oc_telemetry's chain (each moment's KT, and each column its own phase's minutes: a live run's running phase as one parenthesized cell, its context and minutes so far; a finished run's never-reached moment a dash with its minutes beside it; then ⚑); another role's run its context first → last KT and minutes. The runs' cells (mark, each moment, each arrow, ⚑) are one grid, so they line up from line to line (teleFit wraps a row too narrow for it between moments, cells keeping their widths); "so far" ends the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
@@ -1197,9 +1247,10 @@
         ['First edit:',' the context when it first changed the code (or, for a writing job, the page it is producing).'],
         ['Report:',' the context when it started writing its report, after its last edit.'],
         ['End:',' the context at its last reply.']]],
-      ['p',[['b','The minutes in brackets'],' say how long the stretch leading up to that moment took: before the first number, loading; before the second, reading the code; before the third, making the changes; before the last, writing the report. A minute value of 0 means under half a minute.']],
-      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its latest line ends "so far"), or not at all (an agent that never edited, or never wrote a report).']],
-      ['p',[['b','When a moment never happened'],', the stretch before it had no end of its own, so its time runs on to the next moment that did happen. For example ',['code','62 (0) → — → — → 186 KT (11 min)'],': the agent read code from 62 KT and never edited or reported, so those 11 minutes are reading time up to its last reply at 186 KT.']],
+      ['p',[['b','The minutes in brackets'],' belong to the stretch that ends at that column\'s moment, always in the same column: the first is loading, the second reading the code, the third making the changes, the fourth writing the report. A 0 means under half a minute.']],
+      ['p',[['b','A dash'],' means that moment hasn\'t happened yet (or never did).']],
+      ['p',[['b','Parentheses around a whole cell'],' mean that stretch is still running: the agent is in it right now, and the cell shows its context so far and its minutes so far, both still growing. For example ',['code','343 (0) → 376 (3) → (419 KT, 8 min) → —'],': the agent has been making changes for 8 minutes, is at 419 KT, and hasn\'t started its report.']],
+      ['p',[['b','A finished run'],' whose agent never edited (or never reported) keeps that stretch\'s minutes beside the dash in its own column: ',['code','62 (0) → — (11 min) → — → 186 KT'],'.']],
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
       ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
       ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet.']]];
@@ -1352,7 +1403,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush; teleFit fits each row's telemetry grid to its row after the swap), holding the reading position across the swap (listAnchor/restoreList over data-anchor row keys; a background redraw waits while a finger is on the list or a scroll is moving: settleList, never longer than LIST_HOLD_MS; inventory(true) never waits); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; every Claude and OpenCode session row has a read-only glance (toggleGlance: a 💬 chip); phone sidebar-only rows retain expand/copy/glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents, else its glance; a row with something under it keeps its glance on the 💬 chip).,
     // ]
     function inventory(now=false) {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1500,13 +1551,26 @@
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>void browse(twin));item.append(link);
         }
+        // Its glance (toggleGlance), as on an OpenCode row: the 💬 chip, or on the phone a tap on a row with nothing under it.
+        const glanceId=role(row)!=='subagent' && CLAUDE_UUID.test(row.uuid || '')?row.uuid:null,glancing=!!glanceId && state.glances.has(glanceId);
+        const glanceTap=!!glanceId && sidebarOnly && !(tap || canExpand);item.classList.toggle('glancing',glancing);
+        if(glanceId && !glanceTap) {
+          const chip=element('span','💬','session-glance-chip');chip.title=(glancing?'Close':'Open')+' a glance at this session: its latest messages and tool call';
+          chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(glancing));pressable(chip,()=>void toggleGlance(glanceId,row.cwd || null));
+          item.classList.add('has-glance-chip');item.append(chip);
+        }
+        if(glancing) {
+          const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null});
+          glance.dataset.anchor=activityKey+':glance';item.append(glance);
+        }
         const toggleNative=()=>{
           if(isWatched){if(state.collapsed.has(key))state.collapsed.delete(key);else state.collapsed.add(key);}
           else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
           inventory();
         };
-        // Phone: the whole row opens or closes what is under it (its tree first, else its native subagents).
+        // Phone: the whole row opens or closes what is under it (its tree first, else its native subagents, else its glance).
         if(sidebarOnly && (tap || canExpand)){pressable(open,tap?tap.toggle:toggleNative);open.setAttribute('aria-expanded',String(tap?tap.open:expanded));}
+        else if(glanceTap){pressable(open,()=>void toggleGlance(glanceId,row.cwd || null));open.setAttribute('aria-expanded',String(glancing));}
         if(canExpand) {
           const known=isWatched?state.children.length:cached?.rows ? new Set([...cached.rows,...kids].map(r=>r.sessionRef)).size:kids.length;
           const toggle=element('span',expanded?'▾':'▸','session-toggle');toggle.title=(expanded?'Hide':'Show')+' native subagents';
@@ -3213,7 +3277,7 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Refresh the shared inventory, independent host-only activity and OpenCode tree while visible; a slow native-history scan never holds Claude running marks stale. Sidebar-only phone views do no conversation/target/mailbox polling, and the desktop keeps its tail indexing and viewport guards.,
+    //   comment=Refresh the shared inventory, independent host-only activity and OpenCode tree while visible, and any open glances on their own cadence (pollGlances); a slow native-history scan never holds Claude running marks stale. Sidebar-only phone views do no conversation/target/mailbox polling, and the desktop keeps its tail indexing and viewport guards.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
@@ -3224,6 +3288,8 @@
         if(!state.hostActivityBusy && Date.now()>=state.hostActivityNextPoll)void pollHostActivity();
         // OpenCode's program rows on their own cadence: the Claude rows never wait for them.
         if(!state.ocBusy && Date.now()>=state.ocNextPoll)void ocList();
+        // Open glances on their own modest cadence, only while open: never part of the reads above.
+        if(state.glances.size && !state.glancePolling && Date.now()>=state.glanceNextPoll)void pollGlances();
         if(sidebarOnly)return;
         if(state.focus && Date.now()>=state.focusNextPoll)void focusPoll();
         if(!state.childPaged && state.childParent?.capabilities?.subagents===true && Date.now()>=state.childNextPoll)await children();
@@ -3400,7 +3466,7 @@
       },2000);
     }
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,
-      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,startRename,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,openOpenCode,openCodeSession,address,mailbox,header};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});

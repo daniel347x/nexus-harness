@@ -223,6 +223,31 @@ def program_rows(sessions: list, busy: set, now: float | None = None) -> list[di
     return out[:MAX_ROWS]
 
 
+# @beacon[
+#   id=opc-pane@glance_messages,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The glance's one message rule for both backends (OpenCode glance, Claude glance): from (role, time, text[, chars]) newest first, the newest GLANCE_MESSAGES that carry readable text (empty ones skipped), oldest first, each clipped to GLANCE_TEXT characters with its full length kept.,
+# ]
+def glance_messages(candidates) -> list[dict]:
+    """The newest GLANCE_MESSAGES messages that carry text, oldest first, each clipped (display only).
+
+    `candidates` yields (role, time, text) or (role, time, text, chars) newest first; it is consumed lazily, so a
+    reader stops as soon as enough messages were found. `chars` is the text's full length when the caller already
+    clipped it."""
+    out = []
+    for role, stamp, text, *full in candidates:
+        text = text.strip() if isinstance(text, str) else ""
+        if not text:
+            continue
+        chars = full[0] if full and isinstance(full[0], int) else len(text)
+        out.append({"role": role, "time": stamp, "chars": chars,
+                    "text": text[:GLANCE_TEXT] + ("…" if chars > GLANCE_TEXT else "")})
+        if len(out) >= GLANCE_MESSAGES:
+            break
+    return list(reversed(out))
+
+
 def _message_text(m: dict) -> str:
     """The readable text of one OpenCode message (text parts only; never tool input/output or reasoning)."""
     kind = m.get("type")
@@ -320,7 +345,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.glance,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost and its last few text messages (text parts only, each clipped), read server-side and bounded; never a transcript, never a write.,
+    #   comment=GET /api/opencode/glance?id=ses_…: one OpenCode session's busy/idle, outcome, model, cost, its last few text messages (glance_messages: text parts only, each clipped) and its running or latest tool call (glance_call: the conversation row's own name, preview data and times), from one bounded page of its newest 24 messages read server-side; never a transcript, never a write.,
     # ]
     def glance(self, sid: str) -> dict:
         if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
@@ -332,24 +357,22 @@ class OpenCodePrograms:
             if not isinstance(session, dict) or session.get("id") != sid:
                 raise Unavailable("OpenCode has no such session")
             busy = sid in self._busy(GLANCE_TIMEOUT)
-            parsed = self.request(base + "/message?" + urllib.parse.urlencode({"order": "desc", "limit": 24}),
-                                  GLANCE_TIMEOUT)
+            # The page's exact bytes: the tool call's preview data comes from its stored wire, as on its conversation row.
+            raw = self.request(base + "/message?" + urllib.parse.urlencode({"order": "desc", "limit": 24}),
+                               GLANCE_TIMEOUT, raw=True)
+            try:
+                parsed = json.loads(raw) if raw else None
+            except (ValueError, UnicodeError):
+                raise Unavailable("OpenCode answered with invalid JSON") from None
         except Unavailable as e:
             return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "id": sid, "error": str(e)}
         page = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
-        messages = []
-        for m in page if isinstance(page, list) else []:
-            if not isinstance(m, dict):
-                continue
-            text = _message_text(m).strip()
-            if not text:
-                continue
-            times = m.get("time") if isinstance(m.get("time"), dict) else {}
-            messages.append({"role": m.get("type") if m.get("type") in ("user", "assistant", "synthetic", "system")
-                             else "other", "time": _ms(times.get("created")), "chars": len(text),
-                             "text": text[:GLANCE_TEXT] + ("…" if len(text) > GLANCE_TEXT else "")})
-            if len(messages) >= GLANCE_MESSAGES:
-                break
+        page = page if isinstance(page, list) else []
+        roles = ("user", "assistant", "synthetic", "system")
+        messages = glance_messages(
+            (m.get("type") if m.get("type") in roles else "other",
+             _ms((m.get("time") if isinstance(m.get("time"), dict) else {}).get("created")), _message_text(m))
+            for m in page if isinstance(m, dict))
         times = session.get("time") if isinstance(session.get("time"), dict) else {}
         cost = session.get("cost")
         return {"schemaVersion": 1, "backend": "opencode", "status": "complete", "id": sid,
@@ -360,7 +383,23 @@ class OpenCodePrograms:
                 "parentId": session["parentID"] if isinstance(session.get("parentID"), str) and SESSION_ID.fullmatch(session["parentID"]) else None,
                 "cost": round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
                 "updatedAt": _ms(times.get("updated")), "idleAt": _ms(times.get("idle")),
-                "messages": list(reversed(messages))}
+                "messages": messages,
+                "call": self._glance_call(sid, raw, page, isinstance(parsed, dict) and "data" in parsed)}
+
+    @staticmethod
+    def _glance_call(sid: str, raw, page: list, enveloped: bool):
+        """The glance's tool call from the page already read (opencode_conversation.glance_call); None when there is
+        none or it cannot be read. Optional: it never fails the glance."""
+        try:
+            from opencode_conversation import Message, glance_call, raw_members  # imports this module: loaded late
+            text = raw.decode("utf-8")
+            wire = raw_members(text).get("data") if enveloped else text
+            wires = list(raw_members(wire).values()) if isinstance(wire, str) else []
+            if len(wires) != len(page):
+                return None
+            return glance_call(sid, [Message(m, w) for m, w in zip(page, wires) if isinstance(m, dict)])
+        except Exception:  # noqa: BLE001 -- display only
+            return None
 
     def _turn_page(self, sid: str, order: str, timeout: float) -> list:
         parsed = self.request("/api/session/" + urllib.parse.quote(sid, safe="") + "/message?" +

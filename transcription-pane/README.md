@@ -322,9 +322,12 @@ every freestanding quick worker or helper, both backends, desktop and phone, in 
 run** (job segment: the fresh start, then each follow-up message that resumed the session), oldest first, so the live
 run is last; each line opens with its mark in one cell, `▶️` the first run, `↪️` a resumed one. An implementer run shows the chain
 `50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2` (`oc_telemetry.pane_chain`; pane only): context in KT at the
-first source read, first edit, first own-socket write after the last edit and end, each with the minutes of the stretch
-that ended there in brackets; a stretch whose own end never happened runs on to the next moment that did
-(`62.0 (0) → — → — → 186 KT (11 min)`: read code, never edited or reported); ⚑ review flags. A resumed run's moments
+first source read, first edit, first own-socket write after the last edit and end; column k always carries phase k's
+minutes in brackets (loading, reading the code, making the changes, writing the report) and the last bracket carries
+`min`. A live run's running phase is one parenthesized cell, its context and minutes so far, with a dash for the end
+(`343 (0) → 376 (3) → (419 KT, 8 min) → —`: making changes for 8 minutes, at 419 KT, no report yet); a finished run's
+moment that never happened is a dash with its stretch's minutes beside it (`62 (0) → — (11 min) → — → 186 KT`: read
+code, never edited or reported); ⚑ review flags. A resumed run's moments
 are its own, its first bracket the time from the follow-up's arrival to its first source read. **A row's lines line up
 in columns:** its runs are one CSS grid (`teleSpan`: a column for the mark, each moment, each arrow and the ⚑, tabular
 figures), each column as wide as its widest cell in whatever font the device uses. A row too narrow for its grid wraps
@@ -454,9 +457,23 @@ Send, Refine or control target, and a tool click uses the shared inspector. A `s
 child conversation** link opens that child the same way, listed or not. The conversation's header
 shows OpenCode, its title (else the bare id), the `ses_…` id with copy and **Open in CodeNomad**. The
 row's **💬** chip alone opens a **glance** under the row — busy/idle, outcome, model,
-cost, its last five text messages (each clipped) and its `ses_…` id with a copy button — and never
+cost, its last five text messages (each clipped), then its **tool call**, and its `ses_…` id with a copy button — and never
 selects, browses or targets anything in the conversation view. On the phone's Programs page a row tap
-is still the glance and no conversation opens there. The glance's (and the header's) **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
+is still the glance and no conversation opens there. **Claude rows have the same glance** (their 💬 sits under the
+row's ⧉; on the phone a Claude row with nothing under it opens it with a tap on the row): the same five newest text
+messages by the same rule (`opencode_programs.glance_messages`, over what the conversation view calls a record's prose:
+human prompts and assistant text, never tool results, reminders, meta or subagent records), the row's busy/idle,
+model and newest record, its UUID with copy, and on the phone **Read conversation ›**. The server reads only the
+transcript's **tail** (`claude_glance.ClaudeGlance`, `/api/claude/glance`): the last MiB first, earlier MiBs only while
+too few messages were found (at most 8 MiB and 1.5 s), then only what the file grew by (its identity, offset and a
+witness of the bytes before it); never the history reader's lock and never the inventory's history walk, so a glance
+cannot slow the list. The **tool call**, both backends, is the session's running call if one is running, else its
+latest (the newest step's call still without a result, else its last call): its name, the conversation tool row's
+own compact preview (`opcToolPreview`) and its time as the row says it (`opcToolReading.callDuration`): the total for
+a finished call, `… so far` for one running now (no result yet while the session is busy), `no result yet` when the
+session is not busy. A glance is read when it opens and again every 15 s while it stays open (at most eight open
+glances, one read at a time, the list redrawn only when what a glance shows changed); a closed glance is never read,
+and no glance is ever part of the inventory, activity or telemetry reads. The glance's (and the header's) **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
 beside the pane: the pane server holds one request (`codenomad_focus.FocusRequests`), and our Chrome
 extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the session's folder
 claims it, clicks that tab and the session's row, and reports back. The button reads pending →
@@ -509,9 +526,16 @@ handling; no cross-origin OPTIONS grant; no-store):
   display-only `socket` (the job Anchor Point it works for). Past 8 s the last answer is served at once while one background
   refresh (up to 120 s) runs, so a slow OpenCode never empties the tree; only the very first read waits
   (10 s). OpenCode down answers `status:"unavailable"` with the reason.
-- `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost
-  and its last five text messages (text parts only, 1200 characters each); never a write. Rows and
+- `GET /api/opencode/glance` — exactly one `id=ses_…`; one session's status, outcome, model, cost,
+  its last five text messages (text parts only, 1200 characters each) and `call` (its running or latest
+  tool call: `name`, `status`, `previewData`, `time`, `resultTime`, `open`, as its conversation row has them;
+  `null` when none), all from one page of its newest 24 messages; never a write. Rows and
   glances carry the session's `directory` (OpenCode's `location.directory`).
+- `GET /api/claude/glance` — exactly one `uuid` (a Claude session UUID) and optionally one absolute `cwd`
+  (only a hint for finding the transcript); the same glance for a Claude session: `messages`, `call`,
+  `model`, `lastAt` (its newest record), `partial` (fewer messages than a glance shows, and the read did not
+  reach the transcript's start) and `read` (mode `tail` / `growth` / `unchanged`, bytes, ms), from the
+  transcript's tail only (bounded, incremental, display only); no transcript yet answers `status:"unavailable"`.
 - `GET /api/opencode/turns` — exactly one `id=ses_…`; the session's `firstAt` (its oldest user/assistant/
   synthetic message's `created`) and `lastAt` (its newest such message's latest stamp), idle and switch markers
   skipped; `null` when unknown; cached 8 s; OpenCode down answers `status:"unavailable"`.
@@ -1441,10 +1465,10 @@ keeps watching the list for that launch.
 
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only:
 Running now, program → Conductors → workers → helpers, freestanding quick-worker trees, role
-filters, fold/expand, busy/waiting states, native-subagent expanders and OpenCode glances.
+filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
 The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
-views never changes your Manager or draft. It reads the existing `/api/claude/sessions`,
-`/api/claude/subagents` and `/api/opencode/{programs,glance,turns}` routes, already covered by
+views never changes your Manager or draft. It reads the existing `/api/claude/{sessions,subagents,glance}`
+and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
 wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Only local
@@ -1453,8 +1477,8 @@ anywhere on a row with sessions under it (a program-name row or any session row)
 them; reopening restores each inner row's own saved open state. Rows are tap targets, not
 selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
 touch lift is a pointer leaving, and rebuilding the list then swallowed the tap). It holds its reading position through refreshes like the desktop list, and a refresh waits while a finger is on the list or a flick is still moving (Chrome on iOS is WebKit too). A Claude row with no tree under
-it toggles its native subagents; an OpenCode row with sessions under it keeps its glance on a
-small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
+it toggles its native subagents (with neither, it opens its glance); a row of either backend with something under it keeps
+its glance on a small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
 by tap count rather than read from what is open): **Collapse** closes every top-level
 row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
 home sections, keeping Running now open; **Show running** then opens only what is busy

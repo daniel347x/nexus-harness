@@ -234,15 +234,27 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .section-active[aria-pressed=true] { color:var(--text-2); opacity:1; }
 .conductor-fold { padding:1px 6px; font-size:var(--fs-micro); color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 .oc-unavailable { margin:0 2px 4px; font-size:var(--fs-micro); color:var(--error-text); opacity:.85; }
-/* an OpenCode row's inline glance (never the conversation view); on the desktop its 💬 chip opens it, the row opens the conversation */
+/* a session row's inline glance, either backend (never the conversation view); on the desktop its 💬 chip opens it, the row opens the conversation */
 .session-item.glancing { background:var(--side-item-hover); }
 body:not(.phone-programs) .oc-item > .oc-glance-chip { position:absolute; top:3px; right:4px; width:20px; line-height:20px; text-align:center; font-size:12px; cursor:pointer; user-select:none; border-radius:3px; opacity:.55; }
 body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-programs) .oc-item > .oc-glance-chip:focus-visible,body:not(.phone-programs) .oc-item > .oc-glance-chip[aria-expanded=true] { opacity:1; background:var(--surface-3); }
-.oc-glance { margin:0 4px 5px 20px; padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
+/* a Claude row's 💬 sits under its ⧉, in the row's right margin on its second line (✎ and ⧉ hold the first) */
+body:not(.phone-programs) .session-item > .session-glance-chip { position:absolute; top:22px; right:4px; width:16px; line-height:18px; text-align:center; font-size:11px; cursor:pointer; user-select:none; border-radius:3px; opacity:.55; }
+body:not(.phone-programs) .session-item > .session-glance-chip:hover,body:not(.phone-programs) .session-item > .session-glance-chip:focus-visible,body:not(.phone-programs) .session-item > .session-glance-chip[aria-expanded=true] { opacity:1; background:var(--surface-3); }
+.oc-glance,.claude-glance { margin:0 4px 5px 20px; padding:4px 6px; border:1px solid var(--glance-border); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-micro); color:var(--text-2); }
 .glance-head { color:var(--side-meta); margin-bottom:3px; overflow-wrap:anywhere; }
 .glance-error { color:var(--error-text); margin-right:6px; }
 .glance-msg { margin:3px 0; padding-left:6px; border-left:2px solid var(--line); }
 .glance-msg[data-role=user] { border-left-color:var(--you-accent); } .glance-msg[data-role=assistant] { border-left-color:var(--backend-opencode); }
+.claude-glance .glance-msg[data-role=assistant] { border-left-color:var(--backend-claude); }
+/* the glance's running or latest tool call: name and time, then the conversation row's own compact preview */
+.glance-call { display:block; margin:4px 0 2px; padding-left:6px; border-left:2px solid var(--tool-accent); }
+.glance-call-bar { display:flex; gap:8px; align-items:baseline; }
+.glance-call-name { min-width:0; color:var(--tool-title); font-weight:600; overflow-wrap:anywhere; }
+.glance-call-time { margin-left:auto; flex:none; color:var(--side-meta); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.glance-call[data-state=running] .glance-call-time { color:var(--running-text); }
+.glance-call[data-state=error] .glance-call-time { color:var(--error-text); }
+.glance-call-preview { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; font:var(--fs-micro)/1.4 var(--mono); color:var(--tool-preview); }
 .glance-who { display:block; color:var(--text-faint); }
 .glance-text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:6; overflow:hidden; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text-2); }
 .glance-foot { display:flex; flex-wrap:wrap; gap:6px; align-items:baseline; margin-top:3px; color:var(--side-meta); }

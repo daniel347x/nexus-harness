@@ -53,6 +53,7 @@ from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from claude_live import ClaudeFacade  # noqa: E402
+from claude_glance import ClaudeGlance  # noqa: E402
 import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
@@ -215,6 +216,7 @@ def configured_claude_reader():
 
 
 _claude_reader = configured_claude_reader()
+_claude_glance = ClaudeGlance(_claude_reader.history)  # expanded sidebar rows' glances: transcript tails only
 
 
 class ToolError(Exception):
@@ -1085,6 +1087,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {**envelope(), "ok": True, **_tools.accept_claude(d, reader)})
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only Claude history route")
+            if path == "/api/claude/glance":
+                # An expanded sidebar row's glance (ClaudeGlance): one exact session UUID, its folder only as a lookup hint.
+                try:
+                    q = parse_qs(query, strict_parsing=True, max_num_fields=2)
+                except ValueError:
+                    q = {}
+                if "uuid" not in q or set(q) - {"uuid", "cwd"} or any(len(v) != 1 for v in q.values()):
+                    raise ReaderError(400, "schema", "glance needs exactly one uuid (and at most one cwd)")
+                try:
+                    glance = getattr(self.server, "claude_glance", _claude_glance)
+                    return self._json(200, glance.glance(q["uuid"][0], q.get("cwd", [None])[0]))
+                except ValueError as e:
+                    raise ReaderError(400, "schema", str(e)) from e
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
