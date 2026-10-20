@@ -196,6 +196,13 @@ def probe_candidate_config() -> str | None:
                 d.write_bytes(s.read_bytes())
         if subprocess.run(['ss', '-H', '-ltn', f'sport = :{PROBE_PORT}'], capture_output=True, text=True, timeout=5).stdout.strip():
             return f'the config-check port {PROBE_PORT} is busy; free it and rerun'
+        used, limit = inotify_instances()
+        if limit and limit - used < 8:
+            # A server that cannot get file watchers answers /api/info but hangs listing its agents (2026-10-20).
+            return (f'only {limit - used} of {limit} inotify instances are free ({used} in use, mostly idle `claude -p` '
+                    'processes); a new OpenCode server hangs without them. Raise the limit '
+                    '(`sudo sysctl fs.inotify.max_user_instances=1024`, persist it in /etc/sysctl.d) or close idle '
+                    'Claude processes, then rerun')
         password = secrets.token_urlsafe(24)
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'),
                    XDG_STATE_HOME=str(root / 'state'), OPENCODE_PASSWORD=password)
@@ -221,14 +228,21 @@ def probe_candidate_config() -> str | None:
                     return 'the config-check server never answered /api/info (40 s)'
                 time.sleep(.25)
             agents: list = []
-            for _ in range(3):                      # a location boots lazily: the first answer can be empty
+            slow = 0
+            for _ in range(4):                      # a location boots lazily: the first answer can be empty or slow
                 try:
-                    agents = http_get(base, '/api/agent', password, timeout=30) or []
+                    agents = http_get(base, '/api/agent', password, timeout=120) or []
                 except RuntimeError as e:
                     return str(e).replace(str(cfg), '~/.config/opencode')
+                except OSError:                     # a slow boot is not a bad config: wait again
+                    slow += 1
+                    print(f'  config-check server slow to list its agents (try {slow}); waiting again ...', flush=True)
+                    continue
                 if agents:
                     break
                 time.sleep(2)
+            if not agents and slow:
+                return 'the config-check server never listed its agents (4 tries, up to 120 s each)'
             loaded = {a.get('id') for a in agents if isinstance(a, dict)}
             problems = [f'agent file(s) not loaded by OpenCode: {", ".join(m)} (check their frontmatter and model line)'
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]
@@ -243,6 +257,30 @@ def probe_candidate_config() -> str | None:
                 os.killpg(proc.pid, signal.SIGKILL)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def inotify_instances() -> tuple[int, int]:
+    """→ (inotify instances this user's processes hold, the per-user limit); (0, 0) when unreadable."""
+    try:
+        limit = int(Path('/proc/sys/fs/inotify/max_user_instances').read_text().strip())
+    except (OSError, ValueError):
+        return 0, 0
+    used, uid = 0, os.getuid()
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != uid:
+                continue
+            for fd in (proc / 'fd').iterdir():
+                try:
+                    if os.readlink(fd) == 'anon_inode:inotify':
+                        used += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return used, limit
 
 
 def service_pid() -> int | None:
