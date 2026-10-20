@@ -32,6 +32,7 @@ LAUNCH_SOURCE = REPO_ROOT / "scripts" / "claude_headless" / "launch.py"
 TOKEN = "probe-bearer-token-that-must-never-be-recorded"
 PROMPT = "You are a launch-policy test seat. Never leave the scratch directory.\n"
 SESSION_ID = "3ae84e1e-0d58-47d4-97a9-6111eba2a11d"
+FORK_ID = "7c1d2a9e-5b44-4f0e-8d21-0a6f3e9b4c11"
 ENDPOINT = "http://172.18.176.1:8766/mcp"
 MODEL = "claude-haiku-5-5"
 EFFORT = "low"
@@ -116,25 +117,38 @@ def test_argv_is_the_exact_fixed_list(tmp_path):
     assert result["safe"]["argv"] == result["argv"]
 
 
+FORBIDDEN_FLAGS = (
+    "--bare",                          # skips the subscription credentials
+    "--dangerously-skip-permissions",
+    "--permission-mode-to-bypass",
+    "--allowedTools", "--allowed-tools",  # no allow-list: the host decides every tool
+    "--max-turns", "--max-budget-usd",    # no turn/budget cap
+    "--continue", "--fork-session", "-c",
+    "--add-dir", "--system-prompt",  # prompt body paths only, never inline
+)
+
+
 def test_argv_carries_no_forbidden_flags_or_extra_arguments(tmp_path):
-    argv = build(tmp_path)["argv"]
-    for forbidden in (
-        "--bare",                          # skips the subscription credentials
-        "--dangerously-skip-permissions",
-        "--permission-mode-to-bypass",
-        "--allowedTools", "--allowed-tools",  # no allow-list: the host decides every tool
-        "--max-turns", "--max-budget-usd",    # no turn/budget cap
-        "--continue", "--fork-session", "-c",
-        "--add-dir", "--system-prompt",  # prompt body paths only, never inline
-    ):
-        assert forbidden not in argv
+    """`--fork-session` stays forbidden on every launch except a fork (fork_from), which carries it exactly once."""
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    for argv in (first["argv"], build(new, resume=True, snapshot_source=str(old))["argv"]):
+        for forbidden in FORBIDDEN_FLAGS:
+            assert forbidden not in argv
+    fork = build(new, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(old))["argv"]
+    assert fork.count("--fork-session") == 1
+    for forbidden in FORBIDDEN_FLAGS:
+        if forbidden != "--fork-session":
+            assert forbidden not in fork
 
 
 def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
-        "resume", "environ", "workflowy_url", "snapshot_source", "role",
+        "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from",
     ]
     assert parameters["run_dir"].default is inspect.Parameter.empty
     for name, parameter in parameters.items():
@@ -148,6 +162,67 @@ def test_resume_switches_the_session_flag_and_keeps_the_uuid(tmp_path):
                                  tmp_path / "prompt.md", session_flag="--resume")
     safe = build(tmp_path, resume=True)["safe"]
     assert safe["resume"] is True and safe["session_id"] == SESSION_ID
+
+
+def base_snapshot(tmp_path, **overrides):
+    """A base's stored generation (its launch.json written as the host writes it) and an empty run dir for a fork."""
+    base, fork = tmp_path / "base-g000001", tmp_path / "fork-g000001"
+    base.mkdir(); fork.mkdir()
+    first = build(base, **overrides)
+    (base / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    return base, fork, first
+
+
+def test_a_fork_resumes_the_base_with_fork_session_and_its_own_preset_id(tmp_path):
+    base, fork, _ = base_snapshot(tmp_path)
+    result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), effort="high")
+    expected = expected_argv(fork / "settings.json", fork / "mcp.json", fork / "prompt.md")[:-2]
+    expected[expected.index("--effort") + 1] = "high"     # a level change keeps the cache (Part A, T4)
+    assert result["argv"] == expected + ["--resume", SESSION_ID, "--fork-session", "--session-id", FORK_ID]
+    safe = result["safe"]
+    assert safe["argv"] == result["argv"] and safe["session_id"] == FORK_ID and safe["resume"] is False
+    assert safe["forked_from"] == SESSION_ID and safe["fork_snapshot_source"] == str(base)
+
+
+def test_a_fork_writes_the_base_snapshot_bytes_exactly(tmp_path):
+    """Identical prompt, settings and MCP bytes are what make the fork's first call read the base from the cache."""
+    base, fork, first = base_snapshot(tmp_path)
+    result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base))
+    for name in ("prompt.md", "settings.json", "mcp.json"):
+        assert (fork / name).read_bytes() == (base / name).read_bytes()
+    for key in ("prompt_sha256", "settings_sha256", "mcp_sha256"):
+        assert result["safe"][key] == first["safe"][key]
+    assert result["safe"]["role_policy"] == first["safe"]["role_policy"]
+    assert result["safe"]["workflowy_url_changed"] is False
+
+
+def test_a_fork_migrates_only_a_moved_gateway_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
+    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+    base, fork, _ = base_snapshot(tmp_path, workflowy_url=None, environ=env)
+    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")   # a reboot moved it
+    result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base),
+                   workflowy_url=None, environ=env)
+    assert result["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
+    assert (fork / "settings.json").read_bytes() == (base / "settings.json").read_bytes()
+    assert launch.mcp_url_only_change((base / "mcp.json").read_bytes(), (fork / "mcp.json").read_bytes())["url_only"]
+
+
+def test_a_fork_refuses_what_would_not_be_a_fork_of_that_base(tmp_path, manager_doctrine):
+    base, fork, _ = base_snapshot(tmp_path)
+    cases = [
+        (dict(fork_from=SESSION_ID, snapshot_source=str(base), resume=True), "never a resume"),
+        (dict(fork_from=SESSION_ID), "snapshot_source"),
+        (dict(native_uuid=SESSION_ID, fork_from=SESSION_ID, snapshot_source=str(base)), "cannot fork itself"),
+        (dict(fork_from=SESSION_ID, snapshot_source=str(base), role="Manager"), "never forked"),
+        (dict(fork_from="not-a-uuid", snapshot_source=str(base)), "valid UUID"),
+        (dict(fork_from=SESSION_ID, snapshot_source=str(base), system_prompt="another persona\n"),
+         "fork prompt differs"),
+        (dict(snapshot_source=str(base)), "resume or a fork only"),
+    ]
+    for overrides, message in cases:
+        with pytest.raises(ValueError, match=message):
+            build(fork, **{"native_uuid": FORK_ID, **overrides})
 
 
 @pytest.mark.parametrize("resume", [False, True])

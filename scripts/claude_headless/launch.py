@@ -822,7 +822,7 @@ def _sha256(data: bytes) -> str:
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds repository role tools, forced collector gates and launch-local Manager quick agent with Max-only environment; resumes preserve stored bytes and migrate only the Workflowy URL.,
+#   comment=Builds repository role tools, forced collector gates and launch-local Manager quick agent with Max-only environment; resumes and forks (fork_from: --resume BASE --fork-session --session-id NEW) reuse the stored snapshot bytes and migrate only the Workflowy URL.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -837,6 +837,7 @@ def build_launch(
     workflowy_url: str | None = None,
     snapshot_source: str | None = None,
     role: str = 'worker',
+    fork_from: str | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -845,6 +846,14 @@ def build_launch(
     owner-only permissions and are the only configuration the child reads. ``native_uuid`` is the
     preallocated session UUID (``--session-id``, or ``--resume`` when ``resume`` is true).
     ``environ`` defaults to ``os.environ`` and is the *only* source of the child environment.
+
+    ``fork_from`` (a base session's UUID) builds a **fork**: ``--resume BASE --fork-session
+    --session-id NEW``, a new session that starts with the base's whole conversation and leaves
+    the base untouched. It requires ``snapshot_source`` (the base's stored run directory) and
+    reuses that snapshot exactly as a resume does: the same ``prompt.md`` and ``settings.json``
+    bytes, ``mcp.json`` with only the Workflowy URL migrated, the stored role policy. Identical
+    bytes are what let the fork's first call read the base from the prompt cache. A Manager is
+    never forked, and a fork is never also a resume.
 
     Returns ``{"argv", "env", "safe", "profile"}``:
 
@@ -857,8 +866,8 @@ def build_launch(
       and configuration SHA-256 digests, the removed environment variable *names*, the Workflowy
       endpoint's source (``workflowy_url_source``: ``explicit``, ``environment`` or ``gateway``)
       and the launch-scope ``collector_envelope``. It carries no prompt text, no environment
-      values and no secret. A resume also carries ``workflowy_url_previous`` and
-      ``workflowy_url_changed``.
+      values and no secret. A resume or a fork also carries ``workflowy_url_previous`` and
+      ``workflowy_url_changed``; a fork also ``forked_from`` and ``fork_snapshot_source``.
     - ``profile``: the applied profile (the exact object written to ``settings.json``): the
       maintained profile plus the forced collector gates on a fresh launch; the stored profile
       byte-identical on a resume.
@@ -887,13 +896,23 @@ def build_launch(
         raise ValueError("system_prompt must be a string")
     if not isinstance(resume, bool):
         raise ValueError("resume must be a boolean")
+    if fork_from is not None:
+        fork_from = _validated_session_id(fork_from)
+        if resume:
+            raise ValueError('a fork is a new session, never a resume')
+        if snapshot_source is None:
+            raise ValueError("a fork needs its base's stored snapshot (snapshot_source)")
+        if fork_from == session_id:
+            raise ValueError('a session cannot fork itself')
+        if role == 'Manager':
+            raise ValueError('a Manager conversation is never forked')
 
     base_environ = dict(os.environ) if environ is None else dict(environ)
     child_env, removed_env_names = sanitize_environment(base_environ)
 
     source = Path(snapshot_source) if snapshot_source is not None else None
-    if source is not None and not resume:
-        raise ValueError('snapshot_source is resume-only')
+    if source is not None and not resume and fork_from is None:
+        raise ValueError('snapshot_source is for a resume or a fork only')
     policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
     # A resume validates its stored bytes against the rules that protect a real property only; a policy
@@ -932,7 +951,7 @@ def build_launch(
     mcp_path = run_dir / "mcp.json"
     prompt_bytes = system_prompt.encode("utf-8")
     if source and prompt_bytes != (source / 'prompt.md').read_bytes():
-        raise ValueError('resume prompt differs from snapshot')
+        raise ValueError(('fork' if fork_from else 'resume') + ' prompt differs from snapshot')
     settings_bytes = raw_profile if source else (json.dumps(profile, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if mcp_bytes is None:
         mcp_config = {
@@ -989,7 +1008,9 @@ def build_launch(
         "--tools", ','.join(policy['tools']) if isinstance(policy['tools'], list) else policy['tools'],
         *(['--disable-slash-commands'] if policy['disable_skills'] else []),
         *(['--agents', str(run_dir / 'agents.json')] if agents_bytes is not None else []),
-        "--resume" if resume else "--session-id", session_id,
+        # A fork starts NEW with BASE's whole conversation and leaves BASE untouched (Claude Code 2.1.300).
+        *(['--resume', fork_from, '--fork-session', '--session-id', session_id] if fork_from else
+          ["--resume" if resume else "--session-id", session_id]),
     ]
 
     safe = {
@@ -1022,6 +1043,9 @@ def build_launch(
         safe['workflowy_url_changed'] = endpoint != previous_url
         if profile_warnings:
             safe['profile_warnings'] = profile_warnings
+    if fork_from is not None:
+        safe['forked_from'] = fork_from
+        safe['fork_snapshot_source'] = str(source)
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)

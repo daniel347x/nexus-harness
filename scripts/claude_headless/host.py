@@ -173,6 +173,40 @@ def own_turn_busy(record):
     return None
 
 
+def fork_blockers(record):
+    """Plain-words reasons a base's conversation cannot be forked now (empty = its own turn is closed).
+
+    A fork copies the base's transcript as it stands, so the base must not be starting, working on its own
+    turn, holding an input that awaits its result, recovering, or of unknown ownership. A base whose
+    process has ended (collected, closed) is forkable; background tasks after its turn closed are not a
+    blocker. An idle live base is forkable too (Part A, T10)."""
+    reasons = []
+    if record.get('owner') == 'unknown' or record.get('state') == 'ownership_unknown':
+        reasons.append("the base's ownership is unknown")
+    if record.get('state') in ('launching', 'initializing'):
+        reasons.append('the base is still starting')
+    if record.get('pending_message_uuids'):
+        reasons.append('the base has an input awaiting its result')
+    if record.get('primary_turn_open'):
+        reasons.append('the base is working on its own turn')
+    elif (record.get('owner') in ('host', 'draining') and record.get('primary_turn_open') is not False
+          and record.get('native_session_state') in ('running', 'requires_action')):
+        reasons.append('the base is working')
+    if record.get('pending_recovery'):
+        reasons.append('the base has a pending recovery')
+    return reasons
+
+
+def fork_call(record):
+    """The base's last completed primary model call, kept on a fork's record at launch: what the fork's first
+    call should read back from the prompt cache (oc_claude's HIT/MISS line)."""
+    call = record.get('last_completed_model_call') or {}
+    if not call.get('usage'):
+        return None
+    return {'usage': dict(call['usage']), 'model': call.get('model'), 'measured_at': call.get('measured_at'),
+            'generation': call.get('generation')}
+
+
 LIST_SUMMARY_OMITS = ('launch', 'synthetic_results', 'native_effective_settings', 'tools', 'mcp_servers',
                       'result_identities')
 """The bulky detail fields `list(summary=True)` leaves out: launch argv and paths, the native tool and MCP lists
@@ -289,6 +323,13 @@ class NativeSession:
         self.record['settled_age_seconds'] = (max(0, self.host.monotonic() - self.settled_since)
             if self.settled_since is not None else None)
         self.store.put('sessions', self.sid, self.record)
+
+    def completed_call(self, call):
+        """One completed primary model call: the context reading's basis; a fork's FIRST one is also kept
+        (`fork_first_call`), the evidence its cache read is judged by against the base's last call."""
+        self.update(last_completed_model_call=call)
+        if self.record.get('forked_from') and not self.record.get('fork_first_call'):
+            self.update(fork_first_call=call)
 
     def reset_settlement(self):
         self.work_revision += 1
@@ -684,7 +725,7 @@ class NativeSession:
                 from .context import input_tokens
                 call = self.context_stream or {}
                 if not event.get('parent_tool_use_id') and input_tokens(call.get('usage')) is not None:
-                    self.update(last_completed_model_call={**call, 'generation': self.generation,
+                    self.completed_call({**call, 'generation': self.generation,
                         'measured_at': time.time(), 'cursor': cursor,
                         'source': 'host stream message_stop completed model-call usage'})
                 self.context_stream = None
@@ -875,7 +916,7 @@ class NativeSession:
                     and input_tokens(message.get('usage')) is not None):
                 prior = self.record.get('last_completed_model_call') or {}
                 same = message.get('id') and prior.get('message_id') == message['id']
-                self.update(last_completed_model_call={'usage': dict(message['usage']),
+                self.completed_call({'usage': dict(message['usage']),
                     'model': message.get('model'), 'message_id': message.get('id'),
                     'generation': self.generation,
                     'measured_at': prior.get('measured_at') if same else time.time(),
@@ -1621,9 +1662,52 @@ class Host:
                 gaps.append({'stream': stream, 'offset': end, 'length': size - end})
         return gaps
 
-    async def launch(self, *, native_uuid, cwd, model, effort, system_prompt, resume=False,
+    # @beacon[
+    #   id=opc@Host.fork_base,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=The base a fork starts from: a host-owned non-Manager session with a completed turn, its own turn closed now (fork_blockers), the fork's role and cwd equal to the base's (Claude Code finds the base's transcript by cwd), its stored snapshot present; else a plain-words refusal.,
+    # ]
+    def fork_base(self, fork_from, *, sid, cwd, role):
+        """The base record a fork of ``fork_from`` starts from (its live record when its process runs), or a refusal."""
+        base_sid = native_id(fork_from)
+        if base_sid == sid:
+            raise ValueError('a session cannot fork itself')
+        stored = self.store.get('sessions', base_sid)
+        if not stored:
+            raise ValueError(f'fork_from cc-{base_sid}: no such host-owned session')
+        base = self.sessions[base_sid].record if base_sid in self.sessions else stored
+        if base.get('role') == 'Manager':
+            raise ValueError('a Manager conversation is never forked')
+        if role != base.get('role'):
+            raise ValueError(f"a fork keeps its base's role ({base.get('role')}), not {role}")
+        if cwd != base.get('cwd'):
+            raise ValueError(f"a fork runs in its base's cwd ({base.get('cwd')}): Claude Code finds the base's "
+                             'transcript by cwd')
+        if not base.get('last_result_cursor'):
+            raise ValueError('the base has no completed turn yet: there is no conversation to fork')
+        blockers = fork_blockers(base)
+        if blockers:
+            raise RuntimeError('the base cannot be forked now: ' + '; '.join(blockers) +
+                               ' (a fork copies its conversation as it stands; wait for its turn to end)')
+        if not base.get('run_dir') or not (Path(base['run_dir']) / 'prompt.md').is_file():
+            raise ValueError("the base's stored run directory is gone (pruned?), so it cannot be forked")
+        return base
+
+    # @beacon[
+    #   id=opc@Host.launch,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Registers and spawns one native generation: a fresh launch, a same-UUID resume (stored snapshots, provenance kept), or a FORK (fork_from: a new record from the base's snapshot, forked_from and the base's last call kept); an unstarted fork whose process ended is re-forked from its base, an unstarted plain session restarts empty.,
+    # ]
+    async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
-                     workflowy_url=None, owning_conductor=None, context_target=None, labels=None):
+                     workflowy_url=None, owning_conductor=None, context_target=None, labels=None,
+                     fork_from=None):
+        """``fork_from`` (a ``cc-`` id) launches a fork of that base: a new session with the base's whole
+        conversation (``--resume BASE --fork-session --session-id NEW``), built from the base's stored
+        snapshot so its prompt, settings and MCP bytes are identical (the prompt cache hit). ``system_prompt``
+        may then be omitted (the base's is used); given, it must be the base's."""
         from .launch import build_launch
         from .context import validate_target
         validate_target(context_target)
@@ -1633,6 +1717,10 @@ class Host:
             raise ValueError('explicit supported role required')
         if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
             raise ValueError('operator CWD must be an existing absolute directory')
+        if fork_from is not None and resume:
+            raise ValueError('a fork is a new session: fork_from never resumes')
+        if system_prompt is None and fork_from is None:
+            raise ValueError('system_prompt required')
         async with self.launch_lock:
             old = self.store.get('sessions', sid)
             if old and not resume:
@@ -1643,10 +1731,27 @@ class Host:
                 raise RuntimeError('UUID already has a live owner')
             if old and old.get('process_witness') and witness(old['pid']) == old['process_witness']:
                 raise RuntimeError('old PID/start witness still alive; ownership unknown')
+            base = None
+            if fork_from is not None:
+                base = self.fork_base(fork_from, sid=sid, cwd=cwd, role=role)
+                base_prompt = (Path(base['run_dir']) / 'prompt.md').read_bytes()
+                if system_prompt is None:
+                    system_prompt = base_prompt.decode('utf-8')
+                elif system_prompt.encode() != base_prompt:
+                    raise ValueError("a fork keeps its base's system prompt (the prompt cache hit needs it)")
+            elif old and old.get('forked_from') and self.empty_conversation_proved(sid, old):
+                # A fork has no transcript before its first message (Part A, T9): an unstarted fork whose
+                # process ended is forked from its base again, never restarted with an empty history.
+                base = self.fork_base(old['forked_from'], sid=sid, cwd=cwd, role=role)
             directory = private_dir(self.root / sid)
             lock_fd = owner_lock(directory / 'owner.lock')
             process = None
             try:
+                if base is not None and not self.launch_builder:
+                    for filename, hash_key in (('settings.json', 'settings_sha256'), ('mcp.json', 'mcp_sha256')):
+                        expected = base.get('launch', {}).get(hash_key)
+                        if not expected or hashlib.sha256((Path(base['run_dir']) / filename).read_bytes()).hexdigest() != expected:
+                            raise ValueError("the base's stored configuration hash differs; nothing forked")
                 if old:
                     # U03 resumes only the exact launch snapshot; no new prompt/config.
                     for key, value in {'cwd': cwd, 'requested_model': model,
@@ -1676,12 +1781,17 @@ class Host:
                 auth = await (self.auth_check or subscription_preflight)()
                 generation = old['generation'] + 1 if old else 1
                 run_dir = private_dir(directory / f'g{generation:06d}')
+                # A fork (or a re-fork) is built from the stored snapshot: the base's, or its own unstarted one.
+                fork_kwargs = ({'fork_from': base['native_uuid'], 'snapshot_source': (old or base)['run_dir']}
+                               if base is not None else {})
                 spec = (self.launch_builder or build_launch)(run_dir, native_uuid=sid, cwd=cwd,
-                    model=model, effort=effort, system_prompt=system_prompt, resume=resume,
+                    model=model, effort=effort, system_prompt=system_prompt, resume=resume and base is None,
                     workflowy_url=workflowy_url,
-                    **({'role': role, **({'snapshot_source': old['run_dir']} if old else {})}
+                    **({'role': role, **({'snapshot_source': old['run_dir']} if old else {}), **fork_kwargs}
                        if not self.launch_builder else {}))
-                if (old and not self.launch_builder and '--resume' in spec['argv'] and
+                if base is not None and old:
+                    spec['safe']['resume_strategy'] = 're-fork: an unstarted fork forked from its base again'
+                elif (old and not self.launch_builder and '--resume' in spec['argv'] and
                         self.empty_conversation_proved(sid, old)):
                     # Native --resume refuses a UUID that never had a turn (no transcript file).
                     # Restore that provably EMPTY registered conversation with the same UUID,
@@ -1695,10 +1805,11 @@ class Host:
                 context_binding = secrets.token_urlsafe(32)
                 spec['env'].update(CC_CONTEXT_EXECUTION_ID='cc-' + sid,
                     CC_CONTEXT_BINDING=context_binding, CC_CONTEXT_HOST_SOCKET=str(self.socket_path))
-                if old:
+                snapshot = old or base   # a resume's own previous generation, or a fresh fork's base
+                if snapshot:
                     endpoint_change = None
                     for name in ('settings.json', 'mcp.json', 'prompt.md'):
-                        prior = Path(old['run_dir']) / name
+                        prior = Path(snapshot['run_dir']) / name
                         current = run_dir / name
                         if prior.read_bytes() != current.read_bytes():
                             if name == 'mcp.json' and not self.launch_builder:
@@ -1708,11 +1819,14 @@ class Host:
                                         migration.get('current_url') == spec['safe'].get('workflowy_url')):
                                     endpoint_change = migration
                                     continue
-                            raise ValueError('resume configuration differs; explicit U04 correction required')
+                            raise ValueError("fork configuration differs from the base's snapshot" if not old else
+                                             'resume configuration differs; explicit U04 correction required')
                     if endpoint_change:
                         self.store.event(sid, generation, 'workflowy_endpoint_reresolved',
                             {**endpoint_change, 'source': spec['safe'].get('workflowy_url_source'),
-                                'all_other_snapshot_bytes': 'identical', 'prior_generation': old['generation']})
+                                'all_other_snapshot_bytes': 'identical',
+                                'prior_generation': old['generation'] if old else None,
+                                **({} if old else {'fork_base': 'cc-' + base['native_uuid']})})
                 private_file(run_dir / 'launch.json', json.dumps(spec['safe'], indent=2).encode())
                 if role == 'Manager':
                     from .manager import publish_manager_prompt
@@ -1721,6 +1835,11 @@ class Host:
                     'generation': generation, 'role': role, 'agent': agent, 'program': program,
                     'socket': socket_handle, 'parent': parent, 'cwd': cwd,
                     'labels': labels,
+                    # A fork's provenance: its base, and the base's last completed call when it was forked (what
+                    # its first call should read from the cache); its own first call is kept as it completes.
+                    'forked_from': 'cc-' + base['native_uuid'] if base is not None else (old or {}).get('forked_from'),
+                    'fork_base_call': fork_call(base) if base is not None else (old or {}).get('fork_base_call'),
+                    'fork_first_call': None if base is not None else (old or {}).get('fork_first_call'),
                     'first_launched_at': (old or {}).get('first_launched_at') or time.time(),
                     'last_input_uuid': (old or {}).get('last_input_uuid'),
                     'last_input_at': (old or {}).get('last_input_at'),
@@ -2330,6 +2449,9 @@ class Host:
                     # set_model/apply_effort accept a conductor/worker/helper with a `seat-switch:` authority
                     # (oc_seat resume / oc_steer --model/--variant); scripts refuse the flags on a host without it.
                     'seat_settings_switch': 1,
+                    # launch accepts fork_from (a native fork of a seat's conversation; records carry forked_from,
+                    # fork_base_call, fork_first_call); oc_seat fork --base cc-… refuses on a host without it.
+                    'seat_fork': 1,
                     'silence_observation_seconds': self.supervisor.silence_threshold,
                     'collection_threshold_seconds': self.collection_threshold,
                     'collection_cadence_seconds': self.collection_cadence,

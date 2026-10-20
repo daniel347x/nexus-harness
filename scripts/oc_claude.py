@@ -8,7 +8,9 @@ A Claude session is ONE host conversation with a non-Manager role, started throu
   start      launch (role worker|helper|base|conductor) → wait until `ready` with the initial settings read back → send
              the first message → wait for Claude's exact echo (acknowledged). Prints `cc-…` as soon as it exists. The
              quota guard runs first (exit 6 quota · 7 seat cap). Nothing here ever times out a Claude turn: the budgets
-             below bound only how long this script watches, and an unready seat is reported, never killed.
+             below bound only how long this script watches, and an unready seat is reported, never killed. With
+             fork_from (oc_seat fork --base cc-…) it starts a native FORK of a base: its whole conversation, same
+             cwd, role and stored prompt; `info`/`wait` then name the base and the fork's first-turn cache HIT/MISS.
   status     the computed phase of one session: starting · running · recovering · done · attention · unknown
   wait       0 done (prints the result) · 2 still running (call again) · 4 needs attention (an escalation, a failed
              recovery, an input that never completed) · 5 UNKNOWN (ownership or the host unreachable; never "done") ·
@@ -243,8 +245,8 @@ def status(execution_id: str, *, host: HostConnection | None = None) -> dict:
 
 # ------------------------------------------------------------------------------------ start
 
-def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: str, system_prompt: str,
-                     context_target: float | None, labels: dict | None) -> dict | None:
+def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: str, system_prompt: str | None,
+                     context_target: float | None, labels: dict | None, fork: bool = False) -> dict | None:
     from claude_headless.host import validate_labels
     from claude_headless.launch import EFFORT_LEVELS, _validated_model
     if role not in LAUNCH_ROLES:
@@ -257,8 +259,8 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
         raise SeatError(f"❌ effort {effort!r}: one of {'|'.join(EFFORT_LEVELS)}")
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the first message is empty: nothing started")
-    if not isinstance(system_prompt, str):
-        raise SeatError("❌ system_prompt must be text")
+    if not isinstance(system_prompt, str) and not (fork and system_prompt is None):
+        raise SeatError("❌ system_prompt must be text (a fork may omit it: its base's is used)")
     if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
         raise SeatError(f"❌ cwd {cwd!r} must be an existing absolute directory")
     if context_target is not None and not (isinstance(context_target, (int, float)) and 0 < context_target <= 1):
@@ -379,6 +381,52 @@ def host_records_escalations(host: HostConnection | None) -> bool:
 
 SWITCH_AUTHORITY = "seat-switch:"
 """claude_headless.controls.SEAT_SWITCH_AUTHORITY: the host lets a seat's setters run only under this prefix."""
+
+
+def host_forks(host: HostConnection | None) -> bool:
+    """Whether the host's `launch` takes `fork_from` (health `seat_fork`, from the host build that added native
+    forks; an older one activates it at Dan's guarded host restart)."""
+    return bool(host is not None and (host.health or {}).get("seat_fork"))
+
+
+FORK_HIT = 0.95
+"""A fork's first call HITs the cache when it read at least this share of the base's last occupancy."""
+
+
+def _kt(n: int | float) -> str:
+    return f"{n / 1000:.1f} KT"
+
+
+# @beacon[
+#   id=oc-claude@fork_cache,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=A fork's first-turn cache verdict from its host record: HIT when its first completed call's cache read is ≥ 95% of the base's last occupancy (input + cache read + cache write of the base's last call when it was forked), else MISS; not yet / unknown when either call is missing.,
+# ]
+def fork_cache(record: dict) -> dict | None:
+    """None for a session that is not a fork; else {"verdict": HIT · MISS · PENDING · UNKNOWN, "read", "wrote",
+    "base", "line"}. The base's occupancy is the same count basis as context_status (input + cache read + cache
+    creation of one call); the fork's first call reads that prefix back when the cache is warm (Part A: 69.7 of
+    69.8 KT) and writes it again when cold or on another model."""
+    base_id = record.get("forked_from")
+    if not base_id:
+        return None
+    from claude_headless.context import INPUT_KEYS
+    base = ((record.get("fork_base_call") or {}).get("usage")) or {}
+    first = ((record.get("fork_first_call") or {}).get("usage")) or {}
+    occupancy = sum(int(base.get(k) or 0) for k in INPUT_KEYS)
+    head = f"🍴 forked from {base_id} · first-turn cache"
+    if not first:
+        return {"verdict": "PENDING", "line": f"{head}: not measured yet (no completed model call)"}
+    read, wrote = int(first.get("cache_read_input_tokens") or 0), int(first.get("cache_creation_input_tokens") or 0)
+    if not occupancy:
+        return {"verdict": "UNKNOWN", "read": read, "wrote": wrote,
+                "line": f"{head} UNKNOWN: read {_kt(read)}, wrote {_kt(wrote)} (the base's last call was not recorded)"}
+    verdict = "HIT" if read >= FORK_HIT * occupancy else "MISS"
+    why = "" if verdict == "HIT" else " (the base was written again: cold after an hour, or another model)"
+    return {"verdict": verdict, "read": read, "wrote": wrote, "base": occupancy,
+            "line": f"{head} {verdict}: read {_kt(read)} of the base's {_kt(occupancy)} ({read / occupancy:.0%}), "
+                    f"wrote {_kt(wrote)}{why}"}
 
 
 def host_switches_settings(host: HostConnection | None) -> bool:
@@ -579,26 +627,35 @@ def new_execution_id() -> str:
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels, print cc- at once, wait ready (settings read back), send, acknowledged.,
+#   comment=Start one Claude session: validate, quota guard + seat cap under a cross-process lock, host launch with immutable labels (fork_from: a native fork of a base cc-…, on a host with seat_fork), print cc- at once, wait ready (settings read back), send, acknowledged.,
 # ]
-def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str, cwd: str,
+def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
           owning_conductor: str | None = None, context_target: float | None = None, labels: dict | None = None,
           execution_id: str | None = None, host: HostConnection | None = None, settings: dict | None = None,
           enforce_quota: bool = True, on_id: Callable[[str, dict], None] | None = None, out: Callable = print,
           ready_budget: float = READY_BUDGET, ack_budget: float = 120.0, poll: float = 0.5,
-          sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> dict:
+          sleep: Callable = time.sleep, clock: Callable = time.monotonic, fork_from: str | None = None) -> dict:
     """→ {"execution_id", "generation", "message_uuid", "acknowledged", "receipt"}. Raises SeatError (exit codes in
     oc_backend). `execution_id` (from new_execution_id) preallocates the id when the system prompt or the first
     message must name it; omitted, one is allocated here. The id is announced (on_id, else one 🚀 line) as soon as
-    the host has registered it, before the first message is sent, so a later failure still leaves it on screen."""
+    the host has registered it, before the first message is sent, so a later failure still leaves it on screen.
+    `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
+    base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
+    quota guard and the seat cap apply exactly as to any start."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
-                              system_prompt=system_prompt, context_target=context_target, labels=labels)
+                              system_prompt=system_prompt, context_target=context_target, labels=labels,
+                              fork=fork_from is not None)
     eid = new_execution_id() if execution_id is None else execution_id
     sid = eid[3:] if isinstance(eid, str) and eid.startswith("cc-") else ""
     if not _CANONICAL.fullmatch(sid):
         raise SeatError(f"❌ execution_id {execution_id!r}: a fresh cc-<canonical uuid> (oc_claude.new_execution_id)")
     host = host or connect()
+    if fork_from is not None:
+        if not host_forks(host):
+            raise SeatError("❌ this Claude host predates native forks (its health has no `seat_fork`): they activate "
+                            "at Dan's next guarded host restart. Nothing started.", EXIT_NO_HOST)
+        fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
     with start_lock(host):
@@ -608,7 +665,8 @@ def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str
             record = host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                system_prompt=system_prompt, role=role, agent=agent, program=program,
                                socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
-                               context_target=context_target, labels=labels)
+                               context_target=context_target, labels=labels,
+                               **({"fork_from": fork_from} if fork_from is not None else {}))
         except SeatError as e:
             if e.lost:
                 raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "
@@ -618,7 +676,7 @@ def start(*, model: str, effort: str, system_prompt: str, prompt: str, role: str
         on_id(eid, record)
     else:
         out(f"🚀 CLAUDE {role.upper()} {eid} · {agent or '—'} ({model} · {effort}) · socket {socket or '—'}"
-            + (f" · parent {parent}" if parent else ""))
+            + (f" · parent {parent}" if parent else "") + (f" · fork of {fork_from}" if fork_from else ""))
     ready = wait_ready(host, eid, budget=ready_budget, out=out, poll=poll, sleep=sleep, clock=clock)
     receipt = deliver(host, eid, ready["generation"], prompt, budget=ack_budget, out=out, poll=poll, sleep=sleep,
                       clock=clock)
@@ -689,7 +747,7 @@ def _quota(host: HostConnection) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…`: 0 done (result text, escalations, quota) · 2 still running · 4 needs attention · 5 UNKNOWN (ownership/host lost; never done) · 9 a Manager's doorbell handed over (the superseded check, first on every lap); prints recovery/quota lines as the phase changes.,
+#   comment=`wait cc-…`: 0 done (result text, escalations, quota, a fork's first-turn cache line) · 2 still running · 4 needs attention · 5 UNKNOWN (ownership/host lost; never done) · 9 a Manager's doorbell handed over (the superseded check, first on every lap); prints recovery/quota lines as the phase changes.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -727,6 +785,8 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
                 f"{record.get('generation')} · Max subscription (no per-call charge)")
             out("   " + _quota(host))
+            if fork := fork_cache(record):
+                out("   " + fork["line"])
             for line in _escalation_lines(host, eid, record) + _result_lines(result, tail, record):
                 out(line)
             return EXIT_DONE
@@ -788,7 +848,7 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…`: phase, labels/provenance, model and effort, previous-call context, quota, escalations/recovery and the last result — the replacement for reading host records by hand.,
+#   comment=`info cc-…`: phase, labels/provenance (a fork's base and its first-turn cache HIT/MISS), model and effort, previous-call context, quota, escalations/recovery and the last result — the replacement for reading host records by hand.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
     host, eid = _resolve(execution_id, host)
@@ -801,6 +861,8 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
     out(f"   socket={record.get('socket') or '—'} · program={record.get('program') or '—'} · parent="
         f"{record.get('parent') or '—'} · conductor={record.get('owning_conductor') or '—'} · launched "
         f"{hhmm(record.get('first_launched_at'))} · last input {hhmm(record.get('last_input_at'))}")
+    if fork := fork_cache(record):
+        out("   " + fork["line"])
     extra = {k: v for k, v in labels.items() if k not in ("title",)}
     if extra:
         out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))

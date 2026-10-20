@@ -6,6 +6,7 @@ omitted); ``FIXTURE_NO_STATE_EVENTS=1`` never pushes ``session_state_changed`` (
 without the session-state event capability). ``FIXTURE_READBACK_SILENT=1`` answers only the first
 ``initialize`` (a release whose repeat readback never answers); ``FIXTURE_CHILD`` (a JSON argv)
 starts one child process that lives as long as this one (a context helper or a stray command).
+``FIXTURE_USAGE`` (a JSON usage object) makes every reply a completed model call carrying it.
 """
 import json
 import os
@@ -63,8 +64,10 @@ for line in sys.stdin:
         if text == 'background':
             tasks = [{'task_id': 'bash', 'run_id': 'bash-run', 'task_type': 'local_bash'}]
             emit({'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': tasks})
+        usage = json.loads(os.environ['FIXTURE_USAGE']) if os.environ.get('FIXTURE_USAGE') else None
         emit({'type': 'assistant', 'message': {'model': 'haiku', 'content': [
-            {'type': 'text', 'text': 'reply:' + text}]}})
+            {'type': 'text', 'text': 'reply:' + text}],
+            **({'id': 'msg-' + mid, 'stop_reason': 'end_turn', 'usage': usage} if usage else {})}})
         emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'user_message_uuid': mid})
         state = 'idle'
         emit({'type': 'system', 'subtype': 'session_state_changed', 'state': state})
