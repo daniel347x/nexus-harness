@@ -206,13 +206,14 @@ def test_pane_row_text_is_the_cli_line_without_its_identity_and_a_short_boundary
     full, short = T.pane_texts(leg6)
     assert full == leg6["line"].split(" · ", 4)[4]          # unit · sid · model · label are the row's own
     assert full == "start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2"
-    # Each stretch's minutes beside the moment that ended it; narrower cuts drop the earlier brackets, never the last.
-    assert short == "50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2"
-    assert T.pane_chain(leg6) == [short, "50.3 → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2",
-                                  "50.3 → 57.2 → 427 (96) → 481 KT (14 min) ⚑2", "50.3 → 57.2 → 427 → 481 KT (14 min) ⚑2"]
+    # Each stretch's minutes beside the moment that ended it, every bracket kept (the row wraps rather than cut one).
+    assert short == "50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2" == T.pane_chain(leg6)
     s1, s2, _s3 = segs(classify("ses_eae1fc423ffeFmtv1Wa6KXIkeL"), "ses_eae1fc423ffeFmtv1Wa6KXIkeL")
+    # A follow-up run: the long form keeps the CLI's carried/src@ fields; its row line is the same chain as a fresh
+    # run's, its own moments, the first bracket from the follow-up's arrival to its first source read: no "carried".
     assert T.pane_texts(s2)[0] == s2["line"].split(" · ", 4)[4] and T.pane_texts(s2)[0].startswith("carried 274 KT · src@")
-    assert T.pane_texts(s2)[1].startswith("carried 274 · 281 (")
+    loading = T.minutes(s2["phases"]["loading"]["ms"])
+    assert T.pane_texts(s2)[1].startswith(f"281 ({loading}) → ") and "carried" not in T.pane_texts(s2)[1]
     n05 = segs(classify("ses_eb1ad5175ffeKqOFhVnJxF3IFB"), "ses_eb1ad5175ffeKqOFhVnJxF3IFB")[0]
     assert T.pane_texts(n05)[0] == "start-up 159 KT · edit@— · report@272 KT · end 285 KT · 2/6/—/3 min · ⚑0 (no edit)"
     # No edit: the reading stretch ran on to the report, so its 6 minutes sit beside the report moment.
@@ -225,7 +226,7 @@ def test_pane_chain_runs_a_stretch_with_no_end_of_its_own_on_to_the_next_moment_
            "t_end": 1_660_000, "tokens_end": 186_000}
     r = {"boundaries": seg["boundaries"], "phases": T.phases(seg), "end": {"tokens": 186_000}, "kind": "fresh",
          "carried_tokens": None, "flags": [{"code": "x", "text": "y"}]}
-    assert T.pane_chain(r) == ["62.0 (0) → — → — → 186 KT (11 min) ⚑1", "62.0 → — → — → 186 KT (11 min) ⚑1"]
+    assert T.pane_chain(r) == "62.0 (0) → — → — → 186 KT (11 min) ⚑1"
 
 
 def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
@@ -245,7 +246,8 @@ def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
     assert [(b["start"]["tokens"], b["end"]["tokens"]) for b in basic] == [(r["start"]["tokens"], r["end"]["tokens"]) for r in recs]
     b = T.pane_entry(session, "HELPER", "listed", basic, False)
     assert b["segments"][0]["full"] == b["segments"][0]["short"] and re.fullmatch(r"context [\d.]+ → [\d.]+ KT · \d+ min", b["segments"][0]["full"])
-    assert b["segments"][1]["full"].startswith("+1 follow-up · context 274 → ")
+    assert b["segments"][1]["full"] == b["segments"][1]["short"] and b["segments"][1]["full"].startswith("context 274 → ")
+    assert b["segments"][1]["line"].startswith("+1 follow-up · context 274 → ")      # the detail still names the run
     assert "boundaries" not in b["segments"][0] and not b["phases"]
     assert T.pane_texts({"label": "fresh", "kind": "fresh", "start": {"t": 1, "tokens": None}, "end": {"t": 2, "tokens": None}}) == (None, None)
     assert T.segment_bounds([]) == [] and T.basic_records(session, []) == []

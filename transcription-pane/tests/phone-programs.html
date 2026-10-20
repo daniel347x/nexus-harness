@@ -105,10 +105,13 @@
           fixture.teleReads.push(u.search);const sessions={};
           if(q.program==='TREE01'){
             sessions['cc-'+uuid(2)]=teleEntry('cc-'+uuid(2),'CONDUCTOR',false,[teleSeg('context 35.6 → 522 KT · 126 min'+fixture.teleExtra)]);
+            // The nested worker ran three times (a fresh start, resumed twice): three lines, oldest first.
+            const fu=(n,full,short)=>teleSeg(full,short,{key:'k#'+n,segment:n,kind:'follow_up',label:'+'+n+' follow-up',line:'+'+n+' follow-up · '+full});
             sessions['cc-'+uuid(3)]=teleEntry('cc-'+uuid(3),'IMPLEMENTER',true,[teleSeg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',
-              '50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',{cuts:['50.3 → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',
-                '50.3 → 57.2 → 427 (96) → 481 KT (14 min) ⚑2','50.3 → 57.2 → 427 → 481 KT (14 min) ⚑2'],flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})]);
-            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{live:true,cuts:['61.2 → — → — → 120 KT (2 min) ⚑0']})]);
+              '50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']}),
+              fu(1,'carried 481 KT · src@488 KT · edit@490 KT · report@512 KT · end 520 KT · 1/0/8/2 min · ⚑0','488 (1) → 490 (0) → 512 (8) → 520 KT (2 min) ⚑0'),
+              fu(2,'carried 520 KT · src@527 KT · edit@531 KT · report@566 KT · end 571 KT · 2/1/19/3 min · ⚑1','527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1')]);
+            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{live:true})]);
           }else for(const sid of u.searchParams.getAll('sid'))if(sid.startsWith('cc-'))sessions[sid]=teleEntry(sid,'unknown',false,[teleSeg('context 31.9 → 307 KT · 15 min')]);
           data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions};
         }else if(u.pathname==='/api/claude/subagents'){
@@ -222,47 +225,48 @@
       programTimes.previousElementSibling.previousElementSibling.className==='meta-status'&&
       [...programTimes.querySelectorAll('.times-part')].every(n=>{const r=n.getBoundingClientRect();return r.left>=programHead.left-0.5&&r.right<=programHead.right+0.5&&n.getClientRects().length===1;}));
 
-    // Telemetry: oc.sh telemetry's line on every tree row, last on its second line.
-    const teleOf=node=>node?.querySelector('.session-meta > .session-tele'),shownNode=n=>!!n&&w.getComputedStyle(n).display!=='none';
+    // Telemetry: oc.sh telemetry on every tree row, its own lines under the times line, one per run.
+    const teleOf=node=>node?.querySelector('.session-open > .session-tele'),runs=t=>[...(t?.querySelectorAll('.tele-run') || [])].map(n=>n.textContent);
     await until(()=>!!teleOf(itemOf('a nested worker'))&&!!teleOf(ocHelperRow())&&!!teleOf(itemOf('freestanding, outside any program')));
-    const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>t?.querySelector('.tele-full').textContent.endsWith('context 35.6 → 522 KT · 126 min'));
-    check('telemetry: one read for the program and one for the freestanding tree; the line is last, after the times, in the same (brighter) gray and size as the times',
+    const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>runs(t).some(r=>r.endsWith('context 35.6 → 522 KT · 126 min')));
+    const timesOf=t=>t?.previousElementSibling?.querySelector('.session-times'),inside=(n,box)=>{const r=n.getBoundingClientRect();return r.left>=box.left-0.5&&r.right<=box.right+0.5;};
+    check('telemetry: one read for the program and one for the freestanding tree; it starts on its own line directly under the times line, in the same (brighter) gray and size as the times',
       fx.teleReads.includes('?program=TREE01')&&fx.teleReads.some(x=>x.startsWith('?sid='))&&!!condTele&&
-      condTele.previousElementSibling.previousElementSibling.className==='session-times'&&
-      w.getComputedStyle(condTele).color===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).color&&
-      w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).fontSize);
-    const wTele=teleOf(itemOf('a nested worker')),wMeta=wTele.parentNode.getBoundingClientRect(),wBox=wTele.getBoundingClientRect();
-    const variants=t=>[...t.children].filter(shownNode),wShown=variants(wTele);
-    check('at 390 px an implementer row shows one variant of the chain ('+wShown.map(n=>n.className+': '+n.textContent).join(' | ')+') on one line inside its row, nothing cut, the last moment\'s minutes kept',
-      !shownNode(wTele.querySelector('.tele-full'))&&wShown.length===1&&wTele.getClientRects().length===1&&wBox.height<20&&
-      wBox.left>=wMeta.left-0.5&&wBox.right<=wMeta.right+0.5&&wTele.scrollWidth<=wTele.clientWidth+1&&wShown[0].textContent.endsWith('481 KT (14 min) ⚑2'));
+      condTele.previousElementSibling.classList.contains('session-meta')&&!!timesOf(condTele)&&
+      condTele.getBoundingClientRect().top>=timesOf(condTele).getBoundingClientRect().bottom-0.5&&
+      w.getComputedStyle(condTele).color===w.getComputedStyle(timesOf(condTele)).color&&
+      w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(timesOf(condTele)).fontSize);
+    const wTele=teleOf(itemOf('a nested worker')),wOpen=wTele.parentNode.getBoundingClientRect(),wRuns=[...wTele.querySelectorAll('.tele-run')];
+    const unitsWhole=t=>[...t.querySelectorAll('.tele-unit')].every(n=>n.getClientRects().length===1&&inside(n,t.parentNode.getBoundingClientRect()));
+    check('a session resumed twice shows three lines, oldest first, each resume marked ↪ with its own moments and every bracket, no "carried" ('+runs(wTele).join(' | ')+')',
+      JSON.stringify(runs(wTele))===JSON.stringify(['50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2','↪ 488 (1) → 490 (0) → 512 (8) → 520 KT (2 min) ⚑0','↪ 527 (2) → 531 (1) → 566 (19) → 571 KT (3 min) ⚑1'])&&
+      !wTele.textContent.includes('carried')&&wRuns.every((n,i)=>i===0||n.getBoundingClientRect().top>=wRuns[i-1].getBoundingClientRect().bottom-0.5));
+    check('at 390 px a line too long for the row wraps between its moments, never inside one, inside its row, nothing cut',
+      unitsWhole(wTele)&&inside(wTele,wOpen)&&wTele.scrollWidth<=wTele.clientWidth+1);
     const oTele=teleOf(ocHelperRow());
-    check('a live row says "so far" first (the busy Conductor too); an OpenCode row keeps its times before its telemetry; a Conductor shows only context and wall clock',
-      condTele.querySelector('.tele-full').textContent==='so far · context 35.6 → 522 KT · 126 min'&&oTele.querySelector('.tele-short').textContent==='so far · 61.2 (1) → — → — → 120 KT (2 min) ⚑0'&&oTele.previousElementSibling.previousElementSibling.className==='session-times'&&
-      !condTele.dataset.fit&&condTele.title.includes('Conductor: phases are not classified for this role yet'));
+    check('a live row says "so far" first (the busy Conductor too); an OpenCode row keeps its times on its line and its telemetry under it; a Conductor shows only context and wall clock',
+      JSON.stringify(runs(condTele))==='["so far · context 35.6 → 522 KT · 126 min"]'&&JSON.stringify(runs(oTele))==='["so far · 61.2 (1) → — → — → 120 KT (2 min) ⚑0"]'&&!!timesOf(oTele)&&
+      condTele.title.includes('Conductor: phases are not classified for this role yet'));
     const helperShown=!!itemOf('waits on its Conductor');
     await click(wTele,()=>!!itemOf('a nested worker').querySelector('.tele-detail'));
     const teleDetail=itemOf('a nested worker').querySelector('.tele-detail');
-    check('a tap on the telemetry opens its whole account under the row (every ⚑ flag), and leaves the row\'s tree as it was',
+    check('a tap on the telemetry opens its whole account under the row (every run\'s long form, every ⚑ flag), and leaves the row\'s tree as it was',
       teleDetail.textContent.includes('\nfresh · start-up 50.3 KT')&&teleDetail.textContent.includes('  ⚑ 2 report write(s) before the last file edit')&&
+      teleDetail.textContent.includes('\n+2 follow-up · carried 520 KT')&&
       teleOf(itemOf('a nested worker')).getAttribute('aria-expanded')==='true'&&!!itemOf('waits on its Conductor')===helperShown);
     await click(teleOf(itemOf('a nested worker')),()=>!itemOf('a nested worker').querySelector('.tele-detail'));
     check('a second tap closes it',!itemOf('a nested worker').querySelector('.tele-detail')&&!!itemOf('waits on its Conductor')===helperShown);
     frame.style.width='900px';
-    await until(()=>shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full')));
+    await until(()=>teleOf(itemOf('a nested worker'))?.querySelector('.tele-run').getBoundingClientRect().height<20);
     const wideTele=teleOf(itemOf('a nested worker'));
-    check('a wider list shows the full cut-down text, the CLI\'s own fields, on one line',
-      shownNode(wideTele.querySelector('.tele-full'))&&variants(wideTele).length===1&&wideTele.getClientRects().length===1&&
-      wideTele.scrollWidth<=wideTele.clientWidth+1&&wideTele.querySelector('.tele-full').textContent==='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2');
+    check('a wider list shows the same chain, each run on one line',
+      [...wideTele.querySelectorAll('.tele-run')].every(n=>n.getBoundingClientRect().height<20)&&runs(wideTele).length===3&&runs(wideTele)[0]==='50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2');
     frame.style.width='290px';
-    await until(()=>shownNode(teleOf(itemOf('a nested worker'))?.querySelector('.tele-cut:last-child')));
-    const tightTele=teleOf(itemOf('a nested worker')),tight=variants(tightTele);
-    check('narrower still, the chain drops the earlier moments\' minutes first and keeps the last ('+tight.map(n=>n.textContent).join(' | ')+')',
-      tight.length===1&&tight[0].textContent==='50.3 → 57.2 → 427 → 481 KT (14 min) ⚑2'&&tightTele.getClientRects().length===1);
-    for(const [i,cut] of [...tightTele.querySelectorAll('.tele-cut')].entries())
-      record('cut '+(i+1)+' keeps the later brackets and the last: '+cut.textContent,cut.textContent.endsWith('(14 min) ⚑2')&&(cut.textContent.match(/\(/g) || []).length===3-i);
-    frame.style.width='390px';
-    await until(()=>!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full'))&&!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-cut:last-child')));
+    await until(()=>teleOf(itemOf('a nested worker'))?.querySelector('.tele-run').getBoundingClientRect().height>20);
+    const tightTele=teleOf(itemOf('a nested worker'));
+    check('narrower still, it wraps rather than drop a bracket: every moment whole, inside the row',
+      runs(tightTele)[0]==='50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2'&&unitsWhole(tightTele)&&tightTele.scrollWidth<=tightTele.clientWidth+1);
+    frame.style.width='390px';await sleep(60);
 
     check('an OpenCode row with sessions under it toggles them on tap, so its glance sits on a 💬 chip; a leaf row has no chip',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!ocFreeHelperRow()&&
@@ -493,7 +497,7 @@
       Math.abs(at()-y0)<1.5&&scroller.scrollTop>top1+10);
     fx.teleExtra=' · and a telemetry line long enough to change its height';fx.rows.conductor.turnFacts={...fx.rows.conductor.turnFacts,lastAt:1792300900};
     const teleBefore=fx.teleReads.length;
-    await redraw(()=>fx.teleReads.length>teleBefore&&[...d.querySelectorAll('.tele-full')].some(n=>n.textContent.includes('long enough to change')));
+    await redraw(()=>fx.teleReads.length>teleBefore&&[...d.querySelectorAll('.tele-run')].some(n=>n.textContent.includes('long enough to change')));
     await sleep(60);
     check('telemetry re-read for a row above (its own redraw) leaves the row being read in place',Math.abs(at()-y0)<1.5);
     newConductor.liveState={primary_turn_open:false};newWorker.liveState={primary_turn_open:false};

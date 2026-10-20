@@ -1114,7 +1114,8 @@
     function teleText(entry,live) {
       const lines=['Telemetry · oc.sh telemetry --sid '+entry.sid+' (--full for message indexes) · context in KT (kilo-tokens)'+
         (live?'\nso far: running now, or active in the last 15 minutes; these numbers can still grow':'')];
-      lines.push(entry.phases?(entry.unit?entry.unit+' · ':'')+'implementer · start-up = context at the first source read · edit@ = at the first edit · report@ = at the first own-socket write after the last edit · end = at the last response · minutes = loading/recon/implementation/finalization · ⚑ = review flags (listed below)':
+      const resumed=entry.segments.some(seg=>seg.kind==='follow_up')?' · a follow-up\'s carried = the context it already held when it arrived, src@ = at its first source read':'';
+      lines.push(entry.phases?(entry.unit?entry.unit+' · ':'')+'implementer · start-up = context at the first source read · edit@ = at the first edit · report@ = at the first own-socket write after the last edit · end = at the last response'+resumed+' · minutes = loading/recon/implementation/finalization · ⚑ = review flags (listed below)':
         (entry.role==='unknown'?'No role named in its records':ROLE_TITLE(entry.role))+': phases are not classified for this role yet; context at its first and last response and the wall clock only');
       for(const seg of entry.segments){if(seg.line)lines.push(seg.line);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
       return lines.join('\n');
@@ -1123,45 +1124,49 @@
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The row's telemetry, one more unit of its second line in the same gray: the latest job segment's oc_telemetry text (an implementer's start-up/edit@/report@/end KT, phase minutes and ⚑; another role's context first → last KT and minutes), full where the line is wide enough (data-fit, CSS container query) else the short chain (each stretch's minutes in brackets beside the moment it ended at), then its cuts (data-upto/data-after: the earlier moments' brackets go first, never the last), "so far" first while it may still change; hover (desktop) or a tap (phone) gives every segment, flag and note.,
+    //   comment=The row's telemetry, its own block under the times line in the same gray: one line per run (job segment: the fresh start, then each follow-up that resumed it, marked ↪), oldest first. An implementer run shows oc_telemetry's chain (each moment's KT with the minutes of the stretch that ended there in brackets, then ⚑); another role's run its context first → last KT and minutes. A long line wraps between moments, never inside one; "so far" leads the live run's line alone; hover (desktop) or a tap (phone) gives every run's long form, flag and note.,
     // ]
     function teleSpan(sid,busy) {
-      const entry=state.tele.get(sid),seg=entry?.segments?.at(-1);
-      if(!seg || typeof seg.full!=='string' || !seg.full)return null;
-      const live=seg.live===true || busy,mark=live?'so far · ':'',short=seg.short || seg.full;
-      const span=element('span',undefined,'session-tele');
-      span.append(element('span',mark+seg.full,'tele-full'),element('span',mark+short,'tele-short'));
-      if(short!==seg.full)span.dataset.fit=String(Math.min(120,Math.max(40,Math.ceil((mark+seg.full).length/10)*10)));
-      // Narrower still: each cut drops one more of the earlier moments' brackets. A variant hides at or below its own
-      // width in ch (data-upto) and the next one shows there (data-after), so the longest that fits is the one drawn.
-      let prev=span.lastChild;
-      for(const cut of Array.isArray(seg.cuts)?seg.cuts.filter(c=>typeof c==='string' && c):[]) {
-        prev.dataset.upto=String(Math.min(90,Math.max(30,Math.ceil(prev.textContent.length/5)*5)));
-        const next=element('span',mark+cut,'tele-cut');next.dataset.after=prev.dataset.upto;span.append(next);prev=next;
-      }
-      span.title=teleText(entry,live);
+      const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
+      const block=element('span',undefined,'session-tele');let live=false;
+      segs.forEach((seg,n)=>{
+        const text=[seg?.short,seg?.full].find(t=>typeof t==='string' && t);
+        if(!text)return;
+        const now=n===segs.length-1 && (seg.live===true || busy),resumed=seg.kind==='follow_up';live=live || now;
+        const run=element('span',undefined,'tele-run'+(resumed?' tele-resumed':''));run.dataset.run=String(seg.segment ?? n);
+        // Each moment (with the arrow after it) is one unit, so a line too long for the row wraps between moments.
+        const units=text.split(' → ');
+        units.forEach((unit,i)=>{
+          if(i)run.append(element('span',' '));
+          run.append(element('span',(i?'':(resumed?'↪ ':'')+(now?'so far · ':''))+unit+(i<units.length-1?' →':''),'tele-unit'));
+        });
+        block.append(run);
+      });
+      if(!block.children.length)return null;
+      block.title=teleText(entry,live);
       if(sidebarOnly){
-        span.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
-        pressable(span,()=>{if(state.teleOpen.has(sid))state.teleOpen.delete(sid);else state.teleOpen.add(sid);inventory();});
+        block.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
+        pressable(block,()=>{if(state.teleOpen.has(sid))state.teleOpen.delete(sid);else state.teleOpen.add(sid);inventory();});
       }
-      return span;
+      return block;
     }
     // The plain-words key to the rows' telemetry, in each page's "list info" block (desktop sidebar and phone Programs).
     // A paragraph is a string or a list of runs; a run is a string or [tag, text] (b, code).
     const TELE_KEY=[
       ['h','Key to the telemetry data'],
-      ['p','The line at the end of each session\'s second row shows how much the agent was holding in its memory (its context) at four moments of its job, in thousands of tokens (KT), and how long each stretch took.'],
+      ['p','The gray lines under each session\'s times show how much the agent was holding in its memory (its context) at four moments of its job, in thousands of tokens (KT), and how long each stretch took.'],
+      ['p',[['b','Each run gets its own line'],', oldest first. An agent resumed with a follow-up message gets one more line per follow-up, marked ↪: the four moments of that run alone, its first bracket the time from the follow-up\'s arrival to its first read of the code.']],
       ['h','The four numbers, in order:'],
       ['ol',[['Start-up:',' the context when the agent first read source code. Everything before this was loading: its instructions, the job and its materials.'],
         ['First edit:',' the context when it first changed the code (or, for a writing job, the page it is producing).'],
         ['Report:',' the context when it started writing its report, after its last edit.'],
         ['End:',' the context at its last reply.']]],
-      ['p',[['b','The minutes in brackets'],' say how long the stretch leading up to that moment took: before the first number, loading; before the second, reading the code; before the third, making the changes; before the last, writing the report. A minute value of 0 means under half a minute. On a narrow screen the earlier brackets are left out first; the last one always stays.']],
-      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its line starts with "so far"), or not at all (an agent that never edited, or never wrote a report).']],
+      ['p',[['b','The minutes in brackets'],' say how long the stretch leading up to that moment took: before the first number, loading; before the second, reading the code; before the third, making the changes; before the last, writing the report. A minute value of 0 means under half a minute.']],
+      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its latest line says "so far"), or not at all (an agent that never edited, or never wrote a report).']],
       ['p',[['b','When a moment never happened'],', the stretch before it had no end of its own, so its time runs on to the next moment that did happen. For example ',['code','62 (0) → — → — → 186 KT (11 min)'],': the agent read code from 62 KT and never edited or reported, so those 11 minutes are reading time up to its last reply at 186 KT.']],
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
-      ['p',[['b','The long form'],' (wider screens) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on. A follow-up job in the same session shows ',['code','carried'],' instead of start-up: the context it already held when the follow-up arrived.']],
-      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],': the context at their first and last reply, and how long they ran. Their phases are not measured yet.']]];
+      ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
+      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet.']]];
     function teleKey() {
       const box=$('telemetry-key');if(!box || box.children?.length)return;
       const runs=(node,parts)=>{for(const part of typeof parts==='string'?[parts]:parts)node.append(typeof part==='string'?element('span',part):element(part[0],part[1]));return node;};
@@ -1180,7 +1185,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times, then its telemetry: teleSpan). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
+    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times; its telemetry under them, one line per run: teleSpan). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
@@ -1193,20 +1198,20 @@
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
       meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status'));
-      // Its telemetry last on the line; its own first and latest turn before it, once read (the same read as the hover).
+      // Its own first and latest turn last on the line, once read (the same read as the hover); its telemetry under it.
       teleWant(r.id);
-      const tele=teleSpan(r.id,entry.own!=='quiet'),teleGap=tele?element('span',' '):null;
-      if(tele)meta.append(teleGap,tele);
+      const tele=teleSpan(r.id,entry.own!=='quiet');
       let shown=null;
       const showTimes=()=>{
         const t=state.ocTurns.get(r.id),d=t && t.sig===ocTurnSig(r) && !t.error?t.data:null;
         const times=d?rowTimes(d.firstAt,d.lastAt,ocTurnLine(r)):null;
         for(const node of shown || [])node.remove();
         shown=times?[element('span',' '),times]:null;
-        meta.classList.toggle('meta-times',!!times || !!tele);for(const node of shown || [])meta.insertBefore(node,teleGap);
+        meta.classList.toggle('meta-times',!!times);for(const node of shown || [])meta.append(node);
       };
       showTimes();
       button.append(meta);
+      if(tele)button.append(tele);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
       const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
@@ -1422,11 +1427,11 @@
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
         const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
-        // A tree row's telemetry (oc.sh telemetry), last on the same line.
+        // A tree row's telemetry (oc.sh telemetry) on its own lines under that one, one line per run.
         const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
         if(treeRow)teleWant(row.executionId);
-        if(tele){meta.classList.add('meta-times');meta.append(element('span',' '),tele);}
         open.append(meta);
+        if(tele)open.append(tele);
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
         if(background && !ended(row))open.append(element('span','◌ '+background+' in background','session-bg'));

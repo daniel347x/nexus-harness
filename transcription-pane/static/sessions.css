@@ -283,37 +283,12 @@ body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-progr
 .session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
 .session-times > .times-part { white-space:nowrap; }
 .child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
-/* Telemetry (oc.sh telemetry) is the line's last unit, in its gray: one line, moved down whole like the times. The
-   full cut-down text where the line is at least data-fit characters wide (its length, rounded up to tens), else the
-   short chain; past that a clean cut. On the phone a tap on it opens the whole account (.tele-detail) under the row. */
-.session-item .session-meta { container:session-meta / inline-size; }
-.session-meta > .session-tele { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; font-variant-numeric:tabular-nums; }
-.session-tele > .tele-short { display:none; }
-@container session-meta (max-width:40ch) { .session-tele[data-fit="40"] > .tele-full { display:none; } .session-tele[data-fit="40"] > .tele-short { display:inline; } }
-@container session-meta (max-width:50ch) { .session-tele[data-fit="50"] > .tele-full { display:none; } .session-tele[data-fit="50"] > .tele-short { display:inline; } }
-@container session-meta (max-width:60ch) { .session-tele[data-fit="60"] > .tele-full { display:none; } .session-tele[data-fit="60"] > .tele-short { display:inline; } }
-@container session-meta (max-width:70ch) { .session-tele[data-fit="70"] > .tele-full { display:none; } .session-tele[data-fit="70"] > .tele-short { display:inline; } }
-@container session-meta (max-width:80ch) { .session-tele[data-fit="80"] > .tele-full { display:none; } .session-tele[data-fit="80"] > .tele-short { display:inline; } }
-@container session-meta (max-width:90ch) { .session-tele[data-fit="90"] > .tele-full { display:none; } .session-tele[data-fit="90"] > .tele-short { display:inline; } }
-@container session-meta (max-width:100ch) { .session-tele[data-fit="100"] > .tele-full { display:none; } .session-tele[data-fit="100"] > .tele-short { display:inline; } }
-@container session-meta (max-width:110ch) { .session-tele[data-fit="110"] > .tele-full { display:none; } .session-tele[data-fit="110"] > .tele-short { display:inline; } }
-@container session-meta (max-width:120ch) { .session-tele[data-fit="120"] > .tele-full { display:none; } .session-tele[data-fit="120"] > .tele-short { display:inline; } }
-/* Narrower still (the phone): the short chain's cuts drop the earlier moments' minute brackets first, never the last.
-   A variant hides at or below its own width (data-upto, ch) and the next shows there (data-after): the longest that fits. */
-.session-tele > .tele-cut { display:none; }
-@container session-meta (max-width:30ch) { .session-tele > [data-after="30"] { display:inline; } .session-tele > [data-upto="30"][data-upto] { display:none; } }
-@container session-meta (max-width:35ch) { .session-tele > [data-after="35"] { display:inline; } .session-tele > [data-upto="35"][data-upto] { display:none; } }
-@container session-meta (max-width:40ch) { .session-tele > [data-after="40"] { display:inline; } .session-tele > [data-upto="40"][data-upto] { display:none; } }
-@container session-meta (max-width:45ch) { .session-tele > [data-after="45"] { display:inline; } .session-tele > [data-upto="45"][data-upto] { display:none; } }
-@container session-meta (max-width:50ch) { .session-tele > [data-after="50"] { display:inline; } .session-tele > [data-upto="50"][data-upto] { display:none; } }
-@container session-meta (max-width:55ch) { .session-tele > [data-after="55"] { display:inline; } .session-tele > [data-upto="55"][data-upto] { display:none; } }
-@container session-meta (max-width:60ch) { .session-tele > [data-after="60"] { display:inline; } .session-tele > [data-upto="60"][data-upto] { display:none; } }
-@container session-meta (max-width:65ch) { .session-tele > [data-after="65"] { display:inline; } .session-tele > [data-upto="65"][data-upto] { display:none; } }
-@container session-meta (max-width:70ch) { .session-tele > [data-after="70"] { display:inline; } .session-tele > [data-upto="70"][data-upto] { display:none; } }
-@container session-meta (max-width:75ch) { .session-tele > [data-after="75"] { display:inline; } .session-tele > [data-upto="75"][data-upto] { display:none; } }
-@container session-meta (max-width:80ch) { .session-tele > [data-after="80"] { display:inline; } .session-tele > [data-upto="80"][data-upto] { display:none; } }
-@container session-meta (max-width:85ch) { .session-tele > [data-after="85"] { display:inline; } .session-tele > [data-upto="85"][data-upto] { display:none; } }
-@container session-meta (max-width:90ch) { .session-tele > [data-after="90"] { display:inline; } .session-tele > [data-upto="90"][data-upto] { display:none; } }
+/* Telemetry (oc.sh telemetry) has its own lines under the times line, in the same gray and size: one line per run
+   (the fresh start, then each follow-up that resumed it, ↪), oldest first. A line too long for the row wraps between
+   its moments, never inside one, its continuation indented. On the phone a tap opens the whole account (.tele-detail). */
+.session-item .session-tele { display:block; color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; font-variant-numeric:tabular-nums; }
+.session-tele > .tele-run { display:block; padding-left:1.5em; text-indent:-1.5em; }
+.tele-run > .tele-unit { white-space:nowrap; }
 .tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }

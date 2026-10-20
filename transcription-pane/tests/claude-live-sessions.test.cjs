@@ -1074,7 +1074,7 @@ test('Dan: an OpenCode row reads its turn times once when first drawn, cached wh
 const teleSeg=(full,short=full,over={})=>({key:'k#0',segment:0,kind:'fresh',label:'fresh',full,short,line:'fresh · '+full,flags:[],notes:[],live:false,...over});
 const teleEntry=(sid,segments,over={})=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role:'IMPLEMENTER',roleSource:'title',phases:true,unit:'U01',lastT:1,segments,...over});
 const teleAnswer=sessions=>({schemaVersion:1,backend:'telemetry',status:'complete',program:'[ap:TELEM1]',asOf:1,sessions});
-const IMPL_FULL='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',IMPL_SHORT='50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min';
+const IMPL_FULL='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',IMPL_SHORT='50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2';
 function teleProgram(answer,opts={}) {
   const facts={status:'complete',records:4,models:['claude-opus-5-5'],levels:['high'],modelsComplete:true,levelsComplete:true,firstAt:at('2026-10-15T23:00:00Z'),lastAt:at('2026-10-16T01:00:00Z')};
   const c=cond(1,'TELEM1',1,{turnFacts:facts});
@@ -1086,21 +1086,24 @@ function teleProgram(answer,opts={}) {
   f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TELEM1',true);
   return {f,c,oc,setSeat:x=>{s={...s,...x};},row:label=>sidebarItems(f).find(n=>n.textContent.includes(label))};
 }
-test('Dan: every program-tree row shows its telemetry last on its times line, in the same gray: an implementer\'s CLI fields (full / short chain by width), another role\'s context and wall clock; one read per program, again only when its rows move',async()=>{
+const runsOf=tele=>find(tele,'tele-run').map(n=>n.textContent);
+test('Dan: every program-tree row shows its telemetry on its own line under the times line, in the same gray: an implementer\'s chain with every bracket, another role\'s context and wall clock; one read per program, again only when its rows move',async()=>{
   const sessions={[cc(1)]:teleEntry(cc(1),[teleSeg('context 35.6 → 522 KT · 126 min')],{role:'CONDUCTOR',roleSource:'listed',phases:false,unit:null}),
     [cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})])};
   const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
   await f.api.list();await f.api.ocList();await f.flush();await f.flush();await f.flush();
    assert.deepEqual(f.teleRequests,['/api/telemetry?program=TELEM1'],'one read for the whole program');
   const meta=label=>find(p.row(label),'session-meta').at(-1);
-   assert.deepEqual(meta('U01').children.map(n=>n.className),['backend-chip','meta-status','session-models',undefined,'session-times',undefined,'session-tele'],'status, models, times, then the telemetry: each its own wrap unit');
-  const tele=find(meta('U01'),'session-tele')[0];
-   assert.equal(find(tele,'tele-full')[0].textContent,IMPL_FULL);assert.equal(find(tele,'tele-short')[0].textContent,IMPL_SHORT);
-   assert.equal(tele.dataset.fit,'90','its full length in tens of characters picks the width where the full text shows');
+   assert.deepEqual(meta('U01').children.map(n=>n.className),['backend-chip','meta-status','session-models',undefined,'session-times'],'the times line stays as it was: status, models, times');
+  const tele=find(p.row('U01'),'session-tele')[0],open=meta('U01').parentNode;
+   assert.equal(tele.parentNode,open,'inside the row\'s anchored element');assert.equal(open.children.indexOf(tele),open.children.indexOf(meta('U01'))+1,'directly under the times line');
+   assert.deepEqual(runsOf(tele),[IMPL_SHORT],'a session run once: one line, every bracket');
+   assert.deepEqual(find(tele,'tele-unit').map(n=>n.textContent),['50.3 (0) →','57.2 (0) →','427 (96) →','481 KT (14 min) ⚑2'],'it wraps between moments, never inside one');
+   assert.equal(tele.dataset.fit,undefined);assert.equal(find(tele,'tele-full').length+find(tele,'tele-short').length+find(tele,'tele-cut').length,0,'no width variants');
    assert.match(tele.title,/^Telemetry · oc\.sh telemetry --sid cc-00000002.* · context in KT \(kilo-tokens\)\nU01 · implementer · start-up = context at the first source read/);
    assert.match(tele.title,/\nfresh · start-up 50\.3 KT.*\n  ⚑ the first source read rests on shell parsing at #4 \(shell read x\.py\)\n  ⚑ 2 report write\(s\) before the last file edit$/);
   const conductor=find(find(f.el('sessions-list'),'session-item').find(n=>find(n,'session-tele').length && !n.textContent.includes('U01')),'session-tele')[0];
-   assert.equal(find(conductor,'tele-full')[0].textContent,'context 35.6 → 522 KT · 126 min');assert.equal(conductor.dataset.fit,undefined,'one length: nothing to swap');
+   assert.deepEqual(runsOf(conductor),['context 35.6 → 522 KT · 126 min']);
    assert.match(conductor.title,/\nConductor: phases are not classified for this role yet; context at its first and last response and the wall clock only\n/);
   // Not in its answer: no telemetry, never a placeholder.
    assert.equal(find(find(f.el('sessions-list'),'oc-item')[0],'session-tele').length,0);
@@ -1112,32 +1115,48 @@ test('Dan: every program-tree row shows its telemetry last on its times line, in
    assert.equal(f.teleRequests.length,2,'its stamps moved: read again');
   f.setNow(Date.parse('2026-10-16T02:00:30Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,2,'nothing moved, nothing active: no read');
 });
-test('Dan: a live row says "so far" first; an OpenCode row keeps its times before its telemetry; computing asks again in 5 s, a failure in 30 s and shows nothing new',async()=>{
+test('Dan: one telemetry line per run, oldest first: a session resumed twice shows three, each resume marked ↪ with its own moments (never "carried"), "so far" on the live run alone; other roles the same, their context per run',async()=>{
+  const fu=(n,full,short,over={})=>teleSeg(full,short,{key:'k#'+n,segment:n,kind:'follow_up',label:'+'+n+' follow-up',line:'+'+n+' follow-up · '+full,...over});
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg('start-up 157 KT · edit@186 KT · report@264 KT · end 274 KT · 1/1/17/3 min · ⚑0','157 (1) → 186 (1) → 264 (17) → 274 KT (3 min) ⚑0'),
+      fu(1,'carried 274 KT · src@281 KT · edit@281 KT · report@405 KT · end 425 KT · 5/0/59/5 min · ⚑1','281 (5) → 281 (0) → 405 (59) → 425 KT (5 min) ⚑1',{flags:['a flag on the second run']}),
+      fu(2,'carried 425 KT · src@431 KT · edit@— · report@— · end 443 KT · 6/2/—/— min · ⚑0','431 (6) → — → — → 443 KT (2 min) ⚑0',{live:true})]),
+    [cc(1)]:teleEntry(cc(1),[teleSeg('context 35.6 → 212 KT · 48 min'),fu(1,'context 212 → 240 KT · 9 min','context 212 → 240 KT · 9 min')],{role:'CONDUCTOR',roleSource:'listed',phases:false,unit:null})};
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.flush();await f.flush();await f.flush();
+  const tele=find(p.row('U01'),'session-tele')[0];
+   assert.deepEqual(runsOf(tele),['157 (1) → 186 (1) → 264 (17) → 274 KT (3 min) ⚑0','↪ 281 (5) → 281 (0) → 405 (59) → 425 KT (5 min) ⚑1','↪ so far · 431 (6) → — → — → 443 KT (2 min) ⚑0']);
+   assert.deepEqual(find(tele,'tele-run').map(n=>n.dataset.run),['0','1','2'],'stable keys per run');
+   assert.ok(!tele.textContent.includes('carried'),'no carried on the row');
+   assert.match(tele.title,/a follow-up's carried = the context it already held when it arrived, src@ = at its first source read/);
+   assert.match(tele.title,/\nfresh · start-up 157 KT.*\n\+1 follow-up · carried 274 KT.*\n  ⚑ a flag on the second run\n\+2 follow-up · carried 425 KT/,'the long forms stay in the detail');
+  const conductor=find(find(f.el('sessions-list'),'session-item').find(n=>find(n,'session-tele').length && !n.textContent.includes('U01')),'session-tele')[0];
+   assert.deepEqual(runsOf(conductor),['context 35.6 → 212 KT · 48 min','↪ context 212 → 240 KT · 9 min']);
+});
+test('Dan: a live row says "so far" first; an OpenCode row keeps its times on its second line and its telemetry under it; computing asks again in 5 s, a failure in 30 s and shows nothing new',async()=>{
   let mode='computing';const ocId='ses_tele1xxxxx';
-  const live={[ocId]:teleEntry(ocId,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min',{live:true})])};
+  const live={[ocId]:teleEntry(ocId,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{live:true})])};
   const p=teleProgram(()=>mode==='computing'?{schemaVersion:1,backend:'telemetry',status:'computing',sessions:{},computing:['program']}:mode==='fail'?{schemaVersion:1,backend:'telemetry',status:'unavailable',error:'boom',sessions:{}}:teleAnswer(live)),f=p.f;
   await f.api.list();await f.api.ocList();await f.flush();await f.flush();
    assert.equal(find(f.el('sessions-list'),'session-tele').length,0,'computing: nothing yet');
   f.setNow(Date.parse('2026-10-16T02:00:04Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,1);
   mode='done';f.setNow(Date.parse('2026-10-16T02:00:06Z'));f.api.inventory();await f.flush();await f.flush();await f.flush();
    assert.equal(f.teleRequests.length,2,'computing: asked again after 5 s');
-  const oc=find(f.el('sessions-list'),'oc-item')[0],meta=find(oc,'session-meta')[0];
-   assert.deepEqual(meta.children.map(n=>n.className).slice(1),['meta-status',undefined,'session-times',undefined,'session-tele'],'the times keep their place before the telemetry');
-   assert.equal(find(meta,'tele-full')[0].textContent,'so far · start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0');
-   assert.equal(find(meta,'tele-short')[0].textContent,'so far · 61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min');
-   assert.equal(find(meta,'session-tele')[0].dataset.fit,'80','"so far" counts toward the width it needs');
+  const oc=find(f.el('sessions-list'),'oc-item')[0],meta=find(oc,'session-meta')[0],tele=find(oc,'session-tele')[0];
+   assert.deepEqual(meta.children.map(n=>n.className).slice(1),['meta-status',undefined,'session-times'],'the times line stays as it was');
+   assert.equal(tele.parentNode,meta.parentNode);assert.equal(meta.parentNode.children.indexOf(tele),meta.parentNode.children.indexOf(meta)+1,'the telemetry directly under it');
+   assert.deepEqual(runsOf(tele),['so far · 61.2 (1) → — → — → 120 KT (2 min) ⚑0']);
   mode='fail';p.setSeat({turnFacts:{...p.c.turnFacts,lastAt:at('2026-10-16T01:59:00Z')}});f.setNow(Date.parse('2026-10-16T02:00:12Z'));await f.api.list();await f.flush();await f.flush();
-   assert.equal(f.teleRequests.length,3);assert.equal(find(meta.parentNode?find(f.el('sessions-list'),'oc-item')[0]:oc,'session-tele').length,1,'a failure keeps the last numbers');
+   assert.equal(f.teleRequests.length,3);assert.equal(find(find(f.el('sessions-list'),'oc-item')[0],'session-tele').length,1,'a failure keeps the last numbers');
   f.setNow(Date.parse('2026-10-16T02:00:30Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,3,'no retry within 30 s of a failure');
   f.setNow(Date.parse('2026-10-16T02:00:43Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,4,'retried after 30 s');
 });
-test('Dan, phone Programs: the telemetry stays one line (full or short by width) and a tap on it opens its whole account under the row, a second tap closes it',async()=>{
+test('Dan, phone Programs: one telemetry line per run under the times, and a tap on it opens its whole account under the row, a second tap closes it',async()=>{
   const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{notes:['no source read before the first edit (source recon phase empty)']}),
-    teleSeg('carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0','carried 481 · 490 → — → — → 500 KT ⚑0 · 1/—/—/— min',{key:'k#1',segment:1,kind:'follow_up',label:'+1 follow-up',line:'+1 follow-up · carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0'})])};
+    teleSeg('carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0','490 (1) → — → — → 500 KT (0 min) ⚑0',{key:'k#1',segment:1,kind:'follow_up',label:'+1 follow-up',line:'+1 follow-up · carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0'})])};
   const p=teleProgram(()=>teleAnswer(sessions),{sidebarOnly:true}),f=p.f;
   await f.api.list();await f.flush();await f.flush();await f.flush();
   const tele=()=>find(p.row('U01'),'session-tele')[0];
-   assert.equal(find(tele(),'tele-full')[0].textContent,'carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0','the latest job segment');
+   assert.deepEqual(runsOf(tele()),[IMPL_SHORT,'↪ 490 (1) → — → — → 500 KT (0 min) ⚑0'],'both runs, oldest first');
    assert.equal(tele().attributes.role,'button');assert.equal(tele().attributes['aria-expanded'],'false');
   tele().onclick({stopPropagation(){}});
   const detail=find(p.row('U01'),'tele-detail')[0];

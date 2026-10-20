@@ -176,12 +176,15 @@
       else if(u.pathname==='/api/claude/subagents')data=env({sessionRef:u.searchParams.get('sessionRef'),sessions:[],hasMore:false,status:'complete'});
       else if(u.pathname==='/api/telemetry'){
         // oc.sh telemetry as the pane server answers it: an implementer's phases, every other role's context and wall clock.
-        const seg=(full,short,live=false,flags=[])=>({key:'k#0',segment:0,kind:'fresh',label:'fresh',full,short:short||full,line:'fresh · '+full,flags,notes:[],live});
-        const entry=(sid,role,phases,s)=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role,roleSource:'title',phases,unit:phases?'U02':null,lastT:now*1000,segments:[s]});
+        const seg=(full,short,live=false,flags=[],n=0)=>({key:'k#'+n,segment:n,kind:n?'follow_up':'fresh',label:n?'+'+n+' follow-up':'fresh',full,short:short||full,line:(n?'+'+n+' follow-up':'fresh')+' · '+full,flags,notes:[],live});
+        const entry=(sid,role,phases,...s)=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role,roleSource:'title',phases,unit:phases?'U02':null,lastT:now*1000,segments:s});
+        // One run per row, except the busy worker: a fresh start resumed twice, three lines, the live one last.
         const all={['cc-'+id(3)]:entry('cc-'+id(3),'CONDUCTOR',false,seg('context 35.6 → 212 KT · 48 min',null,true)),
-          ['cc-'+id(4)]:entry('cc-'+id(4),'IMPLEMENTER',true,seg('start-up 61.2 KT · edit@96.4 KT · report@— · end 186 KT · 1/3/18/— min · ⚑0','61.2 → 96.4 → — → 186 KT ⚑0 · 1/3/18/— min',true)),
+          ['cc-'+id(4)]:entry('cc-'+id(4),'IMPLEMENTER',true,seg('start-up 157 KT · edit@186 KT · report@264 KT · end 274 KT · 1/1/17/3 min · ⚑0','157 (1) → 186 (1) → 264 (17) → 274 KT (3 min) ⚑0'),
+            seg('carried 274 KT · src@281 KT · edit@281 KT · report@405 KT · end 425 KT · 5/0/59/5 min · ⚑1','281 (5) → 281 (0) → 405 (59) → 425 KT (5 min) ⚑1',false,['2 report write(s) before the last file edit (first #96)'],1),
+            seg('carried 425 KT · src@431 KT · edit@443 KT · report@— · end 486 KT · 6/2/18/— min · ⚑0','431 (6) → 443 (2) → — → 486 KT (18 min) ⚑0',true,[],2)),
           ['cc-'+id(5)]:entry('cc-'+id(5),'HELPER',false,seg('context 18.4 → 96.2 KT · 9 min',null,true)),
-          ['cc-'+id(8)]:entry('cc-'+id(8),'IMPLEMENTER',true,seg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2','50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min',false,
+          ['cc-'+id(8)]:entry('cc-'+id(8),'IMPLEMENTER',true,seg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2','50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',false,
             ['the first source read rests on shell parsing at #4 (shell read sessions.js)','2 report write(s) before the last file edit (first #96)'])),
           ['cc-'+id(9)]:entry('cc-'+id(9),'HELPER',false,seg('context 18.1 → 270 KT · 9 min')),
           ['cc-'+id(7)]:entry('cc-'+id(7),'unknown',false,seg('context 29.4 → 141 KT · 35 min')),
