@@ -8,9 +8,9 @@
   const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,manifest,reading,refineView,previews,records,desktop]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
-      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js'].map(read));
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -29,6 +29,8 @@
           thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'THINKING_SECRET <script>not markup<\/script>'},{blockIndex:1,availability:'omitted',streaming:false,text:''}]}),
         event(13,'task','TASK_SECRET'),event(14,'result','RESULT_SECRET'),event(15,'assistant','Final **answer** after the tools.')],eventQueue:[],failStorage:null,clipboardWrites:[],
       readouts:{},contextReads:[],usageReads:[],usage:null,launches:[],
+      // Native model/thinking controls: the host's applied readback, its control receipts and what was saved before each POST.
+      effective:{model:'claude-opus-5-5',effort:'high'},controlMode:'applied',controlReceipts:new Map(),controlReceiptReads:[],controlSaved:[],controlRefusal:null,
       // ＋ New Manager: the host lists a fresh launch at once, still starting and with no message yet.
       newRow:(uuid,name)=>({...row(uuid,name,'2026-10-19T04:00:00Z','pending'),state:'initializing',capabilities:{nativeInput:false,controls:false,reconnect:false}})};
     const mock=`
@@ -56,7 +58,8 @@
       const target=q=>managers().find(t=>t.executionId===q.executionId);
       const identity=q=>env({targetRef:q.targetRef,executionId:q.executionId,generation:Number(q.generation),uuid:target(q)?.uuid,source:'host',role:'Manager'});
       const live=q=>({...identity(q),capabilities:target(q).capabilities,lifecycle:target(q).lifecycle,
-        liveState:{...fixture.live,settings_mismatch:fixture.hold,settings_unverified:fixture.unverified||false}});
+        liveState:{...fixture.live,settings_mismatch:fixture.hold,settings_unverified:fixture.unverified||false,
+          controls_effective:{...fixture.effective},setting_control_state:'applied',setting_control_pending:false}});
       window.fetch=async(url,options={})=>{
         url=String(url);fixture.requests.push([url,options.method||'GET']);
         if(url==='https://openrouter.ai/api/v1/chat/completions'){
@@ -125,9 +128,23 @@
         }else if(u.pathname==='/api/claude/receipt'){
           const r=fixture.receipts.get(q.messageUuid);
           data={...identity(q),receipt:fixture.receiptMode==='null'?null:fixture.receiptMode==='mismatch'?{...r,original:'WRONG'}:{...r,acknowledged:true,completed:true}};
-        }else if(u.pathname==='/api/claude/control'){
+        }else if(u.pathname==='/api/claude/control'&&body.operation==='get_settings'){
           fixture.controls.push(body);fixture.hold=false;
           data={...identity(body),settingsReadback:{applied:true,model:'claude-opus-5-5',effort:'medium',blocks_send:false}};
+        }else if(u.pathname==='/api/claude/control'){
+          fixture.controls.push(body);
+          const saved=JSON.parse(fixture.store.get('pane_m_v1:control:'+body.executionId)||'null');
+          fixture.controlSaved.push(saved?.requestId===body.requestId&&saved.operation===body.operation);
+          if(fixture.controlRefusal)return new Response(JSON.stringify(env({status:'refused',error:fixture.controlRefusal})),{status:409});
+          const applied=fixture.controlMode==='applied';
+          if(applied){if(body.operation==='set_model')fixture.effective.model=body.model;else fixture.effective.effort=body.effort;}
+          const receipt={request_id:body.requestId,execution_id:body.executionId,generation:body.generation,operation:body.operation,
+            state:applied?'applied':'pending',applied,effective:{...fixture.effective},disclosure:'fixture native readback'};
+          fixture.controlReceipts.set(body.requestId,receipt);
+          if(fixture.controlMode==='lost')throw new Error('fixture lost control reply');
+          data={...identity(body),controlReceipt:receipt};
+        }else if(u.pathname==='/api/claude/control-receipt'){
+          fixture.controlReceiptReads.push(q.requestId);data={...identity(q),controlReceipt:fixture.controlReceipts.get(q.requestId)||null};
         }else throw new Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -603,6 +620,94 @@
     await api.send();check('Send after Re-check succeeds and clears exact draft',box.value==='');
     edit('Storage failure keeps me.');phoneFixture.failStorage=(op,key)=>op==='set'&&key.startsWith('pane_m_v1:send:');const storageSends=phoneFixture.posts.length;await api.send();phoneFixture.failStorage=null;
     check('failed journal persistence prevents every Send POST',phoneFixture.posts.length===storageSends&&box.value==='Storage failure keeps me.');
+
+    // Press and hold a Manager chip: its model and thinking, applied as the desktop applies them.
+    const t_chipOf=id=>[...el('managers').children].find(n=>n.dataset.executionId===id);let tuneSheet=el('tune'),tuneApply=el('tune-apply');
+    const t_hold=async(chip,{move=0,ms=600}={})=>{const r=chip.getBoundingClientRect(),x=r.left+12,y=r.top+8;
+      const P=(type,dx=0)=>chip.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,isPrimary:true,button:0,pointerType:'touch',clientX:x+dx,clientY:y}));
+      P('pointerdown');if(move)P('pointermove',move);await sleep(ms);P(move?'pointercancel':'pointerup',move);if(!move)chip.click();await sleep(20);};
+    const t_tuneRead=()=>until(()=>api.state.tune&&!api.state.tune.reading&&api.state.tune.data);
+    const t_refreshTune=async()=>{await until(()=>!api.state.tune.reading);api.state.tune.next=0;await api.readTune();};
+    const t_pick=(group,value)=>[...el(group).children].find(b=>b.dataset.value===value).click();
+    const t_checked=group=>[...el(group).children].find(b=>b.getAttribute('aria-checked')==='true')?.dataset.value;
+    const t_current=group=>[...el(group).children].find(b=>b.dataset.current==='true')?.dataset.value;
+    const t_parsed=new DOMParser().parseFromString(desktop,'text/html'),t_values=(doc,sel)=>[...doc.querySelectorAll(sel)].map(n=>n.value||n.dataset.value).join('|');
+    check('the tuneSheet offers exactly the desktop’s model and thinking lists (index.html)',t_values(t_parsed,'#claude-model option')===t_values(d,'#m-tune-models button')&&
+      t_values(t_parsed,'#claude-effort option')===t_values(d,'#m-tune-efforts button')&&tuneSheet.hidden);
+    const t_chipA=t_chipOf(A.executionId),t_chipB=t_chipOf(B.executionId),t_revision=api.state.selectionRevision,t_postsBeforeTune=phoneFixture.posts.length;
+    check('the chips allow no text selection or iOS callout, and say they can be held',w.getComputedStyle(t_chipA).userSelect==='none'&&t_chipA.title.includes('press and hold'));
+    await t_hold(t_chipB,{move:30});
+    check('a finger that moves (scrolling the chip strip) cancels the t_hold: no tuneSheet, no selection',tuneSheet.hidden&&api.state.selected===A.executionId&&api.state.selectionRevision===t_revision);
+    await t_hold(t_chipB);await t_tuneRead();
+    check('press and t_hold on another Manager opens its tuneSheet without selecting it; the tap after the t_hold is swallowed ['+el('tune-now').textContent+']',
+      !tuneSheet.hidden&&api.state.selected===A.executionId&&api.state.selectionRevision===t_revision&&el('tune-for').textContent==='Sleeping Manager'&&
+      el('tune-now').textContent==='Opus 5.5 · thinking high · applied'&&t_checked('tune-efforts')==='high'&&t_current('tune-efforts')==='high'&&
+      t_checked('tune-models')==='claude-opus-5-5'&&el('tune-model-name').textContent==='Opus 5.5'&&!el('tune-model-box').open&&
+      tuneApply.disabled&&tuneApply.textContent==='Nothing to apply'&&d.body.classList.contains('m-tune-open'));
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    const t_escaped=tuneSheet.hidden&&!api.state.tune;
+    const t_r0=t_chipB.getBoundingClientRect();t_chipB.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,isPrimary:true,button:0,pointerType:'touch',clientX:t_r0.left+12,clientY:t_r0.top+8}));
+    t_chipB.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,isPrimary:true,button:0,pointerType:'touch'}));t_chipB.click();
+    await until(()=>api.state.selected===B.executionId);
+    check('Escape closes the tuneSheet; the next ordinary tap selects as before',t_escaped&&api.state.selected===B.executionId);
+    await api.selectManager(A.executionId);
+    const t_menu=new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true});t_chipA.dispatchEvent(t_menu);await t_tuneRead();
+    check('a contextmenu (right-click, Android long-press) is suppressed and opens the tuneSheet too',t_menu.defaultPrevented&&!tuneSheet.hidden&&el('tune-for').textContent==='Newest Manager');
+    t_pick('tune-efforts','xhigh');
+    check('choosing a thinking level offers Apply for exactly that',t_checked('tune-efforts')==='xhigh'&&t_current('tune-efforts')==='high'&&!tuneApply.disabled&&tuneApply.textContent==='Apply thinking · xhigh');
+    let t_controlsBefore=phoneFixture.controls.length;
+    await click('tune-apply',()=>!api.state.tune.busy&&phoneFixture.controls.length===t_controlsBefore+1);await until(()=>el('tune-now').textContent.includes('xhigh'));
+    let t_sent=phoneFixture.controls.at(-1);
+    check('Apply posts the desktop’s exact apply_effort control once, its requestId saved and read back first; applied only from the readback ['+el('tune-status').textContent+']',
+      Object.keys(t_sent).sort().join('|')==='backend|effort|executionId|generation|operation|requestId|schemaVersion|targetRef'&&t_sent.operation==='apply_effort'&&t_sent.effort==='xhigh'&&
+      t_sent.executionId===A.executionId&&t_sent.targetRef===api.state.target.targetRef&&t_sent.generation===api.state.target.generation&&/^[0-9a-f-]{36}$/.test(t_sent.requestId)&&
+      phoneFixture.controlSaved.at(-1)===true&&el('tune-status').textContent.startsWith('Thinking xhigh applied and verified')&&
+      el('tune-now').textContent==='Opus 5.5 · thinking xhigh · applied'&&t_current('tune-efforts')==='xhigh'&&tuneApply.textContent==='Nothing to apply'&&
+      phoneFixture.posts.length===t_postsBeforeTune&&api.state.selectionRevision===t_revision+2);
+    // The tuneSheet's last read said idle; the fresh read at Apply finds the Manager busy: nothing is posted.
+    t_pick('tune-efforts','max');phoneFixture.live={native_session_state:'running',primary_turn_open:true};t_controlsBefore=phoneFixture.controls.length;
+    await click('tune-apply',()=>!api.state.tune.busy&&el('tune-status').textContent.startsWith('Not submitted'));await t_tuneRead();
+    check('a Manager busy with its own turn is refused as on the desktop: nothing posted, try again when it finishes',phoneFixture.controls.length===t_controlsBefore&&
+      el('tune-status').textContent.includes('busy')&&el('tune-status').dataset.error==='true'&&el('tune-note').textContent.startsWith('Working on its own turn')&&tuneApply.disabled);
+    phoneFixture.live={native_session_state:'idle',primary_turn_open:false};await t_refreshTune();
+    phoneFixture.controlMode='pending';t_pick('tune-efforts','medium');t_controlsBefore=phoneFixture.controls.length;
+    await click('tune-apply',()=>!api.state.tune.busy&&phoneFixture.controls.length===t_controlsBefore+1);
+    check('a pending setter is never called applied: the readback still shows the old level, the choice stays as requested and Apply waits ['+el('tune-status').textContent+']',
+      el('tune-status').textContent.startsWith('Thinking medium requested · waiting for Claude Code’s applied readback')&&t_checked('tune-efforts')==='medium'&&
+      t_current('tune-efforts')==='xhigh'&&el('tune-now').textContent.includes('thinking xhigh')&&tuneApply.disabled&&el('tune-note').textContent.startsWith('The last change is still waiting'));
+    const t_pendingId=phoneFixture.controls.at(-1).requestId;
+    Object.assign(phoneFixture.controlReceipts.get(t_pendingId),{state:'applied',applied:true,effective:{model:'claude-opus-5-5',effort:'medium'}});phoneFixture.effective.effort='medium';
+    phoneFixture.now+=3000;await api.pollControls();await t_refreshTune();
+    check('its receipt (the same requestId, never a second POST) settles it: applied and verified',phoneFixture.controlReceiptReads.at(-1)===t_pendingId&&
+      phoneFixture.controls.length===t_controlsBefore+1&&el('tune-status').textContent.startsWith('Thinking medium applied and verified')&&t_current('tune-efforts')==='medium'&&
+      el('tune-now').textContent==='Opus 5.5 · thinking medium · applied');
+    phoneFixture.controlMode='lost';t_pick('tune-efforts','low');t_controlsBefore=phoneFixture.controls.length;
+    await click('tune-apply',()=>!api.state.tune.busy&&phoneFixture.controls.length===t_controlsBefore+1);
+    const t_lostId=phoneFixture.controls.at(-1).requestId,t_stored=JSON.parse(phoneFixture.store.get('pane_m_v1:control:'+A.executionId));
+    check('a lost reply stays uncertain and saved, queried by its requestId, never repeated',t_stored.requestId===t_lostId&&!t_stored.settled&&!t_stored.refused&&
+      el('tune-status').textContent.includes('requested · waiting')&&tuneApply.disabled);
+    await mount();tuneSheet=el('tune');tuneApply=el('tune-apply');phoneFixture.now+=3000;await api.pollControls();
+    check('after a page reload the same request is still only queried',phoneFixture.controlReceiptReads.at(-1)===t_lostId&&phoneFixture.controls.length===t_controlsBefore+1);
+    Object.assign(phoneFixture.controlReceipts.get(t_lostId),{state:'applied',applied:true,effective:{model:'claude-opus-5-5',effort:'low'}});phoneFixture.effective.effort='low';
+    phoneFixture.now+=3000;await api.pollControls();
+    check('its settled receipt is reported on the status line when no tuneSheet is open',el('status').textContent.includes('Thinking low applied and verified'));
+    phoneFixture.controlMode='applied';
+    await api.selectManager(A.executionId);api.openTune(A.executionId);await t_tuneRead();
+    el('tune-model-box').open=true;t_pick('tune-models','claude-sonnet-5-5');t_pick('tune-efforts','high');t_controlsBefore=phoneFixture.controls.length;
+    const t_bothLabel=tuneApply.textContent;
+    await click('tune-apply',()=>!api.state.tune.busy&&phoneFixture.controls.length===t_controlsBefore+2);await until(()=>el('tune-now').textContent.includes('Sonnet'));
+    check('model and thinking together: set_model first, then apply_effort, each its own saved control',t_bothLabel==='Apply model, then thinking'&&
+      phoneFixture.controls.slice(-2).map(c=>c.operation+':'+(c.model||c.effort)).join('|')==='set_model:claude-sonnet-5-5|apply_effort:high'&&
+      phoneFixture.controlSaved.slice(-2).every(Boolean)&&el('tune-now').textContent==='Sonnet 5.5 · thinking high · applied'&&t_current('tune-models')==='claude-sonnet-5-5');
+    phoneFixture.controlRefusal='fixture host refused the control';t_pick('tune-models','claude-opus-5-5');t_controlsBefore=phoneFixture.controls.length;
+    await click('tune-apply',()=>!api.state.tune.busy&&phoneFixture.controls.length===t_controlsBefore+1);phoneFixture.controlRefusal=null;
+    check('a refused control says so in the host’s words and changes nothing; the choice stays and Apply is open again',el('tune-status').textContent.includes('fixture host refused the control')&&
+      el('tune-status').dataset.error==='true'&&el('tune-now').textContent.startsWith('Sonnet 5.5')&&t_checked('tune-models')==='claude-opus-5-5'&&!tuneApply.disabled&&tuneApply.textContent==='Apply model · Opus 5.5');
+    el('tune-close').click();
+    B.lifecycle='sleeping';B.capabilities={nativeInput:false,controls:false,reconnect:true};await api.loadManagers();api.openTune(B.executionId);await t_tuneRead();t_pick('tune-efforts','max');
+    check('a sleeping Manager’s tuneSheet explains how to wake it and offers no Apply',el('tune-note').textContent.startsWith('Sleeping')&&tuneApply.disabled);
+    el('tune-backdrop').dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true}));
+    check('a touch outside the tuneSheet closes it; the draft and Sends were never touched',tuneSheet.hidden&&phoneFixture.posts.length===t_postsBeforeTune&&box.value==='Storage failure keeps me.');
 
     // ＋ New Manager: the desktop's own launch routes from the chip row. The new Manager is selected
     // before it has any message, and its first Send waits until it is ready.

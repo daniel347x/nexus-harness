@@ -50,7 +50,10 @@ button:disabled { opacity: .5; cursor: default; }
 /* Managers: one line of chips; the selected chip is the conversation's title. */
 #m-managers { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 1px; }
 #m-managers::-webkit-scrollbar { display: none; }
-.m-manager { flex: 0 0 auto; max-width: 82%; display: flex; align-items: center; gap: 7px; padding: 5px 12px; font-size: 14px; border-radius: 999px; white-space: nowrap; }
+.m-manager { flex: 0 0 auto; max-width: 82%; display: flex; align-items: center; gap: 7px; padding: 5px 12px; font-size: 14px; border-radius: 999px; white-space: nowrap;
+  /* Press and hold opens the model/thinking sheet: no iOS callout, selection or magnifier on the chips. */
+  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; transition: transform .2s ease-out; }
+.m-manager[data-holding="true"] { transform: scale(.94); border-color: #91baff; transition-duration: .45s; }
 .m-manager .m-name { overflow: hidden; text-overflow: ellipsis; }
 .m-manager[aria-pressed="true"] { border-color: #91baff; background: #283d5b; font-weight: 600; }
 .m-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #5b6372; }
@@ -302,3 +305,40 @@ body.m-sheet-open { overflow: hidden; }
 .rv-prompt .rv-text { flex: none; overflow: visible; }
 .rv-prompt .rv-text + .rv-cap { margin-top: 10px; }
 .rv-note { font: 14px/1.45 system-ui, -apple-system, sans-serif; color: var(--dim); }
+
+/* Press and hold a Manager chip: its model and thinking in a bottom sheet, within thumb reach.
+   Thinking is the big segmented row; the model sits folded below it; one Apply. */
+body.m-tune-open { overflow: hidden; }
+#m-tune { position: fixed; z-index: 30; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
+  display: flex; flex-direction: column; justify-content: flex-end; }
+#m-tune-backdrop { position: absolute; inset: 0; background: rgba(5,8,14,.62); }
+#m-tune-panel { position: relative; width: 100%; max-width: 560px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px;
+  padding: 14px max(14px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  border: 1px solid var(--control-border); border-bottom: 0; border-radius: 16px 16px 0 0; background: #1d2431; box-shadow: 0 -10px 30px rgba(0,0,0,.5);
+  animation: m-tune-in .18s ease-out; }
+@keyframes m-tune-in { from { transform: translateY(28px); opacity: .4; } }
+.m-tune-head { display: flex; align-items: flex-start; gap: 10px; }
+.m-tune-head > div { flex: 1; min-width: 0; }
+#m-tune-title { margin: 0; font-size: 17px; font-weight: 650; }
+#m-tune-for { display: block; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-tune-close { flex: none; padding: 7px 14px; font-size: 15px; }
+#m-tune-now { font-size: 14px; color: var(--dim); }
+#m-tune-now[data-state="applied"] { color: #9fe3bb; }
+#m-tune-now[data-state="applied"]::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--live-dot); vertical-align: 1px; }
+#m-tune-now[data-state="unverified"] { color: var(--running-text); }
+.m-tune-label { margin-bottom: -4px; font-size: 12.5px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: #9aa6b8; }
+.m-tune-choices { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 12px; background: #151a24; }
+.m-tune-choices button { position: relative; height: 48px; padding: 0 2px; border: 0; border-radius: 9px; background: transparent; color: var(--dim);
+  font-size: 15.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m-tune-choices button[aria-checked="true"] { background: #2d4a73; color: #fff; box-shadow: inset 0 0 0 1px #91baff; }
+/* The value the host verified as applied now: a small green dot under it. */
+.m-tune-choices button[data-current="true"]::after { content: ''; position: absolute; left: 50%; bottom: 5px; width: 5px; height: 5px; margin-left: -2.5px; border-radius: 50%; background: var(--live-dot); }
+#m-tune-models { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 6px; }
+#m-tune-models button { height: 44px; }
+#m-tune-model-box summary { padding: 4px 0; font-size: 14px; color: var(--dim); cursor: pointer; }
+#m-tune-model-name { color: #c5cedb; }
+.m-tune-hint { margin: 6px 2px 0; font-size: 12.5px; color: var(--faint); }
+#m-tune-apply { height: 50px; font-size: 16.5px; font-weight: 650; border-color: #3f9e6a; background: #1f4d37; border-radius: 12px; }
+#m-tune-note, #m-tune-status { font-size: 13.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
+#m-tune-note:empty, #m-tune-status:empty { display: none; }
+#m-tune-status[data-error="true"] { color: #ffbdad; }

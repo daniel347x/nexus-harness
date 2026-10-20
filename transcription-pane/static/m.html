@@ -109,6 +109,25 @@
         <button id="m-rv-close" type="button" class="m-small">Close</button></div>
       <div id="m-rv-body"></div>
     </section>
+    <!-- Press and hold a Manager chip: its model and thinking (the desktop's lists and Apply controls). -->
+    <section id="m-tune" role="dialog" aria-modal="true" aria-labelledby="m-tune-title" hidden>
+      <div id="m-tune-backdrop"></div>
+      <div id="m-tune-panel">
+        <div class="m-tune-head"><div><h2 id="m-tune-title">Model and thinking</h2><span id="m-tune-for"></span></div>
+          <button id="m-tune-close" type="button" class="m-small">Close</button></div>
+        <div id="m-tune-now" role="status"></div>
+        <div class="m-tune-label">Thinking</div>
+        <div id="m-tune-efforts" class="m-tune-choices" role="radiogroup" aria-label="Thinking level"><button type="button" role="radio" data-value="low">low</button><button type="button" role="radio" data-value="medium">medium</button><button type="button" role="radio" data-value="high">high</button><button type="button" role="radio" data-value="xhigh">xhigh</button><button type="button" role="radio" data-value="max">max</button></div>
+        <details id="m-tune-model-box">
+          <summary>Model · <span id="m-tune-model-name"></span></summary>
+          <div id="m-tune-models" class="m-tune-choices" role="radiogroup" aria-label="Model"><button type="button" role="radio" data-value="claude-haiku-5-5">Haiku 5.5</button><button type="button" role="radio" data-value="claude-sonnet-5-5">Sonnet 5.5</button><button type="button" role="radio" data-value="claude-opus-5-5">Opus 5.5</button><button type="button" role="radio" data-value="claude-fable-5-1">Fable 5.1</button></div>
+          <p class="m-tune-hint">Switching model can cost this Manager its prompt cache.</p>
+        </details>
+        <button id="m-tune-apply" type="button">Nothing to apply</button>
+        <div id="m-tune-note" role="status"></div>
+        <div id="m-tune-status" role="status" aria-live="polite"></div>
+      </div>
+    </section>
   </main>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>

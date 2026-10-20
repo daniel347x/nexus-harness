@@ -2,7 +2,7 @@
 
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const RESYNC = new Set(['stale','stale-epoch','stale-generation','gap','reload-required','changed-index','generation','target-mismatch','view-only','exit']);
   const REFUSED = new Set([400,403,404,405,409,413]);
@@ -16,7 +16,9 @@ const phoneManager = (() => {
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
-    viewing:null};
+    viewing:null,
+    // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
+    tune:null, controls:new Map(), controlBusy:new Set()};
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -122,11 +124,13 @@ const phoneManager = (() => {
       if (!button) {
         button=element('button',undefined,'m-manager'); button.type='button'; button.dataset.executionId=row.executionId;
         button.append(element('span',undefined,'m-dot'),element('span',undefined,'m-name'));
-        button.addEventListener('click',()=>selectManager(button.dataset.executionId));
+        // A tap selects; a press and hold opens the model/thinking sheet and swallows that tap.
+        button.addEventListener('click',()=>{ if (button.holdFired) { button.holdFired=false; return; } selectManager(button.dataset.executionId); });
+        phoneHoldManager(button);
       }
       const life=row.lifecycle || row.status || 'observing', name=row.title || row.executionId;
       button.firstChild.dataset.life=life; text(button.lastChild,name);
-      button.title=name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life);
+      button.title=name+' · '+(life === 'sleeping' ? 'sleeping · reconnects on Send' : life)+' · press and hold: model and thinking';
       // While a session is viewed, the Manager underneath is held (outlined), not pressed.
       button.setAttribute('aria-pressed',String(row.executionId === state.selected && !state.viewing));
       button.dataset.held=String(row.executionId === state.selected && !!state.viewing);
@@ -134,6 +138,7 @@ const phoneManager = (() => {
     }
     for (const button of old.values()) button.remove();
     renderViewerChip(container);
+    if (state.tune) renderTune();
   }
   // The viewed session's own chip, first in the strip: its role, its name and ✕ (back to the Manager).
   function renderViewerChip(container) {
@@ -1022,6 +1027,248 @@ const phoneManager = (() => {
     } catch (e) { notice('Settings re-check failed: '+e.message+' · nothing was changed',true); }
     finally { state.checking=false; await observeState(); renderState(); }
   }
+
+  // Press and hold a Manager chip: that Manager's model and thinking in a bottom sheet, the desktop's
+  // Apply model / Apply thinking (app.js controlClaude) at phone size: a fresh state read refuses a
+  // busy Manager, the caller requestId is saved and read back before one POST /api/claude/control
+  // (set_model / apply_effort), and only the host's applied readback is ever called applied. A lost
+  // reply queries that request's receipt, never repeats it. The option lists are index.html's.
+  const HOLD_MS=480, HOLD_SLOP=10, CONTROL_POLL_MS=2000, TUNE_READ_MS=2000;
+  const CONTROL_SETTLED=new Set(['refused','failed','unverified','mismatch','mismatched','unsupported','superseded']);
+  // @beacon[
+  //   id=opc-pane@phoneHoldManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Press and hold (480 ms, finger still) on a Manager chip opens its model/thinking sheet without selecting it: the chip's following tap is swallowed, a scroll or lift cancels, iOS callout/selection is off in CSS; a right-click or Android long-press contextmenu opens it too.,
+  // ]
+  function phoneHoldManager(button) {
+    let timer=null, start=null;
+    const cancel=()=>{ clearTimeout(timer); timer=null; button.dataset.holding='false'; };
+    button.addEventListener('pointerdown',event=>{
+      button.holdFired=false; cancel();
+      if (!event.isPrimary || event.button !== 0) return;
+      start={x:event.clientX,y:event.clientY}; button.dataset.holding='true';
+      timer=setTimeout(()=>{
+        timer=null; button.dataset.holding='false'; button.holdFired=true;
+        navigator.vibrate?.(12);
+        phoneOpenTune(button.dataset.executionId);
+      },HOLD_MS);
+    });
+    button.addEventListener('pointermove',event=>{
+      if (timer && start && Math.hypot(event.clientX-start.x,event.clientY-start.y) > HOLD_SLOP) cancel();
+    });
+    for (const kind of ['pointerup','pointercancel','pointerleave']) button.addEventListener(kind,()=>{ if (timer) cancel(); });
+    button.addEventListener('contextmenu',event=>{
+      event.preventDefault();
+      if (!timer && !button.holdFired) phoneOpenTune(button.dataset.executionId); // a mouse right-click
+    });
+  }
+  function tuneRow(tune=state.tune) { return tune ? state.managers.find(t=>t.executionId === tune.executionId) || null : null; }
+  function modelName(id) {
+    const option=id ? [...$('tune-models').children].find(b=>b.dataset.value === id) : null;
+    return option ? option.textContent : id || 'Model unknown';
+  }
+  // The desktop badge's rule (app.js renderClaudeManager): applied only when the effective readback
+  // and the host's control state agree; unverified when the host cannot confirm; else pending.
+  function settingsReadback(live, error=false) {
+    const a=live?.controls_effective;
+    const verified=!error && !!a && typeof a.model === 'string' && !!a.model && typeof a.effort === 'string' && !!a.effort &&
+      live.setting_control_state === 'applied' && !live.setting_control_pending && !live.settings_mismatch;
+    const unverified=!error && !verified && live?.settings_unverified === true && !live.settings_mismatch;
+    return {model:typeof a?.model === 'string' && a.model ? a.model : null, effort:typeof a?.effort === 'string' && a.effort ? a.effort : null,
+      verdict:verified ? 'applied' : unverified ? 'unverified' : 'pending'};
+  }
+  function pendingControl(t) {
+    const op=t && state.controls.get(t.executionId);
+    return op && op.target.generation === t.generation && !op.settled && !op.refused ? op : null;
+  }
+  function controlLabel(op) { return op.operation === 'set_model' ? 'Model '+modelName(op.value) : 'Thinking '+op.value; }
+  function controlNote(op) {
+    const r=op.receipt, label=controlLabel(op);
+    if (op.refused) return label+' not applied: '+(op.error || 'refused by the host')+' · nothing changed.';
+    if (r?.applied) return label+' applied and verified'+(r.effective ? ' · readback: '+modelName(r.effective.model)+' · thinking '+(r.effective.effort || 'unknown') : '')+'.';
+    if (op.settled) return label+' not applied: '+(r?.state || 'settled')+(r?.disclosure ? ' · '+r.disclosure : '')+'.';
+    return label+' requested · waiting for Claude Code’s applied readback'+(op.error ? ' ('+op.error+')' : '')+'; this request is checked, never repeated.';
+  }
+  function saveControl(op) { write(KEYS.control+op.target.executionId,JSON.stringify(op)); state.controls.set(op.target.executionId,op); }
+  function restoreControls() {
+    try {
+      for (let i=0;i<localStorage.length;i++) {
+        const key=localStorage.key(i); if (!key?.startsWith(KEYS.control)) continue;
+        try {
+          const op=JSON.parse(read(key));
+          if (op?.schemaVersion === 1 && registered(op.target) && key === KEYS.control+op.target.executionId && UUID.test(op.requestId) &&
+              ['set_model','apply_effort'].includes(op.operation) && typeof op.value === 'string') state.controls.set(op.target.executionId,op);
+        } catch (_) { /* An unreadable record stays in storage; it never holds a control. */ }
+      }
+    } catch (_) {}
+  }
+  // The desktop's receipt rule (app.js applyClaudeControlReceipt): a setter's reply awaits the applied
+  // readback; refused/failed/unverified/mismatch/unsupported/superseded settle it too.
+  function applyControlReceipt(op, r) {
+    if (!r) { op.error='receipt not found yet'; saveControl(op); return; }
+    if (r.request_id !== op.requestId || r.generation !== op.target.generation) throw new Error('control receipt mismatch');
+    const status=String(r.state || r.status || '');
+    op.receipt={state:status,applied:r.applied === true,disclosure:typeof r.disclosure === 'string' ? r.disclosure.slice(0,400) : '',
+      effective:r.effective && typeof r.effective === 'object' ? {model:typeof r.effective.model === 'string' ? r.effective.model : null,
+        effort:typeof r.effective.effort === 'string' ? r.effective.effort : null} : null};
+    op.settled=r.applied === true || CONTROL_SETTLED.has(status); op.error=null;
+    saveControl(op);
+  }
+  async function pollControls() {
+    for (const op of state.controls.values()) {
+      if (op.settled || op.refused || state.controlBusy.has(op.requestId) || Date.now() < (op.nextPoll || 0)) continue;
+      state.controlBusy.add(op.requestId); op.nextPoll=Date.now()+CONTROL_POLL_MS;
+      try {
+        const data=envelope(await request('/api/claude/control-receipt?'+query(op.target,{requestId:op.requestId})),op.target);
+        applyControlReceipt(op,data.controlReceipt);
+        if (op.settled) {
+          if (state.tune?.executionId === op.target.executionId) {
+            const tune=state.tune; tune.status=controlNote(op); tune.error=!op.receipt?.applied; tune.next=0;
+            if (op.receipt?.applied) tune.picked[op.operation === 'set_model' ? 'model' : 'effort']=false;
+          }
+          else notice((op.target.title || op.target.executionId)+': '+controlNote(op),!op.receipt?.applied);
+        }
+      } catch (e) { op.error='receipt observation failed: '+e.message; }
+      finally { state.controlBusy.delete(op.requestId); }
+    }
+    if (state.tune) renderTune();
+  }
+  function phoneOpenTune(executionId) {
+    if (!state.managers.some(t=>t.executionId === executionId)) return;
+    setMoreMenu(false); setNewForm(false); $('draft').blur();
+    if (state.tune?.executionId !== executionId)
+      state.tune={executionId,data:null,error:false,readError:null,pick:{model:null,effort:null},picked:{model:false,effort:false},next:0,reading:false,busy:false,status:''};
+    $('tune').hidden=false; document.body.classList.add('m-tune-open');
+    renderTune(); void readTune();
+  }
+  function closeTune() { state.tune=null; $('tune').hidden=true; document.body.classList.remove('m-tune-open'); }
+  async function readTune() {
+    const tune=state.tune, row=tuneRow(tune);
+    if (!tune || !row || tune.reading || Date.now() < tune.next) return;
+    tune.reading=true;
+    try {
+      const data=envelope(await request('/api/claude/state?'+query(row)),row);
+      if (state.tune === tune) { tune.data=data; tune.readError=null; }
+    } catch (e) { if (state.tune === tune) { tune.data=null; tune.readError=e.message; } }
+    finally { tune.reading=false; tune.next=Date.now()+TUNE_READ_MS; }
+    if (state.tune === tune) renderTune();
+  }
+  // What Apply would do now, or why it waits.
+  function tunePlan(tune=state.tune) {
+    const row=tuneRow(tune), data=tune?.data?.targetRef === row?.targetRef ? tune.data : null;
+    const live=data ? {...row,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState} : row;
+    const now=settingsReadback(live?.liveState,!!tune?.readError);
+    const block=!row ? 'This Manager is no longer listed.' :
+      tune.busy ? '' :
+      ['sleeping','ended'].includes(live.lifecycle) ? 'Sleeping: send it a message to wake it, then change its model or thinking.' :
+      live.lifecycle === 'pending' ? 'Still starting: its model and thinking can be changed once it is ready.' :
+      !writable(live) ? 'Its controls are not available right now.' :
+      pendingControl(row) ? 'The last change is still waiting for its readback; it is checked, never repeated.' :
+      state.sending ? 'A Send is in flight; try again in a moment.' :
+      busy(live.liveState) ? 'Working on its own turn: try again when the turn finishes.' : '';
+    const changes=[];
+    // A field Dan touched counts even when it equals an unverified value; untouched fields follow the readback.
+    const changed=key=>tune?.pick[key] && (tune.pick[key] !== now[key] || (tune.picked[key] && now.verdict !== 'applied'));
+    if (changed('model')) changes.push({operation:'set_model',value:tune.pick.model});
+    if (changed('effort')) changes.push({operation:'apply_effort',value:tune.pick.effort});
+    return {row,live,now,block,changes};
+  }
+  function renderTune() {
+    const tune=state.tune; if (!tune) return;
+    // Untouched choices follow the readback first, so the plan below compares the current picks.
+    const follow=tunePlan(tune).now;
+    for (const key of ['model','effort']) if (!tune.picked[key] && follow[key]) tune.pick[key]=follow[key];
+    const {row,now,block,changes}=tunePlan(tune);
+    text($('tune-for'),row?.title || tune.executionId);
+    const line=$('tune-now');
+    text(line,tune.readError ? 'Settings unavailable: '+tune.readError : !tune.data && !row?.liveState ? 'Reading its settings…' :
+      (now.model ? modelName(now.model) : 'Model unknown')+' · thinking '+(now.effort || 'unknown')+' · '+
+      (now.verdict === 'applied' ? 'applied' : now.verdict === 'unverified' ? '⚠ settings unverified' : 'pending'));
+    line.dataset.state=tune.readError ? 'pending' : now.verdict;
+    // An applied model this phone does not list still shows as itself (the desktop adds an option too).
+    const models=$('tune-models');
+    if (now.model && ![...models.children].some(b=>b.dataset.value === now.model)) {
+      const extra=element('button',now.model); extra.type='button'; extra.setAttribute('role','radio'); extra.dataset.value=now.model; models.append(extra);
+    }
+    for (const [group,key] of [[$('tune-efforts'),'effort'],[models,'model']]) for (const b of group.children) {
+      b.setAttribute('aria-checked',String(b.dataset.value === tune.pick[key]));
+      b.dataset.current=String(now.verdict === 'applied' && b.dataset.value === now[key]);
+      b.disabled=tune.busy;
+    }
+    text($('tune-model-name'),modelName(tune.pick.model));
+    const apply=$('tune-apply'), effort=changes.find(c=>c.operation === 'apply_effort'), model=changes.find(c=>c.operation === 'set_model');
+    text(apply,tune.busy ? 'Applying…' : model && effort ? 'Apply model, then thinking' : model ? 'Apply model · '+modelName(model.value) :
+      effort ? 'Apply thinking · '+effort.value : 'Nothing to apply');
+    apply.disabled=tune.busy || !!block || !changes.length;
+    notice(block,false,'tune-note');
+    notice(tune.status,tune.error,'tune-status');
+  }
+  function pickTune(key, value) {
+    const tune=state.tune; if (!tune || tune.busy || !value) return;
+    tune.pick[key]=value; tune.picked[key]=true; tune.status=''; tune.error=false; renderTune();
+  }
+  // One native control, as the desktop's controlClaude sends it.
+  async function phoneControl(tune, operation, value) {
+    const t={...tuneRow(tune)};
+    if (!registered(t)) throw new Error('this Manager is no longer listed');
+    const data=envelope(await request('/api/claude/state?'+query(t)),t);
+    if (state.tune !== tune) throw new Error('sheet closed');
+    if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
+    tune.data=data;
+    if (!writable({...t,capabilities:data.capabilities})) throw new Error('its controls are not available ('+(data.lifecycle || 'not ready')+')');
+    if (busy(data.liveState)) throw new Error('the Manager is busy with its own turn; try again when it finishes');
+    if (pendingControl(t)) throw new Error('the previous change is still pending; it is checked, never repeated');
+    const op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},requestId:crypto.randomUUID(),
+      operation,value,createdAt:Date.now(),settled:false};
+    saveControl(op); // saved and read back before the POST; a storage failure posts nothing
+    try {
+      const reply=envelope(await request('/api/claude/control',{...identity(t),requestId:op.requestId,operation,
+        ...(operation === 'set_model' ? {model:value} : {effort:value})}),t);
+      applyControlReceipt(op,reply.controlReceipt);
+    } catch (e) {
+      op.refused=REFUSED.has(e.status); op.error=e.message;
+      try { saveControl(op); } catch (_) {}
+    }
+    op.nextPoll=Date.now()+CONTROL_POLL_MS;
+    return op;
+  }
+  // @beacon[
+  //   id=opc-pane@phoneApplyTune,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The sheet's Apply: the changed model and/or thinking as the desktop's set_model / apply_effort controls (model first; thinking only once the model is verified applied), each after a fresh not-busy state read with its requestId saved before the POST; the sheet reports applied only from the host's readback, pending ones are polled by receipt.,
+  // ]
+  async function phoneApplyTune() {
+    const tune=state.tune; if (!tune || tune.busy) return;
+    const plan=tunePlan(tune); if (plan.block || !plan.changes.length) return;
+    tune.busy=true; tune.status='Applying '+plan.changes.map(c=>c.operation === 'set_model' ? 'model '+modelName(c.value) : 'thinking '+c.value).join(', then ')+'…'; tune.error=false;
+    renderTune();
+    try {
+      let last=null;
+      for (const [i,change] of plan.changes.entries()) {
+        const key=change.operation === 'set_model' ? 'model' : 'effort';
+        // A model switch can move the thinking level with it: skip a thinking change it already made.
+        if (last?.receipt?.effective?.[key] === change.value) { tune.picked[key]=false; continue; }
+        const op=last=await phoneControl(tune,change.operation,change.value);
+        if (state.tune !== tune) return;
+        tune.status=controlNote(op); tune.error=!!op.refused || (op.settled && !op.receipt?.applied);
+        // An applied choice is no longer a local edit: that field follows the readback again. A pending,
+        // refused or unapplied one stays shown as chosen (Apply retries it once nothing is pending).
+        if (op.receipt?.applied) tune.picked[key]=false;
+        if (!op.receipt?.applied) {
+          if (i < plan.changes.length-1 && !op.refused && !op.settled) tune.status+=' Thinking waits until the model shows applied; then tap Apply again.';
+          break;
+        }
+      }
+    } catch (e) {
+      if (state.tune === tune) { tune.status='Not submitted: '+e.message+' · nothing changed.'; tune.error=true; }
+      if (RESYNC.has(e.code)) state.nextList=0;
+    } finally {
+      tune.busy=false; tune.next=0;
+      if (state.tune === tune) { renderTune(); void readTune(); }
+    }
+  }
   // ⋯ More: the rarely used actions in a small menu above the button row.
   function setMoreMenu(open) {
     $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
@@ -1297,17 +1544,17 @@ const phoneManager = (() => {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      if (state.view === 'programs') { await pollReceipts(); return; }
+      if (state.view === 'programs') { await pollReceipts(); pollControls(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
-      pollReceipts();
+      pollReceipts(); pollControls(); if (state.tune) void readTune();
       if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); return; }
       // A viewed session's page carries its own state; the Manager is observed again once it is back.
       await Promise.all([phoneReadChat(),state.viewing ? null : observeState()]);
     } finally { state.pollBusy=false; }
   }
   function showPhoneView(view) {
-    setMaximized(null); setMoreMenu(false);
+    setMaximized(null); setMoreMenu(false); closeTune();
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     for (const name of ['chat','programs','context']) $('view-'+name).setAttribute('aria-pressed',String(view === name));
@@ -1400,7 +1647,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls.,
+  //   comment=Starts phone chat without setup, restores recovery and the growing text box, selects pasted passages and wires Paste/Refine/Send plus the ⋯ menu (What Refine sends, Re-check settings, Teams message break: teams-break.js opens it, the menu closes), ⤒ First, ＋ New Manager, the press-and-hold model/thinking sheet (its pending control receipts restored), Latest, the Chat/Programs/Context views (a lazy read-only desktop program sidebar whose Read › messages open sessions read-only, only from that frame and origin; context gauges and allotments) and independent keyboard-aware maximize controls.,
   // ]
   async function phoneStart() {
     try {
@@ -1408,7 +1655,7 @@ const phoneManager = (() => {
       const saved=JSON.parse(read(KEYS.draft) || 'null'); if (saved && typeof saved.text === 'string') $('draft').value=saved.text;
       $('original').value=read(KEYS.original) || '';
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
-    restoreJournals(); showSetup(); fitDraft(); setMaximized(null);
+    restoreJournals(); restoreControls(); showSetup(); fitDraft(); setMaximized(null);
     wirePasteSelection();
     $('paste').addEventListener('click',phonePaste);
     for (const view of ['chat','programs','context']) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
@@ -1422,6 +1669,12 @@ const phoneManager = (() => {
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
     $('teams').addEventListener('click',()=>setMoreMenu(false));  // teams-break.js opens its popover
     $('rv-close').addEventListener('click',closeRefineView);
+    // The model/thinking sheet: a fresh touch outside it (not the hold's own lift) or Close dismisses it.
+    $('tune-close').addEventListener('click',closeTune);
+    $('tune-backdrop').addEventListener('pointerdown',event=>{event.preventDefault(); closeTune();});
+    $('tune-apply').addEventListener('click',()=>void phoneApplyTune());
+    for (const [group,key] of [['tune-efforts','effort'],['tune-models','model']])
+      $(group).addEventListener('click',event=>pickTune(key,event.target.closest?.('button')?.dataset.value));
     $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
     $('new-close').addEventListener('click',()=>setNewForm(false));
     $('new-form').addEventListener('submit',event=>{event.preventDefault(); void phoneLaunchManager();});
@@ -1431,7 +1684,7 @@ const phoneManager = (() => {
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -1459,7 +1712,7 @@ const phoneManager = (() => {
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,
     paste:phonePaste,refine:phoneRefine,send:phoneSend,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,pollReceipts,releaseSend,showView:showPhoneView,
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchManager,first:phoneFirst,latest:phoneLatest,
-    openSession:phoneOpenSession,leaveViewer,state};
+    openSession:phoneOpenSession,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,pollControls,state};
 })();
 
 phoneManager.start();

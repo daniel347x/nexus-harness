@@ -1363,8 +1363,25 @@ replace the PC's held inspector, and no collapsed tool fetches a body. The exist
 and all phone/Claude origin refusals are unchanged.
 
 Reading never wakes a Manager and needs no key or setup. There is no login, wizard or session expiry.
-It is not the desktop pane: no full held-tool inspector, native model controls,
-push notifications or offline/service-worker mode.
+It is not the desktop pane: no full held-tool inspector, push notifications or offline/service-worker mode.
+
+**Model and thinking: press and hold a Manager chip.** Holding a chip still for about half a
+second (a scroll or an early lift cancels; a right-click or Android long-press does it too) opens a
+bottom sheet for that Manager without selecting it; the tap that ends the hold is swallowed, and
+the chips allow no iOS text selection or callout. The sheet shows the applied readback in the
+desktop badge's words (*Opus 5.5 · thinking high · applied*, *pending* or *⚠ settings
+unverified*), the thinking levels as one large row (a green dot marks the verified current value),
+the model folded below, and one **Apply** naming what it will do (*Apply thinking · xhigh*). The
+option lists are the desktop's (`index.html` `claude-model` / `claude-effort`). Apply is the
+desktop's Apply model / Apply thinking (`controlClaude`) exactly: a fresh `state` read refuses a
+Manager busy with its own turn (try again when it finishes), then the control's caller
+`requestId` is saved and read back (`pane_m_v1:control:‹executionId›`) before one
+`POST /api/claude/control` (`set_model`+model, `apply_effort`+effort). Model and thinking together
+go model first, thinking only once the model is verified applied. The sheet says **applied and
+verified** only on the host's applied receipt; a pending setter shows as requested, holds Apply and
+is polled through `control-receipt` by its `requestId` (after a reload too), never repeated; a
+refusal keeps the choice and says why. A sleeping or still-starting Manager's sheet explains and
+offers no Apply. Close, Escape or a touch outside closes it; the draft and Sends are untouched.
 
 **＋ New Manager** (the green ＋ at the right end of the Manager chips, beside maximize) is the
 desktop's New Manager at phone size. Its small form is pre-filled from the same
@@ -1569,7 +1586,11 @@ views and the Context view (the sliding view row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
 last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a
 refused launch, the exact launch request, the new Manager selected before any message, a first
-Send waiting for it to be ready, another Manager chosen mid-launch winning). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
+Send waiting for it to be ready, another Manager chosen mid-launch winning), and the press-and-hold
+model/thinking sheet (the desktop's option lists, a moved finger cancelling, the swallowed tap,
+contextmenu, the exact saved-then-posted `apply_effort`, a busy refusal with nothing posted, a pending
+setter polled by receipt across a reload and never repeated, model then thinking, a refusal, a
+sleeping Manager). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
 inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
 also as replayed iPhone touch taps (touch pointer events, then the pointer leaving every ancestor,
 with the click delivered only if the tapped row is still the one under the finger).
@@ -1588,7 +1609,7 @@ For a look at the phone page itself, `python3 transcription-pane/tests/capture_p
 --out tmp/phone-shots` writes iPhone-sized (390×844) PNGs of chat, a chess move with its `fen` board, an open tool (an Edit's Readable
 input), a Write whose Markdown content renders inside its JSON, a JSON-then-Markdown output, Wrap off, thinking, a
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
-form (folded and open) and the new Manager selected, Context, Programs before, after one and after
+form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
 two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
 OpenCode helper), from the offline fixture
 `phone-ui-demo.html`. On the desktop, `claude-voice.html` checks the Refine-context View's
