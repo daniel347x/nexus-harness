@@ -16,7 +16,7 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
 - the maintained settings profile (:data:`PROFILE_PATH`) carries the one-hour deadline profile and
   is validated on every launch — it must keep ``autoCompactEnabled``, ``idleCompaction``,
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
-  must never re-introduce a sanitized variable or an allow-list;
+  must not contain variables barred by :func:`_is_removed_env` or an allow-list;
 - MCP is explicit and strict: Workflowy HTTP and the local launch-bound context stdio adapter,
   with one-hour per-server timeouts. Credentials/callback capabilities live only in child env;
 - the collector's execution-feature envelope (:func:`collector_envelope`) is computed from the
@@ -141,14 +141,15 @@ _PARENT_SESSION_ENV_NAMES = (
 
 The host may itself start inside a Claude tool call and retain that environment for days. Passing
 the caller's session ID, PID, messaging capability or effort into every independent child is wrong
-and makes the collector refuse the launch as unknown feature enablement. Strip these exact names,
-do not allowlist them in the feature envelope or drop unknown feature gates indiscriminately.
+and makes the collector refuse the launch as unknown feature enablement. Strip these exact inherited
+names, do not allowlist them in the feature envelope or drop unknown feature gates indiscriminately.
+An explicit profile value is still applied as configured (and the envelope refuses it as unknown),
+not a new profile/resume refusal: this fixes inherited context, not deliberate configuration.
 Native Claude supplies its own runtime context to its tools; our bound context is injected by the
 host separately. No inherited values belong in launch records or configuration snapshots.
 """
 
 _REMOVED_ENV_NAMES = (
-    *_PARENT_SESSION_ENV_NAMES,
     'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
@@ -203,7 +204,7 @@ def _is_removed_env(name: str) -> bool:
 #   id=claude-headless@sanitize_environment,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Copies a Max-only independent child's environment without inherited parent Claude identity or messaging capabilities; records removed names only and leaves unknown feature gates for collector refusal.,
+#   comment=Copies a Max-only independent child's environment without inherited parent Claude identity or messaging capabilities; records removed names only, preserves explicit profile policy and leaves unknown feature gates for collector refusal.,
 # ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
     """Copy an independent subscription-only child's environment, not the caller's session context.
@@ -212,8 +213,9 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     sorted names that were dropped — names only, never values, so the pair is safe to record and
     report. Unknown variables are kept; only the named parent-session context,
     auth/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
-    removed. ``environ`` defaults to
-    ``os.environ``; the input mapping is never mutated.
+    removed. Parent-context removal is inheritance-only: explicit profile values remain configured
+    and collector-ineligible, not newly forbidden by profile/resume validation. ``environ`` defaults
+    to ``os.environ``; the input mapping is never mutated.
     """
     source = os.environ if environ is None else environ
     sanitized: dict[str, str] = {}
@@ -221,7 +223,7 @@ def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], l
     for name, value in source.items():
         if not isinstance(name, str) or not isinstance(value, str):
             raise ValueError("environment must map string names to string values")
-        if _is_removed_env(name):
+        if name in _PARENT_SESSION_ENV_NAMES or _is_removed_env(name):
             removed.append(name)
         else:
             sanitized[name] = value

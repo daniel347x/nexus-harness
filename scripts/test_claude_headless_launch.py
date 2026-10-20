@@ -478,12 +478,50 @@ def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
 
 
 @pytest.mark.parametrize("name", PARENT_SESSION_ENVIRONMENT)
-def test_profile_cannot_reintroduce_parent_session_context(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("mode", ["fresh", "resume"])
+def test_explicit_parent_context_profile_is_preserved_not_newly_forbidden(tmp_path, monkeypatch, name, mode):
     profile = json.loads(MAINTAINED_PROFILE.read_bytes())
     profile["env"][name] = PARENT_SESSION_ENVIRONMENT[name]
     monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode())
-    with pytest.raises(ValueError, match="sanitized variable " + name):
-        build(tmp_path)
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old)
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    extra = {"resume": True, "snapshot_source": str(old)} if mode == "resume" else {}
+    result = build(new, **extra)
+    assert result["env"][name] == PARENT_SESSION_ENVIRONMENT[name]
+    assert result["profile"]["env"][name] == PARENT_SESSION_ENVIRONMENT[name]
+    assert result["safe"]["collector_envelope"]["eligible"] is False
+    assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == [name]
+    if mode == "resume":
+        assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
+
+
+def test_subscription_preflight_strips_parent_context_without_changing_max_verdict(monkeypatch):
+    import asyncio
+    from claude_headless.host import subscription_preflight
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **PARENT_SESSION_ENVIRONMENT})
+    seen = []
+    class Process:
+        returncode = 0
+        def __init__(self, body):
+            self.body = body
+        async def communicate(self):
+            return self.body, b""
+    async def fake_exec(*argv, **kwargs):
+        seen.append((argv, kwargs["env"]))
+        if argv[1:] == ('auth', 'status', '--json'):
+            return Process(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai',
+                'apiProvider': 'firstParty', 'subscriptionType': 'max'}).encode())
+        assert argv[1:] == ('--version',)
+        return Process(b"native-version-fixture\n")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    result = asyncio.run(subscription_preflight())
+    assert result['subscriptionType'] == 'max'
+    assert result['cli_version'] == 'native-version-fixture'
+    assert len(seen) == 2
+    for argv, env in seen:
+        assert env == {"PATH": "/usr/bin"}
 
 
 # ---------------------------------------------------------------------------------------------

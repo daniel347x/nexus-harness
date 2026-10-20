@@ -97,6 +97,9 @@ def test_real_launch_from_parent_claude_context_reaches_native_proof_collection(
         try:
             assert session.record['launch']['collector_envelope']['eligible'] is True
             assert session.record['launch']['removed_env_names'] == sorted(PARENT_SESSION_ENVIRONMENT)
+            spawned_names = {entry.split(b'=', 1)[0] for entry in
+                Path(f'/proc/{session.process.pid}/environ').read_bytes().split(b'\0') if b'=' in entry}
+            assert not ({name.encode() for name in PARENT_SESSION_ENVIRONMENT} & spawned_names)
             if unknown_level:
                 session.update(background_level_known=False)
                 clock.value += 10000  # old wall/silence age cannot replace a known task baseline

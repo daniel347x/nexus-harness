@@ -445,6 +445,8 @@ lifetime. Every fresh launch, resume and fork strips `CLAUDECODE`, `CLAUDE_CODE_
 independently owned child; native Claude generates its own tool context. Only removed **names**
 are recorded, never their values. They are not newly allowed feature gates: unknown feature
 enablement still refuses collection, and all native settlement/readback requirements stay intact.
+This strip applies to inheritance, not deliberate profile configuration: explicit profile values
+remain as configured and collector-ineligible, without a new launch/resume refusal.
 Existing processes retain their original launch envelope; a code update does not retroactively
 qualify them. The guarded `--close-idle` restart uses operator settlement (not collector eligibility)
 to close settled old owners, then the new host launches clean generations on deliberate resume/Send.
