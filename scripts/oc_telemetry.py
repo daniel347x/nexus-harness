@@ -1598,20 +1598,41 @@ def basic_records(s: dict, steps: list[dict]) -> list[dict]:
     return out
 
 
+def pane_chain(r: dict) -> list[str]:
+    """An implementer job's short row text, then its narrower cuts (the pane's alone; the CLI line is cut_line). The
+    four moments start-up → edit → report → end (KT), each with the minutes of the stretch that ended there in
+    brackets: phases() runs a stretch whose own end never happened on to the next moment that did, so its minutes sit
+    beside that moment ("62.0 (0) → — → — → 186 KT (11 min)"); then ⚑. Each cut drops one more bracket of the earlier
+    moments; the last moment's bracket is never cut."""
+    def n(tokens):
+        return kt(tokens).removesuffix(" KT")
+    bd, ph = r["boundaries"], r["phases"]
+    moments = ("first_source_read", "first_edit", "first_report_write", "end")
+    names = {key: name for name, key in PHASES}
+    pts = ["start", *(k for k in moments[:3] if bd.get(k)), "end"]
+    mins = {q: minutes(((ph or {}).get(names[p]) or {}).get("ms")) for p, q in zip(pts, pts[1:])}
+    head = f"carried {n(r['carried_tokens'])} · " if r["kind"] == "follow_up" else ""
+
+    def text(cut):
+        parts = []
+        for m in moments:
+            part = f"{n(r['end']['tokens'])} KT" if m == "end" else n((bd.get(m) or {}).get("tokens"))
+            if m in mins and m not in cut:
+                part += f" ({mins[m]} min)" if m == "end" else f" ({mins[m]})"
+            parts.append(part)
+        return f"{head}{' → '.join(parts)} ⚑{len(r['flags'])}"
+    earlier = [m for m in moments[:3] if m in mins]
+    return [text(set(earlier[:j])) for j in range(len(earlier) + 1)]
+
+
 def pane_texts(r: dict) -> tuple[str | None, str | None]:
     """(full, short) row text of one segment, without the pane's 'so far'. An implementer job: the CLI's own fields,
-    or the boundary chain start-up → edit → report → end (KT) with ⚑ and the phase minutes; any other role: context at
-    the first → last response and the wall clock. (None, None) before the first model response."""
+    or the boundary chain with each stretch's minutes beside the moment it ended at (pane_chain); any other role:
+    context at the first → last response and the wall clock. (None, None) before the first model response."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     if "boundaries" in r:
-        bd, fields = r["boundaries"], cut_fields(r)
-        chain = " → ".join(n((bd.get(k) or {}).get("tokens")) for k in ("first_source_read", "first_edit",
-                                                                         "first_report_write"))
-        chain = f"{chain} → {n(r['end']['tokens'])} KT"
-        if r["kind"] == "follow_up":
-            chain = f"carried {n(r['carried_tokens'])} · {chain}"
-        return " · ".join(fields + [flag_tail(r)]), f"{chain} ⚑{len(r['flags'])} · {fields[-1]}"
+        return " · ".join(cut_fields(r) + [flag_tail(r)]), pane_chain(r)[0]
     if r["start"]["tokens"] is None and r["end"]["tokens"] is None:
         return None, None
     dur = (r["end"]["t"] - r["start"]["t"]) if r["end"]["t"] and r["start"]["t"] else None
@@ -1620,14 +1641,15 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
 
 
 def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool) -> dict:
-    """One session for the pane: its role, whether its phases were classified, and per segment the row texts, the
-    CLI-style line (label first) and every ⚑ flag and note text."""
+    """One session for the pane: its role, whether its phases were classified, and per segment the row texts (full,
+    short and the short chain's narrower cuts), the CLI-style line (label first) and every ⚑ flag and note text."""
     segs = []
     for r in recs:
         full, short = pane_texts(r)
         segs.append({"key": r["key"], "segment": r["segment"], "kind": r["kind"], "label": r["label"],
                      "tStart": r["start"]["t"] or None, "tEnd": r["end"]["t"] or None,
                      "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full, "short": short,
+                     "cuts": pane_chain(r)[1:] if "boundaries" in r else [],
                      "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
                      "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],
                      "live": False})

@@ -165,6 +165,11 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .mini-more > summary { cursor:pointer; width:max-content; }
 .mini-more:has([data-error=true]) > summary { color:var(--more-alert); }
 .mini-more p { margin:3px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+/* The key to the rows' telemetry (sessions.js TELE_KEY) inside "list info": plain words, readable on a phone. */
+.tele-key { margin:6px 0 2px; padding:4px 8px; border-left:2px solid var(--line); font-size:var(--fs-small); line-height:1.45; color:var(--text-2); }
+.tele-key h4 { margin:8px 0 3px; font-size:var(--fs-small); color:var(--text); } .tele-key h4:first-child { margin-top:0; font-size:var(--fs-base); }
+.tele-key p { margin:5px 0; white-space:normal; } .tele-key ol { margin:3px 0 6px; padding-left:20px; } .tele-key li { margin:2px 0; }
+.tele-key b { color:var(--text); font-weight:600; } .tele-key code { font-family:var(--mono); font-size:.95em; overflow-wrap:anywhere; }
 #sessions-list h3 { margin:10px 2px 3px; font-size:var(--fs-micro); font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--side-group); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #sessions-list > .session-group > h3 { font-size:var(--section-heading-fs); font-weight:650; color:var(--section-heading-color); }
 #sessions-list > .session-group > h3 > .section-toggle { font-size:var(--section-heading-toggle-fs); color:var(--section-heading-color); opacity:1; }
@@ -293,6 +298,22 @@ body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-progr
 @container session-meta (max-width:100ch) { .session-tele[data-fit="100"] > .tele-full { display:none; } .session-tele[data-fit="100"] > .tele-short { display:inline; } }
 @container session-meta (max-width:110ch) { .session-tele[data-fit="110"] > .tele-full { display:none; } .session-tele[data-fit="110"] > .tele-short { display:inline; } }
 @container session-meta (max-width:120ch) { .session-tele[data-fit="120"] > .tele-full { display:none; } .session-tele[data-fit="120"] > .tele-short { display:inline; } }
+/* Narrower still (the phone): the short chain's cuts drop the earlier moments' minute brackets first, never the last.
+   A variant hides at or below its own width (data-upto, ch) and the next shows there (data-after): the longest that fits. */
+.session-tele > .tele-cut { display:none; }
+@container session-meta (max-width:30ch) { .session-tele > [data-after="30"] { display:inline; } .session-tele > [data-upto="30"][data-upto] { display:none; } }
+@container session-meta (max-width:35ch) { .session-tele > [data-after="35"] { display:inline; } .session-tele > [data-upto="35"][data-upto] { display:none; } }
+@container session-meta (max-width:40ch) { .session-tele > [data-after="40"] { display:inline; } .session-tele > [data-upto="40"][data-upto] { display:none; } }
+@container session-meta (max-width:45ch) { .session-tele > [data-after="45"] { display:inline; } .session-tele > [data-upto="45"][data-upto] { display:none; } }
+@container session-meta (max-width:50ch) { .session-tele > [data-after="50"] { display:inline; } .session-tele > [data-upto="50"][data-upto] { display:none; } }
+@container session-meta (max-width:55ch) { .session-tele > [data-after="55"] { display:inline; } .session-tele > [data-upto="55"][data-upto] { display:none; } }
+@container session-meta (max-width:60ch) { .session-tele > [data-after="60"] { display:inline; } .session-tele > [data-upto="60"][data-upto] { display:none; } }
+@container session-meta (max-width:65ch) { .session-tele > [data-after="65"] { display:inline; } .session-tele > [data-upto="65"][data-upto] { display:none; } }
+@container session-meta (max-width:70ch) { .session-tele > [data-after="70"] { display:inline; } .session-tele > [data-upto="70"][data-upto] { display:none; } }
+@container session-meta (max-width:75ch) { .session-tele > [data-after="75"] { display:inline; } .session-tele > [data-upto="75"][data-upto] { display:none; } }
+@container session-meta (max-width:80ch) { .session-tele > [data-after="80"] { display:inline; } .session-tele > [data-upto="80"][data-upto] { display:none; } }
+@container session-meta (max-width:85ch) { .session-tele > [data-after="85"] { display:inline; } .session-tele > [data-upto="85"][data-upto] { display:none; } }
+@container session-meta (max-width:90ch) { .session-tele > [data-after="90"] { display:inline; } .session-tele > [data-upto="90"][data-upto] { display:none; } }
 .tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }

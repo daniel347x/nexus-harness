@@ -323,8 +323,12 @@ that wraps whole. An implementer job shows the CLI's own fields, `start-up 50.3 
 end 481 KT · 0/0/96/14 min · ⚑2` (context in KT at the first source read, first edit, first own-socket write after the
 last edit and end; minutes of loading/recon/implementation/finalization; ⚑ review flags), and where the line is too
 narrow for that (a CSS container query; `data-fit` is its length in tens of characters) the chain
-`50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min`, past which it is cut cleanly. A follow-up job shows `carried`
-context, never start-up. Any other role (Conductor, helper, recon, auditor, or a session whose records name no role)
+`50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2` (`oc_telemetry.pane_chain`; pane only): each stretch's minutes
+in brackets beside the moment that ended it, and a stretch whose own end never happened runs on to the next moment that
+did (`62.0 (0) → — → — → 186 KT (11 min)`: read code, never edited or reported). Narrower still, its cuts drop the
+earlier moments' brackets first, never the last (`data-upto`/`data-after`, 5-character steps), past which it is cut
+cleanly. A follow-up job shows `carried` context, never start-up. Each page's collapsed **list info · key to the
+telemetry** block (top of the list) holds a plain-words key to all of this (`TELE_KEY` in `sessions.js`). Any other role (Conductor, helper, recon, auditor, or a session whose records name no role)
 shows only `context 35.6 → 522 KT · 126 min`, its context at the segment's first and last model response and its wall
 clock: phases are never guessed for a role the script does not classify. `so far · ` leads while the row is busy or
 waiting, or the session was active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every segment's

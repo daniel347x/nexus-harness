@@ -106,8 +106,9 @@
           if(q.program==='TREE01'){
             sessions['cc-'+uuid(2)]=teleEntry('cc-'+uuid(2),'CONDUCTOR',false,[teleSeg('context 35.6 → 522 KT · 126 min'+fixture.teleExtra)]);
             sessions['cc-'+uuid(3)]=teleEntry('cc-'+uuid(3),'IMPLEMENTER',true,[teleSeg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',
-              '50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min',{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})]);
-            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min',{live:true})]);
+              '50.3 (0) → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',{cuts:['50.3 → 57.2 (0) → 427 (96) → 481 KT (14 min) ⚑2',
+                '50.3 → 57.2 → 427 (96) → 481 KT (14 min) ⚑2','50.3 → 57.2 → 427 → 481 KT (14 min) ⚑2'],flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})]);
+            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 (1) → — → — → 120 KT (2 min) ⚑0',{live:true,cuts:['61.2 → — → — → 120 KT (2 min) ⚑0']})]);
           }else for(const sid of u.searchParams.getAll('sid'))if(sid.startsWith('cc-'))sessions[sid]=teleEntry(sid,'unknown',false,[teleSeg('context 31.9 → 307 KT · 15 min')]);
           data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions};
         }else if(u.pathname==='/api/claude/subagents'){
@@ -231,13 +232,13 @@
       w.getComputedStyle(condTele).color===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).color&&
       w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).fontSize);
     const wTele=teleOf(itemOf('a nested worker')),wMeta=wTele.parentNode.getBoundingClientRect(),wBox=wTele.getBoundingClientRect();
-    check('at 390 px an implementer row shows the short boundary chain on one line inside its row, with nothing cut',
-      !shownNode(wTele.querySelector('.tele-full'))&&shownNode(wTele.querySelector('.tele-short'))&&wTele.getClientRects().length===1&&wBox.height<20&&
-      wBox.left>=wMeta.left-0.5&&wBox.right<=wMeta.right+0.5&&wTele.scrollWidth<=wTele.clientWidth+1&&
-      wTele.querySelector('.tele-short').textContent==='50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min');
+    const variants=t=>[...t.children].filter(shownNode),wShown=variants(wTele);
+    check('at 390 px an implementer row shows one variant of the chain ('+wShown.map(n=>n.className+': '+n.textContent).join(' | ')+') on one line inside its row, nothing cut, the last moment\'s minutes kept',
+      !shownNode(wTele.querySelector('.tele-full'))&&wShown.length===1&&wTele.getClientRects().length===1&&wBox.height<20&&
+      wBox.left>=wMeta.left-0.5&&wBox.right<=wMeta.right+0.5&&wTele.scrollWidth<=wTele.clientWidth+1&&wShown[0].textContent.endsWith('481 KT (14 min) ⚑2'));
     const oTele=teleOf(ocHelperRow());
     check('a live row says "so far" first (the busy Conductor too); an OpenCode row keeps its times before its telemetry; a Conductor shows only context and wall clock',
-      condTele.querySelector('.tele-full').textContent==='so far · context 35.6 → 522 KT · 126 min'&&oTele.querySelector('.tele-short').textContent.startsWith('so far · 61.2 → — → — → 120 KT')&&oTele.previousElementSibling.previousElementSibling.className==='session-times'&&
+      condTele.querySelector('.tele-full').textContent==='so far · context 35.6 → 522 KT · 126 min'&&oTele.querySelector('.tele-short').textContent==='so far · 61.2 (1) → — → — → 120 KT (2 min) ⚑0'&&oTele.previousElementSibling.previousElementSibling.className==='session-times'&&
       !condTele.dataset.fit&&condTele.title.includes('Conductor: phases are not classified for this role yet'));
     const helperShown=!!itemOf('waits on its Conductor');
     await click(wTele,()=>!!itemOf('a nested worker').querySelector('.tele-detail'));
@@ -251,10 +252,17 @@
     await until(()=>shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full')));
     const wideTele=teleOf(itemOf('a nested worker'));
     check('a wider list shows the full cut-down text, the CLI\'s own fields, on one line',
-      shownNode(wideTele.querySelector('.tele-full'))&&!shownNode(wideTele.querySelector('.tele-short'))&&wideTele.getClientRects().length===1&&
+      shownNode(wideTele.querySelector('.tele-full'))&&variants(wideTele).length===1&&wideTele.getClientRects().length===1&&
       wideTele.scrollWidth<=wideTele.clientWidth+1&&wideTele.querySelector('.tele-full').textContent==='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2');
+    frame.style.width='290px';
+    await until(()=>shownNode(teleOf(itemOf('a nested worker'))?.querySelector('.tele-cut:last-child')));
+    const tightTele=teleOf(itemOf('a nested worker')),tight=variants(tightTele);
+    check('narrower still, the chain drops the earlier moments\' minutes first and keeps the last ('+tight.map(n=>n.textContent).join(' | ')+')',
+      tight.length===1&&tight[0].textContent==='50.3 → 57.2 → 427 → 481 KT (14 min) ⚑2'&&tightTele.getClientRects().length===1);
+    for(const [i,cut] of [...tightTele.querySelectorAll('.tele-cut')].entries())
+      record('cut '+(i+1)+' keeps the later brackets and the last: '+cut.textContent,cut.textContent.endsWith('(14 min) ⚑2')&&(cut.textContent.match(/\(/g) || []).length===3-i);
     frame.style.width='390px';
-    await until(()=>!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full')));
+    await until(()=>!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full'))&&!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-cut:last-child')));
 
     check('an OpenCode row with sessions under it toggles them on tap, so its glance sits on a 💬 chip; a leaf row has no chip',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!ocFreeHelperRow()&&
@@ -439,6 +447,20 @@
     check('the phone wrote only its two display preferences and never a PC or phone-Manager key',
       sets.length>0&&sets.every(key=>key==='pane_lineage_open'||key==='pane_sidebar_sections')&&
       !fx.storage.some(([,key])=>/pane_m_v1|refine_|pane_draft|pane_target|pane_journal/.test(key))&&fx.clipboardWrites.length===1);
+
+    // The key to the telemetry: inside the collapsed "list info" block, plain words, laid out for a 390 px phone.
+    const info=d.querySelector('#sessions-scroll > details.mini-more'),key=$('telemetry-key');
+    check('the telemetry key sits inside the collapsed list info block, out of the way',!!info&&!info.open&&info.contains(key)&&
+      info.querySelector('summary').textContent==='list info · key to the telemetry'&&info.getBoundingClientRect().height<30);
+    info.open=true;await sleep(30);
+    const keyItems=[...key.querySelectorAll('ol > li')].map(li=>li.querySelector('b').textContent);
+    check('opened, it names the four moments in order, explains the bracketed minutes and the dash, and fits the phone without sideways scrolling',
+      key.querySelector('h4').textContent==='Key to the telemetry data'&&keyItems.join('|')==='Start-up:|First edit:|Report:|End:'&&
+      key.textContent.includes('The minutes in brackets say how long the stretch leading up to that moment took')&&
+      key.textContent.includes('62 (0) → — → — → 186 KT (11 min)')&&key.textContent.includes('A minute value of 0 means under half a minute')&&
+      key.getBoundingClientRect().height>300&&key.scrollWidth<=key.clientWidth+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&
+      w.getComputedStyle(key.querySelector('p')).fontSize==='12.5px');
+    info.open=false;await sleep(30);
 
     // The reading position holds while the list redraws around it. Dan reads on Chrome for iOS (WebKit): no
     // native scroll anchoring may be relied on, and a whole-list redraw would defeat it anyway.

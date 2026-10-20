@@ -1123,7 +1123,7 @@
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The row's telemetry, one more unit of its second line in the same gray: the latest job segment's oc_telemetry text (an implementer's start-up/edit@/report@/end KT, phase minutes and ⚑; another role's context first → last KT and minutes), full where the line is wide enough (data-fit, CSS container query) else the short chain, "so far" first while it may still change; hover (desktop) or a tap (phone) gives every segment, flag and note.,
+    //   comment=The row's telemetry, one more unit of its second line in the same gray: the latest job segment's oc_telemetry text (an implementer's start-up/edit@/report@/end KT, phase minutes and ⚑; another role's context first → last KT and minutes), full where the line is wide enough (data-fit, CSS container query) else the short chain (each stretch's minutes in brackets beside the moment it ended at), then its cuts (data-upto/data-after: the earlier moments' brackets go first, never the last), "so far" first while it may still change; hover (desktop) or a tap (phone) gives every segment, flag and note.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),seg=entry?.segments?.at(-1);
@@ -1132,12 +1132,43 @@
       const span=element('span',undefined,'session-tele');
       span.append(element('span',mark+seg.full,'tele-full'),element('span',mark+short,'tele-short'));
       if(short!==seg.full)span.dataset.fit=String(Math.min(120,Math.max(40,Math.ceil((mark+seg.full).length/10)*10)));
+      // Narrower still: each cut drops one more of the earlier moments' brackets. A variant hides at or below its own
+      // width in ch (data-upto) and the next one shows there (data-after), so the longest that fits is the one drawn.
+      let prev=span.lastChild;
+      for(const cut of Array.isArray(seg.cuts)?seg.cuts.filter(c=>typeof c==='string' && c):[]) {
+        prev.dataset.upto=String(Math.min(90,Math.max(30,Math.ceil(prev.textContent.length/5)*5)));
+        const next=element('span',mark+cut,'tele-cut');next.dataset.after=prev.dataset.upto;span.append(next);prev=next;
+      }
       span.title=teleText(entry,live);
       if(sidebarOnly){
         span.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
         pressable(span,()=>{if(state.teleOpen.has(sid))state.teleOpen.delete(sid);else state.teleOpen.add(sid);inventory();});
       }
       return span;
+    }
+    // The plain-words key to the rows' telemetry, in each page's "list info" block (desktop sidebar and phone Programs).
+    // A paragraph is a string or a list of runs; a run is a string or [tag, text] (b, code).
+    const TELE_KEY=[
+      ['h','Key to the telemetry data'],
+      ['p','The line at the end of each session\'s second row shows how much the agent was holding in its memory (its context) at four moments of its job, in thousands of tokens (KT), and how long each stretch took.'],
+      ['h','The four numbers, in order:'],
+      ['ol',[['Start-up:',' the context when the agent first read source code. Everything before this was loading: its instructions, the job and its materials.'],
+        ['First edit:',' the context when it first changed the code (or, for a writing job, the page it is producing).'],
+        ['Report:',' the context when it started writing its report, after its last edit.'],
+        ['End:',' the context at its last reply.']]],
+      ['p',[['b','The minutes in brackets'],' say how long the stretch leading up to that moment took: before the first number, loading; before the second, reading the code; before the third, making the changes; before the last, writing the report. A minute value of 0 means under half a minute. On a narrow screen the earlier brackets are left out first; the last one always stays.']],
+      ['p',[['b','A dash (—)'],' means that moment has not happened: not yet, for a session that is still running (its line starts with "so far"), or not at all (an agent that never edited, or never wrote a report).']],
+      ['p',[['b','When a moment never happened'],', the stretch before it had no end of its own, so its time runs on to the next moment that did happen. For example ',['code','62 (0) → — → — → 186 KT (11 min)'],': the agent read code from 62 KT and never edited or reported, so those 11 minutes are reading time up to its last reply at 186 KT.']],
+      ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
+      ['p',[['b','The long form'],' (wider screens) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on. A follow-up job in the same session shows ',['code','carried'],' instead of start-up: the context it already held when the follow-up arrived.']],
+      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],': the context at their first and last reply, and how long they ran. Their phases are not measured yet.']]];
+    function teleKey() {
+      const box=$('telemetry-key');if(!box || box.children?.length)return;
+      const runs=(node,parts)=>{for(const part of typeof parts==='string'?[parts]:parts)node.append(typeof part==='string'?element('span',part):element(part[0],part[1]));return node;};
+      for(const [kind,body] of TELE_KEY) {
+        if(kind==='ol'){const list=element('ol');for(const [term,text] of body)list.append(runs(element('li'),[['b',term],text]));box.append(list);}
+        else box.append(runs(element(kind==='h'?'h4':'p'),body));
+      }
     }
     // Phone: the whole account under the row, opened by a tap on its telemetry.
     function teleDetail(sid,busy) {
@@ -3189,6 +3220,7 @@
     function wire() {
       // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
       // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
+      teleKey();
       const hover=on=>event=>{if(!sidebarOnly || event?.pointerType==='mouse')setSidebarHover(on);};
       $('sessions-scroll')?.addEventListener?.('pointerenter',hover(true));
       $('sessions-scroll')?.addEventListener?.('pointerleave',hover(false));
