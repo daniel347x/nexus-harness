@@ -195,9 +195,12 @@
       mixed.querySelector('.m-size').textContent.startsWith('in ')&&mixed.querySelector('.m-tool-preview .m-k').textContent==='command: ');
     const tool=mixed.querySelector('.m-tool'),thinking=mixed.querySelector('.m-thinking');
     const refreshTool=t=>[...t.querySelectorAll('.m-tool-top button')].find(b=>b.textContent==='Refresh').click();
+    // The opened tool's status: its state (one emoji in a fixed slot, the word its title) and the call's time beside it.
+    const st=t=>{const s=t.querySelector('.m-tool-status');return {state:s.dataset.state,mark:s.querySelector('.m-tool-mark').textContent,
+      label:s.querySelector('.m-tool-mark').getAttribute('aria-label'),when:s.querySelector('.m-tool-when').textContent,title:s.title,height:s.getBoundingClientRect().height};};
     const ios=()=>tool.querySelectorAll('pre.m-io'),modes=k=>tool.querySelectorAll('.m-modes')[k],captions=()=>tool.querySelectorAll('.m-io-caption');
     const pick=(k,mode)=>modes(k).querySelector('[data-mode="'+mode+'"]').click(),pressed=k=>modes(k).querySelector('[aria-pressed="true"]')?.dataset.mode;
-    tool.querySelector('summary').click();await until(()=>tool.querySelector('.m-tool-status').textContent==='Complete');
+    tool.querySelector('summary').click();await until(()=>st(tool).state==='stored');
     check('tap reads exact callRef/fileEpoch stored input/output as safe text without desktop mailbox',phoneFixture.toolReads.length===1&&
       phoneFixture.toolReads[0].callRef==='call-secret-tool'&&phoneFixture.toolReads[0].fileEpoch==='epoch'&&
       tool.querySelectorAll('pre')[0].textContent.includes('9007199254740993')&&tool.querySelectorAll('pre')[1].textContent.includes('<img')&&
@@ -205,22 +208,35 @@
       ios()[0].textContent.includes('"n": 9007199254740993')&&!modes(0).hidden&&pressed(0)==='readable'&&modes(1).hidden&&captions()[1].textContent==='');
     const copies=tool.querySelectorAll('.m-io-head button:not([aria-pressed])');copies[1].click();await until(()=>phoneFixture.clipboardWrites.length===1);
     check('Copy puts the exact stored output on the clipboard, not the displayed view',phoneFixture.clipboardWrites[0]===tool.querySelectorAll('pre')[1].textContent);
-    phoneFixture.toolTimes={time:1792008603,resultTime:1792008686};refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.includes('took'));
-    check('the tool status names the call\u2019s Eastern date and time, and how long it took when its result\u2019s time is stored',
-      tool.querySelector('.m-tool-status').textContent==='Complete · 2026-10-14 16:10:03 ET · took 1m 23s');
-    phoneFixture.toolTimes={time:1792008603};refreshTool(tool);await until(()=>!tool.querySelector('.m-tool-status').textContent.includes('took')&&tool.querySelector('.m-tool-status').textContent!=='Reading stored input and output…');
-    check('no result time stored: the date and time alone, no duration',tool.querySelector('.m-tool-status').textContent==='Complete · 2026-10-14 16:10:03 ET');
-    phoneFixture.toolTimes=null;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent==='Complete');
+    phoneFixture.toolTimes={time:1792008603,resultTime:1792008686};refreshTool(tool);await until(()=>st(tool).state==='stored'&&st(tool).when.includes('took'));
+    check('the tool status is ✅ (its word, complete, as the title) and the call\u2019s Eastern date and time, and how long it took when its result\u2019s time is stored',
+      st(tool).mark==='✅'&&st(tool).label==='complete'&&st(tool).when==='2026-10-14 16:10:03 ET · took 1m 23s'&&st(tool).title==='complete · 2026-10-14 16:10:03 ET · took 1m 23s');
+    phoneFixture.toolTimes={time:1792008603};refreshTool(tool);await until(()=>st(tool).state==='stored'&&!st(tool).when.includes('took'));
+    check('no result time stored: the date and time alone, no duration',st(tool).when==='2026-10-14 16:10:03 ET');
+    phoneFixture.toolTimes=null;refreshTool(tool);await until(()=>st(tool).state==='stored'&&st(tool).when==='');
     thinking.querySelector('summary').click();check('thinking expands safe stored summary text, never markup',thinking.open&&thinking.querySelector('pre').textContent.includes('THINKING_SECRET')&&!thinking.querySelector('script'));
     const reads=phoneFixture.toolReads.length;await api.readChat();
     check('unchanged polling retains disclosures and does not refetch settled tools',tool.open&&thinking.open&&phoneFixture.toolReads.length===reads);
-    phoneFixture.toolLive=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
+    phoneFixture.toolLive=true;refreshTool(tool);await until(()=>st(tool).state==='pending');
     phoneFixture.toolLive=false;phoneFixture.toolOutput='Completed output 雪';await api.readChat();await until(()=>tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
     check('only opened live tool refreshes until stored completion, keeping disclosure mounted',mixed.querySelector('.m-tool')===tool&&tool.open&&phoneFixture.toolReads.length===reads+2);
     phoneFixture.toolFailure=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').dataset.error==='true');
     check('tool failure shows retry with last output intact, not a conversation/Send refusal',tool.querySelector('.m-tool-status').textContent.includes('fixture tool read failed')&&tool.querySelectorAll('pre')[1].textContent==='Completed output 雪');
     phoneFixture.toolFailure=false;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').dataset.error==='false');
-    phoneFixture.toolLive=true;refreshTool(tool);await until(()=>tool.querySelector('.m-tool-status').textContent.startsWith('pending'));
+    phoneFixture.toolLive=true;phoneFixture.toolTimes={time:1792008603};refreshTool(tool);await until(()=>st(tool).state==='pending'&&st(tool).when!=='');
+    // Dan, iPhone: a live call's view re-reads about once a second; its status flips between reading and pending, and the
+    // panes under it must not move: one emoji in a fixed slot flips, the time beside it stays.
+    const livePending=st(tool),outTop=()=>ios()[1].getBoundingClientRect().top-tool.getBoundingClientRect().top,top0=outTop();
+    phoneFixture.deferTool=true;phoneFixture.toolRelease=null;refreshTool(tool);await until(()=>phoneFixture.toolRelease&&st(tool).state==='reading');
+    const liveReading=st(tool),top1=outTop();
+    phoneFixture.toolRelease();phoneFixture.deferTool=false;await until(()=>st(tool).state==='pending');
+    const liveAgain=st(tool),top2=outTop();
+    check('a live call\u2019s status flips ⏳ → 📖 → ⏳ in one fixed slot (its word, pending/reading, as the title), the time beside it unchanged, and nothing under it moves',
+      livePending.mark==='⏳'&&liveReading.mark==='📖'&&liveAgain.mark==='⏳'&&livePending.title.startsWith('pending: no result stored yet · updating')&&
+      liveReading.title.startsWith('reading the stored input and output')&&livePending.when==='2026-10-14 16:10:03 ET'&&liveReading.when===livePending.when&&
+      liveAgain.when===livePending.when&&liveReading.height===livePending.height&&liveAgain.height===livePending.height&&top1===top0&&top2===top0&&
+      tool.querySelector('.m-tool-mark').getBoundingClientRect().width>0&&w.getComputedStyle(tool.querySelector('.m-tool-mark')).flexShrink==='0');
+    phoneFixture.toolTimes=null;
     tool.querySelector('summary').click();await sleep(1);const closedReads=phoneFixture.toolReads.length;await api.readChat();
     check('closing a live tool stops its automatic body reads',!tool.open&&phoneFixture.toolReads.length===closedReads);
     phoneFixture.toolLive=false;phoneFixture.eventQueue.push({summaryUpdates:[{recordRef:'record-12',block:1,id:'id-secret-tool',status:'error',outputBytes:28}]});await api.readChat();
@@ -266,7 +282,7 @@
     const selected=ios()[1].textContent,held=d.createRange();held.selectNodeContents(ios()[1].querySelector('.inspector-md-rendered'));
     w.getSelection().removeAllRanges();w.getSelection().addRange(held);const readsBefore=phoneFixture.toolReads.length;
     phoneFixture.toolOutput='Changed under a selection';refreshTool(tool);
-    await until(()=>phoneFixture.toolReads.length===readsBefore+1&&tool.querySelector('.m-tool-status').textContent==='Complete');
+    await until(()=>phoneFixture.toolReads.length===readsBefore+1&&st(tool).state==='stored');
     check('a new reading never repaints under a text selection Dan is making',ios()[1].textContent===selected&&!w.getSelection().isCollapsed);
     w.getSelection().removeAllRanges();await until(()=>ios()[1].textContent==='Changed under a selection');
     check('ending the selection paints the newer reading',ios()[1].textContent==='Changed under a selection'&&captions()[1].textContent==='');

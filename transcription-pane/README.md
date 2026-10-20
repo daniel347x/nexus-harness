@@ -1381,8 +1381,11 @@ Markdown-looking body without JSON rendered; each rendered block has **Rendered 
 it changes something (plain text has none), and the desktop's caption says what is shown. One
 **Wrap** switch, on by default, covers every tool view: off keeps lines whole and scrolls sideways
 inside the reader. The choices are page-wide and reset on reload, as on the desktop, and a text
-selection defers a repaint until it ends. Its status line names the call's date and time and, when stored,
-how long it took, exactly as the desktop inspector does (`Complete · 2026-10-18 23:52:07 ET · took 1m 23s`).
+selection defers a repaint until it ends. Its status line is the call's state as one emoji in a fixed-width slot
+(📖 reading · ⏳ pending · ✍️ input still streaming · ✅ complete · ❌ error · ⚠️ read failed, the word as its title),
+then the call's date and time and, when stored, how long it took, exactly as the desktop inspector does
+(`✅ 2026-10-18 23:52:07 ET · took 1m 23s`). A live call's view rereads about once a second and its emoji flips
+📖 ↔ ⏳ while the time beside it stays, so the line never rewraps and the panes under it never jump.
 **Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet, collapsed
 **Thinking** disclosures; blocks with no stored text are not shown. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; **↓ Latest** returns to

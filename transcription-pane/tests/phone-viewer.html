@@ -166,7 +166,7 @@
     const ocTool=el('messages').querySelector('.m-tool');ocTool.querySelector('summary').click();
     await until(()=>ocTool.querySelectorAll('pre.m-io')[1]?.textContent==='OC_TOOL_OUTPUT 雪','OpenCode tool');
     check('its tool body comes from the OpenCode tool-record route by id, callRef and fileEpoch',
-      reqs('/api/opencode/tool-record?id=ses_viewoc0001&callRef=occall_1&fileEpoch=oc_epoch').length===1&&ocTool.querySelector('.m-tool-status').textContent==='Complete');
+      reqs('/api/opencode/tool-record?id=ses_viewoc0001&callRef=occall_1&fileEpoch=oc_epoch').length===1&&ocTool.querySelector('.m-tool-status').dataset.state==='stored'&&ocTool.querySelector('.m-tool-mark').textContent==='✅');
     fx.stale.add('ses_viewoc0001');const ocReads=reqs('/api/opencode/events').length;api.state.viewing.chat.delta=null;await api.readChat();
     await until(()=>reqs('/api/opencode/events').length>ocReads+1&&text().includes('OPENCODE_ANSWER'),'OpenCode resync');
     check('a rebuilt OpenCode index rereads the same ses_ tail, with no session list read',api.state.viewing.sessionRef==='ses_viewoc0001'&&

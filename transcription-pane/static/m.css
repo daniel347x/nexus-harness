@@ -152,7 +152,11 @@ button:disabled { opacity: .5; cursor: default; }
 .m-tool.failed { border-color: #ff8080; }
 .m-tool-body { padding: 0 8px 8px; }
 .m-tool-top { display: flex; align-items: center; gap: 6px; min-height: 30px; font-size: 12px; color: var(--dim); }
-.m-tool-top .m-tool-status { flex: 1; min-width: 0; }
+/* The status: its state as one emoji in a fixed-width slot (it flips with each read of a live call), then the call's
+   time, which stays put while it flips: nothing around it can reflow. The word is the slot's title. */
+.m-tool-top .m-tool-status { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; }
+.m-tool-mark { flex: none; width: 1.6em; text-align: center; }
+.m-tool-when { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .m-io-head { display: flex; align-items: center; gap: 6px; margin: 8px 0 3px; font-size: 12px; color: var(--dim); }
 .m-io-label { font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: #c5cedb; }
 .m-io-size { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

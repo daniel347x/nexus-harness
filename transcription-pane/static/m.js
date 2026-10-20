@@ -404,7 +404,9 @@ const phoneManager = (() => {
     // How long it took, then its stored input and output sizes.
     const took=element('span',undefined,'m-took'); took.hidden=true;
     line.append(name,flag); sizes.append(took,inSize,outSize); summary.append(line,sizes,preview);
-    const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span','Not read yet','m-tool-status');
+    const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span',undefined,'m-tool-status');
+    // Its state as one emoji in a fixed-width slot, then the call's time (toolStatus).
+    const mark=element('span',undefined,'m-tool-mark'), when=element('span',undefined,'m-tool-when'); mark.setAttribute('role','img'); status.append(mark,when);
     const wrap=element('button','Wrap','m-small m-wrap'); wrap.type='button'; wrap.setAttribute('aria-pressed',String(state.wrap));
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
@@ -425,7 +427,7 @@ const phoneManager = (() => {
       body.append(head,caption,view); io[kind]={size,modes,copy,caption,view,choices:new Set()};
     }
     node.append(summary,body);
-    Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,io});
+    Object.assign(call,{node,name,flag,took,inSize,outSize,preview,status,mark,when,io}); toolStatus(call,'unread','');
     node.addEventListener('toggle',()=>{
       if (!node.open) return;
       call.reveal=true; phoneReadTool(chat,call); revealTool(call);
@@ -475,17 +477,32 @@ const phoneManager = (() => {
     state.wrap=on; $('messages').classList.toggle('m-nowrap',!on);
     for (const button of $('messages').querySelectorAll('.m-wrap')) button.setAttribute('aria-pressed',String(on));
   }
+  // An opened tool's status: one emoji in a fixed-width slot, then the call's time. While a live call refreshes, the emoji
+  // flips between 📖 (a read in flight) and ⏳ (no result yet) and the time beside it stays as it was, so the line never
+  // re-wraps and the panes under it never jump. The words are the slot's label and the line's title.
+  const TOOL_STATES={unread:['·','not read yet'],reading:['📖','reading the stored input and output'],pending:['⏳','pending: no result stored yet'],
+    streaming:['✍️','streaming: its input is still arriving'],stored:['✅','complete'],error:['❌','error'],ambiguous:['❔','ambiguous'],
+    failed:['⚠️','tool read unavailable']};
+  const SNAPSHOT_STATES={stored:'stored','pending-or-missing':'pending','not-final-fragment':'streaming',streaming:'streaming',error:'error',ambiguous:'ambiguous'};
+  function toolStatus(call, state, detail, notes) {
+    const [emoji,word]=TOOL_STATES[state] || ['❔','status '+(state || 'unknown')];
+    text(call.mark,emoji); call.mark.setAttribute('aria-label',word); call.status.dataset.state=state || 'unknown';
+    text(call.when,detail); call.status.title=[word,notes,detail].filter(Boolean).join(' · ');
+  }
   // @beacon[
   //   id=opc-pane@phoneReadTool,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons, its status line naming the call's Eastern date and time and, when the result's time is stored, how long it took; open live calls refresh until settled and stale replies cannot cross conversations.,
+  //   comment=An opened phone tool bar reads its conversation reader's exact callRef/fileEpoch snapshot (Claude /api/claude/tool-record, OpenCode /api/opencode/tool-record; never the inspector mailbox), computes the desktop's reading views once per snapshot and paints input and output with copy buttons; its status line is one emoji in a fixed-width slot (toolStatus: 📖 reading, ⏳ pending, ✅ complete …, the word as its title) and the call's Eastern date and time and, when the result's time is stored, how long it took, kept while a read runs so a live call's refresh never re-wraps the line; open live calls refresh until settled and stale replies cannot cross conversations.,
   // ]
   async function phoneReadTool(chat, call) {
     if (shown() !== chat || !call.node.open) return;
     if (call.busy) { call.again=true; return; } // A Refresh tap during a read is never lost.
     const callRef=call.data.callRef, fileEpoch=chat.fileEpoch;
-    call.busy=true; call.refresh=false; text(call.status,'Reading stored input and output…'); call.status.dataset.error='false';
+    // The time stays beside the reading mark (before the first read, the time the conversation page gave the call).
+    const known=call.timeText ?? opcToolReading.callTimeText(Number.isFinite(call.data.time) ? call.data.time*1000 : NaN,
+      Number.isFinite(call.data.resultTime) ? call.data.resultTime*1000 : NaN);
+    call.busy=true; call.refresh=false; toolStatus(call,'reading',known); call.status.dataset.error='false';
     try {
       const snapshot=await request(chat.reader.tool(chat,callRef,fileEpoch),undefined,{budget:30000,backend:chat.reader.backend});
       if (shown() !== chat || call.data.callRef !== callRef || chat.fileEpoch !== fileEpoch) return;
@@ -495,17 +512,17 @@ const phoneManager = (() => {
       if (call.views?.inputText !== input || call.views?.outputText !== output)
         call.views={...opcToolReading.snapshotViews(input,output),inputText:input,outputText:output};
       call.snapshot=snapshot; paintTool(call);
-      const label=snapshot.status === 'stored' ? 'Complete' : CALL_FLAGS[snapshot.status] || snapshot.status || 'status unknown';
       // The call's time in Eastern time, and how long it took when its result's time is stored too.
       const when=opcToolReading.callTimeText(Number.isFinite(snapshot.time) ? snapshot.time*1000 : NaN,
         Number.isFinite(snapshot.resultTime) ? snapshot.resultTime*1000 : NaN);
-      text(call.status,label+(when ? ' · '+when : '')+
-        (snapshot.inputFinal === false ? ' · input still streaming' : '')+(snapshot.live && !snapshot.terminal ? ' · updating' : ''));
+      call.timeText=when;
+      toolStatus(call,snapshot.inputFinal === false ? 'streaming' : SNAPSHOT_STATES[snapshot.status] || snapshot.status,when,
+        [snapshot.inputFinal === false ? 'input still streaming' : '',snapshot.live && !snapshot.terminal ? 'updating: this view refreshes itself' : ''].filter(Boolean).join(' · '));
       call.status.dataset.error='false';
       if (call.reveal) { call.reveal=false; revealTool(call); }
     } catch (e) {
       if (shown() !== chat || call.data.callRef !== callRef) return;
-      text(call.status,'Tool read unavailable: '+e.message+' · tap Refresh to retry.'); call.status.dataset.error='true';
+      toolStatus(call,'failed','Tool read unavailable: '+e.message+' · tap Refresh to retry.'); call.status.dataset.error='true';
     } finally {
       call.busy=false;
       if (call.again) { call.again=false; phoneReadTool(chat,call); }
@@ -517,6 +534,7 @@ const phoneManager = (() => {
       const key=JSON.stringify([data.block,data.id]);
       const call=row.calls.get(key) || toolNode(chat,{});
       if (call.data?.callRef !== data.callRef || call.data?.status !== data.status || call.data?.outputBytes !== data.outputBytes) call.refresh=true;
+      if (call.data && call.data.callRef !== data.callRef) call.timeText=undefined;
       call.data=data;
       text(call.name,data.name || 'Tool');
       text(call.flag,data.status === 'stored' ? '' : CALL_FLAGS[data.status] || data.status || 'unknown');
