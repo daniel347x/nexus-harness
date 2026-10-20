@@ -25,11 +25,18 @@ class Clock:
         return self.value
 
 
-async def setup(tmp_path):
+async def setup(tmp_path, *, launch_environment=None):
     clock = Clock()
     async def auth():
         return {'subscriptionType': 'max', 'cli_version': '2.1.300 (Claude Code)'}
     def builder(run_dir, **params):
+        if launch_environment is not None:
+            from claude_headless.launch import build_launch
+            spec = build_launch(run_dir, **{**params, 'environ': launch_environment,
+                                          'workflowy_url': 'http://127.0.0.1:8766/mcp'})
+            # Real environment, snapshots and computed envelope, but never a native CLI/inference.
+            spec['argv'] = [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')]
+            return spec
         for name in ('prompt.md', 'mcp.json', 'settings.json'):
             private_file(run_dir / name, b'fixture')
         return {'argv': [sys.executable, str(Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py')],
@@ -76,6 +83,35 @@ def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(t
             writes = host.store.path(session.sid, 2, 'stdin').read_text().splitlines()
             assert sum(json.loads(line).get('type') == 'user' for line in writes) == 1
             assert host.store.db.execute("SELECT count(*) FROM events WHERE kind='process_started'").fetchone()[0] == 2
+        finally:
+            await teardown(host, serving)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('unknown_level', [False, True])
+def test_real_launch_from_parent_claude_context_reaches_native_proof_collection(tmp_path, unknown_level):
+    from test_claude_headless_launch import PARENT_SESSION_ENVIRONMENT
+    async def run():
+        host, serving, session, clock = await setup(tmp_path, launch_environment={
+            **PARENT_SESSION_ENVIRONMENT, 'WORKFLOWY_MCP_BEARER': 'inert-test-bearer'})
+        try:
+            assert session.record['launch']['collector_envelope']['eligible'] is True
+            assert session.record['launch']['removed_env_names'] == sorted(PARENT_SESSION_ENVIRONMENT)
+            if unknown_level:
+                session.update(background_level_known=False)
+                clock.value += 10000  # old wall/silence age cannot replace a known task baseline
+                assert not await collect_session(host, session)
+                assert session.record['background_level_known'] is True
+                assert session.process.returncode is None
+                assert session.settled_since == clock.value
+            assert not await collect_session(host, session)  # still need the entire settled span
+            clock.value += host.collection_threshold + 1
+            assert await collect_session(host, session)
+            await until(lambda: session.record.get('owner') == 'gone')
+            assert session.record['close_reason'] == 'collected'
+            proof = session.record['collection_proof']
+            assert proof['settled_age_seconds'] >= host.collection_threshold
+            assert proof['response_cursor'] and proof['snapshot_cursor']
         finally:
             await teardown(host, serving)
     asyncio.run(run())

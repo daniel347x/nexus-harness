@@ -82,7 +82,7 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | `--thinking-display summarized` | Fixed `build_launch` argv, fresh/resume; native live summaries, display-only, not Refine/context. | Remove pair in code and restart host; old omitted summaries cannot be recovered. |
 | `--setting-sources ""`, strict `--mcp-config`, Workflowy HTTP + bound context stdio, timeout3600000 | `launch.py`; dynamic WSL gateway/operator endpoint and environment-only broker token, no secret in argv/files. Context binding rotates per generation. | Code change + restart; widening settings/MCP sources is a new policy decision, not home-file setup. |
 | Pinned Linux CLI; stream-json/verbose/replay/partial; host/manual stdio permissions; explicit model/effort/UUID | `launch.py`, host/controls. Logged allow-by-default original input, no persisted permissions; verified applied settings gate Send; exact same-UUID ownership on resume. | Review code + restart; never replace with bypass/dontAsk/bare or silent model/provider fallback. |
-| Max-only environment sanitization; removes API/provider/helper/simple/bare/alternate-config/turn/budget overrides and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `launch.sanitize_environment`; subscription auth remains native, background waiting stays enabled. No new host execution deadline. | Review sanitization code + restart; API fallback and background-disable are not supported rollbacks. |
+| Independent Max-only environment sanitization; removes the launching Claude's parent-session identity/messaging context, API/provider/helper/simple/bare/alternate-config/turn/budget overrides and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `launch.sanitize_environment`; each child owns its runtime context, subscription auth remains native, background waiting stays enabled. No new host execution deadline. | Review sanitization code + restart; API fallback and background-disable are not supported rollbacks. |
 | `autoCompactEnabled:false`, `idleCompaction:false`, `DISABLE_AUTO_COMPACT:"1"`; `autoMemoryEnabled:false`, `fastMode:false` | Settings profile + `_load_profile` invariants. No automatic/idle summary, hidden memory or fast-mode billing. | Enabling any invariant requires **both** code validation and profile/runtime review + restart; not a JSON-only supported toggle. |
 | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS:"1"`, `DISABLE_CRON:"1"`; collector execution envelope | Maintained profile and `launch.py`: native state pushes include native-only completion/peer turns; native scheduler is disabled independently of offered tools. Monitor/hooks/auxiliary inference are not enabled. `launch.collector_envelope` and native effective settings/readback gate collection. | Enabling any excluded feature makes that process ineligible for automatic collection; review the native settlement contract first. |
 | `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
@@ -436,6 +436,18 @@ native effective settings are checked; any enabled/unverified excluded feature m
 Default/unknown tool policies are ineligible. Native state catches a **synthetic task-completion
 reply after the task set has become empty**, not only replies to companion-accepted human UUIDs.
 Native task terminals match **task_id + run_id** so an old notification cannot remove a newer run.
+
+A host started inside a Claude tool call can inherit that caller's session context for its entire
+lifetime. Every fresh launch, resume and fork strips `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_MESSAGING_SOCKET`,
+`CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_SESSION_ID`,
+`CLAUDE_EFFORT` and `CLAUDE_PID` before computing its envelope. These belong to the parent, not the
+independently owned child; native Claude generates its own tool context. Only removed **names**
+are recorded, never their values. They are not newly allowed feature gates: unknown feature
+enablement still refuses collection, and all native settlement/readback requirements stay intact.
+Existing processes retain their original launch envelope; a code update does not retroactively
+qualify them. The guarded `--close-idle` restart uses operator settlement (not collector eligibility)
+to close settled old owners, then the new host launches clean generations on deliberate resume/Send.
 
 **Tooling rule:** use registered `run_in_background` Bash (including long `oc.sh seat wait`) and
 registered background Agent work. **Never detach with `cmd &` or daemonize work in a foreground

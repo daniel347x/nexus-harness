@@ -418,6 +418,74 @@ def test_sanitize_environment_refuses_non_string_entries():
         launch.sanitize_environment({"PATH": "/usr/bin", "BAD": None})
 
 
+# The host was started by a Claude tool call. These caller-local names poisoned every production
+# launch envelope, even though its explicit tools/settings/native settlement proof were qualified.
+PARENT_SESSION_ENVIRONMENT = {
+    "CLAUDECODE": "1",
+    "CLAUDE_CODE_CHILD_SESSION": "parent-child-sentinel",
+    "CLAUDE_CODE_ENTRYPOINT": "parent-entrypoint-sentinel",
+    "CLAUDE_CODE_EXECPATH": "/parent/runtime-sentinel",
+    "CLAUDE_CODE_MESSAGING_SOCKET": "/parent/messaging-sentinel.sock",
+    "CLAUDE_CODE_MESSAGING_TOKEN": "parent-messaging-secret-sentinel",
+    "CLAUDE_CODE_SESSION_ATTENDED": "parent-attended-sentinel",
+    "CLAUDE_CODE_SESSION_ID": "parent-session-sentinel",
+    "CLAUDE_EFFORT": "parent-effort-sentinel",
+    "CLAUDE_PID": "987654321",
+}
+
+
+@pytest.mark.parametrize("role,mode", [
+    (role, mode) for role in ("Manager", "conductor", "worker", "helper", "base")
+    for mode in ("fresh", "resume", "fork") if (role, mode) != ("Manager", "fork")
+])
+def test_parent_claude_context_is_stripped_before_envelope_for_every_launch(tmp_path, mode, role):
+    old, new = tmp_path / "g000001", tmp_path / "g000002"
+    old.mkdir(); new.mkdir()
+    first = build(old, role=role)
+    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    inherited = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT}
+    before = dict(inherited)
+    extra = ({"resume": True, "snapshot_source": str(old)} if mode == "resume" else
+             {"fork_from": SESSION_ID, "native_uuid": FORK_ID, "snapshot_source": str(old)}
+             if mode == "fork" else {})
+    result = build(new, role=role, environ=inherited, **extra)
+    assert inherited == before
+    assert result["safe"]["removed_env_names"] == sorted(PARENT_SESSION_ENVIRONMENT)
+    assert not (set(PARENT_SESSION_ENVIRONMENT) & result["env"].keys())
+    assert result["safe"]["collector_envelope"]["eligible"] is True
+    assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == []
+    # Exact snapshots on resume/fork, and no inherited identity or private messaging capability
+    # persisted by any path. A new process regenerates its own native context, never the parent's.
+    if mode != "fresh":
+        for name in ("prompt.md", "settings.json", "mcp.json"):
+            assert (new / name).read_bytes() == (old / name).read_bytes()
+    recorded = json.dumps(result["safe"]) + "".join(path.read_text() for path in new.iterdir())
+    for name, value in PARENT_SESSION_ENVIRONMENT.items():
+        if name != "CLAUDECODE":  # the ubiquitous '1' is not a unique value sentinel
+            assert value not in recorded
+
+
+def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path):
+    result = build(tmp_path, environ={
+        "WORKFLOWY_MCP_BEARER": TOKEN, **PARENT_SESSION_ENVIRONMENT,
+        "CLAUDE_CODE_FUTURE_FEATURE": "1", "ENABLE_MONITOR": "1",
+    })
+    assert result["env"]["CLAUDE_CODE_FUTURE_FEATURE"] == "1"
+    assert result["env"]["ENABLE_MONITOR"] == "1"
+    envelope = result["safe"]["collector_envelope"]
+    assert envelope["eligible"] is False
+    assert envelope["facts"]["unknown_env_names"] == ["CLAUDE_CODE_FUTURE_FEATURE", "ENABLE_MONITOR"]
+
+
+@pytest.mark.parametrize("name", PARENT_SESSION_ENVIRONMENT)
+def test_profile_cannot_reintroduce_parent_session_context(tmp_path, monkeypatch, name):
+    profile = json.loads(MAINTAINED_PROFILE.read_bytes())
+    profile["env"][name] = PARENT_SESSION_ENVIRONMENT[name]
+    monkeypatch.setattr(launch, "_profile_bytes", lambda: json.dumps(profile).encode())
+    with pytest.raises(ValueError, match="sanitized variable " + name):
+        build(tmp_path)
+
+
 # ---------------------------------------------------------------------------------------------
 # The maintained profile
 # ---------------------------------------------------------------------------------------------
@@ -653,9 +721,10 @@ def test_the_launch_module_keeps_its_opc_basic_beacon():
     source = LAUNCH_SOURCE.read_text(encoding="utf-8")
     assert "@beacon[" in source
     for beacon_id in ("claude-headless@build_launch", "claude-headless@migrate_mcp_endpoint",
-                      "claude-headless@collector_envelope", "claude-headless@role_policy"):
+                      "claude-headless@collector_envelope", "claude-headless@role_policy",
+                      "claude-headless@sanitize_environment"):
         assert f"id={beacon_id}" in source
-    assert source.count("slice_labels=opc-basic") == 4
+    assert source.count("slice_labels=opc-basic") == 5
 
 
 # ---------------------------------------------------------------------------------------------

@@ -9,9 +9,10 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   body and every configuration live in private per-run files, never on the command line;
 - the permission mode is explicit host/manual with no allow-list: every ``can_use_tool`` request
   reaches the host; intrinsically allowed tools or managed policy may resolve natively;
-- the environment is sanitized (:func:`sanitize_environment`): inherited API keys, auth tokens,
-  provider switches, base URLs, minimal/bare mode, helper credentials and any inherited
-  capacity/turn/budget cap are dropped, so the child can only take the verified Max login;
+- the environment is sanitized (:func:`sanitize_environment`): inherited parent Claude session
+  identity/messaging context, API keys, auth tokens, provider switches, base URLs, minimal/bare mode,
+  helper credentials and any inherited capacity/turn/budget cap are dropped, so the child owns its
+  own conversation and can only take the verified Max login;
 - the maintained settings profile (:data:`PROFILE_PATH`) carries the one-hour deadline profile and
   is validated on every launch — it must keep ``autoCompactEnabled``, ``idleCompaction``,
   ``autoMemoryEnabled`` and ``fastMode`` false, must not carry the positive capacity-wait cap, and
@@ -124,7 +125,30 @@ so a profile that deliberately enables cron or disables the state push keeps its
 # Environment sanitization
 # ---------------------------------------------------------------------------------------------
 
+_PARENT_SESSION_ENV_NAMES = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+)
+"""Context of the Claude process that started the host, not of a host-owned conversation.
+
+The host may itself start inside a Claude tool call and retain that environment for days. Passing
+the caller's session ID, PID, messaging capability or effort into every independent child is wrong
+and makes the collector refuse the launch as unknown feature enablement. Strip these exact names,
+do not allowlist them in the feature envelope or drop unknown feature gates indiscriminately.
+Native Claude supplies its own runtime context to its tools; our bound context is injected by the
+host separately. No inherited values belong in launch records or configuration snapshots.
+"""
+
 _REMOVED_ENV_NAMES = (
+    *_PARENT_SESSION_ENV_NAMES,
     'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'CC_CONTEXT_HOST_SOCKET',
     # auth: each of these outranks (or replaces) the verified subscription login
     "ANTHROPIC_API_KEY",
@@ -175,13 +199,20 @@ def _is_removed_env(name: str) -> bool:
                for prefix, suffix in _REMOVED_ENV_SUFFIXES)
 
 
+# @beacon[
+#   id=claude-headless@sanitize_environment,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Copies a Max-only independent child's environment without inherited parent Claude identity or messaging capabilities; records removed names only and leaves unknown feature gates for collector refusal.,
+# ]
 def sanitize_environment(environ: dict | None = None) -> tuple[dict[str, str], list[str]]:
-    """Copy an environment for a subscription-only child, dropping every route away from Max.
+    """Copy an independent subscription-only child's environment, not the caller's session context.
 
     Returns ``(sanitized, removed_names)``: the copy to build the child environment from, and the
     sorted names that were dropped — names only, never values, so the pair is safe to record and
-    report. Unknown variables are kept; only the named auth/provider/baseURL/minimal-mode/helper
-    and inherited capacity/turn/budget variables are removed. ``environ`` defaults to
+    report. Unknown variables are kept; only the named parent-session context,
+    auth/provider/baseURL/minimal-mode/helper and inherited capacity/turn/budget variables are
+    removed. ``environ`` defaults to
     ``os.environ``; the input mapping is never mutated.
     """
     source = os.environ if environ is None else environ
