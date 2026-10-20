@@ -1302,7 +1302,9 @@ def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> d
 
 
 def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
-    """(role, source) from the session title, then the socket's own title line, then its `session_role:` line."""
+    """(role, source) from the session title, then the socket's own title line, then its `session_role:` line; a quick
+    worker that names no role anywhere is read as an implementer (its boundaries are the same; one that never edits
+    shows no edit)."""
     if s.get("agent") == "conductor" or s.get("host_role") == "conductor":
         return "CONDUCTOR", "agent"
     if s.get("kind") == "helper" or s.get("host_role") == "helper":
@@ -1319,6 +1321,8 @@ def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
         r = role_of_label(ctx["srole"])
         if r:
             return r, "socket session_role"
+    if re.search(r"quick worker", s.get("title", ""), re.I):
+        return "IMPLEMENTER", "quick worker"
     return None, ""
 
 
