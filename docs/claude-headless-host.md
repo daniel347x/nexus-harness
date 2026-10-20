@@ -569,9 +569,24 @@ takes `ses_…` or `cc-…` on either backend (a helper never starts helpers). `
 both backends (a Claude host that does not answer is said loudly and never blocks an OpenCode start).
 `oc_quick --worker quick-opus55-‹level›` (or `quick-fable51-‹level›`) admits the worker against the host and the quota guard
 before any write, and an `anthropic/*` Conductor `--model` likewise (level, composed prompt, host,
-quota). `create`/`fork` and `--fork-from` stay OpenCode: a `cc-` fork source refuses, and so does an
-`anthropic/*` agent or seat base (forked in OpenCode it would bill the API; a Claude conversation
-cannot be parked and forked).
+quota). `create` and `quick --fork-from` stay OpenCode: a `cc-` fork-from source refuses, and so does an
+`anthropic/*` agent or model for `create` and for a `fork --base sb-…` (parked and forked in OpenCode it would bill
+the API).
+
+**Native Claude forks (`oc_seat fork --base cc-…`).** `fork --base cc-… --socket "[ap:S]" [--variant V]
+[--model anthropic/M] [--target F] [--parent-seat …] [--no-wait]` (`fork_claude`) forks a Claude seat through
+the host's `launch` `fork_from`: an ordinary new record (`wait`, `info`, `steer`, `resume`, the quota guard and
+the seat cap apply unchanged) holding the base's whole conversation, in the base's role and cwd, from its stored
+prompt and configuration, with the base's model and level unless `--variant` (on the launch line; the cache is
+kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
+names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
+and so does a Conductor or Manager base. Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --recon-base`
+labels a Claude lead seat `recon_base: true` (an OpenCode agent refuses); `resume` refuses a recon base unless
+`--extend`. `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
+base's Y KT (Z%), wrote W KT`: HIT when the fork's first completed call read at least 95% of the base's last
+occupancy (input + cache read + cache write of the base's last completed call when it was forked), else MISS
+(cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses
+(exit 8) until Dan's guarded host restart.
 
 **Fresh seats (`oc_seat dispatch`).** Inside a program every worker is a top-level session started
 by a script, never a subagent (Dan's ruling). `oc_seat dispatch --agent ‹cast agent› --socket
@@ -696,7 +711,7 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `seat_busy` counts a scheduled recovery and unknown ownership as busy. The observation budgets in
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
-`seat_interface`, D2 health) need Dan's guarded host restart; the role-policy JSON applies to
+`seat_interface`, D2 health, `seat_fork` and the fork fields) need Dan's guarded host restart; the role-policy JSON applies to
 the next fresh launch of each seat role.
 
 ## Verification and activation

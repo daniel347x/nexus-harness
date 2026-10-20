@@ -25,6 +25,8 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
           [--variant low|medium|high|xhigh|max]           → renders, parks once, prints `SEAT BASE READY · sb-…`
   fork    --base sb-… --socket "[ap:S]" [--parent-seat ses_…] [--title T] [--no-wait] [--timeout 540] [--variant V]
                                                            → forks one seat and tells it to read its socket
+  fork    --base cc-… --socket "[ap:S]" [--variant V] [--model anthropic/M] [--target F] [--title T] [--no-wait]
+                                                           → a NATIVE CLAUDE FORK of a seat (a recon base): CLAUDE SEATS
   quick   --agent quick-… --socket "[ap:S]" [--program "[ap:PROG]"] [--parent-seat ses_…|cc-…] [--variant V] [--target F]
           [--title T] [--no-wait] [--timeout 540]          → a QUICK worker (with --parent-seat: a quick helper): a fresh
                                                              session in the quick-worker folder, whose AGENTS.md is its whole
@@ -40,7 +42,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              omits both: --before is then derived (the first message after
                                                              its latest user message, only while it is running that turn),
                                                              and --map names the Project Map the fork cross-checks
-  dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead] [--variant V] [--target F] [--model P/M]
+  dispatch --agent CAST-AGENT --socket "[ap:S]" --program "[ap:PROG]" [--lead [--recon-base]] [--variant V] [--target F] [--model P/M]
           [--title T] [--no-wait] [--timeout 540] [--force]
                                                            → FRESH SEATS: a program WORKER (with --lead, a LEAD SEAT with no
                                                              seat base) as a top-level session of its own for a CAST agent,
@@ -66,7 +68,8 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              Result and no Manager left that could write one · 1 no such
                                                              socket; 2, 5 and 9 as above
   resume  SID --socket "[ap:S]" [--check-only] [--no-wait] [--timeout 540] [--window N] [--land-by F] [--force] [--variant V]
-          [--model anthropic/M]                            (cc-… only: switch the same conversation's model first)
+          [--model anthropic/M] [--extend]                 (cc-… only: switch the same conversation's model first;
+                                                             --extend: resume a recon base itself, refused without it)
                                                            → a FOLLOW-UP to an idle seat, same session: checks its context
                                                              first (exit 3 = at/past land_by: fork a fresh seat instead),
                                                              sends one message naming [ap:BQP053] and the socket, waits,
@@ -104,7 +107,8 @@ context_status lands at the worker target), fresh=true, seat_role worker | lead.
 CLAUDE SEATS (overnight build U1b, plan [ap:0OP1FK]). An agent or --model whose provider is `anthropic` runs on CLAUDE
 CODE (Dan's Max subscription) through the local Claude host, not on OpenCode (oc_backend.backend_for; the emergency
 switch OC_CLAUDE_BACKEND=opencode sends anthropic/* back to OpenCode). `quick` and `dispatch` start Claude sessions;
-`create` and `fork` stay OpenCode and refuse an anthropic/* agent or base (a Claude lead seat is started fresh). The
+`create` and `fork --base sb-…` stay OpenCode and refuse an anthropic/* agent or base (a Claude lead seat is started
+fresh; a Claude seat is forked natively: NATIVE CLAUDE FORKS below). The
 system prompt is the same doctrine adapted for Claude Code (claude_headless/seat_prompt.py); the id is `cc-<uuid>`,
 which `wait`, `info`, `socket`, `resume`, `cancel`, `resolve` and `--parent-seat` take (never OpenCode's resolver).
 Before every Claude start: the Max quota guard (exit 6) and the seat cap, 5 busy seats (exit 7); no usable host: exit 8.
@@ -114,6 +118,17 @@ level before the message is sent: checked first (the host must support seat swit
 the current context must fit the new model's measured window), applied through the host's set_model/apply_effort and
 verified by the native readback, else nothing is sent; `info` then shows the new model. One prompt-cache miss on the
 first call after a model switch is expected. On an OpenCode seat `--model` is not implemented yet.
+
+NATIVE CLAUDE FORKS. `fork --base cc-…` forks a Claude seat through the host (Claude Code's --fork-session): a new
+top-level session (its own cc- id, an ordinary host record: wait, info, steer, resume, the quota guard and seat cap
+all apply) holding the base's whole conversation, in the base's role and cwd, from its stored system prompt and
+configuration, so its first call reads the base from the prompt cache (warm within an hour of the base's last read).
+The base is untouched and must have finished its turn. The fork's one message names its own id, its job socket and
+that the base's socket is not its to write; labels kind fork, seat_base cc-…. --variant changes the level on the
+launch line (cache kept); --model warns (the cache is per model: the base is written again). `info` and `wait`'s done
+line show `forked_from` and the fork's first-turn cache: HIT when its first call read ≥ 95% of the base's last
+occupancy, else MISS. `dispatch --lead --recon-base` labels a Claude lead seat a recon base; `resume` refuses it
+without --extend. A fork that ended before its first message is forked again by `resume`.
 
 MANIFEST: the ONE fenced block under `## Manifest` on the conductor's seat-base node (oc_pack.parse_manifest):
 `map [ap:…]` (REQUIRED, one or more) · `skyview [ap:…]` (if the program has one) · then note · ap · file · dock ·
@@ -866,15 +881,16 @@ def cmd_create(a) -> int:
 # ------------------------------------------------------------------------------------ fork
 
 def refuse_claude_base(agent: str | None, model: str | None, what: str) -> None:
-    """Seat bases and their forks are OpenCode sessions. An agent or model that routes to Claude Code (anthropic/*)
-    refuses: forked in OpenCode it would bill the Anthropic API, and a Claude Code conversation cannot be parked and
-    forked (native fork is not built). Its lead seat is started fresh instead (`dispatch --lead`). The emergency switch
-    (OC_CLAUDE_BACKEND=opencode) keeps the deliberate OpenCode route open."""
+    """The guard on OpenCode seat bases (sb-…), in `create` and on `fork`'s OpenCode path: an agent or model that routes
+    to Claude Code (anthropic/*) refuses, since parked and forked in OpenCode it would bill the Anthropic API. Its lead
+    seat is started fresh instead (`dispatch --lead`); a Claude seat (cc-…) is forked natively by `fork --base cc-…`
+    (fork_claude), never through here. The emergency switch (OC_CLAUDE_BACKEND=opencode) keeps the deliberate
+    OpenCode route open."""
     if seat_backend(agent, model) != "claude":
         return
     raise SystemExit(
-        f"❌ refusing {what}: {agent or model} runs on Claude Code on Max (anthropic/*). Seat bases are OpenCode "
-        "sessions: forked there it would bill the Anthropic API, and a Claude Code session cannot be parked and forked. "
+        f"❌ refusing {what}: {agent or model} runs on Claude Code on Max (anthropic/*). Seat bases are parked OpenCode "
+        "sessions: forked there it would bill the Anthropic API. "
         f"Start a Claude lead seat fresh instead: `oc_seat dispatch --agent {agent or '‹cast agent›'} --lead --socket "
         "\"[ap:S]\" --program \"[ap:PROG]\" --no-wait` (its dispatch lists its material; helpers fork from an OpenCode "
         "helper base or start quick, --parent-seat cc-…).")
@@ -916,10 +932,16 @@ def claude_busy_on_socket(socket: str) -> list[dict]:
 #   role=cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat fork`: socket busy guard then fork a parked base; fresh leads get role/detail and best-effort per-socket run numbers, helpers keep existing titles; stamp kind/socket/warm_sid/parent_seat and send the worker line; warns on an old base.,
+#   comment=`oc_seat fork`: a cc- base routes to fork_claude (a native Claude fork); else socket busy guard then fork a parked OpenCode base sb-…; fresh leads get role/detail and best-effort per-socket run numbers, helpers keep existing titles; stamp kind/socket/warm_sid/parent_seat and send the worker line; warns on an old base.,
 # ]
 def cmd_fork(a) -> int:
-    """Fork a base seat; fresh leads get role-marked, optionally numbered titles; helpers retain the old policy."""
+    """Fork a base seat; fresh leads get role-marked, optionally numbered titles; helpers retain the old policy. A
+    `cc-…` base is a Claude seat, forked natively (fork_claude)."""
+    if oc_backend.is_claude_handle(a.base):
+        return fork_claude(a)
+    if getattr(a, "model", None):
+        raise SystemExit("❌ fork --model applies to a Claude base (cc-…) only: an OpenCode seat base's forks keep its "
+                         "model (create another base for another model)")
     if a.parent_seat:
         a.parent_seat = (claude_parent(a.parent_seat)[0] if oc_backend.is_claude_handle(a.parent_seat)
                          else resolve_sid(a.parent_seat))
@@ -976,6 +998,90 @@ def cmd_fork(a) -> int:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
     return do_wait(sid, a.timeout)
+
+
+def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: str, program: str | None) -> str:
+    """The one message a native Claude fork receives: what it is (a fork of the base, its own session id), that the
+    conversation above is the base's and is already read, that the base's socket is not its to write, and that its job
+    is its own socket's note."""
+    prog = f" in program {program}" if program else ""
+    theirs = f" The base's socket {base_socket} is not yours to write." if base_socket else ""
+    return (f"You are a FORK (session {sid}) of {base}{prog}. Everything above this message is {base}'s conversation: "
+            "its reading and its work, carried into this session. Treat it as already read, and do not continue the "
+            f"base's own task.{theirs} Your job is the note of {socket}: read it in full now and follow it exactly. "
+            "It is your assignment and your authority, and it says where your report goes.")
+
+
+# @beacon[
+#   id=oc-seat@fork_claude,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=`oc_seat fork --base cc-…`: a native Claude fork of a seat (a recon base): socket guard (never the base's own socket), the base's model/level/role/cwd/agent/program, --variant on the launch line (cache kept), --model warned (re-writes the base's cache), labels kind fork + seat_base, the first message naming its own id, its job socket and that the base's socket is not its own; oc_claude.start(fork_from) runs the quota guard and seat cap → cc-…,
+# ]
+def fork_claude(a) -> int:
+    """Fork a Claude seat natively: a new top-level Claude Code session holding the base's whole conversation (Claude
+    Code's --fork-session through the host), told only that it is a fork and where its job is. Its system prompt is the
+    base's stored one and it runs in the base's cwd and role, so its first call reads the base from the prompt cache
+    (HIT while the base was read within the hour). Raises SystemExit or oc_backend.SeatError (6 quota, 7 seat cap, 8
+    no host or a host without forks)."""
+    with claude_hints():
+        base, status = claude_parent(a.base)
+    record = status["record"]
+    if record.get("role") not in ("worker", "helper", "base"):
+        raise SystemExit(f"❌ {base} is a {record.get('role')} session: `fork --base` forks a seat (a worker, lead seat, "
+                         "helper or base), never a Conductor or a Manager")
+    if oc_backend.same_socket(a.socket, record.get("socket")):
+        raise SystemExit(f"❌ {a.socket} is the base's own socket: a fork never writes the base's socket. Give it a "
+                         "socket of its own (a child of the base's socket, for example)")
+    if a.target is not None and not 0 < a.target <= 1:
+        raise SystemExit(f"❌ --target {a.target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+    parent = None
+    if a.parent_seat:
+        parent = (claude_parent(a.parent_seat)[0] if oc_backend.is_claude_handle(a.parent_seat)
+                  else resolve_sid(a.parent_seat))
+    base_model, base_effort = record.get("requested_model"), record.get("requested_effort")
+    explicit_level = a.model and "#" in a.model
+    choice = oc_backend.claude_launch_choice(model=a.model or f"anthropic/{base_model}",
+                                             variant=a.variant or (None if explicit_level else base_effort))
+    if choice["model"] != base_model:
+        print(f"⚠️  --model {choice['model']} differs from the base's {base_model}: the prompt cache is per model, so this "
+              "fork's first call writes the base's whole conversation again (a cold fork). For a hit, make the base on "
+              "the model its forks use.", flush=True)
+    elif choice["effort"] != base_effort:
+        print(f"   level {choice['effort']} (the base's is {base_effort}): a level change keeps the cache", flush=True)
+    guard_socket(a.socket, a.force, claude=True)
+    program, agent = record.get("program"), record.get("agent")
+    cond = conductor_of(program)
+    full_title = f"{title_prefix(program, cond)} ▸ fork · {socket_title(a.socket, a.title, agent=agent, program_worker=bool(program))}".strip()
+    base_labels = status.get("labels") or {}
+    labels = {"title": full_title, "kind": "fork", "seat_base": base, "manager_session": manager_session(),
+              "variant": choice["effort"], "model_ref": choice["model_ref"],
+              **{k: base_labels[k] for k in ("composer", "prompt_sha256") if k in base_labels}}
+    if parent:
+        labels["parent_seat"] = parent
+    if cond:
+        labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
+    eid = oc_claude.new_execution_id()
+
+    def announce(execution_id: str, _record: dict) -> None:
+        print(f"🍴 FORK {execution_id} · fork of {base} · {agent or '—'} ({choice['model_ref']} · Claude Code on Max) · "
+              f"socket {a.socket}" + (f" · lead {parent}" if parent else ""), flush=True)
+
+    with claude_hints():
+        res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=None,
+                              prompt=fork_claude_prompt(sid=eid, base=base, base_socket=record.get("socket"),
+                                                        socket=a.socket, program=program),
+                              role=record["role"], cwd=record["cwd"], socket=a.socket, program=program, parent=parent,
+                              agent=agent, owning_conductor=cond[0] if cond else record.get("owning_conductor"),
+                              context_target=a.target, labels=labels, execution_id=eid, on_id=announce,
+                              fork_from=base)
+    print(f"   first message {res['message_uuid'][:8]} · "
+          + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
+          flush=True)
+    if a.no_wait:
+        print(f"   --no-wait: `oc_seat wait {eid} --max 540` until it exits 0 (its done line shows the cache HIT/MISS)")
+        return 0
+    return wait_any(eid, a.timeout)
 
 
 # ------------------------------------------------------------------------------------ quick workers
@@ -1512,7 +1618,7 @@ def compose_cast_prompt(agent: str) -> dict:
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
-                   force: bool = False, lookup_conductor: bool = True) -> str:
+                   force: bool = False, lookup_conductor: bool = True, recon_base: bool = False) -> str:
     """Start one fresh seat → its session id (`ses_…` or `cc-…`), printed before the first message is sent so a failed
     send still leaves it on screen. No seat base, no fork, no subagent: Dan's rule is that every program agent is a
     top-level session started by a script. Raises SystemExit, or oc_backend.SeatError (exit codes 4–8) on Claude.
@@ -1523,10 +1629,15 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
         raise SystemExit("❌ --program \"[ap:PROG]\" is required: a dispatched worker belongs to a program")
     if target is not None and not 0 < target <= 1:
         raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
+    if recon_base and not lead:
+        raise SystemExit("❌ --recon-base marks a LEAD seat (a prompt recon's base): give --lead too")
     if seat_backend(agent, model) == "claude":
         return start_dispatch_claude(agent=agent, socket=socket, program=program, lead=lead, title=title,
                                      model=model, variant=variant, target=target, force=force,
-                                     lookup_conductor=lookup_conductor)
+                                     lookup_conductor=lookup_conductor, recon_base=recon_base)
+    if recon_base:
+        raise SystemExit(f"❌ --recon-base: {agent} runs on OpenCode, and a recon base is forked natively by Claude "
+                         "Code (`fork --base cc-…`): use an anthropic/* cast agent; nothing started")
     run_number = SocketRunNumber(socket)
     guard_socket(socket, force)
     model_ref = parse_model_ref(model or agent_model(agent))
@@ -1564,16 +1675,17 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
 #   id=oc-seat@start_dispatch_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A fresh Claude Code Max seat with the edit/web-enabled worker policy: cast model/level, cross-backend socket guard, composed prompt and immutable kind/fresh/seat_role labels with existing socket/role/detail title plus best-effort per-socket run number, cwd HOME; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
+#   comment=A fresh Claude Code Max seat with the edit/web-enabled worker policy: cast model/level, cross-backend socket guard, composed prompt and immutable kind/fresh/seat_role (and recon_base) labels with existing socket/role/detail title plus best-effort per-socket run number, cwd HOME; oc_claude.start guards quota/cap, launches and acknowledges → cc-….,
 # ]
 def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                           model: str | None = None, variant: str | None = None, target: float | None = None,
-                          force: bool = False, lookup_conductor: bool = True) -> str:
+                          force: bool = False, lookup_conductor: bool = True, recon_base: bool = False) -> str:
     """One fresh seat as a top-level Claude Code session → its `cc-…` id, printed as soon as the host has registered it.
     Role `worker` (append; Bash/Read/Edit/Write/Grep/Glob/WebFetch/WebSearch/TaskStop, no Agent) for a worker and
     a lead seat alike; the first message says which. Title keeps socket then own role/remediation marker before
     automatic or --title detail and a best-effort stored per-socket run number; unavailable role/number evidence
-    never refuses a launch, and numbering never waits."""
+    never refuses a launch, and numbering never waits. `recon_base` labels a lead seat a recon base (`recon_base:
+    true`): `resume` then refuses it without --extend, since its prompts are written by forks of it."""
     choice = oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
     run_number = SocketRunNumber(socket)
     guard_socket(socket, force, claude=True)
@@ -1586,11 +1698,13 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
               "variant": choice["effort"], "model_ref": choice["model_ref"], **prompt_labels(composed)}
     if cond:
         labels["conductor_id"], labels["conductor_n"] = cond[0], int(cond[1])
+    if recon_base:
+        labels["recon_base"] = True
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
         print(f"🚀 {who} {execution_id} · {agent} ({choice['model_ref']} · Claude Code on Max) · fresh, no seat base · "
-              f"socket {socket}", flush=True)
+              f"socket {socket}" + (" · RECON BASE" if recon_base else ""), flush=True)
 
     with claude_hints():
         res = oc_claude.start(model=choice["model"], effort=choice["effort"], system_prompt=composed["text"],
@@ -1608,11 +1722,12 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat dispatch --agent ‹cast agent› --socket "[ap:S]" --program "[ap:PROG]" [--lead]`: how a Conductor starts every program worker and every fresh lead seat (never the subagent tool) on either backend; then wait, or return with --no-wait.,
+#   comment=`oc_seat dispatch --agent ‹cast agent› --socket "[ap:S]" --program "[ap:PROG]" [--lead [--recon-base]]`: how a Conductor starts every program worker and every fresh lead seat (never the subagent tool) on either backend; --recon-base labels a Claude lead seat a recon base; then wait, or return with --no-wait.,
 # ]
 def cmd_dispatch(a) -> int:
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
-                         variant=a.variant, target=a.target, force=a.force)
+                         variant=a.variant, target=a.target, force=a.force,
+                         recon_base=getattr(a, "recon_base", False))
     if a.no_wait:
         print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
         return 0
@@ -2051,6 +2166,8 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 def cmd_resume(a) -> int:
     if oc_backend.is_claude_handle(a.sid):
         return cmd_resume_claude(a)
+    if getattr(a, "extend", False):
+        raise SystemExit(f"❌ --extend applies to a Claude recon base (cc-…) only; {a.sid} is not one. Nothing sent.")
     if getattr(a, "model", None):
         raise SystemExit(f"❌ resume --model is not implemented yet for OpenCode sessions ({a.sid}); nothing sent. "
                          "(--variant still switches an OpenCode seat's thinking level.)")
@@ -2102,13 +2219,14 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; --window/--land-by refuse (the host's target).,
+#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; --window/--land-by refuse (the host's target); a recon base is refused unless --extend.,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
     refuse instead of being ignored. --model anthropic/M and/or --variant V switch the same conversation's model and
     thinking level before the follow-up is sent (oc_claude.switch_choice / plan_switch / apply_switch). --check-only
-    prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0)."""
+    prints the context (its previous completed model call's input) and exits 0, or 3 at/past the target (--force: 0).
+    A recon base (label `recon_base`, `dispatch --recon-base`) is refused unless --extend: its prompts are forks."""
     for flag, value in (("--window", a.window), ("--land-by", a.land_by)):
         if value is not None:
             why = "its target is the launch target or its role profile (shown by --check-only); --force sends past it"
@@ -2126,7 +2244,12 @@ def cmd_resume_claude(a) -> int:
                       "its task.")
                 return 3
             return 0
-        eid = claude_parent(a.sid)[0]                    # the exact id: the follow-up message names it
+        eid, status = claude_parent(a.sid)              # the exact id: the follow-up message names it
+        if (status.get("labels") or {}).get("recon_base") and not getattr(a, "extend", False):
+            raise SystemExit(f"❌ {eid} is a recon base: it is never resumed to write a prompt (each prompt is written by "
+                             f"a fork of it: `{SEAT_HINT} fork --base {eid} --socket \"[ap:FORK]\"`). To extend the "
+                             "base itself on purpose (a new spec, the account's latest state), pass --extend. Nothing "
+                             "sent.")
         oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force,   # prints its own 📨 line
                             switch=switch if (switch["model"] or switch["effort"]) else None)
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
@@ -2221,6 +2344,8 @@ def main() -> int:
     f.add_argument("--target", type=float, help="this seat's context target as a fraction of its window (e.g. 0.40), "
                    "stamped on the seat; its context_status (called with no arguments) uses it instead of the model's "
                    "land_by. Omit = the model's profile")
+    f.add_argument("--model", help="a Claude base (cc-…) only: run the fork on anthropic/M[#level] instead of the "
+                   "base's model (warns: the cache is per model, so its first call writes the base again)")
     f.set_defaults(fn=cmd_fork)
     q = sub.add_parser("quick", help="start a QUICK worker (or, with --parent-seat, a quick helper) in the quick-worker "
                        "folder: no seat base, no manifest; its socket's note is its prompt. With --fork-from: a fork "
@@ -2258,6 +2383,9 @@ def main() -> int:
     d.add_argument("--program", required=True, help="the program root (stamped on the session; names its Conductor)")
     d.add_argument("--lead", action="store_true", help="a LEAD SEAT started fresh: its dispatch names its seat clause "
                    "and helpers; its first message says there is no seat base")
+    d.add_argument("--recon-base", action="store_true", help="with --lead, a Claude agent: label the seat a RECON BASE "
+                   "(label recon_base): its prompts are written by forks of it (`fork --base cc-…`), so `resume` refuses "
+                   "it without --extend")
     d.add_argument("--model", help="override the agent file's provider/model (rarely: the cast row is the agent)")
     d.add_argument("--variant", choices=VARIANTS, help="thinking level; default the agent file's (a cast row above "
                    "the default names the level-suffixed agent)")
@@ -2295,6 +2423,8 @@ def main() -> int:
                    "(a Claude seat switches to it first, verified by readback)")
     r.add_argument("--model", help="Claude seats (cc-…) only: switch the same conversation to anthropic/M[#level] before "
                    "the follow-up, verified by readback (OpenCode: not implemented yet)")
+    r.add_argument("--extend", action="store_true", help="a recon base (dispatch --recon-base) only: resume the base "
+                   "itself on purpose, to extend it (refused without it: its prompts are written by forks)")
     r.set_defaults(fn=cmd_resume)
     ls = sub.add_parser("list"); ls.add_argument("--program"); ls.set_defaults(fn=cmd_list)
     ca = sub.add_parser("cancel", help="a Claude seat (cc-…) only: cancel its scheduled recovery and close its input "
