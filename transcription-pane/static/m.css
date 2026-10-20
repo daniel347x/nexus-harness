@@ -33,12 +33,17 @@ button:disabled { opacity: .5; cursor: default; }
   padding: max(8px, env(safe-area-inset-top)) 0 max(8px, env(safe-area-inset-bottom)); }
 #m-chat-view, #m-programs, #m-context { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
-   past three or four they slide sideways instead of squeezing. */
-#m-views { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
+   past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
+#m-top { display: flex; gap: 6px; }
+#m-views { flex: 1 1 auto; min-width: 0; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
   overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
 #m-views::-webkit-scrollbar { display: none; }
-#m-views button { flex: 1 0 104px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
+#m-views button { flex: 1 0 96px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
+/* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
+#m-glare { flex: 0 0 46px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
+#m-glare svg { width: 22px; height: 22px; }
+#m-glare[aria-pressed="true"] { border-color: #ffe9a3; background: #ffd75e; color: #2a1d00; }
 .m-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .m-bar > nav { flex: 1; min-width: 0; }
 .m-caption { flex: 1; min-width: 0; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

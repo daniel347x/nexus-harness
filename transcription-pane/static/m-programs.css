@@ -56,3 +56,30 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs .sidebar-child > .session-read { position: absolute; top: 4px; right: 4px; }
 .phone-programs .sidebar-child.readable > .child-title { padding-right: 64px; }
 .phone-programs .glance-read { margin-left: auto; }
+/* ⤢ Large (an open glance's top right): that same glance as a sheet over the whole frame, in big bright type with every
+   message whole and the tool call unclipped; it follows the glance's own reads. Close sits under the thumb. */
+.phone-programs .glance-large-open { float: right; margin: -3px -3px 3px 8px; padding: 0 10px; font-size: 12.5px; line-height: 26px; font-weight: 600;
+  white-space: nowrap; cursor: pointer; -webkit-user-select: none; user-select: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  border: 1px solid #4a6ea8; border-radius: 999px; color: #a9c4ec; background: #1d2431; }
+#glance-large { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; background: #0d1016; color: #fff; }
+.glance-large-top { flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 14px; border-bottom: 1px solid #56627a; background: #151820; }
+.glance-large-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+#glance-large .glance-large-x { flex: none; width: 44px; height: 40px; padding: 0; font-size: 20px; color: #fff; background: transparent; border-color: transparent; }
+.glance-large-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 10px 14px 14px; }
+.glance-large-foot { flex: none; padding: 8px 10px max(10px, env(safe-area-inset-bottom)); border-top: 1px solid #56627a; background: #151820; }
+#glance-large .glance-large-close { width: 100%; height: 48px; font-size: 17px; font-weight: 650; color: #fff; border-color: #8796ad; border-radius: 10px; background: #283d5b; }
+#glance-large :is(.oc-glance, .claude-glance) { margin: 0; padding: 0; border: 0; background: transparent; font-size: 16px; line-height: 1.45; color: #f1f4f9; }
+#glance-large .glance-head { margin-bottom: 10px; font-size: 15px; color: #e3e8ef; }
+#glance-large .glance-msg { margin: 0 0 14px; padding-left: 10px; border-left-width: 4px; }
+#glance-large .glance-who { font-size: 14px; color: #d3dae5; }
+#glance-large .glance-text { display: block; overflow: visible; font-size: 18px; line-height: 1.45; color: #fff; }
+#glance-large .glance-call { margin: 4px 0 12px; padding-left: 10px; border-left: 4px solid rgba(150,190,250,.75); }
+#glance-large .glance-call-name { font-size: 17px; color: #d6e6ff; }
+#glance-large .glance-call-time { font-size: 15px; color: #e3e8ef; }
+#glance-large .glance-call[data-state=running] .glance-call-time { color: #ffe6b0; }
+#glance-large .glance-call-preview { display: block; overflow: visible; margin-top: 3px; font: 15px/1.45 var(--mono); color: #f1f4f9; }
+#glance-large .glance-foot { margin-top: 12px; font-size: 14px; color: #e3e8ef; }
+#glance-large .glance-copy { color: #e3e8ef; }
+#glance-large .glance-foot button.link { padding: 6px 4px; font-size: 15px; color: #c9e0ff; }
+#glance-large .glance-read { font-size: 15px; line-height: 32px; padding: 0 14px; color: #d6e6ff; border-color: #7d9fd6; }
+#glance-large .glance-error { color: #ffd0d0; }

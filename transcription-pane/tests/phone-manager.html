@@ -410,8 +410,9 @@
       phoneFixture.programLoads.length===1&&box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===beforeViews.join('|'));
     const settle=async(name,fn)=>{try{await until(fn);}catch(_){throw new Error(name+' did not settle · '+JSON.stringify({view:api.state.view,ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads,managers:el('context-managers').textContent,claude:el('claude').textContent,chatgpt:el('chatgpt').textContent,errors:phoneFixture.errors,status:el('usage-status').textContent}));}};
     const views=[...el('views').querySelectorAll('button')],meters=id=>[...el(id).querySelectorAll('.m-meter')];
-    check('three primary views at a thumb-sized fixed minimum width; the row slides sideways rather than squeezing more',
-      views.map(n=>n.textContent).join('|')==='Chat|Programs|Context'&&views.every(n=>n.getBoundingClientRect().width>=103)&&
+    check('three primary views at a thumb-sized fixed minimum width beside the ☀ glare switch; the row slides sideways rather than squeezing more',
+      views.map(n=>n.textContent).join('|')==='Chat|Programs|Context'&&views.every(n=>n.getBoundingClientRect().width>=96)&&
+      el('glare').getBoundingClientRect().left>=el('views').getBoundingClientRect().right&&el('views').scrollWidth<=el('views').clientWidth+1&&
       w.getComputedStyle(el('views')).overflowX==='auto'&&w.getComputedStyle(views[0]).flexShrink==='0'&&el('context').hidden&&phoneFixture.usageReads.length===0);
     const iso=s=>new Date(phoneFixture.now+s*1000).toISOString(),nowSeconds=()=>phoneFixture.now/1000;
     phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:412345,window_tokens:1000000,measured_at:nowSeconds()-40};

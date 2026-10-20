@@ -14,9 +14,9 @@
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async u=>(await fetch(new URL(u,base))).text();
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
-    const [html,css,phoneCss,records,previews,toolReading,js]=await Promise.all([
+    const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
-      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js')]);
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js')]);
     const mock=`
       const fixture=parent.phonePrograms;
       addEventListener('error',e=>fixture.errors.push('error: '+e.message));
@@ -134,9 +134,9 @@
     const spy='const actualPreview=window.opcToolPreview;window.opcToolPreview=Object.freeze({...actualPreview,preview:(...args)=>{parent.phonePrograms.previewCalls++;return actualPreview.preview(...args);}});';
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style></head>')
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style><style>'+glareCss+'</style></head>')
       .replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[mock,records,previews,spy,toolReading,
+      .replace('</body>',()=>[mock,glareJs,records,previews,spy,toolReading,
         // The page's own history instance, for the one check that runs the open glances' refresh without waiting out its cadence.
         js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -374,6 +374,43 @@
       runningCall.dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(runningCall.querySelector('.glance-call-time').textContent)&&
       runningCall.querySelector('.glance-call-preview').textContent.includes('pytest -q')&&/^busy/.test(conductorItem().querySelector('.claude-glance .glance-head').textContent)&&
       conductorItem().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!itemOf('a nested worker')&&fx.claudeGlanceReads.length===2);
+    // ⤢ Large: the open glance as a sheet over the whole frame, large and bright, every message whole; it reads nothing itself.
+    const glanceStyle=n=>w.getComputedStyle(n),readsBeforeLarge=fx.claudeGlanceReads.length,bigChip=conductorItem().querySelector('.claude-glance > .glance-large-open');
+    check('an open glance offers ⤢ Large at its top right, beside its head line (whose text is unchanged)',!!bigChip&&bigChip.getAttribute('role')==='button'&&
+      bigChip.getBoundingClientRect().right>=conductorItem().querySelector('.claude-glance').getBoundingClientRect().right-12&&/^busy/.test(conductorItem().querySelector('.claude-glance .glance-head').textContent)&&Math.abs(bigChip.getBoundingClientRect().top-conductorItem().querySelector('.claude-glance .glance-head').getBoundingClientRect().top)<8);
+    await click(bigChip,()=>$('glance-large')?.querySelector('.glance-text'));
+    const sheet=$('glance-large'),sheetRect=sheet.getBoundingClientRect(),bigText=sheet.querySelector('.glance-msg[data-role=assistant] .glance-text');
+    check('⤢ Large opens the glance as a sheet over the whole frame: its title, every message whole in large white type, the running call unclipped, no read of its own',
+      sheetRect.top<=0.5&&sheetRect.left<=0.5&&Math.abs(sheetRect.width-w.innerWidth)<1&&Math.abs(sheetRect.height-w.innerHeight)<1&&
+      $('glance-large-title').textContent.startsWith('Conductor · ')&&bigText.textContent==='Checking the tree first.'&&
+      glanceStyle(bigText).display==='block'&&parseFloat(glanceStyle(bigText).fontSize)>=18&&glanceStyle(bigText).color==='rgb(255, 255, 255)'&&
+      glanceStyle(sheet.querySelector('.glance-call-preview')).display==='block'&&sheet.querySelector('.glance-call').dataset.state==='running'&&
+      !sheet.querySelector('.glance-large-open')&&fx.claudeGlanceReads.length===readsBeforeLarge);
+    fx.claudeGlanceText='A newer message '+'long enough to make the sheet scroll on a phone at the large size. '.repeat(14);
+    fx.history.state.glanceNextPoll=0;await fx.history.pollGlances();
+    await until(()=>$('glance-large')?.textContent.includes('A newer message'));
+    const sheetBody=()=>$('glance-large').querySelector('.glance-large-body');
+    check('the sheet follows the glance\'s own refresh (one read): the new message whole, and the sheet at its newest end',
+      fx.claudeGlanceReads.length===readsBeforeLarge+1&&sheetBody().querySelector('.glance-msg[data-role=assistant] .glance-text').textContent===fx.claudeGlanceText&&
+      sheetBody().scrollHeight>sheetBody().clientHeight&&sheetBody().scrollHeight-sheetBody().scrollTop-sheetBody().clientHeight<2);
+    sheetBody().scrollTop=0;fx.claudeGlanceText='Another newer message. '+'More words for the sheet to hold while Dan reads its top. '.repeat(16);
+    fx.history.state.glanceNextPoll=0;await fx.history.pollGlances();await until(()=>$('glance-large')?.textContent.includes('Another newer'));
+    check('scrolled back up to read, a refresh keeps the reading position',sheetBody().scrollTop===0);
+    await click($('glance-large').querySelector('.glance-large-close'),()=>!$('glance-large'));
+    check('Close puts the sheet away and leaves the glance open under its row',!!conductorItem().querySelector('.claude-glance')&&!fx.history.state.glanceLarge);
+    await click(conductorItem().querySelector('.claude-glance .glance-large-open'),()=>$('glance-large'));
+    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
+    check('closing the glance closes its sheet too',!$('glance-large')&&!fx.history.state.glanceLarge);
+    fx.claudeGlanceText='Checking the tree first.';
+    // Outdoor glare mode: this frame follows the phone page around it (opcGlare.apply); its glance turns bright and larger, and back.
+    await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>conductorItem()?.querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'));
+    const gText=()=>conductorItem().querySelector('.claude-glance .glance-msg[data-role=assistant] .glance-text'),normal=[glanceStyle(gText()).fontSize,glanceStyle(gText()).color];
+    w.opcGlare.apply(true);await sleep(30);
+    check('in glare mode the frame\'s glance is bright and larger ('+normal.join(' ')+' → '+glanceStyle(gText()).fontSize+' '+glanceStyle(gText()).color+'), with no storage of its own',
+      d.documentElement.dataset.glare==='on'&&normal[0]==='10.5px'&&normal[1]==='rgb(184, 191, 203)'&&glanceStyle(gText()).fontSize==='14px'&&glanceStyle(gText()).color==='rgb(255, 255, 255)'&&
+      !fx.storage.some(([,key])=>/glare/.test(key)));
+    w.opcGlare.apply(false);await sleep(30);
+    check('and back to the normal glance',!d.documentElement.dataset.glare&&glanceStyle(gText()).fontSize==='10.5px'&&glanceStyle(gText()).color==='rgb(184, 191, 203)');
     await click(conductorItem().querySelector(':scope > .session-glance-chip'),()=>!conductorItem().querySelector('.claude-glance'));
     fx.claudeCall=null;
     const before=fx.requests.length;

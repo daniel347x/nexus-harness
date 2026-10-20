@@ -17,7 +17,7 @@ import uuid
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
-          'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'opencode-conversations',
+          'claude-follow', 'refine-context', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-glare', 'opencode-conversations',
           'teams-break')
 
 

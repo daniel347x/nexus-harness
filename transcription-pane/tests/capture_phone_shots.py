@@ -15,9 +15,13 @@ import threading
 import time
 import uuid
 
-SHOTS = ('chat', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
+VIEWS = ('chat', 'chat-board', 'tool', 'tool-readable', 'tool-markdown', 'tool-nowrap', 'thinking', 'refined', 'draft-max', 'chat-max', 'more-menu',
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
-         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune')
+         'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large')
+# Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
+GLARE = tuple('glare-' + view for view in VIEWS)
+DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'tool', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune'))
+SHOTS = VIEWS + GLARE
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -31,7 +35,8 @@ def main():
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--size', default='390,844', help='CSS pixels; an iPhone 15 is about 393x852')
     parser.add_argument('--scale', default='2')
-    parser.add_argument('--shots', nargs='+', choices=SHOTS, default=SHOTS)
+    parser.add_argument('--shots', nargs='+', choices=SHOTS, default=DEFAULT)
+    parser.add_argument('--sweep', action='store_true', help='also count dim text in the views without glare (glare-* views always check it)')
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     out = args.out.resolve()
@@ -50,7 +55,7 @@ def main():
                                      '--hide-scrollbars', '--virtual-time-budget=8000', '--window-size=' + args.size,
                                      '--force-device-scale-factor=' + args.scale,
                                      '--user-data-dir=' + windows(profile), '--screenshot=' + windows(target), '--dump-dom',
-                                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/phone-ui-demo.html?shot={shot}'],
+                                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/phone-ui-demo.html?shot={shot}' + ('&sweep=1' if args.sweep else '')],
                                     capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
             target.with_suffix('.stderr').write_text(result.stderr, encoding='utf-8')
             match = re.search(r'<script type="application/json" id="shot-report">([^<]*)</script>', result.stdout)

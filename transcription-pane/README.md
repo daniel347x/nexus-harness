@@ -1383,10 +1383,23 @@ The page immediately lists **Claude Code host-registered Managers**, live or sle
 newest created first, and keeps refreshing. Any other session (a Conductor, seat, worker, helper, native
 subagent or OpenCode session) opens read-only from **Programs** (see *Reading other sessions* below). It is one screen: **Chat · Programs · Context** at
 the top (each button keeps a thumb-sized minimum width, so later views slide the row sideways
-rather than squeezing it), a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
+rather than squeezing it) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (green dot live, hollow dot sleeping; the selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its four buttons at the bottom. Refine
 setup, Last original and Send receipts are one scroll below.
+
+**Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
+near white, and the small print grows (role labels and times, tool names and previews, status lines,
+the Programs rows' meta lines, telemetry and glances); backgrounds, layout and colour meanings
+stay. The button turns yellow while it is on; tap it again for the normal look. The choice is kept
+on the phone (`pane_m_v1:glare`), so a reload or a new tab opens the same way, and the Programs
+frame follows it at once without storing anything itself. It is one switch over the pages' own
+theme variables: `static/glare.js` sets `data-glare="on"` on `<html>` before the first paint, and
+`static/glare.css` (loaded after `m.css`, and after `sessions.css` + `m-programs.css` in the frame)
+re-points the colour variables of both sheets, then lifts the small print `m.css` sets by hand and
+the sidebar's type scale. A conversation following its newest message keeps following when the
+text grows. New phone widgets that use the theme variables follow automatically; a grey or a small
+size written literally needs its line in `glare.css`.
 
 Tap a chip to read that Manager's latest messages, rendered as Markdown, including tables, in
 the desktop viewer's turn colours (copied exactly from `sessions.css`): your messages green
@@ -1479,7 +1492,10 @@ them; reopening restores each inner row's own saved open state. Rows are tap tar
 selectable text, and the desktop's hold-rows-under-the-pointer applies there to a mouse only (a
 touch lift is a pointer leaving, and rebuilding the list then swallowed the tap). It holds its reading position through refreshes like the desktop list, and a refresh waits while a finger is on the list or a flick is still moving (Chrome on iOS is WebKit too). A Claude row with no tree under
 it toggles its native subagents (with neither, it opens its glance); a row of either backend with something under it keeps
-its glance on a small 💬 chip. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
+its glance on a small 💬 chip. An open glance's **⤢ Large** (its top right) shows that same glance as a sheet over the whole
+Programs view, in large bright type with every message whole (the inline glance shows a few lines of each) and the tool call's
+preview unclipped, opened at its newest end; it follows the glance's own 15-second reads (and keeps your place if you scrolled
+up), reads nothing itself, and closes with **Close** at the bottom, ✕, Read conversation › or closing the glance. One two-tap button replaces the desktop's ⊟ ⊞ (the same fold as the desktop ⊟, stepped
 by tap count rather than read from what is open): **Collapse** closes every top-level
 row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
 home sections, keeping Running now open; **Show running** then opens only what is busy
@@ -1585,7 +1601,7 @@ settings**. It closes on a choice or a tap elsewhere.
 
 A phone Send appears in the PC's existing polled conversation about a second later while that
 view is visible; drafts and keys do not sync between devices. The phone's draft, selection,
-last original and per-message journals use only **`pane_m_v1:*`** keys, separate from the PC
+last original, per-message journals and glare choice use only **`pane_m_v1:*`** keys, separate from the PC
 pane even when `/m` is opened on the same PC origin. Refine's **`refine_*`** settings are
 deliberately compatible. The reused Programs sidebar shares only its local display preferences
 (`pane_lineage_open` / `pane_sidebar_sections`) with that browser's desktop sidebar.
@@ -1628,7 +1644,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/tmp/pane-browser-receipt
 
-The receipt retains all fifteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
+The receipt retains all sixteen `SUITES` Chrome exit codes, per-suite check counts and full DOM/
 stderr. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `message-markdown.html` loads the actual local renderer/sanitizer and viewer. It
@@ -1636,7 +1652,7 @@ covers user/assistant tables/lists/code, malicious HTML/links, plain streaming t
 final Markdown, selection deferral, unchanged-body parse caching, narrow layout,
 `fen` game boards (and unreadable `fen` blocks staying code) and automatic cold-tail replay. `--real-time-markdown` uses installed Windows Node
 and isolated Chrome CDP to retain meaningful cold-load/large-message timings;
-the other fourteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
+the other fifteen retained suites keep their existing virtual-time runner. `teams-break.html` drives
 the actual pane and phone pages with real keyboard events (Ctrl+M, Enter, Ctrl+Enter, 1–9, arrows, undo) and
 inert storage; `teams-break.test.cjs` pins the exact delimiter, the auto-toggle and Refine's verbatim rule. `phone-manager.html`
 loads the actual `/m` HTML/CSS/scripts, renderer/sanitizer and shared Refine core, with inert
@@ -1660,7 +1676,14 @@ setter polled by receipt across a reload and never repeated, model then thinking
 sleeping Manager). `phone-programs.html` loads the actual `/m-programs.html` sidebar with
 inert reads, including row taps with saved inner states and the two-tap Collapse / Show running,
 also as replayed iPhone touch taps (touch pointer events, then the pointer leaving every ancestor,
-with the click delivered only if the tapped row is still the one under the finger).
+with the click delivered only if the tapped row is still the one under the finger), a glance's ⤢ Large sheet (over the whole
+frame, every message whole in large white type, no read of its own, following the glance's refresh at its newest end or
+at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
+frame storing nothing. `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
+where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the three views
+still fitting on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
+greys near white, small print larger), a Programs frame opened then starting lit with no storage of its own, a tap off
+reaching the frame at once, another tab's change followed, and a reload starting lit before the first paint.
 `phone-viewer.html` loads the actual `/m` page with the actual `/m-programs.html` sidebar in its frame:
 real Read › / Read conversation › taps open a Conductor, a native subagent and an OpenCode session
 read-only (their readers and role labels, tool bodies from each backend's tool-record, ⤒ First /
@@ -1678,8 +1701,10 @@ input), a Write whose Markdown content renders inside its JSON, a JSON-then-Mark
 refined passage, each maximize view, the ⋯ menu, What Refine sends in both modes, the ＋ New Manager
 form (folded and open) and the new Manager selected, the model/thinking sheet, Context, Programs before, after one and after
 two taps of its control, and three sessions viewed read-only (a Conductor, a worker's open tool, an
-OpenCode helper), from the offline fixture
-`phone-ui-demo.html`. On the desktop, `claude-voice.html` checks the Refine-context View's
+OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, from the offline fixture
+`phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds ten, and every
+glare view is swept for text left dim (luminance under 0.55, or 0.3 for a meaning-coloured red or green; any faded
+opacity), failing the shot if any is found; `--sweep` counts the same in the normal views (the before picture). On the desktop, `claude-voice.html` checks the Refine-context View's
 draft panes and its Full prompt against the request Refine then sends, and `claude-mode.html`
 checks that it opens at the newest context.
 

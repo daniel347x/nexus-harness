@@ -1,19 +1,20 @@
 <!doctype html><meta charset="utf-8"><title>Phone Manager page · visual fixture</title>
 <!-- Offline visual fixture for the phone page /m (m.html) and its Programs view (m-programs.html)
      with a realistic Manager conversation. No live request leaves the page.
-     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running|viewer-conductor|viewer-worker|viewer-opencode|tune -->
+     ?shot=chat|chat-board|tool|tool-readable|tool-markdown|tool-nowrap|thinking|refined|draft-max|chat-max|more-menu|refine-view|refine-view-prompt|first|new-manager|new-manager-options|new-manager-started|context|programs|programs-max|programs-collapsed|programs-running|viewer-conductor|viewer-worker|viewer-opencode|tune|programs-glance|glance-large,
+     each also as glare-‹shot›: the same view in outdoor glare mode (the ☀ switch tapped first), swept for any dim text left -->
 <style>html,body{margin:0;height:100%;background:#151922}iframe{display:block;width:390px;height:844px;border:0}</style>
 <iframe id="phone" title="Phone page"></iframe>
 <!-- Fixed 390x844 CSS px: headless Chrome keeps a wider minimum window; the shot crops to the frame. -->
 <script>
 (async()=>{
-  const shot=new URLSearchParams(location.search).get('shot')||'chat';
+  const fullShot=new URLSearchParams(location.search).get('shot')||'chat',glare=fullShot.startsWith('glare-'),shot=glare?fullShot.slice(6):fullShot;
   const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
   const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView]=await Promise.all([
+  const [html,css,marked,purify,markdown,defaults,core,app,records,previews,reading,progHtml,sessionsCss,progCss,sessionsJs,refineView,glareCss,glareJs]=await Promise.all([
     read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),read('refine-defaults.js'),
     read('refine-core.js'),read('m.js'),read('tool-record-text.js',shared),read('tool-preview-core.js',shared),read('tool-reading.js'),
-    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('refine-view.js')]);
+    read('m-programs.html'),read('sessions.css'),read('m-programs.css'),read('sessions.js'),read('refine-view.js'),read('glare.css'),read('glare.js')]);
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
   const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
     .replace(/ *<script src="[^"]+"><\/script>\n?/g,'').replace('</body>',()=>scripts.map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -170,11 +171,26 @@
       seat(9,{role:'helper',displayRole:'helper',lifecycle:'ended',title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)',
         lineage:{program:'UED2ON',kind:'seat',quick:true,conductorN:3,parentSeat:'cc-'+id(8),title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · palette sweep (done)'}}),
     ];
+    // A row's 💬 glance (either backend): its newest messages and its running tool call.
+    const str=v=>({kind:'string',characters:Array.from(v).length,jsonCharacters:Array.from(JSON.stringify(v)).length,head:Array.from(v).slice(0,128).join(''),tail:Array.from(v).slice(-128).join('')});
+    const preview=entries=>({schemaVersion:1,status:'available',value:{kind:'object',entries:entries.map(([k,v])=>[k,str(v)])}});
+    const glanceMessages=[
+      {role:'user',time:now-900,text:'You are a QUICK WORKER (session cc-00000004). Your socket is [ap:K7M2QF]: its note is your prompt. Read it in full and follow it.'},
+      {role:'assistant',time:now-840,text:'Reading the socket and the SkyView first, then the pane\u2019s Project Map and the opc-pane slice.'},
+      {role:'assistant',time:now-600,text:'The pane\u2019s colours come from two theme sheets: sessions.css is variables only, m.css mostly. One glare layer can brighten both without touching any widget, and lift the small print where it is set by hand.'},
+      {role:'assistant',time:now-300,text:'Built the \u2600 switch and the glare layer. The browser suites are running now; next, screenshots at 390 px, before and after.'},
+      {role:'assistant',time:now-60,text:'Suites green except one check that already fails on main (\u2912 First). Writing the result into the socket, then the For-the-human note.'}].map(m=>({...m,chars:m.text.length}));
+    const glanceCall={name:'Bash',status:'pending-or-missing',open:true,time:now-75,resultTime:null,
+      previewData:preview([['command','python3 transcription-pane/tests/run_browser_checks.py --receipt-dir tmp/glare-receipt'],['description','Run the pane browser suites']])};
     const oc=[{id:'ses_phonehelp1',program:'UED2ON',kind:'helper',quick:true,parentSeat:'cc-'+id(4),conductorN:3,title:'[ap:UED2ON]-003 ▸ ⚡ quick helper · screenshot sweep',
       busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',cost:0.04,createdAt:now-500,updatedAt:now-5,idleAt:null,directory:'/mnt/e/repos/quick-worker'}];
     window.fetch=async url=>{const u=new URL(String(url),'http://phone.fixture/');let data;
       if(u.pathname==='/api/claude/sessions')data=env({sessions,hasMore:false,status:'complete',listWindowDays:14,diagnostics:[]});
       else if(u.pathname==='/api/opencode/programs')data=ocv({status:'complete',error:null,sessions:oc});
+      else if(u.pathname==='/api/claude/glance')data=env({status:'complete',uuid:u.searchParams.get('uuid'),model:'claude-opus-5-5',lastAt:now-60,partial:false,
+        messages:glanceMessages,call:glanceCall,read:{mode:'tail',bytes:1048576,window:1000,size:2000000,ms:3}});
+      else if(u.pathname==='/api/opencode/glance')data=ocv({status:'complete',id:u.searchParams.get('id'),busy:true,outcome:null,agent:'build',model:'openrouter/deepseek/flash',
+        cost:0.04,idleAt:null,messages:glanceMessages.slice(-3),call:glanceCall});
       else if(u.pathname==='/api/opencode/turns')data=ocv({status:'complete',id:u.searchParams.get('id'),firstAt:now-500,lastAt:now-5});
       else if(u.pathname==='/api/claude/subagents')data=env({sessionRef:u.searchParams.get('sessionRef'),sessions:[],hasMore:false,status:'complete'});
       else if(u.pathname==='/api/telemetry'){
@@ -199,7 +215,7 @@
       return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});};
   `;
   const frame=document.getElementById('phone');
-  frame.srcdoc=inline(html,[css],[mock,marked,purify,markdown,records,previews,reading,defaults,core,refineView,app+'\nwindow.demo.api=phoneManager;']);
+  frame.srcdoc=inline(html,[css,glareCss],[mock,glareJs,marked,purify,markdown,records,previews,reading,defaults,core,refineView,app+'\nwindow.demo.api=phoneManager;']);
   await new Promise(r=>frame.onload=r);
   const w=frame.contentWindow,d=w.document,sleep=ms=>new Promise(r=>setTimeout(r,ms)),el=id=>d.getElementById('m-'+id);
   const until=async fn=>{for(let i=0;i<300;i++){try{if(fn())return true;}catch(_){}await sleep(10);}return false;};
@@ -211,6 +227,8 @@
   const box=el('draft'),toolNamed=name=>[...d.querySelectorAll('.m-tool')].find(n=>n.textContent.includes(name));
   const conversation=el('conversation'),reveal=node=>{conversation.scrollTop+=node.getBoundingClientRect().top-conversation.getBoundingClientRect().top-8;conversation.dispatchEvent(new w.Event('scroll'));};
   box.value='Next I want the programs view to open straight to Running now.';box.dispatchEvent(new w.Event('input',{bubbles:true}));
+  if(glare){el('glare').click();await sleep(30);check('☀ glare mode on: the page, its button and the saved choice',
+    d.documentElement.dataset.glare==='on'&&el('glare').getAttribute('aria-pressed')==='true'&&w.demo.store.get('pane_m_v1:glare')==='on');}
   if(shot==='tool'){const tool=toolNamed('Edit');tool.querySelector('summary').click();check('tool body read',await until(()=>tool.textContent.includes('new_string')));await sleep(50);reveal(tool);}
   // Open one tool and bring the named part of it to the top of the conversation.
   const openTool=async(name,ready,part=t=>t)=>{const tool=toolNamed(name);tool.querySelector('summary').click();
@@ -269,9 +287,9 @@
     check('context gauges and allotments rendered',await until(()=>el('context-managers').querySelectorAll('.m-meter').length===2&&
       !el('context-managers').textContent.includes('reading')&&el('claude').querySelectorAll('.m-meter').length===3&&el('chatgpt').querySelectorAll('.m-meter').length===2));
   }
-  if(shot.startsWith('programs')){
+  if(shot.startsWith('programs')||shot==='glance-large'){
     const programs=el('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[programsMock,records,previews,sessionsJs]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss,glareCss],[programsMock,glareJs,records,previews,sessionsJs]);
     el('view-programs').click();await new Promise(r=>programs.onload=r);
     check('programs listed',await until(()=>programs.contentDocument.querySelector('.program')));
     if(shot==='programs-max'){el('programs-max').click();await sleep(30);}
@@ -281,8 +299,43 @@
       cycle.click();check('first tap closes the top level',await until(()=>!has('palette sweep')&&cycle.textContent==='Show running'));
       if(shot==='programs-running'){cycle.click();check('second tap shows only what is running',await until(()=>has('browser checks')&&has('screenshot sweep')&&!has('palette sweep')&&cycle.textContent==='Collapse'));}
     }
+    const pd=programs.contentDocument;
+    if(glare)check('the Programs frame follows the page\u2019s glare mode',pd.documentElement.dataset.glare==='on');
+    if(shot==='programs-glance'||shot==='glance-large'){
+      // The busy quick worker's 💬: its newest messages and its running tool call, shown under its row.
+      const worker=[...pd.querySelectorAll('#sessions-list .session-item')].find(n=>n.textContent.includes('tool and thinking views')&&n.querySelector(':scope > .session-glance-chip'));
+      worker.querySelector(':scope > .session-glance-chip').click();
+      check('glance open with its messages and running call',await until(()=>worker.isConnected?worker.querySelector('.claude-glance .glance-call'):
+        pd.querySelector('.claude-glance .glance-call')));
+      const glanceNode=pd.querySelector('.claude-glance'),scroller=pd.getElementById('sessions-scroll');
+      scroller.scrollTop+=glanceNode.closest('.session-item').getBoundingClientRect().top-scroller.getBoundingClientRect().top-4;await sleep(60);
+      if(shot==='glance-large'){pd.querySelector('.claude-glance .glance-large-open').click();
+        check('⤢ Large opens the glance as a sheet, every message whole',await until(()=>pd.querySelector('#glance-large .glance-text')));}
+    }
   }
   await sleep(200);
-  const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot,checks});document.body.append(report);
+  // Glare mode is universal: every piece of text drawn on the page (and in its Programs frame) is bright, at full opacity.
+  // Reds and greens that carry a meaning (an error, a live state) are allowed down to a lower floor. Without glare,
+  // &sweep=1 only counts what the same rule finds (the before picture).
+  if(glare || new URLSearchParams(location.search).has('sweep')){
+    // rgb()/rgba() in 0–255, color(srgb …) (a color-mix result) in 0–1.
+    const rgba=c=>{const v=c.match(/[\d.]+/g).map(Number),k=c.startsWith('color(')?255:1;return [v[0]*k,v[1]*k,v[2]*k,v[3] ?? 1];};
+    const lum=c=>{const [r,g,b]=rgba(c).slice(0,3).map(v=>{v/=255;return v<=.03928?v/12.92:((v+.055)/1.055)**2.4;});return .2126*r+.7152*g+.0722*b;};
+    const sweep=(doc,win)=>{const out=[];
+      for(const n of doc.querySelectorAll('body *')){
+        // A chess board's pieces and coordinates are drawn on its own light and dark squares, not on the page.
+        if(!n.getClientRects().length || n.closest('[hidden],button:disabled,.opc-chess-grid') || ![...n.childNodes].some(t=>t.nodeType===3&&t.textContent.trim()))continue;
+        const cs=win.getComputedStyle(n);if(cs.visibility==='hidden')continue;
+        // An opening sheet's own fade-in (the tune sheet) ends at full opacity; any other faded ancestor counts.
+        let o=rgba(cs.color)[3];for(let a=n;a&&a.nodeType===1;a=a.parentElement){const as=win.getComputedStyle(a);if(as.animationName==='none')o*=Number(as.opacity);}
+        const l=lum(cs.color),hue=rgba(cs.color).slice(0,3),tinted=Math.max(...hue)-Math.min(...hue)>60;
+        if(o<0.95 || l<(tinted?0.3:0.55))out.push((n.id?'#'+n.id:n.tagName.toLowerCase()+'.'+[...n.classList].join('.'))+' '+cs.color+(o<0.95?' α'+o.toFixed(2):'')+' «'+n.textContent.trim().slice(0,24)+'»');}
+      return [...new Set(out)];};
+    const dimPage=sweep(d,w),pf=el('programs-frame'),dimFrame=pf?.contentDocument?.body?sweep(pf.contentDocument,pf.contentWindow):[];
+    if(!glare)check('without glare: '+dimPage.length+' dim texts on the page, '+dimFrame.length+' in the Programs frame',true);
+    else {check('glare: no dim text on the page'+(dimPage.length?' — '+dimPage.join(' | '):''),!dimPage.length);
+      check('glare: no dim text in the Programs frame'+(dimFrame.length?' — '+dimFrame.join(' | '):''),!dimFrame.length);}
+  }
+  const report=document.createElement('script');report.type='application/json';report.id='shot-report';report.textContent=JSON.stringify({shot:fullShot,checks});document.body.append(report);
 })();
 </script>

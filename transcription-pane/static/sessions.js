@@ -59,7 +59,7 @@
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0,
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
-      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
       tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(), teleWidth:null, teleRetry:false,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
@@ -938,10 +938,10 @@
     //   id=opc-pane@openCodeGlance,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A session row's 💬 chip (on the phone, a row tap with nothing under it) opens or closes an inline glance under it, the same for both backends: the newest text messages (clipped), the running tool call or else the latest one (the conversation's own compact preview and its time: glanceCall) and its id with copy; an OpenCode glance (/api/opencode/glance) also shows status, outcome, model and cost, a Claude glance (/api/claude/glance: its transcript's tail only) the row's busy/idle, model and newest record. Read when it opens and every GLANCE_POLL_MS while open (pollGlances), never with the list; it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation; on the phone the glance's Read conversation › opens it read-only in the phone's Chat.,
+    //   comment=A session row's 💬 chip (on the phone, a row tap with nothing under it) opens or closes an inline glance under it, the same for both backends: the newest text messages (clipped), the running tool call or else the latest one (the conversation's own compact preview and its time: glanceCall) and its id with copy; an OpenCode glance (/api/opencode/glance) also shows status, outcome, model and cost, a Claude glance (/api/claude/glance: its transcript's tail only) the row's busy/idle, model and newest record. Read when it opens and every GLANCE_POLL_MS while open (pollGlances), never with the list; it never selects, browses or targets anything in the conversation view. On the desktop the row itself opens the whole conversation; on the phone the glance's Read conversation › opens it read-only in the phone's Chat, and its ⤢ Large shows it as a large-type sheet (openLargeGlance), which closes with the glance.,
     // ]
     async function toggleGlance(id,cwd=null) {
-      if(state.glances.has(id)){state.glances.delete(id);inventory();return;}
+      if(state.glances.has(id)){state.glances.delete(id);if(state.glanceLarge?.id===id)closeLargeGlance();inventory();return;}
       state.glances.set(id,{loading:true,cwd});state.glanceNextPoll=Date.now()+GLANCE_POLL_MS;inventory();await loadGlance(id);
     }
     // One read of an open glance: an OpenCode ses_ id, or a Claude session UUID (its folder only as the server's lookup
@@ -958,10 +958,12 @@
       } catch(e) {next={data:prior.data,error:e.message};}
       finally {state.glanceBusy.delete(id);}
       const current=state.glances.get(id);if(!current)return; // closed meanwhile
-      const shown=g=>JSON.stringify([g.error || null,g.data?{...g.data,read:undefined}:null]);
       next.cwd=prior.cwd;state.glances.set(id,next);
-      if(!quiet || shown(current)!==shown(next))inventory();
+      if(!quiet || glanceShown(current)!==glanceShown(next))inventory();
+      if(state.glanceLarge?.id===id)paintLargeGlance();
     }
+    // What a glance shows (its error and data, never how it was read): a quiet re-read that changes none of it redraws nothing.
+    function glanceShown(g) { return JSON.stringify([g.error || null,g.data?{...g.data,read:undefined}:null]); }
     // @beacon[
     //   id=opc-pane@pollGlances,
     //   slice_labels=opc-pane,
@@ -975,9 +977,17 @@
       finally {state.glancePolling=false;state.glanceNextPoll=Date.now()+GLANCE_POLL_MS;}
     }
     // who: {title,label} of the row; a Claude row adds its activity (busy decides "running") and its Read › session.
-    function glanceBox(id,who=null) {
+    // large: the same glance inside its large-type sheet (paintLargeGlance).
+    function glanceBox(id,who=null,large=false) {
       const claude=!id.startsWith('ses_'),g=state.glances.get(id) || {},d=g.data;
       const box=element('div',undefined,claude?'claude-glance':'oc-glance'),head=element('div',undefined,'glance-head');
+      // Phone: ⤢ Large (floated beside the head line) shows this glance as a large-type sheet; an open sheet follows this
+      // row's latest who (busy/idle, title).
+      if(sidebarOnly && !large) {
+        const big=element('span','⤢ Large','glance-large-open');big.title='Show this glance large: big bright text, every message whole';
+        big.setAttribute('aria-label',big.title);pressable(big,()=>openLargeGlance(id,who));box.append(big);
+        if(state.glanceLarge?.id===id){state.glanceLarge.who=who;Promise.resolve().then(()=>paintLargeGlance());}
+      }
       if(g.error)head.append(element('span',(claude?'Transcript unavailable: ':'OpenCode unavailable: ')+g.error+(d?' · showing the last glance':''),'glance-error'));
       else if(g.loading && !d)head.append(element('span','loading …'));
       const busy=claude?who?.activity==='busy':d?.busy===true;
@@ -1005,7 +1015,39 @@
         claude?(who?.open?readChip(who.open,'Read conversation ›','glance-read'):null):
         readChip({backend:'opencode',id,title:who?.title || d?.title || id,label:who?.label || 'OpenCode'},'Read conversation ›','glance-read');
       foot.append(element('span',id,'glance-id'),copy,refresh);if(read)foot.append(read);box.append(foot);
+      if(read && large)read.addEventListener('click',closeLargeGlance); // off to Chat: the sheet is done
       return box;
+    }
+    // @beacon[
+    //   id=opc-pane@openLargeGlance,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Phone Programs only: an open glance's ⤢ Large shows that same glance (glanceBox, large) as a sheet over the whole frame, in large bright type with every message whole and the tool call's preview unclipped. It reads nothing itself: it repaints from the glance's own reads (loadGlance, pollGlances) and its row's latest busy/idle, only when what it shows changed, keeping the reading position (the newest end while there). Close, Read conversation › or closing the glance closes it.,
+    // ]
+    function openLargeGlance(id,who) {state.glanceLarge={id,who,shown:null};paintLargeGlance(true);}
+    function closeLargeGlance() {state.glanceLarge=null;$('glance-large')?.remove();doc.removeEventListener?.('keydown',largeGlanceKey,true);}
+    function largeGlanceKey(event) {if(event.key==='Escape' && state.glanceLarge){event.preventDefault?.();closeLargeGlance();}}
+    function paintLargeGlance(opening=false) {
+      const large=state.glanceLarge,g=large && state.glances.get(large.id);
+      if(!large)return;
+      if(!g){closeLargeGlance();return;}
+      let sheet=$('glance-large');
+      if(!sheet) {
+        sheet=element('div',undefined,'glance-large');sheet.id='glance-large';sheet.setAttribute('role','dialog');sheet.setAttribute('aria-modal','true');
+        const top=element('div',undefined,'glance-large-top'),title=element('div',undefined,'glance-large-title'),x=element('button','✕','glance-large-x');
+        const body=element('div',undefined,'glance-large-body'),foot=element('div',undefined,'glance-large-foot'),close=element('button','Close','glance-large-close');
+        title.id='glance-large-title';sheet.setAttribute('aria-labelledby',title.id);x.type=close.type='button';x.setAttribute('aria-label','Close the large glance');
+        x.onclick=close.onclick=event=>{event?.stopPropagation?.();closeLargeGlance();};
+        top.append(title,x);foot.append(close);sheet.append(top,body,foot);doc.body.append(sheet);
+        doc.addEventListener?.('keydown',largeGlanceKey,true);
+      }
+      const shown=JSON.stringify([glanceShown(g),large.who?.activity || null,large.who?.title || null,large.who?.label || null]);
+      if(!opening && shown===large.shown)return;
+      large.shown=shown;
+      const title=$('glance-large-title');text(title,(large.who?.label?large.who.label+' · ':'')+(large.who?.title || large.id));
+      const body=sheet.querySelector('.glance-large-body'),atEnd=opening || body.scrollHeight-body.scrollTop-body.clientHeight<40,top=body.scrollTop;
+      body.replaceChildren(glanceBox(large.id,large.who,true));
+      body.scrollTop=atEnd?body.scrollHeight:top;
     }
     // The glance's tool call, either backend: the running one, else the latest; its name, the conversation row's own compact
     // preview (opcToolPreview) and its time as the row says it (opcToolReading.callDuration): the total for a finished
@@ -3398,6 +3440,8 @@
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       sideDivider();
       $('sessions-role').onchange=inventory;
+      // The phone's outdoor glare mode (glare.js) resizes the rows' text: redraw at once, so their telemetry is fitted again.
+      if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
