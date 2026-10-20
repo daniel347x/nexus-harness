@@ -317,6 +317,27 @@ any own user or assistant record (prompt, answer, tool call or result). Claude r
 once when the row is first drawn (at most three reads at a time; only rows on the page, so closed programs and
 unpaged rows read nothing), kept while the row's updated/idle stamps stand (a busy row re-reads after 10 s, a failed
 read after 30 s). An end not recorded, not read yet, or behind an unreadable record says `unknown`.
+**Telemetry** (`oc.sh telemetry`) closes the same line on every program-tree row and every freestanding quick
+worker or helper, both backends, desktop and phone: the latest job segment's numbers in the same gray, one more unit
+that wraps whole. An implementer job shows the CLI's own fields, `start-up 50.3 KT · edit@57.2 KT · report@427 KT ·
+end 481 KT · 0/0/96/14 min · ⚑2` (context in KT at the first source read, first edit, first own-socket write after the
+last edit and end; minutes of loading/recon/implementation/finalization; ⚑ review flags), and where the line is too
+narrow for that (a CSS container query; `data-fit` is its length in tens of characters) the chain
+`50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min`, past which it is cut cleanly. A follow-up job shows `carried`
+context, never start-up. Any other role (Conductor, helper, recon, auditor, or a session whose records name no role)
+shows only `context 35.6 → 522 KT · 126 min`, its context at the segment's first and last model response and its wall
+clock: phases are never guessed for a role the script does not classify. `so far · ` leads while the row is busy or
+waiting, or the session was active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every segment's
+line with its ⚑ flags and notes. Rows read `GET /api/telemetry?program=CORE` (one per drawn program) or `?sid=…`
+(one per freestanding tree, up to 40): again when the drawn rows' own stamps move, every 15 s while something in it is
+busy or waiting, 5 s after `computing`, 30 s after a failure (the last numbers stay). The server
+(`pane_telemetry.PaneTelemetry`) computes in-process with `oc_telemetry.pane_program`/`pane_session`, one worker
+thread, local records only and no Workflowy call; it probes the program's sessions first (OpenCode rows/last
+seq/last update, a Claude transcript's size) and reuses its last answer while none moved, else reclassifies the
+implementer candidates (parsed messages from the tool's incremental disk cache) and re-reads another role's session
+only if its own probe moved. A request waits up to 8 s, else answers `computing`. MCI (338 sessions): about 0.6 s the
+first time, 0.15 s after a change, a few milliseconds unchanged. A telemetry rule change in `oc_telemetry.py`
+reaches the pane at its next restart.
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
 sidebar rename), else the `Manager-Session-NNN` (or `-NNN-a`) token in its first human messages
@@ -369,7 +390,8 @@ right-aligned cells: blue count blocks (1–3 / 4–7 / 8–15 / 16–31 / 32–
 count, a yellow duration bar (square-root scale capped at four days, at least 2px of the 18px track
 for a known duration) with a short label (`40m`, `9.3h`, `1.6d`), and age from the start (`today`,
 `1d`–`6d`, then whole weeks; Eastern calendar days). The root name also fades linearly with this
-first-turn age, from today's title colour to the dim second line's colour at the host's list window
+first-turn age, from today's title colour to the dim gray `#7d8594` (`--program-name-faded`; the second line
+itself is a step brighter, `#9ba3b1`) at the host's list window
 (`health.list_window_days`, carried on the first inventory page as `listWindowDays`); it stays at
 that readable floor beyond the window. A missing/invalid window or unknown start leaves the name's
 original colour. The age label is unchanged. The dim second line ends with the program's first/latest

@@ -58,7 +58,7 @@
 
   /* sidebar */
   --side-fs:13px; --side-item-bg:transparent; --side-item-hover:#20262f; --side-item-selected:#283245;
-  --side-selected-border:#7fb2ff; --side-label:#e6eaf0; --side-meta:#7d8594; --side-live:#4fd98a; --side-group:#7d8594;
+  --side-selected-border:#7fb2ff; --side-label:#e6eaf0; --side-meta:#9ba3b1; --side-live:#4fd98a; --side-group:#7d8594;
   --side-child-label:#c9cfd8; --side-selected-outline:rgba(169,201,255,.75);
   /* top-level sections only: distinct from the white-to-grey age scale and yellow activity */
   --section-heading-color:#a9b8ff; --section-heading-fs:15px; --section-heading-toggle-fs:12px;
@@ -67,7 +67,7 @@
   --badge-fs:10px; --badge-manager:#3fcf7a; --badge-conductor:#b78cff; --badge-quick:#7fb2ff; --badge-helper:#4db6ac;
   --badge-worker:#a6adb9; --badge-other:#6f7785; --badge-lead:#e9c479;
   /* program tree: indentation per level, the guide line, program rows, OpenCode rows and their glance */
-  --tree-indent:12px; --tree-gutter:14px; --tree-line:#2f3745; --program-title:#e6eaf0; --program-meta:#7d8594;
+  --tree-indent:12px; --tree-gutter:14px; --tree-line:#2f3745; --program-title:#e6eaf0; --program-meta:#9ba3b1; --program-name-faded:#7d8594;
   --backend-claude:#c9a0ff; --backend-opencode:#6fd3c4; --note-color:#8b93a1; --glance-bg:#1a1f28; --glance-border:#2c3442;
   /* session list width: the divider's default and bounds live in sessions.js (SIDE_*) */
   --side-divider:#2c3442; --side-divider-hover:#4a5a74;
@@ -193,7 +193,7 @@ button.icon { padding:2px 7px; font-size:13px; line-height:1.2; }
 .program-title { display:flex; min-width:0; color:var(--program-title); font-weight:650; }
 .program-title > .name-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 /* First-turn age changes the root name's colour only; the existing meta colour is its floor. */
-.program-name-age { color:color-mix(in srgb, var(--program-title), var(--program-meta) var(--program-name-fade)); }
+.program-name-age { color:color-mix(in srgb, var(--program-title), var(--program-name-faded) var(--program-name-fade)); }
 /* One rectangle ABOVE the opaque sticky head: complete on a collapsed root too.
    No layout border, extra outline or click target; the head keeps its sticky/hover rules. */
 .program.active-program { position:relative; border-radius:5px; }
@@ -277,6 +277,22 @@ body:not(.phone-programs) .oc-item > .oc-glance-chip:hover,body:not(.phone-progr
 .session-times { color:var(--side-meta); font-variant-numeric:tabular-nums; }
 .session-times > .times-part { white-space:nowrap; }
 .child-times { display:block; font-size:var(--fs-micro); opacity:.9; }
+/* Telemetry (oc.sh telemetry) is the line's last unit, in its gray: one line, moved down whole like the times. The
+   full cut-down text where the line is at least data-fit characters wide (its length, rounded up to tens), else the
+   short chain; past that a clean cut. On the phone a tap on it opens the whole account (.tele-detail) under the row. */
+.session-item .session-meta { container:session-meta / inline-size; }
+.session-meta > .session-tele { display:inline-block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; vertical-align:bottom; font-variant-numeric:tabular-nums; }
+.session-tele > .tele-short { display:none; }
+@container session-meta (max-width:40ch) { .session-tele[data-fit="40"] > .tele-full { display:none; } .session-tele[data-fit="40"] > .tele-short { display:inline; } }
+@container session-meta (max-width:50ch) { .session-tele[data-fit="50"] > .tele-full { display:none; } .session-tele[data-fit="50"] > .tele-short { display:inline; } }
+@container session-meta (max-width:60ch) { .session-tele[data-fit="60"] > .tele-full { display:none; } .session-tele[data-fit="60"] > .tele-short { display:inline; } }
+@container session-meta (max-width:70ch) { .session-tele[data-fit="70"] > .tele-full { display:none; } .session-tele[data-fit="70"] > .tele-short { display:inline; } }
+@container session-meta (max-width:80ch) { .session-tele[data-fit="80"] > .tele-full { display:none; } .session-tele[data-fit="80"] > .tele-short { display:inline; } }
+@container session-meta (max-width:90ch) { .session-tele[data-fit="90"] > .tele-full { display:none; } .session-tele[data-fit="90"] > .tele-short { display:inline; } }
+@container session-meta (max-width:100ch) { .session-tele[data-fit="100"] > .tele-full { display:none; } .session-tele[data-fit="100"] > .tele-short { display:inline; } }
+@container session-meta (max-width:110ch) { .session-tele[data-fit="110"] > .tele-full { display:none; } .session-tele[data-fit="110"] > .tele-short { display:inline; } }
+@container session-meta (max-width:120ch) { .session-tele[data-fit="120"] > .tele-full { display:none; } .session-tele[data-fit="120"] > .tele-short { display:inline; } }
+.tele-detail { margin:0 6px 4px 20px; padding:3px 6px; border-left:2px solid var(--line); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.4; white-space:pre-wrap; overflow-wrap:anywhere; }
 .session-item.active { background:var(--running-bg); }
 .session-item.active .session-name::before,.child-list > button.active .child-title::before { content:""; flex:none; display:inline-block; width:7px; height:7px; margin-right:5px; border:2px solid var(--running-border); border-top-color:transparent; border-radius:50%; vertical-align:-1px; animation:pane-spin .9s linear infinite; }
 .child-list > button.active { background:var(--running-bg); }

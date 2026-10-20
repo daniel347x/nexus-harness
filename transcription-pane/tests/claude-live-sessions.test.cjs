@@ -10,8 +10,8 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,storage,sidebarOnly=false}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[];let selection=null,clock=null;
+function fixture(transport,{opencode,telemetry,storage,sidebarOnly=false}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[];let selection=null,clock=null;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.content='';this.attributes={};this.dataset={};this.value='';this.scrollTop=0;this.clientHeight=100;this.style={setProperty:(k,v)=>this.attributes[k]=v};const cls=new Set();this.classList={add:x=>cls.add(x),toggle:(x,on)=>on?cls.add(x):cls.delete(x),contains:x=>cls.has(x)};}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -31,13 +31,15 @@ function fixture(transport,{opencode,storage,sidebarOnly=false}={}) {
   const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url.startsWith('/api/opencode/')){ocRequests.push(url);const d=await opencode?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]}));}
+    // Telemetry reads are their own channel too (never counted with the Claude reads): offline unless a test answers.
+    if(url.startsWith('/api/telemetry')){teleRequests.push(url);const d=await telemetry?.(url);return new Response(JSON.stringify(d ?? {schemaVersion:1,backend:'telemetry',status:'unavailable',error:'offline fixture',sessions:{}}));}
     requests.push([url,opts]);let data=await transport?.(url,opts);
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return new Response(JSON.stringify(data));
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,ocRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,requests,ocRequests,teleRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 // Every session row in the sidebar, across its groups.
 const sidebarItems=f=>{const found=[];const walk=n=>{if(n.className==='session-item')found.push(n);for(const c of n.children||[])walk(c);};walk(f.el('sessions-pinned'));walk(f.el('sessions-list'));return found;};
@@ -1066,6 +1068,83 @@ test('Dan: an OpenCode row reads its turn times once when first drawn, cached wh
   answer={schemaVersion:1,backend:'opencode',status:'unavailable',id:oc.id,error:'OpenCode unreachable'};
   f.api.state.oc.rows[0]={...oc,idleAt:300};f.api.inventory();button().onfocus();await f.flush();await f.flush();
    assert.match(button().title,/^first turn: unknown \(OpenCode did not answer\)\nlast turn: unknown \(OpenCode did not answer\)\n/);
+});
+
+// ---------------------------------------------------------------- telemetry (oc.sh telemetry) on every tree row
+const teleSeg=(full,short=full,over={})=>({key:'k#0',segment:0,kind:'fresh',label:'fresh',full,short,line:'fresh · '+full,flags:[],notes:[],live:false,...over});
+const teleEntry=(sid,segments,over={})=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role:'IMPLEMENTER',roleSource:'title',phases:true,unit:'U01',lastT:1,segments,...over});
+const teleAnswer=sessions=>({schemaVersion:1,backend:'telemetry',status:'complete',program:'[ap:TELEM1]',asOf:1,sessions});
+const IMPL_FULL='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',IMPL_SHORT='50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min';
+function teleProgram(answer,opts={}) {
+  const facts={status:'complete',records:4,models:['claude-opus-5-5'],levels:['high'],modelsComplete:true,levelsComplete:true,firstAt:at('2026-10-15T23:00:00Z'),lastAt:at('2026-10-16T01:00:00Z')};
+  const c=cond(1,'TELEM1',1,{turnFacts:facts});
+  let s=seat(2,{program:'TELEM1',kind:'seat',quick:true,conductorN:1,conductorId:cc(1),title:'[ap:TELEM1]-001 ▸ ⚡ quick worker · U01'},{turnFacts:facts});
+  const oc=ocRow('tele1',{program:'TELEM1',kind:'seat',quick:true,conductorN:1,updatedAt:100,idleAt:200,title:'[ap:TELEM1]-001 ▸ ⚡ quick worker · U02'});
+  const rows=()=>[c,s,...(opts.extra || [])];
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:rows(),status:'complete',hasMore:false}):undefined,
+    {telemetry:url=>answer(url),opencode:url=>url.startsWith('/api/opencode/turns?')?{schemaVersion:1,backend:'opencode',status:'complete',id:oc.id,firstAt:at('2026-10-15T23:02:00Z'),lastAt:at('2026-10-16T01:48:00Z')}:ocEnv([oc]),sidebarOnly:opts.sidebarOnly});
+  f.setNow(Date.parse('2026-10-16T02:00:00Z'));f.api.state.lineageOpen.set('p:TELEM1',true);
+  return {f,c,oc,setSeat:x=>{s={...s,...x};},row:label=>sidebarItems(f).find(n=>n.textContent.includes(label))};
+}
+test('Dan: every program-tree row shows its telemetry last on its times line, in the same gray: an implementer\'s CLI fields (full / short chain by width), another role\'s context and wall clock; one read per program, again only when its rows move',async()=>{
+  const sessions={[cc(1)]:teleEntry(cc(1),[teleSeg('context 35.6 → 522 KT · 126 min')],{role:'CONDUCTOR',roleSource:'listed',phases:false,unit:null}),
+    [cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})])};
+  const p=teleProgram(()=>teleAnswer(sessions)),f=p.f;
+  await f.api.list();await f.api.ocList();await f.flush();await f.flush();await f.flush();
+   assert.deepEqual(f.teleRequests,['/api/telemetry?program=TELEM1'],'one read for the whole program');
+  const meta=label=>find(p.row(label),'session-meta').at(-1);
+   assert.deepEqual(meta('U01').children.map(n=>n.className),['backend-chip','meta-status','session-models',undefined,'session-times',undefined,'session-tele'],'status, models, times, then the telemetry: each its own wrap unit');
+  const tele=find(meta('U01'),'session-tele')[0];
+   assert.equal(find(tele,'tele-full')[0].textContent,IMPL_FULL);assert.equal(find(tele,'tele-short')[0].textContent,IMPL_SHORT);
+   assert.equal(tele.dataset.fit,'90','its full length in tens of characters picks the width where the full text shows');
+   assert.match(tele.title,/^Telemetry · oc\.sh telemetry --sid cc-00000002.* · context in KT \(kilo-tokens\)\nU01 · implementer · start-up = context at the first source read/);
+   assert.match(tele.title,/\nfresh · start-up 50\.3 KT.*\n  ⚑ the first source read rests on shell parsing at #4 \(shell read x\.py\)\n  ⚑ 2 report write\(s\) before the last file edit$/);
+  const conductor=find(find(f.el('sessions-list'),'session-item').find(n=>find(n,'session-tele').length && !n.textContent.includes('U01')),'session-tele')[0];
+   assert.equal(find(conductor,'tele-full')[0].textContent,'context 35.6 → 522 KT · 126 min');assert.equal(conductor.dataset.fit,undefined,'one length: nothing to swap');
+   assert.match(conductor.title,/\nConductor: phases are not classified for this role yet; context at its first and last response and the wall clock only\n/);
+  // Not in its answer: no telemetry, never a placeholder.
+   assert.equal(find(find(f.el('sessions-list'),'oc-item')[0],'session-tele').length,0);
+  // Redrawn with nothing moved: no read; a row's own stamps move: one more read (not sooner than 5 s after the last).
+  f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,1);
+  p.setSeat({turnFacts:{...p.c.turnFacts,lastAt:at('2026-10-16T01:59:00Z')}});await f.api.list();await f.flush();
+   assert.equal(f.teleRequests.length,1,'within 5 s of the last read');
+  f.setNow(Date.parse('2026-10-16T02:00:06Z'));f.api.inventory();await f.flush();await f.flush();
+   assert.equal(f.teleRequests.length,2,'its stamps moved: read again');
+  f.setNow(Date.parse('2026-10-16T02:00:30Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,2,'nothing moved, nothing active: no read');
+});
+test('Dan: a live row says "so far" first; an OpenCode row keeps its times before its telemetry; computing asks again in 5 s, a failure in 30 s and shows nothing new',async()=>{
+  let mode='computing';const ocId='ses_tele1xxxxx';
+  const live={[ocId]:teleEntry(ocId,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min',{live:true})])};
+  const p=teleProgram(()=>mode==='computing'?{schemaVersion:1,backend:'telemetry',status:'computing',sessions:{},computing:['program']}:mode==='fail'?{schemaVersion:1,backend:'telemetry',status:'unavailable',error:'boom',sessions:{}}:teleAnswer(live)),f=p.f;
+  await f.api.list();await f.api.ocList();await f.flush();await f.flush();
+   assert.equal(find(f.el('sessions-list'),'session-tele').length,0,'computing: nothing yet');
+  f.setNow(Date.parse('2026-10-16T02:00:04Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,1);
+  mode='done';f.setNow(Date.parse('2026-10-16T02:00:06Z'));f.api.inventory();await f.flush();await f.flush();await f.flush();
+   assert.equal(f.teleRequests.length,2,'computing: asked again after 5 s');
+  const oc=find(f.el('sessions-list'),'oc-item')[0],meta=find(oc,'session-meta')[0];
+   assert.deepEqual(meta.children.map(n=>n.className).slice(1),['meta-status',undefined,'session-times',undefined,'session-tele'],'the times keep their place before the telemetry');
+   assert.equal(find(meta,'tele-full')[0].textContent,'so far · start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0');
+   assert.equal(find(meta,'tele-short')[0].textContent,'so far · 61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min');
+   assert.equal(find(meta,'session-tele')[0].dataset.fit,'80','"so far" counts toward the width it needs');
+  mode='fail';p.setSeat({turnFacts:{...p.c.turnFacts,lastAt:at('2026-10-16T01:59:00Z')}});f.setNow(Date.parse('2026-10-16T02:00:12Z'));await f.api.list();await f.flush();await f.flush();
+   assert.equal(f.teleRequests.length,3);assert.equal(find(meta.parentNode?find(f.el('sessions-list'),'oc-item')[0]:oc,'session-tele').length,1,'a failure keeps the last numbers');
+  f.setNow(Date.parse('2026-10-16T02:00:30Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,3,'no retry within 30 s of a failure');
+  f.setNow(Date.parse('2026-10-16T02:00:43Z'));f.api.inventory();await f.flush();assert.equal(f.teleRequests.length,4,'retried after 30 s');
+});
+test('Dan, phone Programs: the telemetry stays one line (full or short by width) and a tap on it opens its whole account under the row, a second tap closes it',async()=>{
+  const sessions={[cc(2)]:teleEntry(cc(2),[teleSeg(IMPL_FULL,IMPL_SHORT,{notes:['no source read before the first edit (source recon phase empty)']}),
+    teleSeg('carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0','carried 481 · 490 → — → — → 500 KT ⚑0 · 1/—/—/— min',{key:'k#1',segment:1,kind:'follow_up',label:'+1 follow-up',line:'+1 follow-up · carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0'})])};
+  const p=teleProgram(()=>teleAnswer(sessions),{sidebarOnly:true}),f=p.f;
+  await f.api.list();await f.flush();await f.flush();await f.flush();
+  const tele=()=>find(p.row('U01'),'session-tele')[0];
+   assert.equal(find(tele(),'tele-full')[0].textContent,'carried 481 KT · src@490 KT · edit@— · report@— · end 500 KT · 1/—/—/— min · ⚑0','the latest job segment');
+   assert.equal(tele().attributes.role,'button');assert.equal(tele().attributes['aria-expanded'],'false');
+  tele().onclick({stopPropagation(){}});
+  const detail=find(p.row('U01'),'tele-detail')[0];
+   assert.ok(detail,'opened under the row');
+   assert.match(detail.textContent,/\nfresh · start-up 50\.3 KT · edit@57\.2 KT · report@427 KT · end 481 KT · 0\/0\/96\/14 min · ⚑2\n  · no source read before the first edit \(source recon phase empty\)\n\+1 follow-up · carried 481 KT/);
+   assert.equal(tele().attributes['aria-expanded'],'true');
+  tele().onclick({stopPropagation(){}});assert.equal(find(p.row('U01'),'tele-detail').length,0,'a second tap closes it');
 });
 
 // ---------------------------------------------------------------- U1: one per-render activity model, hidden descendants

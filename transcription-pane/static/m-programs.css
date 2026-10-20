@@ -23,6 +23,9 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 /* The status still wraps in full on the phone; the models and the first/latest times stay whole units. */
 .phone-programs .session-meta.meta-times > .meta-status { display: inline; white-space: normal; }
 .phone-programs .session-copy { opacity: 1; width: 24px; line-height: 30px; }
+/* Telemetry stays one line (the short chain on a narrow row); a tap on it opens its whole account under the row. */
+.phone-programs .session-meta > .session-tele { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.phone-programs .session-meta > .session-tele[aria-expanded="true"] { text-decoration: underline dotted; }
 .phone-programs .session-toggle, .phone-programs .tree-toggle { min-height: 26px; line-height: 26px; }
 .phone-programs .program-head { padding-block: 7px; min-height: 44px; }
 .phone-programs .program-title { flex-wrap: wrap; gap: 3px; }

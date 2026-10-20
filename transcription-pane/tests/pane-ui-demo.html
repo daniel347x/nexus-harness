@@ -92,6 +92,17 @@
           contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:now-40},
           sourceProgress:{indexedBytes:2480000,sourceBytes:2480000,kind:'host-raw'}});}
       else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
+      else if(url.startsWith('/api/telemetry')){
+        // oc.sh telemetry as the pane server answers it: the Conductor's context and wall clock, each worker's phases.
+        const core=new URLSearchParams(url.split('?')[1]).get('program');
+        const impl=[['start-up 57.3 KT · edit@142 KT · report@356 KT · end 398 KT · 0/1/39/12 min · ⚑0','57.3 → 142 → 356 → 398 KT ⚑0 · 0/1/39/12 min'],
+          ['start-up 103 KT · edit@207 KT · report@400 KT · end 425 KT · 1/2/29/6 min · ⚑0','103 → 207 → 400 → 425 KT ⚑0 · 1/2/29/6 min'],
+          ['start-up 54.0 KT · edit@94.9 KT · report@163 KT · end 173 KT · 0/0/6/2 min · ⚑1','54.0 → 94.9 → 163 → 173 KT ⚑1 · 0/0/6/2 min']];
+        data={schemaVersion:1,backend:'telemetry',status:'complete',sessions:Object.fromEntries(programs.filter(p=>p.lineage.program===core).map((p,i)=>{
+          const t=i?impl[i%3]:['context 35.6 → 429 KT · 20 min'];
+          return [p.executionId,{sid:p.executionId,backend:'claude',role:i?'IMPLEMENTER':'CONDUCTOR',roleSource:'title',phases:!!i,unit:i?'U0'+i:null,lastT:1,
+            segments:[{key:p.executionId+'#0',segment:0,kind:'fresh',label:'fresh',full:t[0],short:t[1]||t[0],line:'fresh · '+t[0],flags:[],notes:[],live:p.liveState.primary_turn_open}]}];}))};
+      }
       else throw new Error('offline fixture: '+url);
       return new Response(JSON.stringify(data));};
   `;

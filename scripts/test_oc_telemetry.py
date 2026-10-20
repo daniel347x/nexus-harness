@@ -6,6 +6,7 @@ its metadata and compact steps), so these tests never read the live databases. R
 """
 import gzip
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -194,6 +195,56 @@ def test_record_keys_are_stable():
     assert set(r["boundaries"]["first_edit"]) == {"idx", "t", "tokens", "category", "what", "via"}
     roll = T.rollup([r])
     assert roll["startup_tokens_fresh"]["median"] == 157_171 and roll["segments"] == 1
+
+
+# ------------------------------------------------------------------------------------------------ the pane's rows
+
+
+def test_pane_row_text_is_the_cli_line_without_its_identity_and_a_short_boundary_chain():
+    sid = "ses_eac38000affeSFv3D0cwcrXZ0Y"
+    (leg6,) = segs(classify("ses_eae1fc423ffeFmtv1Wa6KXIkeL", sid), sid)
+    full, short = T.pane_texts(leg6)
+    assert full == leg6["line"].split(" · ", 4)[4]          # unit · sid · model · label are the row's own
+    assert full == "start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2"
+    assert short == "50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min"
+    s1, s2, _s3 = segs(classify("ses_eae1fc423ffeFmtv1Wa6KXIkeL"), "ses_eae1fc423ffeFmtv1Wa6KXIkeL")
+    assert T.pane_texts(s2)[0] == s2["line"].split(" · ", 4)[4] and T.pane_texts(s2)[0].startswith("carried 274 KT · src@")
+    assert T.pane_texts(s2)[1].startswith("carried 274 · 281 → ")
+    n05 = segs(classify("ses_eb1ad5175ffeKqOFhVnJxF3IFB"), "ses_eb1ad5175ffeKqOFhVnJxF3IFB")[0]
+    assert T.pane_texts(n05)[0].endswith("⚑0 (no edit)") and " → — → " in T.pane_texts(n05)[1]
+
+
+def test_pane_entry_flags_live_and_role_free_facts_for_other_roles():
+    sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
+    session, steps = load_fixture(sid)
+    recs = segs(classify(sid), sid)
+    e = T.pane_entry(session, "IMPLEMENTER", "title", recs, True)
+    assert [x["key"] for x in e["segments"]] == [r["key"] for r in recs] and e["phases"] and e["unit"] == "N07"
+    assert e["segments"][1]["flags"] == [f["text"] for f in recs[1]["flags"]] and e["segments"][1]["line"].startswith("+1 follow-up · carried")
+    assert e["segments"][0]["line"].startswith("fresh · start-up 157 KT")
+    assert not any(x["live"] for x in T.mark_live(e, LATER)["segments"])
+    live = T.mark_live(e, e["lastT"] + 60_000)["segments"]
+    assert [x["live"] for x in live] == [False] * (len(live) - 1) + [True]        # only the latest segment, while recent
+    # Another role: the same segments and keys, context at the first and last response and the wall clock only.
+    basic = T.basic_records(session, steps)
+    assert [b["key"] for b in basic] == [r["key"] for r in recs]
+    assert [(b["start"]["tokens"], b["end"]["tokens"]) for b in basic] == [(r["start"]["tokens"], r["end"]["tokens"]) for r in recs]
+    b = T.pane_entry(session, "HELPER", "listed", basic, False)
+    assert b["segments"][0]["full"] == b["segments"][0]["short"] and re.fullmatch(r"context [\d.]+ → [\d.]+ KT · \d+ min", b["segments"][0]["full"])
+    assert b["segments"][1]["full"].startswith("+1 follow-up · context 274 → ")
+    assert "boundaries" not in b["segments"][0] and not b["phases"]
+    assert T.pane_texts({"label": "fresh", "kind": "fresh", "start": {"t": 1, "tokens": None}, "end": {"t": 2, "tokens": None}}) == (None, None)
+    assert T.segment_bounds([]) == [] and T.basic_records(session, []) == []
+
+
+def test_entries_of_gives_an_unsupported_target_role_free_facts_never_phases():
+    sid = "ses_eae1fc423ffeFmtv1Wa6KXIkeL"
+    session, steps = load_fixture(sid)
+    helper = {**session, "kind": "helper"}
+    res = T.classify_all([(helper, steps)], {sid}, now_ms=LATER)
+    assert res["segments"] == [] and res["unsupported"][0]["role"] == "HELPER"
+    e = T.entries_of(res, {sid: helper}, {sid: steps})[sid]
+    assert e["role"] == "HELPER" and not e["phases"] and e["segments"][0]["full"].startswith("context ")
 
 
 # ------------------------------------------------------------------------------------------------ the rules

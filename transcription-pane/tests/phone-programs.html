@@ -7,7 +7,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async fn=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){/* the iframe may still be parsing */}await sleep(5);}return false;};
   const fx=window.phonePrograms={requests:[],errors:[],store:new Map(),storage:[],clipboardWrites:[],channels:[],channelPosts:[],
-    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],previewCalls:0,glanceText:'all done.',rows:{}};
+    sessionPages:[],ocReads:0,glanceReads:[],turnReads:[],subagentReads:[],teleReads:[],previewCalls:0,glanceText:'all done.',rows:{}};
   let w=null,d=null,diagnostics=null;
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
@@ -78,6 +78,9 @@
       const ocFreeHelper={id:'ses_freehp01',program:null,kind:'helper',quick:true,parentSeat:'ses_freeqw01',
         title:'[ap:FREE01]-001 ▸ ⚡ quick helper · under the OpenCode worker',busy:false,agent:'build',createdAt:1023,updatedAt:1792302100,idleAt:1792302100};
       fixture.rows={manager:manager,conductor:conductor,freeWorker:freeWorker,ocHelper:ocHelper,ocFreeWorker:ocFreeWorker,ocFreeHelper:ocFreeHelper};
+      // oc.sh telemetry as the pane server answers it (scripted): a program's rows, or freestanding Claude sessions.
+      const teleSeg=(full,short,over)=>({key:'k#0',segment:0,kind:'fresh',label:'fresh',full,short:short||full,line:'fresh · '+full,flags:[],notes:[],live:false,...over});
+      const teleEntry=(sid,role,phases,segments)=>({sid,backend:sid.startsWith('cc-')?'claude':'opencode',role,roleSource:'title',phases,unit:phases?'U01':null,lastT:1,segments});
       window.fetch=async(url,options={})=>{
         url=String(url);fixture.requests.push([url,options.method||'GET']);
         const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);let data=null;
@@ -97,6 +100,15 @@
               {role:'assistant',time:1792302100,chars:fixture.glanceText.length,text:fixture.glanceText}]});
         }else if(u.pathname==='/api/opencode/turns'){
           fixture.turnReads.push(q.id);data=ocv({status:'complete',id:q.id,firstAt:1792300000,lastAt:1792302000});
+        }else if(u.pathname==='/api/telemetry'){
+          fixture.teleReads.push(u.search);const sessions={};
+          if(q.program==='TREE01'){
+            sessions['cc-'+uuid(2)]=teleEntry('cc-'+uuid(2),'CONDUCTOR',false,[teleSeg('context 35.6 → 522 KT · 126 min')]);
+            sessions['cc-'+uuid(3)]=teleEntry('cc-'+uuid(3),'IMPLEMENTER',true,[teleSeg('start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2',
+              '50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min',{flags:['the first source read rests on shell parsing at #4 (shell read x.py)','2 report write(s) before the last file edit']})]);
+            sessions[ocHelper.id]=teleEntry(ocHelper.id,'IMPLEMENTER',true,[teleSeg('start-up 61.2 KT · edit@— · report@— · end 120 KT · 1/2/—/— min · ⚑0','61.2 → — → — → 120 KT ⚑0 · 1/2/—/— min',{live:true})]);
+          }else for(const sid of u.searchParams.getAll('sid'))if(sid.startsWith('cc-'))sessions[sid]=teleEntry(sid,'unknown',false,[teleSeg('context 31.9 → 307 KT · 15 min')]);
+          data={schemaVersion:1,backend:'telemetry',status:'complete',program:q.program?'[ap:'+q.program+']':null,asOf:1,sessions};
         }else if(u.pathname==='/api/claude/subagents'){
           fixture.subagentReads.push([q.sessionRef,options.method||'GET']);
           data=q.sessionRef==='session-1'?env({sessionRef:q.sessionRef,sessions:[child1,child2],hasMore:false,status:'complete'})
@@ -207,6 +219,41 @@
       !!programTimes&&/^\(first \d{4}-\d\d-\d\d \d\d:\d\d ET · last (\d{4}-\d\d-\d\d \d\d:\d\d ET|—)\)$/.test(programTimes.textContent)&&
       programTimes.previousElementSibling.previousElementSibling.className==='meta-status'&&
       [...programTimes.querySelectorAll('.times-part')].every(n=>{const r=n.getBoundingClientRect();return r.left>=programHead.left-0.5&&r.right<=programHead.right+0.5&&n.getClientRects().length===1;}));
+
+    // Telemetry: oc.sh telemetry's line on every tree row, last on its second line.
+    const teleOf=node=>node?.querySelector('.session-meta > .session-tele'),shownNode=n=>!!n&&w.getComputedStyle(n).display!=='none';
+    await until(()=>!!teleOf(itemOf('a nested worker'))&&!!teleOf(ocHelperRow())&&!!teleOf(itemOf('freestanding, outside any program')));
+    const condTele=[...d.querySelectorAll('#sessions-list .session-item')].map(teleOf).find(t=>t?.querySelector('.tele-full').textContent.endsWith('context 35.6 → 522 KT · 126 min'));
+    check('telemetry: one read for the program and one for the freestanding tree; the line is last, after the times, in the same (brighter) gray and size as the times',
+      fx.teleReads.includes('?program=TREE01')&&fx.teleReads.some(x=>x.startsWith('?sid='))&&!!condTele&&
+      condTele.previousElementSibling.previousElementSibling.className==='session-times'&&
+      w.getComputedStyle(condTele).color===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).color&&
+      w.getComputedStyle(condTele).color==='rgb(155, 163, 177)'&&w.getComputedStyle(condTele).fontSize===w.getComputedStyle(condTele.previousElementSibling.previousElementSibling).fontSize);
+    const wTele=teleOf(itemOf('a nested worker')),wMeta=wTele.parentNode.getBoundingClientRect(),wBox=wTele.getBoundingClientRect();
+    check('at 390 px an implementer row shows the short boundary chain on one line inside its row, with nothing cut',
+      !shownNode(wTele.querySelector('.tele-full'))&&shownNode(wTele.querySelector('.tele-short'))&&wTele.getClientRects().length===1&&wBox.height<20&&
+      wBox.left>=wMeta.left-0.5&&wBox.right<=wMeta.right+0.5&&wTele.scrollWidth<=wTele.clientWidth+1&&
+      wTele.querySelector('.tele-short').textContent==='50.3 → 57.2 → 427 → 481 KT ⚑2 · 0/0/96/14 min');
+    const oTele=teleOf(ocHelperRow());
+    check('a live row says "so far" first (the busy Conductor too); an OpenCode row keeps its times before its telemetry; a Conductor shows only context and wall clock',
+      condTele.querySelector('.tele-full').textContent==='so far · context 35.6 → 522 KT · 126 min'&&oTele.querySelector('.tele-short').textContent.startsWith('so far · 61.2 → — → — → 120 KT')&&oTele.previousElementSibling.previousElementSibling.className==='session-times'&&
+      !condTele.dataset.fit&&condTele.title.includes('Conductor: phases are not classified for this role yet'));
+    const helperShown=!!itemOf('waits on its Conductor');
+    await click(wTele,()=>!!itemOf('a nested worker').querySelector('.tele-detail'));
+    const teleDetail=itemOf('a nested worker').querySelector('.tele-detail');
+    check('a tap on the telemetry opens its whole account under the row (every ⚑ flag), and leaves the row\'s tree as it was',
+      teleDetail.textContent.includes('\nfresh · start-up 50.3 KT')&&teleDetail.textContent.includes('  ⚑ 2 report write(s) before the last file edit')&&
+      teleOf(itemOf('a nested worker')).getAttribute('aria-expanded')==='true'&&!!itemOf('waits on its Conductor')===helperShown);
+    await click(teleOf(itemOf('a nested worker')),()=>!itemOf('a nested worker').querySelector('.tele-detail'));
+    check('a second tap closes it',!itemOf('a nested worker').querySelector('.tele-detail')&&!!itemOf('waits on its Conductor')===helperShown);
+    frame.style.width='900px';
+    await until(()=>shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full')));
+    const wideTele=teleOf(itemOf('a nested worker'));
+    check('a wider list shows the full cut-down text, the CLI\'s own fields, on one line',
+      shownNode(wideTele.querySelector('.tele-full'))&&!shownNode(wideTele.querySelector('.tele-short'))&&wideTele.getClientRects().length===1&&
+      wideTele.scrollWidth<=wideTele.clientWidth+1&&wideTele.querySelector('.tele-full').textContent==='start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2');
+    frame.style.width='390px';
+    await until(()=>!shownNode(teleOf(itemOf('a nested worker')).querySelector('.tele-full')));
 
     check('an OpenCode row with sessions under it toggles them on tap, so its glance sits on a 💬 chip; a leaf row has no chip',
       ocFree().querySelector('.session-open').getAttribute('aria-expanded')==='true'&&!!ocFreeHelperRow()&&
@@ -355,8 +402,8 @@
       $('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'));
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents']);
-    check('every request the phone made was a read-only GET from the five shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
+    const allowed=new Set(['/api/claude/sessions','/api/opencode/programs','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry']);
+    check('every request the phone made was a read-only GET from the six shared endpoints — no events, context, mailbox, send, rename, control, target or focus work',
       fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
       fx.channels.length===0&&fx.channelPosts.length===0);

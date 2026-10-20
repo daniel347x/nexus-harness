@@ -165,7 +165,10 @@ A follow-up job in the same session shows `carried` context, never start-up. ⚑
 resting on shell parsing, or report writes before the last edit); `--full` shows each boundary's message index
 (`oc.sh peek --sid … --at N` checks it), the phase table, growth by activity, largest items (KB), helpers and every
 flag. `--json` is the same data, one record per segment plus a roll-up (schema `oc-telemetry/1`, for the pane).
-Only implementers are classified; other roles are listed as not supported yet. Roles come from the session title,
+Only implementers are classified; other roles are listed as not supported yet. **The pane** shows it on every
+program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
+calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
+segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
 the socket's title or its `session_role:` line; a leg's job root from its socket's first paragraph.
 Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
 reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the

@@ -107,13 +107,14 @@ test('U9.CSS: root meters keep fixed right-aligned cells, continuous fill and ag
   const newRules=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/program-meter|program-count-block|program-duration/.test(m[1]));
   assert.ok(newRules.every(m=>!/(?:^|,)\s*\.program(?:-head|-title|-meta|-fold)?(?:\s|$|[:>])/.test(m[1].trim())),'no new rule restyles an old element');
 });
-test('U10.CSS fade: the new root-name rule changes colour only, mixing the unchanged title and meta endpoints',()=>{
+test('U10.CSS fade: the new root-name rule changes colour only, mixing the unchanged title and faded endpoints',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
-  assert.match(css,/\.program-name-age \{ color:color-mix\(in srgb, var\(--program-title\), var\(--program-meta\) var\(--program-name-fade\)\); \}/);
+  assert.match(css,/\.program-name-age \{ color:color-mix\(in srgb, var\(--program-title\), var\(--program-name-faded\) var\(--program-name-fade\)\); \}/);
   assert.equal((css.match(/\.program-name-age\s*\{/g)||[]).length,1);
-  const users=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>m[2].includes('--program-name-fade'));
+  const users=[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/--program-name-fade(?![\w-])/.test(m[2]));
   assert.equal(users.length,1);assert.equal(users[0][1].trim().split('\n').at(-1),'.program-name-age');
-  assert.match(css,/--program-title:#e6eaf0; --program-meta:#7d8594;/,'original endpoints remain exact; 100% meta is never dimmer than meta');
+  // Dan (2026-10-20): the meta lines' gray is a little brighter; the name fade keeps its original endpoints exactly.
+  assert.match(css,/--program-title:#e6eaf0; --program-meta:#9ba3b1; --program-name-faded:#7d8594;/,'original fade endpoints remain exact');
   assert.doesNotMatch(users[0][2],/opacity|filter|font|padding|margin|transition|animation/);
 });
 test('U10.CSS bar: only the duration fill changes; its 18px track, height and yellow remain exact',()=>{

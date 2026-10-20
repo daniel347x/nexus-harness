@@ -289,6 +289,42 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(len(runs), 1)
         self.assertEqual(self.host.writes, [])
 
+    def test_telemetry_route_has_the_phone_origin_policy_and_a_strict_query(self):
+        calls = []
+
+        class Telemetry:
+            def program(self, core):
+                calls.append(("program", core))
+                return {"schemaVersion": 1, "backend": "telemetry", "status": "complete", "program": f"[ap:{core}]", "sessions": {}}
+
+            def sessions(self, sids):
+                calls.append(("sessions", tuple(sids)))
+                return {"schemaVersion": 1, "backend": "telemetry", "status": "complete", "program": None, "sessions": {}}
+
+        self.httpd.pane_telemetry = Telemetry()
+        route = '/api/telemetry?program=Z362II'
+        self.assertEqual(self.request(route, self.headers())[0], 403, 'remote access is off by default')
+        code, headers, data = self.request(route, [('Host', f'127.0.0.1:{self.port}')])
+        self.assertEqual((code, data['backend'], data['program']), (200, 'telemetry', '[ap:Z362II]'))
+        self.enable()
+        self.assertEqual(self.request(route, self.headers())[0], 200)
+        cc = 'cc-0ebf3fde-a626-4829-a2e7-e7bd1029fb19'
+        self.assertEqual(self.request('/api/telemetry?sid=ses_eac38000affeSFv3D0cwcrXZ0Y&sid=' + cc, self.headers())[0], 200)
+        self.assertEqual(calls, [('program', 'Z362II')] * 2 + [('sessions', ('ses_eac38000affeSFv3D0cwcrXZ0Y', cc))])
+        for bad in ('', '?program=z362ii', '?program=Z362II&program=ABCDEF', '?program=Z362II&sid=' + cc, '?sid=ses_x',
+                    '?sid=' + cc + '&sid=' + cc, '?' + '&'.join('sid=ses_%010d' % n for n in range(41)), '?x=1',
+                    '?program=[ap:Z362II]'):
+            with self.subTest(query=bad):
+                self.assertEqual(self.request('/api/telemetry' + bad, self.headers())[0], 400)
+        self.assertEqual(len(calls), 3, 'a refused query reaches nothing')
+        self.assertEqual(self.request(route, self.headers(), 'POST', {})[0], 405)
+        self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                       self.headers(origin='https://foreign.invalid')):
+            self.assertEqual(self.request(route, fields)[0], 403)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.host.writes, [])
+
     def test_usage_readings_refresh_once_at_a_time_keep_the_last_good_reading_and_respect_the_gap(self):
         now, started, results = [1000.0], [], []
         readings = server.UsageReadings(run=lambda: results.pop(0)() if callable(results[0]) else results.pop(0),

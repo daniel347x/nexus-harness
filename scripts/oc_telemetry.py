@@ -31,6 +31,10 @@ transcripts. No Workflowy call at all: roles come from the session title, the so
 own records. Parsed messages are cached per session under ~/.local/state/opencode-companion/telemetry/
 (OC_TELEMETRY_DIR overrides), keyed by the last message seq (OpenCode) or transcript byte offset (Claude), so a
 repeat call reads only new messages.
+
+The Transcription Pane's program views use the same rules in-process (pane_program / pane_session, below): these
+records for implementer jobs, and for every other session only its context at each job segment's first and last
+response and its wall clock.
 """
 from __future__ import annotations
 
@@ -602,6 +606,13 @@ class Inventory:
             raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} OpenCode session(s) match")
         return hits[0]
 
+    def get(self, sid: str) -> dict | None:
+        """One session by its exact id (ses_… or cc-…), or None; never a prefix match."""
+        if sid.startswith("cc-"):
+            return self._cc(self.host[sid]) if sid in self.host else None
+        hits = self._oc("where id = ?", [sid])
+        return hits[0] if hits else None
+
     def by_socket(self, sockets: set[str]) -> list[dict]:
         out = [s for s in self._oc("where instr(metadata, '\"socket\"') > 0", []) if s["socket"] in sockets]
         out += [self._cc(r) for r in self.host.values() if r.get("socket") in sockets]
@@ -1109,7 +1120,10 @@ NOTE = "note"     # a fact worth knowing about the segment; never changes a boun
 
 
 def segment_bounds(steps: list[dict]) -> list[tuple[int, int]]:
-    """[(start, end)) positions of job segments: the first prompt and each follow-up job's message."""
+    """[(start, end)) positions of job segments: the first prompt and each follow-up job's message (none before the
+    first stored message: a session just created has no job yet)."""
+    if not steps:
+        return []
     starts = [n for n, s in enumerate(steps) if s["k"] == "user" and (n == 0 or FOLLOWUP_RX.search(s.get("text", "")))]
     if not starts or starts[0] != 0:
         starts = [0] + starts
@@ -1308,13 +1322,16 @@ def session_role(s: dict, ctx: dict) -> tuple[str | None, str]:
     return None, ""
 
 
+def job_label(title: str, title_line: str = "") -> str:
+    """A session's first job: 'Leg N' (session or socket title), '#N' (a numbered start), else 'fresh'."""
+    m = re.search(r"· #(\d+)\b", title or "")
+    return leg_of(title) or leg_of(title_line) or (f"#{m.group(1)}" if m else "fresh")
+
+
 def records(s: dict, analysis: dict, role: str, role_src: str, unit: str | None, now_ms: int) -> list[dict]:
     """The JSON records (one per job segment) for one analysed session."""
     ctx = analysis["ctx"]
-    title_line = ctx.get("socket_head", "").split("\n", 1)[0]
-    leg = leg_of(s.get("title", "")) or leg_of(title_line)
-    m = re.search(r"· #(\d+)\b", s.get("title", ""))
-    label = leg or (f"#{m.group(1)}" if m else "fresh")
+    label = job_label(s.get("title", ""), ctx.get("socket_head", "").split("\n", 1)[0])
     out = []
     last_t = max((seg["t_end"] or 0) for seg in analysis["segments"]) if analysis["segments"] else 0
     for seg in analysis["segments"]:
@@ -1418,6 +1435,19 @@ def run(inv: Inventory, targets: list[dict], use_cache: bool, extra: list[dict] 
             "sessions": {"loaded": len(loaded), **how}}
 
 
+def sid_run(inv: Inventory, s: dict, use_cache: bool = True, first: tuple | None = None) -> dict:
+    """run() for one session, with the earlier sessions of its job family: the same socket or job root, and earlier
+    legs of its program (they may sit on other leg sockets). `first` = its (steps, how), if already read."""
+    first = first or load_steps(inv, s, use_cache)
+    ctx = analyze_session(s, first[0])["ctx"]
+    sockets = {x for x in (ctx["socket"], ctx.get("job_root")) if x}
+    extra = [x for x in inv.by_socket(sockets) if x["sid"] != s["sid"] and x["created"] < s["created"]]
+    if s.get("program"):
+        extra += [x for x in program_targets(inv, s["program"])[0]
+                  if x["sid"] != s["sid"] and x["created"] < s["created"] and leg_of(x["title"]) and x not in extra]
+    return run(inv, [s], use_cache, extra, preloaded={s["sid"]: first})
+
+
 def rollup(recs: list[dict]) -> dict:
     fresh = [r["startup_tokens"] for r in recs if r["kind"] == "fresh" and r["startup_tokens"]]
     stats = ({"count": len(fresh), "median": int(statistics.median(fresh)), "mean": int(statistics.mean(fresh)),
@@ -1433,8 +1463,9 @@ def rollup(recs: list[dict]) -> dict:
 # ---------------------------------------------------------------------------------------------- rendering
 
 
-def cut_line(r: dict, widths: dict | None = None) -> str:
-    w = widths or {}
+def cut_fields(r: dict) -> list[str]:
+    """The measured fields of a cut-down line, shared by the CLI and the pane's rows: the first boundary (start-up, or
+    carried + src@ on a follow-up), edit@, report@, end and the four phase minutes."""
     bd, ph = r["boundaries"], r["phases"]
 
     def at(key):
@@ -1444,15 +1475,21 @@ def cut_line(r: dict, widths: dict | None = None) -> str:
     else:
         first = f"start-up {at('first_source_read')}"
     mins = "/".join(minutes((ph[name] or {}).get("ms")) for name, _ in PHASES)
-    tail = f"⚑{len(r['flags'])}"
-    if not bd.get("first_edit") and bd.get("first_report_write"):
-        tail += " (no edit)"
-    if r["live"]:
-        tail += " · so far"
+    return [first, f"edit@{at('first_edit')}", f"report@{at('first_report_write')}", f"end {kt(r['end']['tokens'])}",
+            f"{mins} min"]
+
+
+def flag_tail(r: dict) -> str:
+    """⚑n, plus '(no edit)' for a job that reported without editing."""
+    bd = r["boundaries"]
+    return f"⚑{len(r['flags'])}" + (" (no edit)" if not bd.get("first_edit") and bd.get("first_report_write") else "")
+
+
+def cut_line(r: dict, widths: dict | None = None) -> str:
+    w = widths or {}
     return " · ".join([(r["unit"] or "—").ljust(w.get("unit", 0)), r["sid_short"].ljust(w.get("sid", 0)),
-                       r["model_label"].ljust(w.get("model", 0)), r["label"].ljust(w.get("label", 0)), first,
-                       f"edit@{at('first_edit')}", f"report@{at('first_report_write')}",
-                       f"end {kt(r['end']['tokens'])}", f"{mins} min", tail])
+                       r["model_label"].ljust(w.get("model", 0)), r["label"].ljust(w.get("label", 0)),
+                       *cut_fields(r), flag_tail(r) + (" · so far" if r["live"] else "")])
 
 
 def table(recs: list[dict]) -> list[str]:
@@ -1515,7 +1552,171 @@ def unsupported_lines(items: list[dict]) -> list[str]:
             + " · ".join(f"{k} {v}" for k, v in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])))]
 
 
+# ---------------------------------------------------------------------------------------------- the pane's program views
+#
+# The library entry of the Transcription Pane's program views (transcription-pane/pane_telemetry.py, in-process): the
+# CLI's own records for implementer jobs, and for every other session only what any role's records state exactly:
+# context at each job segment's first and last model response and its wall clock, never a phase split the rules
+# cannot place for that role. Each segment's row text comes in two lengths, formatted here as the CLI formats it.
+
+
+def probe(inv: Inventory, s: dict) -> tuple | None:
+    """A session's change signature without reading a message: OpenCode (rows, last seq, last update), Claude
+    (transcript inode, size); None when its records are missing. Unchanged = load_steps would answer from its cache."""
+    try:
+        if s["backend"] == "opencode":
+            if inv.con is None:
+                return None
+            return tuple(inv.con.execute("select count(*), coalesce(max(seq), -1), coalesce(max(time_updated), 0) "
+                                         "from session_message where session_id=?", (s["sid"],)).fetchone())
+        path = transcript_path(s["sid"], s.get("record"))
+        if path is None:
+            return None
+        st = os.stat(path)
+        return st.st_ino, st.st_size
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def basic_records(s: dict, steps: list[dict]) -> list[dict]:
+    """Role-free facts per job segment, for a session the rules do not classify: context at its first and last model
+    response and its wall clock (the implementer records' segment split and keys; no boundaries, no phases)."""
+    out = []
+    label = job_label(s.get("title", ""))
+    for n, (a, b) in enumerate(segment_bounds(steps) if steps else []):
+        occs = [x for x in steps[a:b] if x["k"] == "assistant" and x.get("occ")]
+        t0 = steps[a]["t"]
+        out.append({"key": f"{s['sid']}#{n}", "segment": n, "kind": "follow_up" if n else "fresh",
+                    "label": f"+{n} follow-up" if n else label,
+                    "start": {"idx": steps[a]["i"], "t": t0, "tokens": occs[0]["occ"] if occs else None},
+                    "end": {"idx": steps[b - 1]["i"], "t": max(x["t"] for x in steps[a:b]) or t0,
+                            "tokens": occs[-1]["occ"] if occs else None}})
+    return out
+
+
+def pane_texts(r: dict) -> tuple[str | None, str | None]:
+    """(full, short) row text of one segment, without the pane's 'so far'. An implementer job: the CLI's own fields,
+    or the boundary chain start-up → edit → report → end (KT) with ⚑ and the phase minutes; any other role: context at
+    the first → last response and the wall clock. (None, None) before the first model response."""
+    def n(tokens):
+        return kt(tokens).removesuffix(" KT")
+    if "boundaries" in r:
+        bd, fields = r["boundaries"], cut_fields(r)
+        chain = " → ".join(n((bd.get(k) or {}).get("tokens")) for k in ("first_source_read", "first_edit",
+                                                                         "first_report_write"))
+        chain = f"{chain} → {n(r['end']['tokens'])} KT"
+        if r["kind"] == "follow_up":
+            chain = f"carried {n(r['carried_tokens'])} · {chain}"
+        return " · ".join(fields + [flag_tail(r)]), f"{chain} ⚑{len(r['flags'])} · {fields[-1]}"
+    if r["start"]["tokens"] is None and r["end"]["tokens"] is None:
+        return None, None
+    dur = (r["end"]["t"] - r["start"]["t"]) if r["end"]["t"] and r["start"]["t"] else None
+    text = f"context {n(r['start']['tokens'])} → {n(r['end']['tokens'])} KT · {minutes(dur)} min"
+    return (f"{r['label']} · {text}",) * 2 if r["kind"] == "follow_up" else (text, text)
+
+
+def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict], phases: bool) -> dict:
+    """One session for the pane: its role, whether its phases were classified, and per segment the row texts, the
+    CLI-style line (label first) and every ⚑ flag and note text."""
+    segs = []
+    for r in recs:
+        full, short = pane_texts(r)
+        segs.append({"key": r["key"], "segment": r["segment"], "kind": r["kind"], "label": r["label"],
+                     "tStart": r["start"]["t"] or None, "tEnd": r["end"]["t"] or None,
+                     "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full, "short": short,
+                     "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
+                     "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],
+                     "live": False})
+    return {"sid": s["sid"], "backend": s["backend"], "role": role or "unknown", "roleSource": role_src or None,
+            "phases": phases, "unit": recs[0].get("unit") if recs else None,
+            "lastT": max((x["tEnd"] or 0 for x in segs), default=0) or None, "segments": segs}
+
+
+def mark_live(entry: dict, now_ms: int) -> dict:
+    """A copy whose last segment is live when the session was active within RECENT_MS (its numbers are 'so far')."""
+    live = bool(entry.get("lastT")) and now_ms - entry["lastT"] < RECENT_MS
+    segs = entry["segments"]
+    return {**entry, "segments": [{**x, "live": live and n == len(segs) - 1} for n, x in enumerate(segs)]}
+
+
+def entries_of(res: dict, sessions: dict[str, dict], steps: dict[str, list[dict]]) -> dict[str, dict]:
+    """run()'s outcome → pane entries: implementer records as classified; an unsupported target gets role-free facts."""
+    out: dict[str, list] = {}
+    for r in res["segments"]:
+        out.setdefault(r["sid"], []).append(r)
+    entries = {sid: pane_entry(sessions[sid], recs[0]["role"], recs[0]["role_source"], recs, True)
+               for sid, recs in out.items() if sid in sessions}
+    for u in res["unsupported"]:
+        if u["sid"] in sessions and u["sid"] in steps and u["sid"] not in entries:
+            s = sessions[u["sid"]]
+            entries[u["sid"]] = pane_entry(s, u["role"], u.get("role_source"), basic_records(s, steps[u["sid"]]), False)
+    return entries
+
+
+def program_signature(inv: Inventory, prog: str) -> tuple:
+    """The program's sessions and each one's probe: an equal signature means nothing in the program changed."""
+    return tuple(sorted((s["sid"], probe(inv, s)) for s in inv.program(prog)))
+
+
+# @beacon[
+#   id=oc-telemetry@pane_program,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=The pane's program views, in-process: every session of a program — implementer jobs exactly as `oc.sh telemetry PROG` classifies them (row texts in two lengths from the CLI's own fields), every other role only context at each segment's first/last response and its wall clock; memo = {sid: (probe, entry)} so an unchanged non-implementer session is not read again.,
+# ]
+def pane_program(inv: Inventory, prog: str, use_cache: bool = True, memo: dict | None = None) -> dict:
+    """Every session of a program for the pane's rows: {program, sessions: {sid: entry}, rollup, problems, timing_ms}."""
+    t0 = time.perf_counter()
+    memo = {} if memo is None else memo
+    members = inv.program(prog)
+    targets = [s for s in members if listed_role(s) in (None, *SUPPORTED)]
+    pre, problems = {}, []
+    for s in targets:
+        try:
+            pre[s["sid"]] = load_steps(inv, s, use_cache)
+        except (RuntimeError, OSError, sqlite3.Error) as e:
+            problems.append({"sid": s["sid"], "error": str(e)[:200]})
+    res = run(inv, [s for s in targets if s["sid"] in pre], use_cache, preloaded=pre)
+    entries = entries_of(res, {s["sid"]: s for s in targets}, {sid: st for sid, (st, _how) in pre.items()})
+    for s in members:
+        if s["sid"] in entries or s["sid"] in pre:
+            continue
+        sig = probe(inv, s)
+        hit = memo.get(s["sid"])
+        if sig is not None and hit and hit[0] == sig:
+            entries[s["sid"]] = hit[1]
+            continue
+        try:
+            steps, _how = load_steps(inv, s, use_cache)
+        except (RuntimeError, OSError, sqlite3.Error) as e:
+            problems.append({"sid": s["sid"], "error": str(e)[:200]})
+            continue
+        entries[s["sid"]] = pane_entry(s, listed_role(s), "listed", basic_records(s, steps), False)
+        memo[s["sid"]] = (sig, entries[s["sid"]])
+    return {"program": prog, "sessions": entries, "rollup": rollup(res["segments"]), "problems": problems,
+            "timing_ms": round(1000 * (time.perf_counter() - t0), 1)}
+
+
+def pane_session(inv: Inventory, sid: str, use_cache: bool = True) -> dict | None:
+    """One session outside any program (a freestanding quick worker or helper) as `oc.sh telemetry --sid` classifies
+    it, else role-free facts; None when the local records do not know it."""
+    s = inv.get(sid)
+    if s is None:
+        return None
+    first = load_steps(inv, s, use_cache)
+    role = listed_role(s)
+    if role is not None and role not in SUPPORTED:
+        return pane_entry(s, role, "listed", basic_records(s, first[0]), False)
+    return entries_of(sid_run(inv, s, use_cache, first), {sid: s}, {sid: first[0]}).get(sid)
+
+
 # ---------------------------------------------------------------------------------------------- main
+
+
+def listed_role(s: dict) -> str | None:
+    """The role a session's metadata or title states (no history read): Conductor and helper from metadata first."""
+    return "CONDUCTOR" if s.get("agent") == "conductor" or s.get("host_role") == "conductor" else \
+        "HELPER" if s.get("kind") == "helper" or s.get("host_role") == "helper" else role_of_title(s["title"])
 
 
 def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
@@ -1524,8 +1725,7 @@ def program_targets(inv: Inventory, prog: str) -> tuple[list[dict], list[dict]]:
     a leg's role is in its socket."""
     targets, skipped = [], []
     for s in inv.program(prog):
-        role = "CONDUCTOR" if s.get("agent") == "conductor" or s.get("host_role") == "conductor" else \
-            "HELPER" if s.get("kind") == "helper" or s.get("host_role") == "helper" else role_of_title(s["title"])
+        role = listed_role(s)
         if role is None or role in SUPPORTED:
             targets.append(s)
         else:
@@ -1554,7 +1754,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh telemetry: per-phase context (KT) and wall clock for implementer jobs, one session (--sid) or a whole program; cut-down table by default, --full report, --json for the pane; read-only over OpenCode's DB and Claude transcripts, no Workflowy call, incremental per-session cache.,
+#   comment=oc.sh telemetry: per-phase context (KT) and wall clock for implementer jobs, one session (--sid, via sid_run) or a whole program; cut-down table by default, --full report, --json for machines (the pane calls pane_program in-process instead); read-only over OpenCode's DB and Claude transcripts, no Workflowy call, incremental per-session cache.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -1587,14 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
         s = inv.resolve(args.sid)
         if args.role:
             s["force_role"] = role
-        first, how0 = load_steps(inv, s, not args.no_cache)
-        ctx = analyze_session(s, first)["ctx"]
-        sockets = {x for x in (ctx["socket"], ctx.get("job_root")) if x}
-        extra = [x for x in inv.by_socket(sockets) if x["sid"] != s["sid"] and x["created"] < s["created"]]
-        if s.get("program"):  # earlier legs of the same job may sit on other (leg) sockets
-            extra += [x for x in program_targets(inv, s["program"])[0]
-                      if x["sid"] != s["sid"] and x["created"] < s["created"] and leg_of(x["title"]) and x not in extra]
-        res = run(inv, [s], not args.no_cache, extra, preloaded={s["sid"]: (first, how0)})
+        res = sid_run(inv, s, not args.no_cache)
         scope = {"sid": s["sid"], "program": s.get("program"), "role": role}
         skipped = []
     else:

@@ -21,6 +21,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
   GET  /api/usage[?refresh=1]     the phone Context view's cached subscription allotments (oc_usage.py --json);
                                   same origin policy as /m, read-only
+  GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
+                                  oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
+                                  same origin policy as /m, read-only, local records only
 """
 from __future__ import annotations
 
@@ -54,6 +57,7 @@ import claude_launch  # noqa: E402
 from opencode_programs import OpenCodePrograms  # noqa: E402
 from opencode_conversation import OpenCodeConversation, PROVIDER_FIELDS, safe_ref  # noqa: E402
 from codenomad_focus import FocusRequests  # noqa: E402
+from pane_telemetry import MAX_SIDS as TELEMETRY_MAX_SIDS, PaneTelemetry  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -69,6 +73,7 @@ TOOL_PART_LIMIT = 8 * 1024 * 1024
 _opencode_programs = OpenCodePrograms()  # the sidebar's read-only OpenCode program rows and glances
 _opencode_conversation = OpenCodeConversation()  # the same viewer's GET-only OpenCode row source
 _focus_requests = FocusRequests()  # "Open in CodeNomad": the one pending pane → CodeNomad page request
+_telemetry = PaneTelemetry()  # the program views' per-session oc.sh telemetry numbers, computed in-process
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
@@ -1394,6 +1399,32 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.code, {"schemaVersion": 1, "backend": "usage", "status": e.status, "error": str(e)})
 
     # @beacon[
+    #   id=opc-pane@Handler._telemetry_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/telemetry for the desktop sidebar and phone Programs rows: the /m origin policy (_claude_origin), exactly one program=CORE or 1–40 exact sid= ids, answered by PaneTelemetry (oc_telemetry in-process, local records only, read-only).,
+    # ]
+    def _telemetry_route(self, query):
+        try:
+            self._claude_origin()
+            if self.command != "GET":
+                raise ReaderError(405, "method", "read-only telemetry route")
+            try:
+                q = parse_qs(query, strict_parsing=True, max_num_fields=TELEMETRY_MAX_SIDS + 1)
+            except ValueError:
+                q = {}
+            telemetry = getattr(self.server, "pane_telemetry", _telemetry)
+            if set(q) == {"program"} and len(q["program"]) == 1 and re.fullmatch(r"[A-Z0-9]{6}", q["program"][0]):
+                return self._json(200, telemetry.program(q["program"][0]))
+            if (set(q) == {"sid"} and 1 <= len(q["sid"]) <= TELEMETRY_MAX_SIDS and len(set(q["sid"])) == len(q["sid"])
+                    and all(re.fullmatch(r"ses_[A-Za-z0-9]{8,64}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", v)
+                            for v in q["sid"])):
+                return self._json(200, telemetry.sessions(q["sid"]))
+            raise ReaderError(400, "schema", f"telemetry needs exactly one program=CORE or 1–{TELEMETRY_MAX_SIDS} distinct exact sid= ids")
+        except ReaderError as e:
+            return self._json(e.code, {"schemaVersion": 1, "backend": "telemetry", "status": e.status, "error": str(e)})
+
+    # @beacon[
     #   id=opc-pane@Handler._focus_route,
     #   slice_labels=opc-pane,opc-codenomad-tools,
     #   kind=ast,
@@ -1508,6 +1539,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._opencode_route(parsed.path, parsed.query)
         if parsed.path == "/api/usage":
             return self._usage_route(parsed.query)
+        if parsed.path == "/api/telemetry":
+            return self._telemetry_route(parsed.query)
         if parsed.path in FOCUS_PATHS:
             return self._focus_route(parsed.path, parsed.query)
         if self.path == "/api/send":
@@ -1583,6 +1616,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "OpenCode sidebar routes grant no cross-origin preflight"})
         if urlsplit(self.path).path == "/api/usage":
             return self._json(403, {"error": "usage route grants no cross-origin preflight"})
+        if urlsplit(self.path).path == "/api/telemetry":
+            return self._json(403, {"error": "telemetry route grants no cross-origin preflight"})
         if urlsplit(self.path).path in ("/api/tool-selection", "/api/tool-selection/clear", "/api/tool-record"):
             return self._json(403, {"error": "inspector does not grant cross-origin preflight"})
         if urlsplit(self.path).path in FOCUS_PATHS:

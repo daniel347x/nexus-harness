@@ -56,6 +56,7 @@
       follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocNextPoll:0, glances:new Map(), ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN),
+      tele:new Map(), teleReads:new Map(), teleWanted:null, teleOpen:new Set(),
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false,
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set() };
@@ -1055,11 +1056,95 @@
       state.ocTurns.set(r.id,{...t,loading});
       return loading;
     }
+    // ------------------------------------------------------------- telemetry (oc.sh telemetry) on tree rows
+    // Each drawn program (or freestanding quick-worker tree) reads its rows' numbers through /api/telemetry: once when
+    // drawn, again when its drawn rows' own stamps move, every 15 s while something in it is busy or waiting, 5 s
+    // after "computing", 30 s after a failure. The server recomputes only when a session's records changed.
+    const TELE_ACTIVE_MS=15000,TELE_MIN_MS=5000,TELE_RETRY_MS=30000,TELE_SIDS=40;
+    function teleStamp(it) {
+      const r=it.row;
+      return it.id+'='+(it.backend==='claude'?[r.turnFacts?.lastAt,r.turnFacts?.status]:[r.updatedAt,r.idleAt,r.busy===true]).join(',');
+    }
+    // A drawn tree row (by its session id) joins its program's read, or its freestanding tree's.
+    function teleWant(id) {
+      const it=state.tree?.byId.get(id),wanted=state.teleWanted;
+      if(!it || !wanted)return;
+      let root=it;while(root.parent)root=root.parent;
+      const key=it.home.forest?'f:'+root.id:'p:'+it.home.core;
+      let w=wanted.get(key);
+      if(!w){w={program:it.home.forest?null:it.home.core,sids:new Set(),stamps:new Set(),active:activityOf(it.home.forest?root.key:it.home.key).any};wanted.set(key,w);}
+      w.sids.add(it.id);w.stamps.add(teleStamp(it));
+    }
+    function teleFlush() {
+      const wanted=state.teleWanted,now=Date.now();state.teleWanted=null;
+      for(const [key,w] of wanted || []) {
+        const sig=[...w.stamps].sort().join('|'),r=state.teleReads.get(key);
+        if(r?.loading || (r && now-r.at<(r.error?TELE_RETRY_MS:TELE_MIN_MS)))continue;
+        if(r && !r.error && r.sig===sig && !(w.active && now-r.at>=TELE_ACTIVE_MS))continue;
+        void teleRead(key,w,sig);
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@teleRead,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One /api/telemetry read (a program, or one freestanding tree's sessions): keeps each session's entry (oc_telemetry's row texts per job segment, flags, notes, live) and redraws only when one changed; "computing" asks again in 5 s, a failure in 30 s and keeps the rows' last numbers.,
+    // ]
+    async function teleRead(key,w,sig) {
+      state.teleReads.set(key,{...state.teleReads.get(key),loading:true});
+      const query=w.program?new URLSearchParams({program:w.program}):new URLSearchParams([...w.sids].slice(0,TELE_SIDS).map(sid=>['sid',sid]));
+      let next,changed=false;
+      try {
+        const data=await json('/api/telemetry?'+query);
+        if(!data || data.schemaVersion!==1 || data.backend!=='telemetry' || !data.sessions || typeof data.sessions!=='object')throw new Error('invalid telemetry answer');
+        if(data.status==='unavailable')throw new Error(data.error || 'unavailable');
+        for(const [sid,entry] of Object.entries(data.sessions))
+          if(entry && Array.isArray(entry.segments) && JSON.stringify(state.tele.get(sid))!==JSON.stringify(entry)){state.tele.set(sid,entry);changed=true;}
+        next={sig:data.status==='complete'?sig:null,at:Date.now()};
+      } catch(e) {next={sig,error:String(e.message || e).slice(0,200),at:Date.now()};}
+      state.teleReads.set(key,next);
+      if(changed)inventory();
+    }
+    const ROLE_TITLE=role=>String(role).toLowerCase().replace(/^./,c=>c.toUpperCase());
+    function teleText(entry,live) {
+      const lines=['Telemetry · oc.sh telemetry --sid '+entry.sid+' (--full for message indexes) · context in KT (kilo-tokens)'+
+        (live?'\nso far: running now, or active in the last 15 minutes; these numbers can still grow':'')];
+      lines.push(entry.phases?(entry.unit?entry.unit+' · ':'')+'implementer · start-up = context at the first source read · edit@ = at the first edit · report@ = at the first own-socket write after the last edit · end = at the last response · minutes = loading/recon/implementation/finalization · ⚑ = review flags (listed below)':
+        (entry.role==='unknown'?'No role named in its records':ROLE_TITLE(entry.role))+': phases are not classified for this role yet; context at its first and last response and the wall clock only');
+      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
+      return lines.join('\n');
+    }
+    // @beacon[
+    //   id=opc-pane@teleSpan,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The row's telemetry, one more unit of its second line in the same gray: the latest job segment's oc_telemetry text (an implementer's start-up/edit@/report@/end KT, phase minutes and ⚑; another role's context first → last KT and minutes), full where the line is wide enough (data-fit, CSS container query) else the short chain, "so far" first while it may still change; hover (desktop) or a tap (phone) gives every segment, flag and note.,
+    // ]
+    function teleSpan(sid,busy) {
+      const entry=state.tele.get(sid),seg=entry?.segments?.at(-1);
+      if(!seg || typeof seg.full!=='string' || !seg.full)return null;
+      const live=seg.live===true || busy,mark=live?'so far · ':'',short=seg.short || seg.full;
+      const span=element('span',undefined,'session-tele');
+      span.append(element('span',mark+seg.full,'tele-full'),element('span',mark+short,'tele-short'));
+      if(short!==seg.full)span.dataset.fit=String(Math.min(120,Math.max(40,Math.ceil((mark+seg.full).length/10)*10)));
+      span.title=teleText(entry,live);
+      if(sidebarOnly){
+        span.setAttribute('aria-expanded',String(state.teleOpen.has(sid)));
+        pressable(span,()=>{if(state.teleOpen.has(sid))state.teleOpen.delete(sid);else state.teleOpen.add(sid);inventory();});
+      }
+      return span;
+    }
+    // Phone: the whole account under the row, opened by a tap on its telemetry.
+    function teleDetail(sid,busy) {
+      const entry=state.tele.get(sid);
+      if(!sidebarOnly || !entry || !state.teleOpen.has(sid))return null;
+      return element('div',teleText(entry,entry.segments.at(-1)?.live===true || busy),'tele-detail');
+    }
     // @beacon[
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
+    //   comment=One OpenCode sidebar row (busy/idle, outcome, model, cost, turn times, then its telemetry: teleSpan). Desktop: a click opens its whole conversation in the shared viewer (openOpenCode) and the row is outlined while it is on screen; its 💬 chip alone toggles the glance. Phone sidebar-only page: the row is the glance (or its tree, with the glance on the chip), and the glance's Read conversation › opens the conversation read-only in the phone's Chat.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),stale=state.oc.stale,entry=activityOf(it.key);
@@ -1072,14 +1157,17 @@
       // A freestanding row has no program row above it to name its Manager Session, so it names it itself.
       const forManager=it.home.forest && typeof r.managerSession==='string'?'for Manager-Session-'+r.managerSession:null;
       meta.append(backendChip('opencode'),element('span',' '+[stale?'OpenCode unavailable (last known)':entry.own==='busy'?'busy':'idle',r.outcome,shortModel(r.model),dollars(r.cost),forManager].filter(Boolean).join(' · '),'meta-status'));
-      // Its own first and latest turn, right of the status, once read (the same read as the hover).
+      // Its telemetry last on the line; its own first and latest turn before it, once read (the same read as the hover).
+      teleWant(r.id);
+      const tele=teleSpan(r.id,entry.own!=='quiet'),teleGap=tele?element('span',' '):null;
+      if(tele)meta.append(teleGap,tele);
       let shown=null;
       const showTimes=()=>{
         const t=state.ocTurns.get(r.id),d=t && t.sig===ocTurnSig(r) && !t.error?t.data:null;
         const times=d?rowTimes(d.firstAt,d.lastAt,ocTurnLine(r)):null;
         for(const node of shown || [])node.remove();
         shown=times?[element('span',' '),times]:null;
-        meta.classList.toggle('meta-times',!!times);if(shown)meta.append(...shown);
+        meta.classList.toggle('meta-times',!!times || !!tele);for(const node of shown || [])meta.insertBefore(node,teleGap);
       };
       showTimes();
       button.append(meta);
@@ -1109,6 +1197,7 @@
         button.onclick=()=>void openOpenCode(r);
         item.append(button,glanceChip());
       }
+      const detail=teleDetail(r.id,entry.own!=='quiet');if(detail)item.append(detail);
       if(open)item.append(glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'}));
       return item;
     }
@@ -1116,7 +1205,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups; the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
+    //   comment=Rebuilds the shared desktop/phone program tree, activity, folds, meters and role groups (each drawn tree row also shows and requests its telemetry: teleSpan, teleWant, teleFlush); the conversation on screen (Claude or OpenCode) stays listed past its group's limit; phone sidebar-only rows retain expand/copy/read-only OpenCode glances but omit rename and the desktop's conversation actions: a Claude row or native subagent gets a Read › chip that opens it read-only in the phone's Chat, and a tap anywhere on a row toggles its tree (else its native subagents; an OpenCode row with children keeps its glance on a 💬 chip).,
     // ]
     function inventory() {
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
@@ -1144,7 +1233,7 @@
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
       renderChildren();
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
-      state.inventoryDirty=false;
+      state.inventoryDirty=false;state.teleWanted=new Map(); // the drawn tree rows' telemetry reads (teleFlush, below)
       const folds=new Map(tree.programs.map(p=>[p.key,conductorRuns(p)]));
       const programGroup=kind=>kind==='running'?{key:'programs:running',label:'Running now',programs:true,
         title:'Everything active now: programs, Manager Sessions and other sessions with something busy (the yellow spinner) or waiting, in them or under them. Each keeps a dim stub at its usual place.'}:
@@ -1239,6 +1328,10 @@
         if(facts){const used=element('span',' ('+facts.models+(facts.levels.length?' · '+facts.levels.join(', '):'')+')','session-models');used.title=facts.title;meta.append(used);}
         const times=rowTimes(row.turnFacts?.firstAt,row.turnFacts?.lastAt,claudeTurnTimes(row));
         if(times){meta.classList.add('meta-times');meta.append(element('span',' '),times);}
+        // A tree row's telemetry (oc.sh telemetry), last on the same line.
+        const treeRow=!!(node || crumb) && typeof row.executionId==='string',tele=treeRow?teleSpan(row.executionId,entry.own!=='quiet'):null;
+        if(treeRow)teleWant(row.executionId);
+        if(tele){meta.classList.add('meta-times');meta.append(element('span',' '),tele);}
         open.append(meta);
         if(node?.note)open.append(element('span',node.note,'session-note'));
         if(crumb)open.append(element('span',crumb,'session-crumb'));
@@ -1246,6 +1339,7 @@
         open.title=[claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.setAttribute('aria-pressed',String(isSelected(row)));
         if(!sidebarOnly)open.onclick=()=>void browse(row);item.append(open);
+        const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail)item.append(detail);
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title='Copy session UUID '+row.uuid;copy.setAttribute('aria-label','Copy session UUID');pressable(copy,()=>copyText(copy,row.uuid));item.append(copy);}
         if(readable(row)){item.classList.add('readable');item.append(readChip(claudeOpen(row,displayName(row))));}
         if(!sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
@@ -1420,6 +1514,7 @@
       if(!state.listPartial){state.placed=placements;state.unfolded=unfolded;}
       collapseLabel();
       $('sessions-filter-status').textContent=`${shown} shown · ${matching} ${filter==='all'?'listed':'match the filter'} · ${state.inventory.length} in the whole inventory${state.listPartial?' (still loading)':''} · OpenCode: ${state.oc.status==='complete'?state.oc.rows.length+' sessions':state.oc.status+(state.oc.error?' ('+state.oc.error+')':'')}`;
+      teleFlush();
     }
     // @beacon[
     //   id=opc-pane@renameSession,
