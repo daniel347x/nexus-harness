@@ -61,7 +61,7 @@ async def launch_base(client, host, cwd):
     sid = str(uuid.uuid4())
     row = await client.acall('launch', native_uuid=sid, cwd=str(cwd), model='haiku', effort='low',
                              system_prompt='BASE PERSONA', role='worker', socket_handle='[ap:BASE]',
-                             labels={'kind': 'seat', 'recon_base': True})
+                             labels={'kind': 'seat', 'pre_pass': True})
     await until(lambda: ready(host, sid))
     return row
 

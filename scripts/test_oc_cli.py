@@ -986,6 +986,7 @@ class SessionsView(unittest.TestCase):
         self.assertEqual(S.seat_context([], "x")[0], 0)
         p = S.follow_up_prompt("ses_abc", "[ap:SOCKET]")
         self.assertIn("[ap:BQP053]", p); self.assertIn("[ap:SOCKET]", p); self.assertIn("context_status", p)
+        self.assertIn("a new flat leg or the same interrupted piece", p)
 
     def test_recent_shows_n_live_programs_plus_busy_and_collapses_the_rest(self):
         # Manager-Session-078: `--recent N` in program mode

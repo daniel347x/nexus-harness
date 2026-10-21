@@ -132,10 +132,9 @@ FILE_LIST = {"glob", "list", "ls"}   # names, not source contents, even when the
 FILE_EDIT = {"edit", "write", "patch", "apply_patch", "multiedit", "notebookedit"}
 SHELL = {"shell", "bash"}
 SID_RX = re.compile(r"\b(ses_[0-9A-Za-z]{20,40}|cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
-# A leg's socket names its job in its first paragraph: 'Leg 6 of job [ap:X]', 'Continuation of U03 on [ap:X]' or the
-# continuation block's 'resumes: "[ap:X]"'. Its role: a `session_role: IMPLEMENTER` line (or mid-line).
-JOB_ROOT_RX = re.compile(r"\bof job (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})|\bContinuation of [^\n\[]{0,40}?\bon (\[ap:[0-9A-Z]+\])"
-                         r"|\bresumes:\s*[\"']?(\[ap:[0-9A-Z]+\])")
+# An optional job-root reference in a socket's first paragraph. Every flat leg has its own socket;
+# unit and leg labels come from its title. Its role is the session_role line.
+JOB_ROOT_RX = re.compile(r"\bof job (\[ap:[0-9A-Z]+\]|[0-9a-f]{8})")
 SESSION_ROLE_RX = re.compile(r"\bsession_role:\s*[*`]*([A-Za-z][A-Za-z_]*(?: [A-Za-z][A-Za-z_]*){0,2})")
 
 
@@ -485,11 +484,11 @@ def cache_put(sid: str, state: dict) -> None:
 
 # ---------------------------------------------------------------------------------------------- sessions and roles
 
-ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins; recons and helpers before roles
+ROLE_RULES = (  # (role, pattern) on a session or socket title, first match wins; authors and helpers before targets
     ("CONDUCTOR", re.compile(r"\bCONDUCTOR\b")),
     ("HELPER", re.compile(r"quick helper|▸ helper\b|⚡ HELPER\b")),
-    ("PROMPT RECON", re.compile(r"\bPROMPT RECON\b|\bresident\b")),
-    ("RESULT RECON", re.compile(r"\bRESULT RECON\b")),
+    ("PROMPT AUTHOR", re.compile(r"\bPROMPT AUTHOR\b")),
+    ("CONSOLIDATOR", re.compile(r"\bCONSOLIDATOR\b")),
     ("RECON", re.compile(r"\bRECON\b")),
     ("IMPLEMENTER", re.compile(r"\bIMPLEMENTER\b")),
     ("SPEC AUTHOR", re.compile(r"\bSPEC AUTHOR\b")),
@@ -505,9 +504,9 @@ def role_of_title(title: str) -> str | None:
     for role, rx in ROLE_RULES:
         if rx.search(t):
             return role
-    # a quick worker's own description, e.g. '⚡ quick worker · Astra implementer: install …' (never a recon seat's)
+    # a quick worker's own description, e.g. '⚡ quick worker · Astra implementer: install …' (never a prompt author's)
     if re.search(r"quick worker|⚡ QUICK", t) and re.search(r"\bimplementer\b", t, re.I) \
-            and not re.search(r"recon|resident|audit|author|adjudicat", t, re.I):
+            and not re.search(r"recon|audit|author|adjudicat", t, re.I):
         return "IMPLEMENTER"
     return None
 
@@ -1040,7 +1039,7 @@ def base_category(c: dict) -> tuple[str, str]:
 
 
 HELPER_RX = re.compile(r"HELPER|Helper|^You are a quick helper")
-OWN_TITLE_RX = re.compile(r"\] (?:⚖️|↪ Leg|✅ Leg|⏸ Leg|⚡ QUICK ·)|PARTIAL · RESULT|· DISPATCHED|For the human")
+OWN_TITLE_RX = re.compile(r"\] (?:⚖️|⚡ QUICK ·)|PARTIAL · RESULT|· DISPATCHED|For the human")
 REGISTER_TITLE_RX = re.compile(r"\] [^\n]{0,40}(?:SymbolRegister|Ledger-bound)")
 
 

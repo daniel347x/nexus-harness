@@ -15,8 +15,8 @@ CORPUS = [
      "quick-sol61-fast-xhigh", "quick", "implementer · U7 · sidebar add-ons"),
     ("✍️ Prompt · for the U8 implementer (seat session names) · recon C · Pane Usability Round #prog-recon",
      "sol61-xhigh", "fork", "implementer · U8 seat session names · recon C · Pane Usability Round"),
-    ("✍️ Prompt · for findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round #prog-recon",
-     "sol61-xhigh", "fork", "findings auditor + adjudicator · general audit 1 · resident B · Pane Usability Round"),
+    ("✍️ Prompt · for findings auditor + adjudicator · general audit 1 · prompt author B · Pane Usability Round #prog-recon",
+     "sol61-xhigh", "fork", "findings auditor + adjudicator · general audit 1 · prompt author B · Pane Usability Round"),
     ("🔧 Helper · U4 pre-fix evidence · for ses_eb7a5ff80ffeUV1n3NH9LANpDm",
      "quick-ds41-flash", "quick-helper", "helper · U4 pre-fix evidence"),
     ("🔧 Helper · title consumers sweep (boom/CLI/pane) · for cc-ca4dc56e-6e73-48d1-b521-268593ed642b",
@@ -130,7 +130,7 @@ def start_path(runtime, path, *, title=None, agent=None, program="[ap:PROG]"):
 @pytest.mark.parametrize("name,agent,path,hint", CORPUS)
 def test_real_socket_names_say_what_the_seat_is_doing(runtime, name, agent, path, hint):
     runtime["name"] = "[ap:SOCKET] " + name
-    role = "PROMPT RECON" if name.startswith("✍️ Prompt") else "IMPLEMENTER"
+    role = "PROMPT AUTHOR" if name.startswith("✍️ Prompt") else "IMPLEMENTER"
     if "FINDINGS_AUDITOR" in name:
         role = "FINDINGS AUDITOR"
     elif name.startswith("📁 Audit"):
@@ -189,7 +189,7 @@ def test_unnumbered_and_manager_fork_prefixes_stay_as_before(runtime, path, mark
     assert runtime["titles"] == [f"{prefix}▸ {marker} · [ap:SOCKET] · implementer · U8 · seat session names"]
 
 
-@pytest.mark.parametrize("role", ["SPEC_AUTHOR", "strictness-pass", "RESIDENT_RECON", "PROMPT_RECON", "lead seat"])
+@pytest.mark.parametrize("role", ["SPEC_AUTHOR", "strictness-pass", "PROMPT_AUTHOR", "lead seat"])
 def test_role_words_become_plain_words_without_inventing_roles(runtime, role):
     runtime["name"] = f"⚡ QUICK · {role} · U5 · writing requirements"
     runtime["note"] = f"session_role: {role.replace(' ', '_')}"
@@ -283,7 +283,7 @@ def test_boom_worker_roster_keeps_the_task_phrase_readable_on_both_backends(monk
     "SPEC_AUTHOR", "SPEC_AUDITOR", "IMPLEMENTER", "DOCUMENTATION_MAINTAINER", "AUDIT_DESIGNER",
     "FOCUSED_AUDITOR", "WHOLE_UNIT_AUDITOR", "CLOSURE_AUDITOR", "VERDICT_REVIEWER",
     "AUDIT_CHALLENGE_REVIEWER", "CONSENSUS_PARTICIPANT", "CONSOLIDATOR", "CONSOLIDATION_AUDITOR",
-    "PROSE_WORKER", "PROSE_REVIEWER", "RECON", "PROMPT_RECON", "FINDINGS_AUDITOR", "ADJUDICATOR",
+    "PROSE_WORKER", "PROSE_REVIEWER", "RECON", "PROMPT_AUTHOR", "FINDINGS_AUDITOR", "ADJUDICATOR",
     "NAVIGATOR", "PRISM", "FAN_IN", "COMPARATOR", "FUTURE_ROLE",
 ])
 def test_every_roster_identifier_is_its_marker_without_a_parallel_runtime_roster(role):
@@ -291,15 +291,15 @@ def test_every_roster_identifier_is_its_marker_without_a_parallel_runtime_roster
 
 
 @pytest.mark.parametrize("name", [
-    "✍️ Prompt · for N05's strictness pass, then N06's and N05's implementers · resident recon A⁵ · opus55-xhigh",
-    "✍️ Prompt · for N06b's implementer, then N05's implementer · resident recon A⁶ · opus55-xhigh",
+    "✍️ Prompt · for N05's strictness pass, then N06's and N05's implementers · prompt author A⁵ · opus55-xhigh",
+    "✍️ Prompt · for N06b's implementer, then N05's implementer · prompt author A⁶ · opus55-xhigh",
 ])
-def test_resident_prompt_recons_are_not_the_workers_they_frame(runtime, name):
+def test_prompt_authors_are_not_the_workers_they_frame(runtime, name):
     runtime["name"] = name
-    runtime["note"] = "```yaml\ndispatch:\n  role: PROMPT_RECON\n  prompt_for:\n    - socket: '[ap:TARGET]'\n      dispatch:\n        role: IMPLEMENTER\n```"
+    runtime["note"] = "```yaml\ndispatch:\n  role: PROMPT_AUTHOR\n  prompt_for:\n    - socket: '[ap:TARGET]'\n      dispatch:\n        role: IMPLEMENTER\n```"
     start_path(runtime, "dispatch-claude-lead", agent="opus55-xhigh")
     tail = runtime["titles"][0].split("[ap:SOCKET]", 1)[1]
-    assert tail.startswith(" · PROMPT RECON · ")
+    assert tail.startswith(" · PROMPT AUTHOR · ")
     assert tail.endswith(oc_seat.socket_title_hint(name, "opus55-xhigh"))
 
 
@@ -311,12 +311,12 @@ def test_nested_target_dispatch_and_guarded_historical_tail_are_not_own_roles():
 
 @pytest.mark.parametrize("indent", [" ", "    ", "\t"])
 def test_own_dispatch_role_is_not_tied_to_two_space_yaml_formatting(indent):
-    note = f'dispatch:\n{indent}agent: a\n{indent}role: "PROMPT_RECON" # own role\n{indent}prompt_for:\n{indent}{indent}dispatch:\n{indent}{indent}{indent}role: IMPLEMENTER\n'
-    assert oc_seat.title_role("Task", note) == "PROMPT RECON"
+    note = f'dispatch:\n{indent}agent: a\n{indent}role: "PROMPT_AUTHOR" # own role\n{indent}prompt_for:\n{indent}{indent}dispatch:\n{indent}{indent}{indent}role: IMPLEMENTER\n'
+    assert oc_seat.title_role("Task", note) == "PROMPT AUTHOR"
 
 
 def test_legacy_prompt_socket_shape_does_not_mistake_target_strictness_for_its_role():
-    assert oc_seat.title_role("✍️ Prompt · for strictness pass · N05", "") == "PROMPT RECON"
+    assert oc_seat.title_role("✍️ Prompt · for strictness pass · N05", "") == "PROMPT AUTHOR"
     assert oc_seat.title_role("⚡ QUICK · strictness pass · UnitSpec N05", "dispatch:\n  role: SPEC_AUTHOR\n") == "STRICTNESS"
     assert oc_seat.title_role("⚖️ DISPATCHED · RESULT · stage 0 · N06a", "") == "IMPLEMENTER"
     assert oc_seat.title_role("ordinary job", "session_role: PROSE_WORKER\n") == "PROSE WORKER"

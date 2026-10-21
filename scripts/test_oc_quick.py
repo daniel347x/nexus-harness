@@ -125,7 +125,8 @@ class Fork(unittest.TestCase):
         self.assertTrue(with_map.startswith("You are no longer the Manager. You are a QUICK WORKER (session ses_f)"))
         self.assertIn("Your job is the note of [ap:JOB001]", with_map)
         self.assertIn("render the current Project Map [ap:K8FSEV] in full", with_map)
-        self.assertIn("PARTIAL", with_map)
+        self.assertIn("this piece's own `## Result` in the assigned output", with_map)
+        self.assertNotIn("↪ Leg", with_map)
         without = oc_seat.fork_prompt(sid="ses_f", socket="[ap:JOB001]", program="[ap:ROOT01]", map_handle=None)
         self.assertNotIn("Project Map", without)
 

@@ -580,9 +580,10 @@ the seat cap apply unchanged) holding the base's whole conversation, in the base
 prompt and configuration, with the base's model and level unless `--variant` (on the launch line; the cache is
 kept) or `--model` (warned: the cache is per model, so the first call writes the base again). Its one message
 names its own id, its job socket and that the base's socket is not its to write; the base's own socket refuses,
-and so does a Conductor or Manager base. Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --recon-base`
-labels a Claude lead seat `recon_base: true` (an OpenCode agent refuses); `resume` refuses a recon base unless
-`--extend`. `info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
+and so does a Conductor or Manager base. Labels `kind: fork`, `seat_base: cc-…`. `dispatch --lead --pre-pass`
+labels a Claude lead seat `pre_pass: true` (an OpenCode agent refuses); `resume` refuses a pre-pass unless
+`--extend`. Author jobs fork the completed pre-pass; resume --extend deliberately extends its reading.
+`info` and `wait`'s done line print `🍴 forked from cc-… · first-turn cache HIT|MISS: read X KT of the
 base's Y KT (Z%), wrote W KT`: HIT when the fork's first completed call read at least 95% of the base's last
 occupancy (input + cache read + cache write of the base's last completed call when it was forked), else MISS
 (cold after an hour, or another model); `not measured yet` before that call. A host without `seat_fork` refuses

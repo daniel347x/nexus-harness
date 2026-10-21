@@ -432,15 +432,16 @@ def test_path_kind(path, kind):
 
 
 @pytest.mark.parametrize("title,role", [
-    ("[ap:Z362II]-018 ▸ ⚡ quick worker · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · DISPATCHED", "IMPLEMENTER"),
+    ("[ap:Z362II]-018 ▸ ⚖️ RESULT · [ap:DZA9UW] · IMPLEMENTER · Leg 6 · continues", "IMPLEMENTER"),
     ("▸ ⚡ quick worker · Astra implementer: install report-bloat spec", "IMPLEMENTER"),
-    ("[ap:Z362II]-014 ▸ seat · [ap:L8IZWU] · PROMPT RECON · strictness pass + implementer · N07's", "PROMPT RECON"),
-    ("[ap:S5XKWO]-001 ▸ seat · [ap:VH80XA] · spec author + implementer · then each unit's · resident recon", "PROMPT RECON"),
+    ("[ap:Z362II]-014 ▸ seat · [ap:L8IZWU] · PROMPT AUTHOR · strictness pass + implementer · N07's", "PROMPT AUTHOR"),
+    ("[ap:S5XKWO]-001 ▸ seat · [ap:VH80XA] · spec author + implementer · then each unit's · CONSOLIDATOR",
+     "CONSOLIDATOR"),
     ("[ap:9RS4ME]-001 ▸ ⚡ quick helper · [ap:F4YZ39] · helper · fixtures", "HELPER"),
     ("[ap:Z362II]-015 ▸ ⚡ quick worker · [ap:U7QL4R] · STRICTNESS · strictness pass · UnitSpec N07", "STRICTNESS PASS"),
     ("[ap:9RS4ME]-002 ▸ ⚡ quick worker · [ap:KQ5XVT] · QUICK · Findings · MasterSpec · QUICK · FINDINGS AUDITOR",
      "FINDINGS AUDITOR"),
-    ("[ap:9RS4ME]-004 ▸ ⚡ quick worker · [ap:C7XMUC] · QUICK · Leg 2 · DISPATCHED", None),
+    ("[ap:9RS4ME]-004 ▸ ⚖️ RESULT · [ap:C7XMUC] · QUICK · Leg 2 · continues", None),
 ])
 def test_role_of_title(title, role):
     assert T.role_of_title(title) == role
@@ -453,7 +454,7 @@ def test_role_label_unit_and_formatting():
     assert T.role_of_label("whatever") is None
     assert T.unit_of("[ap:Z362II]-009 ▸ ⚡ quick worker · [ap:1YP3KR] · IMPLEMENTER · PARTIAL · stage 0 · N06b") == "N06b"
     assert T.unit_of("… · IMPLEMENTER · stage 0 · CUT-2A") == "CUT-2A"
-    assert T.unit_of("[ap:DZA9UW] ↪ Leg 6 · DISPATCHED · quick-sol61-fast-xhigh") is None
+    assert T.unit_of("[ap:DZA9UW] ⚖️ RESULT · Leg 6 · continues · quick-sol61-fast-xhigh") is None
     assert (T.kt(50_264), T.kt(431_175), T.kt(None), T.kt(6_928, sign=True)) == ("50.3 KT", "431 KT", "—", "+6.9 KT")
     assert T.short_sid("ses_eac38000affeSFv3D0cwcrXZ0Y") == "ses_eac38000a"
     assert T.short_sid("cc-26927f06-595a-43ba-96aa-c1e0b7145e63") == "cc-26927f06"
@@ -462,13 +463,13 @@ def test_role_label_unit_and_formatting():
 
 
 def test_socket_facts_only_from_a_read_of_the_note_head():
-    head = "[name: not editable] [ap:C7XMUC] ↪ Leg 2 · DISPATCHED\n\n**Continuation of U03 on [ap:2805XL].** " \
+    head = "[name: not editable] [ap:C7XMUC] ⚖️ RESULT · Leg 2 · continues\n\nLeg 2 of job [ap:2805XL]. " \
            "Read … session_role: IMPLEMENTER\n"
     c = T.compact_call("workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:C7XMUC]"}})
     T.finish_call(c, head, True)
     assert (c["job"], c["srole"], c["head"][:8]) == ("[ap:2805XL]", "IMPLEMENTER", "[name: n")
     windowed = T.compact_call("workflowy_node", {"verb": "read", "params": {"node_handle": "[ap:VH80XA]", "offset": 200}})
-    T.finish_call(windowed, '204 | resumes: "[ap:VH80XA]"\n205 | session_role: IMPLEMENTER', True)
+    T.finish_call(windowed, "204 | Leg 3 of job [ap:VH80XA]\n205 | session_role: IMPLEMENTER", True)
     assert not {"job", "srole", "head"} & set(windowed)
 
 

@@ -1,6 +1,6 @@
 """Native Claude forks through oc_seat, offline: `fork --base cc-…` routes to fork_claude (socket guard, the base's
-model/level/role/cwd, --variant, --model with its warning, labels, the first message), `dispatch --recon-base`, the
-`resume` guard on a recon base (--extend), and the first-turn cache HIT/MISS line in `info` and `wait`. A scripted fake
+model/level/role/cwd, --variant, --model with its warning, labels, the first message), `dispatch --pre-pass`, the
+`resume` guard on a pre-pass (--extend), and the first-turn cache HIT/MISS line in `info` and `wait`. A scripted fake
 host stands in for the Claude host, plus one real Host (inert fixture CLI) end to end; nothing reaches a live service."""
 import io
 import json
@@ -24,7 +24,7 @@ def offline_titles(monkeypatch):
     monkeypatch.setattr(oc_seat, "SocketRunNumber", lambda socket: None)
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Prompt fork · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
-        "Prompt fork · fixture task", "session_role: PROMPT_RECON\n", ""))
+        "Prompt fork · fixture task", "session_role: PROMPT_AUTHOR\n", ""))
 
 
 @pytest.fixture
@@ -54,7 +54,7 @@ def cli(monkeypatch, *argv):
 
 
 def a_base(host, tmp_path, n=1, **kw):
-    labels = {"kind": "seat", "fresh": True, "seat_role": "lead", "recon_base": True, "composer": "cast-worker",
+    labels = {"kind": "seat", "fresh": True, "seat_role": "lead", "pre_pass": True, "composer": "cast-worker",
               "prompt_sha256": "0123456789abcdef", "title": "base"}
     rec = live(n, socket="[ap:BASE]", program="[ap:ROOT]", cwd=str(tmp_path), agent="opus55",
                labels={**labels, **kw.pop("labels", {})}, **kw)
@@ -80,8 +80,8 @@ def test_a_cc_base_is_forked_natively_with_the_base_choices_and_its_own_first_me
         "fork", base, "high", "anthropic/claude-opus-5-5#high")
     assert (labels["composer"], labels["prompt_sha256"], labels["conductor_id"]) == (
         "cast-worker", "0123456789abcdef", "cc-cond")
-    assert "recon_base" not in labels                                             # a fork is not a base
-    assert labels["title"].startswith("[ap:ROOT]-002 ▸ fork · [ap:FORK1] · PROMPT RECON")
+    assert "pre_pass" not in labels                                             # a fork is not a base
+    assert labels["title"].startswith("[ap:ROOT]-002 ▸ fork · [ap:FORK1] · PROMPT AUTHOR")
     eid = next(e for e in host.records if e != base)
     assert host.sent[-1] == oc_seat.fork_claude_prompt(sid=eid, base=base, base_socket="[ap:BASE]",
                                                        socket="[ap:FORK1]", program="[ap:ROOT]")
@@ -139,35 +139,35 @@ def test_a_fork_meets_the_quota_guard_and_seat_cap_like_any_start(host, tmp_path
     assert code == oc_backend.EXIT_CAP and "launch" not in host.methods()
 
 
-# ------------------------------------------------------------------------------------ dispatch --recon-base · resume
+# ------------------------------------------------------------------------------------ dispatch --pre-pass · resume
 
-def test_dispatch_recon_base_labels_a_claude_lead_seat(host, monkeypatch):
+def test_dispatch_pre_pass_labels_a_claude_lead_seat(host, monkeypatch):
     sid, out = run(oc_seat.start_dispatch, agent="opus55", socket="[ap:BASE]", program="[ap:PROG]", lead=True,
-                   recon_base=True)
-    assert host.launched["labels"]["recon_base"] is True and "RECON BASE" in out
+                   pre_pass=True)
+    assert host.launched["labels"]["pre_pass"] is True and "PRE-PASS" in out
     run(oc_seat.start_dispatch, agent="opus55", socket="[ap:W]", program="[ap:PROG]", lead=True)
-    assert "recon_base" not in host.launched["labels"]
+    assert "pre_pass" not in host.launched["labels"]
     with pytest.raises(SystemExit, match="give --lead too"):
-        oc_seat.start_dispatch(agent="opus55", socket="[ap:X]", program="[ap:PROG]", recon_base=True)
-    with pytest.raises(SystemExit, match="forked natively by Claude"):
-        oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:X]", program="[ap:PROG]", lead=True, recon_base=True)
+        oc_seat.start_dispatch(agent="opus55", socket="[ap:X]", program="[ap:PROG]", pre_pass=True)
+    with pytest.raises(SystemExit, match="forked natively on Claude"):
+        oc_seat.start_dispatch(agent="sol61-xhigh", socket="[ap:X]", program="[ap:PROG]", lead=True, pre_pass=True)
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:B2]", "--program", "[ap:PROG]",
-                    "--lead", "--recon-base", "--no-wait")
-    assert code == 0 and host.launched["labels"]["recon_base"] is True
+                    "--lead", "--pre-pass", "--no-wait")
+    assert code == 0 and host.launched["labels"]["pre_pass"] is True
 
 
-def test_resume_refuses_a_recon_base_unless_extend(host, tmp_path, monkeypatch):
+def test_resume_refuses_a_pre_pass_unless_extend(host, tmp_path, monkeypatch):
     base = a_base(host, tmp_path)
     host.context = {"ok": True, "occupancy_tokens": 300_000, "window_tokens": 1_000_000, "fraction_used": .3,
                     "target": {"fraction": .65, "source": "role profile", "crossed": False}, "label": "x"}
-    with pytest.raises(SystemExit, match="is a recon base"):
+    with pytest.raises(SystemExit, match="is a pre-pass"):
         cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--no-wait")
     assert not [m for m in host.sent if "FOLLOW-UP" in m]
     code, _ = cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--check-only")   # a read is fine
     assert code == 0
     code, out = cli(monkeypatch, "resume", base, "--socket", "[ap:BASE]", "--extend", "--no-wait")
     assert code == 0 and host.sent[-1] == oc_seat.follow_up_prompt(base, "[ap:BASE]")
-    with pytest.raises(SystemExit, match="Claude recon base"):
+    with pytest.raises(SystemExit, match="Claude pre-pass"):
         cli(monkeypatch, "resume", "ses_abc", "--socket", "[ap:S]", "--extend")
     plain = live(2, labels={"kind": "seat"})
     host.records[plain["execution_id"]] = plain
@@ -223,7 +223,7 @@ def test_a_real_host_forks_a_base_and_reports_a_hit(tmp_path, monkeypatch):
         kw = dict(host=host, settings=S(), out=lines.append, poll=0.02)
         base = oc_claude.start(model="claude-haiku-5-5", effort="low", system_prompt="BASE", prompt="read everything",
                                role="worker", cwd=str(tmp_path), socket="[ap:BASE]", agent="opus55",
-                               labels={"kind": "seat", "recon_base": True}, **kw)["execution_id"]
+                               labels={"kind": "seat", "pre_pass": True}, **kw)["execution_id"]
         assert oc_claude.wait(base, max_s=30, host=host, out=lines.append, poll=0.05) == 0
         fork = oc_claude.start(model="claude-haiku-5-5", effort="low", system_prompt=None, prompt="write one prompt",
                                role="worker", cwd=str(tmp_path), socket="[ap:FORK1]", agent="opus55",

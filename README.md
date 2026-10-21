@@ -169,7 +169,8 @@ Only implementers are classified; other roles are listed as not supported yet. *
 program-tree row (desktop sidebar and phone Programs) through `pane_program` / `pane_session`, the library entry it
 calls in-process: these same fields for implementer jobs, and for every other role only its context at each job
 segment's first and last response and its wall clock (transcription-pane README, History page). Roles come from the session title,
-the socket's title or its `session_role:` line; a leg's job root from its socket's first paragraph.
+the socket's title or its `session_role:` line. Each flat RESULT leg is a job socket; leg/unit labels come from its
+title, and same-session follow-ups remain separate jobs.
 Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
 reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
