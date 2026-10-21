@@ -51,6 +51,7 @@ CLAUDE_CREDENTIALS = Path.home() / ".claude" / ".credentials.json"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CHATGPT_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CHATGPT_CACHE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "opencode-companion/chatgpt-usage.json"
@@ -348,6 +349,30 @@ def _chatgpt_payload(data: Any, now: float) -> dict:
             "observed_at": now, "age_seconds": 0, "stale": False}
 
 
+def _epoch(value: Any) -> float | None:
+    try:
+        if isinstance(value, (int, float)):
+            return float(value)
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _reset_credits(data: Any, now: float) -> list[dict]:
+    """Banked weekly resets still usable, soonest expiry first (each expires 30 days after its grant)."""
+    out = []
+    for c in (data.get("credits") if isinstance(data, dict) else None) or []:
+        if not isinstance(c, dict) or c.get("redeemed_at") or c.get("redeem_started_at"):
+            continue
+        if str(c.get("status") or "available").lower() not in ("available", "active", "unused"):
+            continue
+        exp = _epoch(c.get("expires_at"))
+        if exp is not None and exp <= now:
+            continue
+        out.append({"expires_at": exp, "granted_at": _epoch(c.get("granted_at")), "title": c.get("title")})
+    return sorted(out, key=lambda c: c["expires_at"] if c["expires_at"] is not None else float("inf"))
+
+
 def _cached_chatgpt(cache_path: Path | None, now: float, error: str, account_key: str | None) -> dict:
     result = {"ok": False, "error": error}
     if cache_path is None:
@@ -409,6 +434,11 @@ def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: f
                     raise RuntimeError("Codex account changed during usage request; try again")
         reading = _chatgpt_payload(data, now)
         reading.update(token_expires_at=jwt_exp(tokens["access_token"]), account_key=account_key, notes=notes)
+        try:  # banked resets live on their own endpoint; failure never spoils the quota reading
+            reading["reset_credits"] = _reset_credits(fetch(CHATGPT_RESET_CREDITS_URL, headers), now)
+        except Exception as e:  # noqa: BLE001
+            reading["reset_credits"] = None
+            notes.append(f"banked resets unavailable ({type(e).__name__})")
         if cache_path is not None:
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -477,6 +507,18 @@ def render(claude: dict, chatgpt: dict, frame_line: str | None = None) -> list[s
             if chatgpt.get("stale"):
                 state = "historical availability only; current state unknown"
             lines.append(f"   {name}: {state} (no separate % reported)")
+        credits = chatgpt.get("reset_credits")
+        if isinstance(credits, list) and not chatgpt.get("stale"):
+            def _exp(c: dict) -> str:
+                at = c.get("expires_at")
+                return (datetime.fromtimestamp(at).astimezone().strftime("%a %m-%d %H:%M %Z")
+                        if isinstance(at, (int, float)) else "?")
+            if credits:
+                rest = ", ".join(_exp(c) for c in credits[1:])
+                lines.append(f"   banked resets {len(credits):>3}   next expires {_exp(credits[0])}"
+                             + (f"  (then {rest})" if rest else ""))
+            else:
+                lines.append("   banked resets   0")
     else:
         lines.append(f"🔋 ChatGPT plan: unavailable: {chatgpt.get('error')}")
     for note in chatgpt.get("notes", []):

@@ -134,6 +134,8 @@ def test_401_refreshes_once_and_retries_with_new_token(tmp_path):
     calls = []
 
     def fetch(url, headers):
+        if url != oc_usage.CHATGPT_USAGE_URL:
+            return {"credits": []}
         calls.append(headers["Authorization"])
         if len(calls) == 1:
             raise oc_usage.UsageHTTPError(401)
@@ -142,6 +144,21 @@ def test_401_refreshes_once_and_retries_with_new_token(tmp_path):
     result = oc_usage.chatgpt_usage(fetch, path, NOW, None, refresh=lambda _: {"access_token": _jwt(NOW + 7200)})
     assert result["ok"] and len(calls) == 2 and calls[0] != calls[1]
     assert json.loads(path.read_text())["tokens"]["refresh_token"] == "fake-refresh"  # omitted fields retained
+
+
+def test_banked_resets_soonest_first_and_failure_is_quiet():
+    day = 86400
+    data = {"credits": [
+        {"status": "available", "granted_at": NOW - 20 * day, "expires_at": NOW + 10 * day},
+        {"status": "available", "granted_at": NOW - 29 * day, "expires_at": NOW + day},
+        {"status": "redeemed", "redeemed_at": NOW - day, "expires_at": NOW + 5 * day},
+        {"status": "available", "expires_at": NOW - 1},
+    ]}
+    credits = oc_usage._reset_credits(data, NOW)
+    assert [c["expires_at"] for c in credits] == [NOW + day, NOW + 10 * day]
+    reading = {"ok": True, "plan": "pro", "windows": [], "models": {}, "reset_credits": credits}
+    assert any("banked resets   2" in line for line in oc_usage.render({"ok": False, "error": "x"}, reading))
+    assert oc_usage._reset_credits({"unexpected": 1}, NOW) == []
 
 
 def test_repeated_401_does_not_rotate_again(tmp_path):
