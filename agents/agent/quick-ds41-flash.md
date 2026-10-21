@@ -1,7 +1,7 @@
 ---
-description: '[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash via OpenRouter: the default quick helper, cheap and fast. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash (1017 build) via OpenRouter: the default quick helper, cheap and fast. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
-model: openrouter/deepseek/deepseek-v4.1-flash#max
+model: openrouter/deepseek/deepseek-v4.1-flash-1017#max
 permissions:
   - {action: subagent, resource: "*", effect: deny}
   - {action: execute, resource: "*", effect: deny}

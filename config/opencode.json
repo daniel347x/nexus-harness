@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openrouter/deepseek/deepseek-v4.1-flash",
+  "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
   "mcp": {
     "timeout": {
       "catalog": 3600000,
@@ -96,11 +96,12 @@
         "chunkTimeout": 3600000
       },
       "models": {
-        "deepseek/deepseek-v4.1-flash": {
+        "deepseek/deepseek-v4.1-flash-1017": {
           "body": {
             "provider": {
               "order": ["together", "modal", "novita", "deepseek"],
-              "allow_fallbacks": true
+              "allow_fallbacks": true,
+              "ignore": ["fireworks"]
             }
           }
         },
