@@ -138,7 +138,8 @@ def test_real_socket_names_say_what_the_seat_is_doing(runtime, name, agent, path
     runtime["note"] = f"dispatch:\n  role: {role.replace(' ', '_')}\n"
     start_path(runtime, path, agent=agent)
     marker = dict(PATHS)[path]
-    own_role = "" if "helper" in path else f"{role} · "
+    shown = "ADJUDICATOR (AUDIT VERDICT)" if role == "ADJUDICATOR" else role
+    own_role = "" if "helper" in path else f"{shown} · "
     assert runtime["titles"] == [f"[ap:PROG]-008 ▸ {marker} · [ap:SOCKET] · {own_role}{hint}"]
     assert runtime["reads"] == ["[ap:SOCKET]"]
     tail = runtime["titles"][0].split("[ap:SOCKET]", 1)[1]
@@ -328,7 +329,14 @@ def test_chain_placement_marks_all_round_roles_not_just_the_implementer(runtime,
     runtime["note"] = f"dispatch:\n  role: {role}\n"
     runtime["ancestors"] = "# ⦿ Program\n## ⦿ 📁 Implementation\n### ⦿ [ap:CHAIN] 📁 Chain 2 · charter [ap:WO] ▸4\n#### • socket"
     start_path(runtime, "quick-claude")
-    assert f"[ap:SOCKET] · REMEDIATION · {role.replace('_', ' ')} · " in runtime["titles"][0]
+    shown = "ADJUDICATOR (AUDIT VERDICT)" if role == "ADJUDICATOR" else role.replace('_', ' ')
+    assert f"[ap:SOCKET] · REMEDIATION · {shown} · " in runtime["titles"][0]
+
+
+def test_adjudicator_title_says_it_is_an_audit(runtime):
+    runtime["note"] = "session_role: ADJUDICATOR\n"
+    start_path(runtime, "quick")
+    assert "[ap:SOCKET] · ADJUDICATOR (AUDIT VERDICT) · " in runtime["titles"][0]
 
 
 def test_general_audit_is_not_a_chain_and_task_words_do_not_manufacture_ancestry(runtime):

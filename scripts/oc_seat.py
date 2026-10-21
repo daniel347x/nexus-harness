@@ -636,6 +636,8 @@ def program_socket_title(socket: str, title: str | None, *, agent: str | None, q
         role = "QUICK" if quick else "WORKER"
         if not failed and not quick:
             print(f"⚠️  socket title role for {socket} unknown; its dispatch names no role", flush=True)
+    if role == "ADJUDICATOR":
+        role = "ADJUDICATOR (AUDIT VERDICT)"  # the verdict half of a split audit: say it is an audit at a glance
     if title_in_chain(ancestors) or role == "FOCUSED AUDITOR":
         role = f"REMEDIATION · {role}"
     detail = (title or "") if title is not None else socket_title_hint(name, agent)
