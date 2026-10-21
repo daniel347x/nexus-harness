@@ -42,7 +42,9 @@
         {label:'weekly',kind:'weekly_all',percent:63,resets_at:iso(now+50400)},
         {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(now+50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:now+4.4*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
-        limit_reached:false,source:'wham/usage · Codex login (auto-refresh)',observed_at:now-70,age_seconds:0,stale:false,notes:[]},claudeFrameLine:null};
+        limit_reached:false,source:'wham/usage · Codex login (auto-refresh)',observed_at:now-70,age_seconds:0,stale:false,notes:[],
+        reset_credits:[{expires_at:now+78000,granted_at:now+78000-30*86400,title:'Rate limit reset'},{expires_at:now+7.6*86400,granted_at:now-22.4*86400,title:'Rate limit reset'},
+          {expires_at:now+16.1*86400,granted_at:now-13.9*86400,title:'Rate limit reset'}]},claudeFrameLine:null};
     const call=(id,name,entries,extra={})=>{const input=JSON.stringify(Object.fromEntries(entries));
       // A finished call carries its time and its result's (the row's total time); a running one only its own.
       const done=!extra.status || extra.status==='stored',took=[2.4,14,83][id.length%3];

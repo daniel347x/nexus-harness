@@ -263,6 +263,9 @@ textarea[readonly] { background: #181e2a; }
 .m-gauge[data-known="tokens"] { background: repeating-conic-gradient(var(--gauge-unknown) 0 10deg, var(--gauge-rest) 10deg 20deg); }
 .m-dot-state { width: 9px; height: 9px; justify-self: center; border-radius: 50%; background: var(--live-dot); }
 .m-dot-state[data-on="false"] { background: var(--running-border); }
+.m-dot-state[data-on="urgent"] { background: #ff6b4a; box-shadow: 0 0 0 3px rgba(255, 107, 74, .3); }
+.m-meter[data-flag="urgent"] { background: rgba(255, 107, 74, .14); box-shadow: inset 3px 0 0 #ff6b4a; }
+.m-meter[data-flag="urgent"] :is(.m-meter-label, .m-meter-sub, .m-meter-percent) { color: #ffbdad; }
 .m-note { padding: 7px 12px; font-size: 12.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 .m-note[data-flag="warn"] { color: var(--running-text); background: var(--running-bg); }
 .m-note[data-flag="error"] { color: #ffbdad; }

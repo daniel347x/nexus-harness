@@ -1534,6 +1534,42 @@ const phoneManager = (() => {
     const key=nodes.map(n=>n.outerHTML).join('');
     if (container.renderKey !== key) { container.replaceChildren(...nodes); container.renderKey=key; }
   }
+  // Banked rate-limit resets, one entry per source that reports them; a second source (Anthropic)
+  // joins this list with its own reading of the same shape.
+  const BANKED_SOURCES=[{name:'ChatGPT',reading:u=>u?.chatgpt}];
+  const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  // "Thu 10-22 15:24": the phone's local time, to the minute.
+  function minuteStamp(seconds) {
+    const d=new Date(seconds*1000), two=n=>String(n).padStart(2,'0');
+    return WEEKDAYS[d.getDay()]+' '+two(d.getMonth()+1)+'-'+two(d.getDate())+' '+two(d.getHours())+':'+two(d.getMinutes());
+  }
+  // @beacon[
+  //   id=opc-pane@bankedResetNodes,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Context view's Banked resets section: per source (ChatGPT's reset_credits from /api/usage today), how many are available and each one's local expiry to the minute with a countdown, soonest first; one within 24 h is flagged urgent; a failed or missing read says so, never zero; a stale reading's list is marked as such.,
+  // ]
+  function bankedResetNodes(u, now, waiting) {
+    const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity;
+    for (const source of BANKED_SOURCES) {
+      const r=source.reading(u), credits=r?.reset_credits, stale=!!r?.stale;
+      if (!r) { nodes.push(noteNode(source.name+': '+waiting)); continue; }
+      if (!Array.isArray(credits)) {
+        nodes.push(noteNode(source.name+': banked resets '+(r.ok || stale ? 'could not be read' : 'unknown · '+(r.error || 'reading unavailable')),'error'));
+        continue;
+      }
+      const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b));
+      nodes.push(noteNode(source.name+' · '+(live.length ? live.length+' available' : 'none banked')+(stale ? ' · as of the last reading' : ''),stale ? 'warn' : ''));
+      for (const c of live) {
+        const known=at(c) !== Infinity, left=known ? at(c)-now : null, urgent=known && left < 86400;
+        nodes.push(meterNode({dot:urgent ? 'urgent' : true,label:known ? minuteStamp(at(c)) : 'expiry unknown',percent:known ? 'in '+span(left) : '',
+          sub:urgent ? '⚠ use it within 24 h or lose it' : '',flag:urgent ? 'urgent' : stale ? 'stale' : '',
+          title:source.name+' banked reset'+(c.title ? ' · '+c.title : '')+(known ? ' · expires '+new Date(at(c)*1000).toString() : '')+
+            (Number.isFinite(c.granted_at) ? ' · granted '+minuteStamp(c.granted_at) : '')}));
+      }
+    }
+    return nodes;
+  }
   function managerMeter(t) {
     const known=state.contexts.get(t.executionId), r=known?.last, newest=known?.newest, selected=t.executionId === state.selected;
     const label=t.title || t.executionId, sleeping=t.lifecycle === 'sleeping' ? 'sleeping · ' : '';
@@ -1572,6 +1608,7 @@ const phoneManager = (() => {
           'not available'+(m.available_at ? ' until '+resetText(m.available_at,now).replace(/^resets /,'') : '') : 'availability unknown'})),
       ...(chatgpt.notes || []).map(note=>noteNode(String(note)))] : [noteNode('Unavailable: '+(chatgpt.error || 'unknown'),'error')];
     fillMeters($('chatgpt'),chatgptNodes);
+    fillMeters($('banked'),bankedResetNodes(u,now,waiting));
     const age=Number.isFinite(u?.ageSeconds) ? u.ageSeconds+(Date.now()-u.receivedAt)/1000 : null;
     const old=age !== null && age > USAGE_STALE_SECONDS, failed=u?.error || (u && state.usageError);
     $('usage-status').parentNode.dataset.stale=String(!!(old || failed));

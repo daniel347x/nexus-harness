@@ -1536,7 +1536,12 @@ session across a page reload.
 (e.g. `412K / 1M`) for every live Manager and the selected one (marked), then Dan's
 subscription allotments: Claude Max's five-hour, weekly and Fable weekly windows (with Fable's
 share of the weekly total) and ChatGPT's windows and model availability (Astra), each with its
-percent and when it resets. A Manager's figure is the desktop's own `contextReadout` (the last
+percent and when it resets. **Banked resets** follows: per source (ChatGPT/Codex today, from the
+reading's `reset_credits`, i.e. `wham/rate-limit-reset-credits`), how many are available and one
+line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22
+15:24`) and a countdown (`in 21h 40m`); one expiring within 24 h turns red with *use it within
+24 h or lose it*. A failed read says so (never zero); a stale reading's list is marked *as of the
+last reading*. Another source (Anthropic) would join `BANKED_SOURCES` in `m.js`. A Manager's figure is the desktop's own `contextReadout` (the last
 completed model call, never a guess); the view reads it every 10 s from an exact-execution
 `/api/claude/events` page that starts past the last row, so no rows travel, and the open
 conversation's own pages keep the selected Manager's figure fresh. A newer unknown read keeps the

@@ -422,7 +422,9 @@
         {label:'weekly',kind:'weekly_all',percent:45,resets_at:iso(50400)},
         {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]},
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:nowSeconds()+4.5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
-        limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[]},claudeFrameLine:null};
+        limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[],
+        reset_credits:[{expires_at:nowSeconds()+8*86400+3600,granted_at:nowSeconds()-22*86400,title:'Rate limit reset'},
+          {expires_at:nowSeconds()+21*3600+40*60,granted_at:nowSeconds()-28*86400,title:'Rate limit reset'},{expires_at:nowSeconds()-60,granted_at:nowSeconds()-30*86400}]},claudeFrameLine:null};
     const ctxBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-context').click();
     await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&meters('chatgpt').length===2);
@@ -448,6 +450,15 @@
       meters('chatgpt')[1].querySelector('.m-meter-label').textContent==='gpt-6-astra'&&meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='available now'&&
       meters('chatgpt')[1].querySelector('.m-dot-state').dataset.on==='true'&&el('chatgpt-plan').textContent==='promax'&&
       el('usage-status').textContent==='Updated 1 min ago'&&el('usage-status').parentNode.dataset.stale==='false');
+    const stamp=s=>{const t=new w.Date(s*1000),two=n=>String(n).padStart(2,'0');
+      return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][t.getDay()]+' '+two(t.getMonth()+1)+'-'+two(t.getDate())+' '+two(t.getHours())+':'+two(t.getMinutes());};
+    const bankedText=()=>meters('banked').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent+' '+(n.dataset.flag||'-')).join('|');
+    check('Banked resets: how many, each one’s local expiry to the minute with a countdown, soonest first, an expired one dropped, one within 24 h flagged urgent ['+bankedText()+']',
+      el('banked').querySelector('.m-note')?.textContent==='ChatGPT · 2 available'&&
+      bankedText()===stamp(nowSeconds()+21*3600+40*60)+' in 21h 40m urgent|'+stamp(nowSeconds()+8*86400+3600)+' in 8d 1h -'&&
+      /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d\d-\d\d \d\d:\d\d$/.test(meters('banked')[0].querySelector('.m-meter-label').textContent)&&
+      meters('banked')[0].querySelector('.m-dot-state').dataset.on==='urgent'&&
+      meters('banked')[0].querySelector('.m-meter-sub').textContent==='⚠ use it within 24 h or lose it'&&!meters('banked')[1].querySelector('.m-meter-sub'));
     phoneFixture.usage={...phoneFixture.usage,ageSeconds:900,error:'usage tool exited 1 without a JSON reading',chatgptAgeSeconds:10800,
       claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'5h 41% · 7d 45%',
       chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
@@ -461,6 +472,13 @@
       el('chatgpt').querySelector('.m-note[data-flag=warn]')?.textContent==='Stale: last reading 3 h ago · current reading unavailable: usage endpoint returned no rate-limit object'&&
       meters('chatgpt')[0].dataset.flag==='stale'&&meters('chatgpt')[0].querySelector('.m-meter-sub').textContent.startsWith('recorded reset ')&&
       meters('chatgpt')[1].querySelector('.m-meter-sub').textContent==='historical availability only');
+    check('a stale reading’s banked resets stay listed, marked as of the last reading',
+      el('banked').querySelector('.m-note[data-flag=warn]')?.textContent==='ChatGPT · 2 available · as of the last reading'&&
+      meters('banked').length===2&&meters('banked')[0].dataset.flag==='urgent'&&meters('banked')[1].dataset.flag==='stale');
+    phoneFixture.usage={...phoneFixture.usage,chatgpt:{...phoneFixture.usage.chatgpt,ok:true,stale:false,reset_credits:null}};
+    el('usage-refresh').click();await settle('banked resets unreadable',()=>el('banked').querySelector('.m-note[data-flag=error]'));
+    check('a failed banked-reset read says so, never zero',
+      el('banked').querySelector('.m-note[data-flag=error]').textContent==='ChatGPT: banked resets could not be read'&&meters('banked').length===0);
     phoneFixture.readouts[A.executionId]={state:'unavailable',reason:'no matching-generation host call and the generation cutoff is unknown'};
     phoneFixture.now+=11000;await api.readContexts();
     check('a newer unknown read keeps the last measured figure, marked as last known (the desktop gauge’s rule)',
