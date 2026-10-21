@@ -136,3 +136,128 @@ def test_cli_json_offline(tmp_path, capsys):
                        "--since", START.isoformat(), "--until", END.isoformat(), "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["total"]["total_tokens"] == 162
+
+
+# --------------------------------------------------------------------------------- forked sessions (copied history)
+
+BASE = "04dff790-ee47-42b2-a075-c140690b7089"
+FORK = "3305a2e3-03e1-424d-9136-747f40d0f4ab"
+
+
+def ask(sid, mid, at, *, output=40, read=100, write=20, inp=2):
+    """One assistant response of `sid` with explicit usage counters, as the transcripts record them."""
+    r = row(mid=mid, sid=sid, at=at, output=output)
+    r["message"]["usage"] = {"input_tokens": inp, "cache_read_input_tokens": read,
+                             "cache_creation_input_tokens": write, "output_tokens": output}
+    return r
+
+
+def copy_of(r, sid):
+    """The same record as a fork's transcript holds it: every field as the base wrote it, sessionId rewritten."""
+    return {**r, "sessionId": sid}
+
+
+def fork_prompt(sid=FORK, base=BASE):
+    """The one message a native fork receives (oc_seat.fork_claude_prompt)."""
+    return {"type": "user", "sessionId": sid, "timestamp": "2026-10-16T12:00:00Z",
+            "message": {"content": f"You are a FORK (session cc-{sid}) of cc-{base} in program [ap:Z362II]. "
+                                   f"Everything above this message is cc-{base}'s conversation: its reading and "
+                                   "its work, carried into this session."}}
+
+
+@pytest.mark.parametrize("fork_first", [True, False])
+def test_copied_fork_history_counts_for_the_base_not_the_fork(tmp_path, fork_first):
+    """The example's shape: a fork's file holds the base's records above the fork message. Each response counts
+    once, for the session that made the call, whichever file is read first."""
+    base_1 = ask(BASE, "base-1", "2026-10-16T11:00:00Z", read=36_653, write=1_355)
+    base_2 = ask(BASE, "base-2", "2026-10-16T11:59:13Z", output=473, read=327_930, write=7_820, inp=32)
+    fork_rows = [copy_of(base_1, FORK), copy_of(base_2, FORK), fork_prompt(),
+                 ask(FORK, "fork-1", "2026-10-16T12:00:09Z", output=139, read=0, write=336_472),
+                 ask(FORK, "fork-2", "2026-10-16T12:00:37Z", output=3_430, read=336_472, write=3_925, inp=32)]
+    fork_dir, base_dir = ("a", "z") if fork_first else ("z", "a")  # read order is path order
+    write(tmp_path, f"{fork_dir}/{FORK}.jsonl", fork_rows)
+    write(tmp_path, f"{base_dir}/{BASE}.jsonl", [base_1, base_2])
+    records = {BASE: host("worker"), FORK: host("worker")}
+    report = usage.analyze(tmp_path, records, START, END)
+    lines = {s["id"]: s for s in report["top_sessions"]}
+    base_line, fork_line = lines[f"cc-{BASE}"], lines[f"cc-{FORK}"]
+    assert (base_line["round_trips"], fork_line["round_trips"]) == (2, 2)
+    assert base_line["total_tokens"] == 36_653 + 1_355 + 2 + 40 + 327_930 + 7_820 + 32 + 473
+    assert fork_line["total_tokens"] == 336_472 + 2 + 139 + 336_472 + 3_925 + 32 + 3_430
+    assert report["total"]["round_trips"] == 4  # no response counted twice
+    assert report["total"]["total_tokens"] == base_line["total_tokens"] + fork_line["total_tokens"]
+    assert report["diagnostics"]["fork_boundaries"] == 1
+
+
+def test_forks_own_first_cache_write_survives_a_gone_base_transcript(tmp_path):
+    """The fork's first own response writes the whole prefix into its cache (read 0): that write is the fork's,
+    never mistaken for copied history, and copies a gone base left behind in the fork's file stay with the base."""
+    write(tmp_path, f"p/{FORK}.jsonl", [
+        copy_of(ask(BASE, "base-1", "2026-10-16T11:00:00Z", read=36_653, write=1_355), FORK),
+        fork_prompt(),
+        ask(FORK, "fork-1", "2026-10-16T12:00:09Z", output=139, read=0, write=336_472)])
+    report = usage.analyze(tmp_path, {}, START, END)
+    lines = {s["id"]: s for s in report["top_sessions"]}
+    assert lines[f"cc-{FORK}"]["total_tokens"] == 336_472 + 2 + 139
+    assert lines[f"cc-{FORK}"]["cache_read_input_tokens"] == 0
+    assert lines[f"cc-{BASE}"]["round_trips"] == 1
+    assert lines[f"cc-{BASE}"]["cache_read_input_tokens"] == 36_653
+
+
+def test_labelled_fork_without_its_message_splits_at_launch_time(tmp_path):
+    """A host-labelled fork (forked_from + first_launched_at) whose transcript holds no fork message still measures
+    from its own launch: records written before it are the base's, whatever the file order."""
+    copy = copy_of(ask(BASE, "base-1", "2026-10-16T11:00:00Z"), FORK)
+    write(tmp_path, f"a/{FORK}.jsonl", [copy,
+          ask(FORK, "fork-1", "2026-10-16T12:00:09Z", read=0, write=336_472)])
+    write(tmp_path, f"z/{BASE}.jsonl", [ask(BASE, "base-1", "2026-10-16T11:00:00Z")])
+    records = {FORK: {"forked_from": "cc-" + BASE,
+                      "first_launched_at": usage.timestamp("2026-10-16T12:00:00Z").timestamp()}}
+    report = usage.analyze(tmp_path, records, START, END)
+    lines = {s["id"]: s for s in report["top_sessions"]}
+    assert lines[f"cc-{FORK}"]["round_trips"] == 1
+    assert lines[f"cc-{FORK}"]["cache_creation_input_tokens"] == 336_472
+    assert lines[f"cc-{BASE}"]["round_trips"] == 1
+    assert report["total"]["round_trips"] == 2
+
+
+def test_fork_of_fork_copies_chase_to_the_original(tmp_path):
+    """Copies of copies: when the original's transcript is gone, its response still lands on it, not on the forks
+    that copied it along."""
+    first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    original = ask(BASE, "original", "2026-10-16T11:00:00Z")
+    write(tmp_path, f"p/{first}.jsonl", [copy_of(original, first), fork_prompt(first, BASE),
+          ask(first, "first-own", "2026-10-16T12:00:09Z", read=0, write=336_472)])
+    write(tmp_path, f"p/{second}.jsonl", [copy_of(original, second),
+          copy_of(ask(first, "first-own", "2026-10-16T12:00:09Z", read=0, write=336_472), second),
+          fork_prompt(second, first), ask(second, "second-own", "2026-10-16T12:01:09Z", read=0, write=100)])
+    report = usage.analyze(tmp_path, {}, START, END)
+    lines = {s["id"]: s for s in report["top_sessions"]}
+    assert lines[f"cc-{BASE}"]["round_trips"] == 1  # the original's own response, not a fork's
+    assert lines[f"cc-{first}"]["round_trips"] == 1
+    assert lines[f"cc-{second}"]["round_trips"] == 1
+    assert report["total"]["round_trips"] == 3
+
+
+def test_unlabelled_unmarked_history_keeps_todays_numbers(tmp_path):
+    """No host label and no fork message declare a boundary: the file's rows stay its own, exactly as before, and
+    the session still gets its line (never a refusal)."""
+    write(tmp_path, f"p/{FORK}.jsonl", [
+        copy_of(ask(BASE, "base-1", "2026-10-16T11:00:00Z"), FORK),
+        copy_of(ask(BASE, "base-2", "2026-10-16T11:05:00Z"), FORK),
+        ask(FORK, "fork-1", "2026-10-16T12:00:09Z", read=0, write=336_472)])
+    report = usage.analyze(tmp_path, {}, START, END)
+    fork_line = next(s for s in report["top_sessions"] if s["id"] == f"cc-{FORK}")
+    assert fork_line["round_trips"] == 3
+    assert report["total"]["sessions"] == 1
+    assert "fork_boundaries" not in report["diagnostics"]
+
+
+def test_an_ancestors_fork_message_is_not_this_files_boundary(tmp_path):
+    """A fork-of-fork transcript holds its ancestor's message too; only a message naming this session is its own
+    start, so an ancestor's line never splits the file it was copied into."""
+    write(tmp_path, f"p/{FORK}.jsonl", [fork_prompt("0cd53d74-e28f-4c47-ac41-5626ada8b992", BASE),
+          ask(FORK, "fork-1", "2026-10-16T12:00:09Z")])
+    report = usage.analyze(tmp_path, {}, START, END)
+    assert report["total"]["round_trips"] == 1
+    assert "fork_boundaries" not in report["diagnostics"]

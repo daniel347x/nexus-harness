@@ -1237,8 +1237,9 @@ class ClaudeFacade:
                         known[model] = window
 
     def _record_created(self, record):
-        """When the session was created (display order only): its transcript's first record,
-        else its generation start, else its last activity; 0 when nothing is known."""
+        """When the session was created (display order only): its own transcript's first record (a
+        fork's own launch message, never the base records it copied), else its generation start,
+        else its last activity; 0 when nothing is known."""
         try:
             stamp = self.history.created_for_uuid(record.get('native_uuid'), record.get('cwd'))
         except Exception:  # noqa: BLE001 - an order stamp is cosmetic; never fail the list
@@ -1253,7 +1254,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar order: live ready writable Managers lead the host inventory so a fresh launch is a first-page row, then every other record newest first by creation time (transcript first record), never by name.,
+    #   comment=Sidebar order: live ready writable Managers lead the host inventory so a fresh launch is a first-page row, then every other record newest first by creation time (the session's own transcript first record: a fork's own launch message, never its base's copied history), never by name.,
     # ]
     def _order_records(self, records):
         """Live ready writable Managers first, then everything else; each part newest created first.

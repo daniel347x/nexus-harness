@@ -120,6 +120,30 @@ def _identity(value) -> str | None:
     return value if isinstance(value, str) and (SESSION_ID.fullmatch(value) or CLAUDE_ID.fullmatch(value)) else None
 
 
+# A fork's own launch message (oc_seat), naming the fork's own session: a seat fork opens
+# 'You are a LEAD SEAT|HELPER (session ses_…), forked from seat base …', a quick worker forked
+# off a Manager 'You are no longer the Manager. You are a QUICK WORKER (session ses_…), forked
+# from a Manager session'. An ancestor's copied launch in the conversation names another session
+# and never matches; a fresh seat's 'started fresh' and a quick prompt's 'You are a QUICK WORKER'
+# do not either.
+def _fork_launch_prompt(sid: str) -> re.Pattern:
+    """The fixed launch message that makes `sid` a fork, matched against its own first user messages."""
+    own = re.escape(sid)
+    return re.compile(rf"You are a (?:LEAD SEAT|HELPER) \(session {own}\), forked from seat base "
+                      rf"|You are no longer the Manager\. You are a QUICK WORKER \(session {own}\)"
+                      rf"(?: for program \[ap:[0-9A-Z]+\])?, forked from a Manager session\b")
+
+
+def _forked(metadata) -> bool:
+    """A fork of an OpenCode base: the scripts stamp a seat fork's seat_base/warm_sid or a quick
+    program's fork/forked_from at launch; a parked warm base (kind warm) is not a fork."""
+    md = metadata if isinstance(metadata, dict) else {}
+    if md.get("kind") == "warm":
+        return False
+    return (md.get("fork") is True or isinstance(md.get("forked_from"), str)
+            or isinstance(md.get("seat_base"), str) or isinstance(md.get("warm_sid"), str))
+
+
 # @beacon[
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,
@@ -410,14 +434,50 @@ class OpenCodePrograms:
         return [m for m in page if isinstance(m, dict) and m.get("type") in TURN_TYPES
                 and isinstance(m.get("time"), dict)]
 
+    def _session(self, sid: str, timeout: float):
+        """One session object (its own creation stamp and launch metadata), or None when it cannot be read.
+
+        Display only: a session read that fails leaves today's turn times, never an outage."""
+        try:
+            parsed = self.request("/api/session/" + urllib.parse.quote(sid, safe=""), timeout)
+        except Unavailable:
+            return None
+        session = parsed.get("data") if isinstance(parsed, dict) and "data" in parsed else parsed
+        return session if isinstance(session, dict) else None
+
+    @staticmethod
+    def _own_first(sid: str, page: list, session):
+        """The first own turn among a session's oldest messages, or None when the page records none.
+
+        A fork copies its source's conversation, whose messages keep their original stamps: its own
+        first turn is its own launch message when that is on the page, else — for a session the
+        launch labels mark as a fork — the oldest turn at or after its creation, else its creation.
+        Anything else keeps today's answer: the page's oldest stamp."""
+        legacy = _ms(page[0]["time"].get("created")) if page else None
+        prompt = _fork_launch_prompt(sid)
+        for message in page:
+            if message.get("type") != "user":
+                continue
+            text = _message_text(message)
+            stamp = _ms(message["time"].get("created"))
+            if text and stamp is not None and prompt.search(text):
+                return stamp
+        if isinstance(session, dict):
+            times = session.get("time") if isinstance(session.get("time"), dict) else {}
+            created = _ms(times.get("created"))
+            if created is not None and _forked(session.get("metadata")):
+                own = sorted(s for s in (_ms(m["time"].get("created")) for m in page) if s is not None and s >= created)
+                return own[0] if own else created
+        return legacy
+
     # @beacon[
     #   id=opc-pane@OpenCodePrograms.turns,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the oldest message's created, the newest message's latest stamp. Read once when the row is first drawn, cached 8 s; unknown stays null.,
+    #   comment=GET /api/opencode/turns?id=ses_…: one OpenCode session's first and last OWN turn times for the sidebar row's times line and hover, from its own messages (user/assistant/synthetic; idle and switch markers skipped): the first turn is a fork's own launch message, else the oldest turn at/after its creation for a labelled fork (copied base history keeps its older stamps), else today's oldest stamp; the newest message's latest stamp for the last unless the tail is still copied history. Read once when the row is first drawn, cached 8 s; unknown stays null.,
     # ]
     def turns(self, sid: str) -> dict:
-        """The first and last turn times one OpenCode session's messages recorded (epoch seconds, display only)."""
+        """The first and last turn times one OpenCode session's own messages recorded (epoch seconds, display only)."""
         if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
             raise ValueError("an exact ses_ id is required")
         now = self.clock()
@@ -426,15 +486,21 @@ class OpenCodePrograms:
             if hit and now - hit[0] < CACHE_SECONDS:
                 return hit[1]
         try:
+            session = self._session(sid, GLANCE_TIMEOUT)  # optional: a failed read keeps today's numbers
             first = self._turn_page(sid, "asc", GLANCE_TIMEOUT)
             last = self._turn_page(sid, "desc", GLANCE_TIMEOUT)
         except Unavailable as e:
             return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable", "id": sid, "error": str(e)}
         stamps = [_ms(v) for v in last[0]["time"].values()] if last else []
         stamps = [s for s in stamps if s is not None]
+        first_at = self._own_first(sid, first, session)
+        last_at = max(stamps) if stamps else None
+        # A newly launched fork can still contain only its copied prefix: that prefix's
+        # last turn is not this session's last turn (and cannot precede its own first).
+        if first_at is not None and last_at is not None and last_at < first_at:
+            last_at = None
         result = {"schemaVersion": 1, "backend": "opencode", "status": "complete", "id": sid,
-                  "firstAt": _ms(first[0]["time"].get("created")) if first else None,
-                  "lastAt": max(stamps) if stamps else None}
+                  "firstAt": first_at, "lastAt": last_at}
         with self.lock:
             self.turn_cache[sid] = (now, result)
             while len(self.turn_cache) > TURN_CACHE:

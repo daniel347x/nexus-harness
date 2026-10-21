@@ -113,6 +113,35 @@ class PaneTelemetryTests(unittest.TestCase):
             self.t.program("PROGAA")
         self.assertEqual(self.lib.inventories, 2)
 
+    def test_fork_numbers_reach_the_pane_without_copied_prepass_or_extra_runs(self):
+        sid = "cc-fork"
+        session = {"sid": sid, "backend": "claude", "kind": "fork", "title": "PROMPT AUTHOR",
+                   "created": 200 * MIN}
+        steps = [{"i": 0, "k": "user", "t": 65 * MIN, "text": "base prompt"},
+                 {"i": 1, "k": "assistant", "t": 66 * MIN, "occ": 38_010},
+                 {"i": 2, "k": "user", "t": 200 * MIN, "text": f"You are a FORK (session {sid}) of cc-base"},
+                 {"i": 3, "k": "assistant", "t": 200 * MIN + 1000, "occ": 336_499},
+                 {"i": 4, "k": "assistant", "t": 211 * MIN, "occ": 621_558}]
+
+        class Inventory:
+            con = None
+
+            def get(self, exact):
+                return session if exact == sid else None
+
+        with patch.object(oc_telemetry, "Inventory", Inventory), \
+                patch.object(oc_telemetry, "probe", return_value=(1, 1000)), \
+                patch.object(oc_telemetry, "load_steps", return_value=(steps, "cached")):
+            pane = PaneTelemetry(lib=oc_telemetry, clock=lambda: 250 * 60)
+            first = pane.sessions([sid])
+            again = pane.sessions([sid])
+        self.assertEqual(first["status"], "complete")
+        seg, = first["sessions"][sid]["segments"]
+        self.assertEqual(seg["short"], "context 336 → 622 KT · 11 min")
+        self.assertEqual((seg["tStart"], seg["startTokens"], seg["endTokens"]), (200 * MIN, 336_499, 621_558))
+        self.assertFalse(seg["live"])
+        self.assertEqual(again["sessions"], first["sessions"], "the memoized numbers use the same fork boundary")
+
 
 if __name__ == "__main__":
     unittest.main()

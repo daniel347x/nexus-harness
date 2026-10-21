@@ -570,7 +570,8 @@ class Inventory:
             out.append({"sid": sid, "backend": "opencode", "title": title or "", "agent": agent or meta.get("agent") or "",
                         "model": meta.get("model") or "", "program": meta.get("program"), "socket": meta.get("socket"),
                         "kind": meta.get("kind"), "parent": parent or meta.get("parent_seat"),
-                        "created": created or 0, "updated": updated or 0})
+                        "created": created or 0, "updated": updated or 0,
+                        "forked_from": meta.get("forked_from") or meta.get("warm_sid")})
         return out
 
     def _cc(self, r: dict) -> dict:
@@ -1103,6 +1104,37 @@ def learn(c: dict, cat: str, ctx: dict) -> None:
 
 # ---------------------------------------------------------------------------------------------- segments
 
+# @beacon[
+#   id=oc-telemetry@own_steps,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Exclude copied fork history before segmenting or learning roles and report targets: exact self fork prompt first then original launch time for labelled forks; preserve full-transcript message indexes and legacy fallback.,
+# ]
+def own_steps(s: dict, steps: list[dict]) -> list[dict]:
+    """Only this session's work, with original oc.sh peek indexes intact (including fork-of-fork histories).
+
+    The fixed launch message names THIS session, so an ancestor fork's launch in copied history cannot match.
+    When that message is unavailable, a known fork's original launch/creation stamp separates the copied prefix.
+    Missing provenance and timestamps leave today's behaviour unchanged, never suppressing a telemetry line.
+    """
+    sid = re.escape(s["sid"])
+    prompt = re.compile(rf"^(?:You are a (?:FORK \(session {sid}\) of |"
+                        rf"(?:LEAD SEAT|HELPER) \(session {sid}\), forked from seat base )|"
+                        rf"You are no longer the Manager\. You are a QUICK WORKER \(session {sid}\)"
+                        rf"(?: for program \[ap:[0-9A-Z]+\])?, forked from a Manager session\b)")
+    for n, step in enumerate(steps):
+        if step["k"] == "user" and prompt.search(step.get("text", "")):
+            return steps[n:]
+    record = s.get("record") or {}
+    labels = record.get("labels") or {}
+    fork = s.get("forked_from") or record.get("forked_from") or s.get("kind") == "fork" \
+        or (s.get("kind") != "warm" and labels.get("seat_base"))
+    created = s.get("created") or 0
+    if fork and created > 0:
+        return [step for step in steps if not step.get("t") or step["t"] >= created]
+    return steps
+
+
 FOLLOWUP_RX = re.compile(r"FOLLOW-UP from your conductor|this is a new job|^You are a QUICK WORKER", re.I)
 GROUP = {"wf-read": "workflowy_reads", "doc-read": "workflowy_reads", "ctx": "workflowy_reads",
          "src-read": "source_reads", "src-read?": "source_reads", "src-edit": "edits", "src-edit?": "edits",
@@ -1281,7 +1313,8 @@ def socket_of(steps: list[dict], meta_socket: str | None) -> str:
 
 def analyze_session(s: dict, steps: list[dict], shared: dict | None = None) -> dict:
     """One session's job segments, with the family's shared knowledge (own nodes, helper sockets, titles learned by
-    earlier legs of the same job) folded in; returns {session facts, segments}."""
+    earlier legs of the same job) folded in; excludes copied fork history before learning anything from this session."""
+    steps = own_steps(s, steps)
     ctx = new_ctx(socket_of(steps, s.get("socket")))
     if shared:
         ctx["own"] |= shared["own"]
@@ -1583,7 +1616,8 @@ def probe(inv: Inventory, s: dict) -> tuple | None:
 
 def basic_records(s: dict, steps: list[dict]) -> list[dict]:
     """Role-free facts per job segment, for a session the rules do not classify: context at its first and last model
-    response and its wall clock (the implementer records' segment split and keys; no boundaries, no phases)."""
+    response and its wall clock, from its fork point when forked (same segment split; no boundaries or phases)."""
+    steps = own_steps(s, steps)
     out = []
     label = job_label(s.get("title", ""))
     for n, (a, b) in enumerate(segment_bounds(steps) if steps else []):

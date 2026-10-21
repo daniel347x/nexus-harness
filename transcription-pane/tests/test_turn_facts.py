@@ -156,6 +156,79 @@ class NativeFactsTests(unittest.TestCase):
         self.assertEqual(self.reader.turn_ledger("test", self.path)[0].summary()["lastAt"],
                          cr.stamp_seconds("2026-10-15T23:09:00Z"))
 
+    def test_a_native_fork_counts_only_its_own_work_after_its_own_launch_message(self):
+        stamp = lambda minute: {"timestamp": f"2026-10-21T20:{minute:02d}:00.000Z"}
+        base = "11111111-1111-4111-8111-111111111111"
+        launch = f"You are a FORK (session cc-{SESSION}) of cc-{base}. Everything above this message is cc-{base}'s conversation."
+        copied = [{**human(1), **stamp(6)}, said(2, "claude-opus-5-5", "low", parent=1, **stamp(7))]
+        mine = [{**human(3, 2), **stamp(8), "message": {"role": "user", "content": launch}},
+                said(4, "claude-fable-5-1", "xhigh", parent=3, **stamp(20)), {**human(5, 4), **stamp(21)}]
+        self.path.write_text(lines(copied + mine))
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual((summary["firstAt"], summary["lastAt"]),
+                         (cr.stamp_seconds("2026-10-21T20:08:00Z"), cr.stamp_seconds("2026-10-21T20:21:00Z")))
+        self.assertEqual((summary["models"], summary["levels"], summary["records"], summary["modelsComplete"]),
+                         (["claude-fable-5-1"], ["xhigh"], 1, True))
+        # The copied records keep their own per-message facts: a message's label is not a count.
+        self.assertEqual(self.reader.turn_ledger("test", self.path)[0].entries[uid(2)], ("msg_2", "claude-opus-5-5", "low"))
+        for _ in range(20):
+            rows = self.reader.sessions()["sessions"]
+            if rows and rows[0]["status"] == "complete":
+                break
+        self.reader.attach_turn_facts(rows)
+        facts = rows[0]["turnFacts"]
+        self.assertEqual((facts["firstAt"], facts["models"], facts["levels"]),
+                         (cr.stamp_seconds("2026-10-21T20:08:00Z"), ["claude-fable-5-1"], ["xhigh"]))
+
+    def test_the_forks_own_launch_queue_operation_fixes_the_boundary_before_the_copy_is_read(self):
+        stamp = lambda minute, second=0: {"timestamp": f"2026-10-21T20:{minute:02d}:{second:02d}.000Z"}
+        base = "22222222-2222-4222-8222-222222222222"
+        launch = f"You are a FORK (session cc-{SESSION}) of cc-{base}. Everything above this message is cc-{base}'s conversation."
+        queued = {"type": "queue-operation", "operation": "enqueue", "content": launch, **stamp(6, 3)}
+        # Equal launch stamps cannot separate a copied record; the exact user-message boundary can.
+        copied = [{**human(1), **stamp(4)}, said(2, "claude-opus-5-5", "low", parent=1, **stamp(6, 3))]
+        mine = [{**human(3, 2), **stamp(6, 4), "message": {"role": "user", "content": launch}},
+                said(4, "claude-fable-5-1", "xhigh", parent=3, **stamp(6, 40))]
+        self.path.write_text(lines([queued] + copied + mine))
+        ledger, used = self.reader.turn_ledger("test", self.path, budget=len(json.dumps(queued).encode()) + 1)
+        summary = ledger.summary()
+        # Only the launch's queue-operation is read yet: the earlier copy is not mistaken for the fork's own.
+        self.assertEqual((summary["status"], summary["records"], summary["models"], "firstAt" in summary),
+                         ("scanning", 0, [], False))
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual((summary["firstAt"], summary["lastAt"]),
+                         (cr.stamp_seconds("2026-10-21T20:06:04Z"), cr.stamp_seconds("2026-10-21T20:06:40Z")))
+        self.assertEqual((summary["models"], summary["levels"], summary["records"]),
+                         (["claude-fable-5-1"], ["xhigh"], 1))
+
+    def test_a_fork_of_a_fork_keeps_only_its_own_boundary(self):
+        stamp = lambda minute: {"timestamp": f"2026-10-21T20:{minute:02d}:00.000Z"}
+        ancestor, older = "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"
+        rows = [{**human(1), **stamp(1)},
+                {**human(2, 1), **stamp(2), "message": {"role": "user", "content":
+                 f"You are a FORK (session cc-{ancestor}) of cc-{older}. Everything above this message is cc-{older}'s conversation."}},
+                said(3, "claude-opus-5-5", "low", parent=2, **stamp(3)),
+                {**human(4, 3), **stamp(4), "message": {"role": "user", "content":
+                 f"You are a FORK (session cc-{SESSION}) of cc-{ancestor}. Everything above this message is cc-{ancestor}'s conversation."}},
+                said(5, "claude-fable-5-1", "xhigh", parent=4, **stamp(5))]
+        self.path.write_text(lines(rows))
+        summary = self.reader.turn_ledger("test", self.path)[0].summary()
+        self.assertEqual((summary["firstAt"], summary["models"], summary["levels"], summary["records"]),
+                         (cr.stamp_seconds("2026-10-21T20:04:00Z"), ["claude-fable-5-1"], ["xhigh"], 1))
+
+    def test_transcript_created_takes_the_forks_own_launch_message_over_the_copied_records(self):
+        base = "55555555-5555-4555-8555-555555555555"
+        copied = {**human(1), "timestamp": "2026-10-21T17:51:49.255Z"}
+        launch = {**human(2, 1), "timestamp": "2026-10-21T20:06:03.462Z", "message": {"role": "user", "content":
+                  f"You are a FORK (session cc-{SESSION}) of cc-{base}. Everything above this message is cc-{base}'s conversation."}}
+        self.path.write_text(lines([copied, launch]))
+        self.assertEqual(self.reader.transcript_created("test", self.path), cr.stamp_seconds("2026-10-21T20:06:03.462Z"))
+        # A transcript without its own FORK prompt keeps today's answer: its first timestamped record.
+        plain = self.root / "project" / "plain-history.jsonl"
+        plain.write_text(lines([{**copied, "timestamp": "2026-10-21T17:51:49.255Z"},
+                                {**launch, "sessionId": SESSION, "timestamp": "2026-10-21T20:06:03.462Z"}]))
+        self.assertEqual(self.reader.transcript_created("test", plain), cr.stamp_seconds("2026-10-21T17:51:49.255Z"))
+
     def test_a_subagent_transcript_counts_its_own_records_and_rows_carry_turn_facts(self):
         self.path.write_text(lines([human(1), said(2, parent=1)]))
         child = self.path.with_suffix("") / "subagents" / "agent-a1.jsonl"
@@ -252,6 +325,25 @@ class HostFactsTests(unittest.TestCase):
         self.assertEqual(row["turnFacts"], {"status": "complete", "records": 2,
                                             "models": ["claude-opus-5-5", "claude-fable-5-1"],
                                             "levels": ["high", "medium"], "modelsComplete": True, "levelsComplete": True})
+
+    def test_a_host_fork_row_counts_only_the_forks_own_work(self):
+        base = "99999999-9999-4999-8999-999999999999"
+        launch = f"You are a FORK (session cc-{UUID}) of cc-{base}. Everything above this message is cc-{base}'s conversation."
+        rows = [{"type": "queue-operation", "operation": "enqueue", "content": launch, "timestamp": "2026-10-21T20:06:03.442Z"},
+                {**said(1, "claude-opus-5-5", "low"), "sessionId": UUID, "timestamp": "2026-10-21T17:51:51.627Z"},
+                {**human(2, 1), "sessionId": UUID, "timestamp": "2026-10-21T20:06:03.462Z",
+                 "message": {"role": "user", "content": launch}},
+                {**said(3, "claude-fable-5-1", "xhigh"), "sessionId": UUID, "timestamp": "2026-10-21T20:06:04.000Z"}]
+        with self.transcript.open("a") as stream:
+            for record in rows:
+                stream.write(json.dumps(record) + "\n")
+        row = self.facade.sessions()["sessions"][0]
+        self.facade.history.attach_turn_facts([row])
+        self.assertEqual((row["turnFacts"]["models"], row["turnFacts"]["levels"], row["turnFacts"]["records"]),
+                         (["claude-fable-5-1"], ["xhigh"], 1))                 # the copied base call is not the fork's
+        self.assertEqual(row["turnFacts"]["firstAt"], cr.stamp_seconds("2026-10-21T20:06:03.462Z"))
+        # The creation order stamp is the fork's own launch, never the base record above it.
+        self.assertEqual(row["createdAt"], cr.stamp_seconds("2026-10-21T20:06:03.442Z"))
 
 
 if __name__ == "__main__":

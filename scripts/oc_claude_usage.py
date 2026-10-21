@@ -13,6 +13,12 @@ Timestamp = earliest block timestamp; a response is assigned whole to [since,
 until). Cache creation's TTL breakdown and output's thinking detail are subsets,
 not additional tokens. Result/cost-state aggregates are never added.
 
+A native fork's transcript carries the base's conversation above the fork message
+("You are a FORK (session cc-…) of cc-…"): those responses are the base's and stay
+with it, so a fork counts only the API responses it made itself, from its own first
+cache write. A labelled fork without the message splits at its own launch time, and
+one with neither keeps its file's rows, as before.
+
 Unregistered native sessions remain unattributed and auth-unverified, not silently
 certified Max. Their contribution and a confirmed-Max-only comparison are shown.
 Explicit non-Max host records and non-Claude/synthetic models are excluded.
@@ -27,6 +33,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import re
 from pathlib import Path
 import sqlite3
 import sys
@@ -50,6 +57,29 @@ def timestamp(value):
 
 def short_title(value):
     return " ".join(str(value or "").split())[:120]
+
+
+FORK_MESSAGE = re.compile(r"^You are a FORK \(session cc-([0-9a-f-]{36})\) of cc-([0-9a-f-]{36})\b")
+
+
+def fork_base(record):
+    """The cc id whose seat this host record was forked from (forked_from, else the seat_base label), else None."""
+    base = record.get("forked_from") or (record.get("labels") or {}).get("seat_base")
+    return base.removeprefix("cc-") if isinstance(base, str) and base else None
+
+
+def fork_message_base(row, sid):
+    """The base cc id when this row is the fork's own first message naming `sid` — a fork's own start, above which
+    every assistant record in its transcript is the base's, copied in and already read. Not this file's message
+    (an ancestor's, or any other row): None."""
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = " ".join(part.get("text") or "" for part in content
+                           if isinstance(part, dict) and part.get("type") == "text")
+    if not isinstance(content, str):
+        return None
+    found = FORK_MESSAGE.match(content)
+    return found.group(2) if found and found.group(1) == sid else None
 
 
 def read_host(db_path):
@@ -94,9 +124,15 @@ def classify(record, agent_id, agent_type):
     return CATEGORIES[3] if role in ("worker", "helper", "base") else CATEGORIES[4]
 
 
+# @beacon[
+#   id=oc-claude-usage@analyze,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Native per-response usage by session and role: merges repeated blocks to maximum counters, keeps a fork's copied base history with the base (fork message boundary, else the labelled launch time, else the file's rows as its own), and reports excluded and auth-unverified usage.,
+# ]
 def analyze(projects, records, since, until, *, confirmed_only=False):
     diagnostics = Counter()
-    responses, titles, agent_meta = {}, {}, {}
+    responses, claims, titles, agent_meta = {}, {}, {}, {}
     files = sorted(set(projects.glob("*/*.jsonl")) |
                    set(projects.glob("*/*/subagents/*.jsonl")))
     diagnostics["transcript_files"] = len(files)
@@ -114,10 +150,22 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                 diagnostics["missing_agent_metadata"] += 1
             except (OSError, ValueError):
                 diagnostics["unreadable_agent_metadata"] += 1
+        # A fork's transcript carries the base's conversation above the fork message: those records are the base's
+        # API responses. A labelled fork without the message splits at its own launch time; with neither, the file's
+        # rows stay its own, exactly as before.
+        record = records.get(file_sid) or {}
+        base = fork_base(record)
+        launch = record.get("first_launched_at")
+        launched = (launch if base and isinstance(launch, (int, float))
+                    and not isinstance(launch, bool) else None)
+        boundary = None
+        seen = []
         try:
             with path.open("rb") as handle:
                 remaining = path.stat().st_size
+                line_number = 0
                 while remaining > 0:
+                    line_number += 1
                     line = handle.readline(remaining)
                     remaining -= len(line)
                     if not line:
@@ -133,6 +181,11 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                     sid = row.get("sessionId") or file_sid
                     if row.get("type") == "custom-title":
                         titles[sid] = short_title(row.get("customTitle"))
+                    if row.get("type") == "user" and boundary is None and not child:
+                        own = fork_message_base(row, file_sid)
+                        if own:
+                            boundary = line_number
+                            base = base or own
                     if row.get("type") != "assistant":
                         continue
                     msg = row.get("message") or {}
@@ -156,24 +209,51 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
                     valid = (isinstance(usage, dict) and all(
                         isinstance(usage.get(k), int) and not isinstance(usage[k], bool)
                         and usage[k] >= 0 for k in FIELDS))
-                    counts = {k: usage[k] for k in FIELDS} if valid else None
-                    if mid not in responses:
-                        responses[mid] = {"sid": sid, "agent": agent, "at": at,
-                                          "request": row.get("requestId") or mid,
-                                          "counts": counts}
-                    else:
-                        diagnostics["duplicate_response_blocks"] += 1
-                        response = responses[mid]
-                        response["at"] = min(response["at"], at)
-                        if (sid, agent) != (response["sid"], response["agent"]):
-                            diagnostics["response_identity_conflicts"] += 1
-                        if row.get("requestId"):
-                            response["request"] = row["requestId"]
-                        if counts is not None:
-                            old = response["counts"] or dict.fromkeys(FIELDS, 0)
-                            response["counts"] = {k: max(old[k], counts[k]) for k in FIELDS}
+                    seen.append((line_number, mid, sid, agent, at, row.get("requestId"),
+                                 {k: usage[k] for k in FIELDS} if valid else None))
         except OSError:
             diagnostics["unreadable_transcript_files"] += 1
+        for line_number, mid, sid, agent, at, request, counts in seen:
+            copied = None
+            if base and (line_number < boundary if boundary is not None else
+                         launched is not None and at.timestamp() < launched):
+                copied = base
+                diagnostics["copied_response_blocks"] += 1
+            claims.setdefault(mid, []).append((sid, agent, copied))
+            if mid not in responses:
+                responses[mid] = {"sid": sid, "agent": agent, "at": at,
+                                  "request": request or mid, "counts": counts}
+            else:
+                diagnostics["duplicate_response_blocks"] += 1
+                response = responses[mid]
+                response["at"] = min(response["at"], at)
+                if (sid, agent) != (response["sid"], response["agent"]):
+                    diagnostics["response_identity_conflicts"] += 1
+                if request:
+                    response["request"] = request
+                if counts is not None:
+                    old = response["counts"] or dict.fromkeys(FIELDS, 0)
+                    response["counts"] = {k: max(old[k], counts[k]) for k in FIELDS}
+        if base and (boundary is not None or launched is not None):
+            diagnostics["fork_boundaries"] += 1
+
+    # A response belongs to the session that made the call: a row inside a session's own region wins over copies of
+    # it, and copies whose base's transcript is gone stay with that base, chasing fork-of-fork copies upward.
+    def owner(mid):
+        rows = claims[mid]
+        own = next((row for row in rows if row[2] is None), None)
+        if own:
+            return own[0], own[1]
+        seen, origin = set(), rows[0][2]
+        while origin not in seen:
+            seen.add(origin)
+            up = next((row[2] for row in rows if row[0] == origin and row[2]), None)
+            if up is None:
+                break
+            origin = up
+        return origin, ""
+    for mid, response in responses.items():
+        response["sid"], response["agent"] = owner(mid)
 
     sessions = {}
     excluded, unverified, confirmed = empty_totals(), empty_totals(), empty_totals()
@@ -225,7 +305,7 @@ def analyze(projects, records, since, until, *, confirmed_only=False):
     manager_confirmed = sum(s["total_tokens"] for s in sessions.values()
                             if s["category"] == CATEGORIES[0] and s["auth"] == "confirmed_max")
     return {"since": since.isoformat(), "until": until.isoformat(),
-            "method": "native per-response usage; maximum counters across repeated blocks",
+            "method": "native per-response usage; maximum counters across repeated blocks; a fork measures only its own responses",
             "confirmed_only": confirmed_only, "categories": list(categories.values()),
             "total": total, "confirmed_max": confirmed, "auth_unverified": unverified,
             "excluded": excluded, "manager_share_percent": manager["share_percent"],
@@ -263,7 +343,7 @@ def render(report):
 #   id=oc-claude-usage@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only native Claude usage by role and timestamp window; deduplicates response blocks and separates Manager children and unverified auth without reading credentials or contacting sessions.,
+#   comment=Read-only native Claude usage by role and timestamp window; deduplicates response blocks, gives each fork only its own responses (a fork's copied base history stays with the base) and separates Manager children and unverified auth without reading credentials or contacting sessions.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="oc.sh claude_usage", description=__doc__,

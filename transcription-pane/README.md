@@ -316,7 +316,9 @@ any own user or assistant record (prompt, answer, tool call or result). Claude r
 (`turnFacts.firstAt`/`lastAt`, already in the inventory: no extra read); OpenCode rows read `/api/opencode/turns`
 once when the row is first drawn (at most three reads at a time; only rows on the page, so closed programs and
 unpaged rows read nothing), kept while the row's updated/idle stamps stand (a busy row re-reads after 10 s, a failed
-read after 30 s). An end not recorded, not read yet, or behind an unreadable record says `unknown`.
+read after 30 s). Forks exclude copied base turns from these times and Claude's session-wide model/level facts;
+their own launch message names the boundary (OpenCode also uses launch metadata and creation time).
+An end not recorded, not read yet, or behind an unreadable record says `unknown`.
 **Telemetry** (`oc.sh telemetry`) starts on its own line directly under that times line on every program-tree row and
 every freestanding quick worker or helper, both backends, desktop and phone, in the same gray and size: **one line per
 run** (job segment: the fresh start, then each follow-up message that resumed the session), oldest first, so the live
@@ -337,7 +339,9 @@ between moments, never inside one and never dropping a bracket, every cell keepi
 still line up. Any other role (Conductor,
 helper, recon, auditor, or a session whose records name no role) shows `context 35.6 → 522 KT · 126 min` per run, its
 context at the run's first and last model response and its wall clock: phases are never guessed for a role the script
-does not classify. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
+does not classify. Forks start at their own launch message (or original launch time): copied base history contributes
+neither runs nor minutes. Their first context includes the inherited material already in memory; their growth and
+phases describe only their own work. Missing fork provenance keeps the legacy calculation. `so far` ends the live run's line alone (after the ⚑, in the running color), while the row is busy or waiting or the session was
 active in the last 15 minutes. Hover (desktop) or a tap on it (phone) gives every run's labelled long form, the CLI's
 own fields (`start-up 50.3 KT · edit@57.2 KT · … · 0/0/96/14 min · ⚑2`; a follow-up's `carried … · src@…`), with its ⚑
 flags and notes. Each page's collapsed **list info · key to the telemetry** block (top of the list) holds a
@@ -536,9 +540,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   `model`, `lastAt` (its newest record), `partial` (fewer messages than a glance shows, and the read did not
   reach the transcript's start) and `read` (mode `tail` / `growth` / `unchanged`, bytes, ms), from the
   transcript's tail only (bounded, incremental, display only); no transcript yet answers `status:"unavailable"`.
-- `GET /api/opencode/turns` — exactly one `id=ses_…`; the session's `firstAt` (its oldest user/assistant/
+- `GET /api/opencode/turns` — exactly one `id=ses_…`; the session's `firstAt` (its oldest own user/assistant/
   synthetic message's `created`) and `lastAt` (its newest such message's latest stamp), idle and switch markers
-  skipped; `null` when unknown; cached 8 s; OpenCode down answers `status:"unavailable"`.
+  skipped. A fork's own launch message starts its span; otherwise a labelled fork starts at its first turn at/after
+  creation (creation itself while only the copied prefix is on the oldest page). A copied-only tail has no own
+  `lastAt` yet; missing fork provenance keeps the legacy times. `null` when unknown; cached 8 s;
+  OpenCode down answers `status:"unavailable"`.
 - `GET /api/opencode/events` — `id=ses_…`, optional `fileEpoch`, and either a server `cursor` (needs the
   epoch) or `fromSeq` (a position; `0` is the first row); neither reads the newest ≤100 rows. Schema-1
   pages of whole rows (≤100 events, 8 MiB) with `busy` and `sessionInfo`; a larger page or session is a

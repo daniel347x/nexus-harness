@@ -231,6 +231,24 @@ class Reader(unittest.TestCase):
         self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')['status'], 'unavailable')
 
 
+class ForkLabels(unittest.TestCase):
+    def test_only_a_forks_own_launch_labels_and_message_forms_count(self):
+        forked = opencode_programs._forked
+        self.assertTrue(forked({'kind': 'seat', 'seat_base': 'sb-1cac6454e703', 'warm_sid': 'ses_w'}))
+        self.assertTrue(forked({'kind': 'seat', 'quick': True, 'fork': True, 'forked_from': 'ses_m'}))
+        self.assertFalse(forked({'kind': 'seat', 'quick': True}))                 # a fresh quick worker
+        self.assertFalse(forked({'kind': 'warm', 'seat_base': 'sb-1cac6454e703'}))  # a parked base is not a fork
+        self.assertFalse(forked(None))
+        prompt = opencode_programs._fork_launch_prompt('ses_seat0000001')
+        self.assertTrue(prompt.search('You are a LEAD SEAT (session ses_seat0000001), forked from seat base sb-abc for program [ap:UHZREM]. Everything above'))
+        self.assertTrue(prompt.search('You are a HELPER (session ses_seat0000001), forked from seat base sb-abc for program [ap:UHZREM].'))
+        self.assertTrue(prompt.search('You are no longer the Manager. You are a QUICK WORKER (session ses_seat0000001) for program [ap:UHZREM], forked from a Manager session'))
+        # A fresh seat that says it has no base, a fresh quick worker's prompt, and an ancestor's copied launch never match.
+        self.assertFalse(prompt.search('You are a LEAD SEAT (session ses_seat0000001) in program [ap:UHZREM], started fresh: there is no seat base'))
+        self.assertFalse(prompt.search('You are a QUICK WORKER (session ses_seat0000001). Your socket is [ap:X]: its note is your prompt.'))
+        self.assertFalse(prompt.search('You are a LEAD SEAT (session ses_ancestor00001), forked from seat base sb-abc for program [ap:UHZREM].'))
+
+
 class TurnTimes(unittest.TestCase):
     def test_first_and_last_turn_come_from_the_session_messages_markers_skipped_cached_briefly(self):
         ms = lambda s: int(s * 1000)
@@ -239,20 +257,26 @@ class TurnTimes(unittest.TestCase):
                     {'type': 'model-switched', 'time': {'created': ms(NOW - 570)}},
                     {'type': 'assistant', 'time': {'created': ms(NOW - 300), 'streamed': ms(NOW - 200)}},   # still running
                     {'type': 'idle', 'time': {'created': ms(NOW - 100)}}]
+        state = {'messages': messages, 'session': {'id': 'ses_seat0000001', 'time': {'created': ms(NOW - 600)},
+                                                   'metadata': {'kind': 'seat'}}}
         calls = []
 
         def fake(path, timeout):
             calls.append(path)
+            if path == '/api/session/ses_seat0000001':
+                return {'data': state['session']}
             order = 'asc' if 'order=asc' in path else 'desc'
-            return {'data': messages if order == 'asc' else list(reversed(messages))}
+            page = state['messages'] if order == 'asc' else list(reversed(state['messages']))
+            return {'data': page}
         clock = [NOW]
         reader = OpenCodePrograms(request=fake, clock=lambda: clock[0])
         got = reader.turns('ses_seat0000001')
         self.assertEqual((got['status'], got['firstAt'], got['lastAt']), ('complete', NOW - 600, NOW - 200))
-        self.assertEqual(calls, ['/api/session/ses_seat0000001/message?order=asc&limit=20',
+        self.assertEqual(calls, ['/api/session/ses_seat0000001',
+                                 '/api/session/ses_seat0000001/message?order=asc&limit=20',
                                  '/api/session/ses_seat0000001/message?order=desc&limit=20'])
         reader.turns('ses_seat0000001')
-        self.assertEqual(len(calls), 2)                                              # cached
+        self.assertEqual(len(calls), 3)                                              # cached
         clock[0] += 9
         messages[:] = [{'type': 'idle', 'time': {'created': ms(NOW)}}]                # no turn recorded: unknown, never a guess
         got = reader.turns('ses_seat0000001')
@@ -262,6 +286,56 @@ class TurnTimes(unittest.TestCase):
                 reader.turns(bad)
         self.assertEqual(OpenCodePrograms(request=FakeOpenCode(fail='OpenCode unreachable')).turns('ses_seat0000001')['status'],
                          'unavailable')
+
+    def test_a_fork_first_turn_is_its_own_launch_or_creation_never_the_copied_history(self):
+        ms = lambda s: int(s * 1000)
+        base = [{'type': 'user', 'time': {'created': ms(NOW - 90000)}, 'text': '\u2550\u2550 BASE PACKAGE \u00b7 seat-base \u2550\u2550'},
+                {'type': 'assistant', 'time': {'created': ms(NOW - 89990)}}]
+        launch = {'type': 'user', 'time': {'created': ms(NOW - 500)},
+                  'text': 'You are a LEAD SEAT (session ses_seat0000001), forked from seat base sb-abc for program [ap:UHZREM]. '
+                          'Everything above this message is the seat base: shared material, a snapshot.'}
+        own = [{'type': 'assistant', 'time': {'created': ms(NOW - 490), 'completed': ms(NOW - 480)}}]
+        state = {'messages': base + [launch] + own,
+                 'session': {'id': 'ses_seat0000001', 'time': {'created': ms(NOW - 505)},
+                             'metadata': {'kind': 'seat', 'seat_base': 'sb-abc', 'warm_sid': 'ses_warm000001'}}}
+        calls = []
+
+        def fake(path, timeout):
+            calls.append(path)
+            if path == '/api/session/ses_seat0000001':
+                if state['session'] is None:
+                    raise Unavailable('OpenCode GET /api/session: HTTP 500')
+                return {'data': state['session']}
+            order = 'asc' if 'order=asc' in path else 'desc'
+            page = state['messages'] if order == 'asc' else list(reversed(state['messages']))
+            return {'data': page}
+        clock = [NOW]
+        reader = OpenCodePrograms(request=fake, clock=lambda: clock[0])
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['firstAt'], got['lastAt']), (NOW - 500, NOW - 480))     # its own launch message, never the copy
+        # The copied conversation alone (an ancestor's own launch text names another session): a labelled
+        # fork's own work starts at its creation, never 90000 s of copied base history.
+        clock[0] += 9
+        state['messages'] = [{'type': 'user', 'time': {'created': ms(NOW - 90000)},
+                              'text': 'You are a LEAD SEAT (session ses_ancestor00001), forked from seat base sb-zzz for program [ap:UHZREM].'}] + base * 10
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['firstAt'], got['lastAt']), (NOW - 505, None))        # the copied last turn is not its own
+        # Missing provenance keeps today's answer (the oldest stamp), never a guess.
+        clock[0] += 9
+        state['session'] = {'id': 'ses_seat0000001', 'time': {'created': ms(NOW - 505)}}
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual(got['firstAt'], NOW - 90000)
+        # An unreadable session object (no creation, no labels): the same legacy answer, never an outage.
+        clock[0] += 9
+        state['session'] = None
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['status'], got['firstAt']), ('complete', NOW - 90000))
+        # A just-launched labelled fork with no turn yet: its creation is a known first, never a guess.
+        clock[0] += 9
+        state['messages'] = []
+        state['session'] = {'id': 'ses_seat0000001', 'time': {'created': ms(NOW - 505)}, 'metadata': {'kind': 'seat', 'seat_base': 'sb-abc'}}
+        got = reader.turns('ses_seat0000001')
+        self.assertEqual((got['firstAt'], got['lastAt']), (NOW - 505, None))
 
 
 class Routes(unittest.TestCase):

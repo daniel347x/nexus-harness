@@ -292,6 +292,88 @@ def test_entries_of_gives_an_unsupported_target_role_free_facts_never_phases():
 # ------------------------------------------------------------------------------------------------ the rules
 
 
+def fork_steps(sid):
+    """Copied base (itself a fork), then this fork and a genuine later follow-up; indexes stay transcript-relative."""
+    return [
+        {"i": 0, "k": "user", "t": 1_000, "text": "base start"},
+        {"i": 1, "k": "assistant", "t": 2_000, "occ": 38_010, "calls": []},
+        {"i": 2, "k": "user", "t": 3_000, "text": "You are a FORK (session cc-ancestor) of cc-base"},
+        {"i": 3, "k": "assistant", "t": 4_000, "occ": 335_800, "calls": []},
+        {"i": 4, "k": "user", "t": 9_000_000, "text": f"You are a FORK (session {sid}) of cc-ancestor"},
+        {"i": 5, "k": "assistant", "t": 9_001_000, "occ": 336_499, "calls": []},
+        {"i": 6, "k": "assistant", "t": 9_660_000, "occ": 621_558, "calls": []},
+        {"i": 7, "k": "user", "t": 10_000_000, "text": "FOLLOW-UP from your conductor: another job"},
+        {"i": 8, "k": "assistant", "t": 10_060_000, "occ": 630_000, "calls": []},
+    ]
+
+
+@pytest.mark.parametrize("provenance", [{}, {"kind": "fork", "created": 8_999_000}])
+def test_fork_starts_at_its_own_prompt_not_an_ancestor_even_without_labels(provenance):
+    s = {"sid": "cc-self", "backend": "claude", "title": "PROMPT AUTHOR", **provenance}
+    steps = fork_steps(s["sid"])
+    first, later = T.basic_records(s, steps)
+    assert first["start"] == {"idx": 4, "t": 9_000_000, "tokens": 336_499}
+    assert first["end"]["tokens"] == 621_558
+    assert T.pane_texts(first) == ("context 336 → 622 KT · 11 min",) * 2
+    assert later["kind"] == "follow_up" and later["start"]["idx"] == 7
+    assert len(steps) == 9 and steps[0]["i"] == 0  # no mutation or renumbering
+
+
+@pytest.mark.parametrize("backend,provenance", [
+    ("claude", {"kind": "fork"}),
+    ("claude", {"record": {"forked_from": "cc-base"}}),
+    ("claude", {"record": {"labels": {"seat_base": "cc-base"}}}),
+    ("opencode", {"kind": "seat", "forked_from": "ses_base"}),
+    ("opencode", {"kind": "helper", "forked_from": "ses_base"}),
+])
+def test_original_launch_is_the_fallback_not_latest_resume(backend, provenance):
+    s = {"sid": "self", "title": "", "backend": backend, "created": 9_000_000, **provenance}
+    steps = fork_steps("not-self")  # own launch message unavailable
+    assert [x["i"] for x in T.own_steps(s, steps)] == list(range(4, 9))
+    s["record"] = {**s.get("record", {}), "context_generation_started_at": 10_000}
+    assert T.basic_records(s, steps)[0]["start"]["idx"] == 4
+
+
+@pytest.mark.parametrize("prompt", [
+    "You are a LEAD SEAT (session ses_self), forked from seat base sb-base for program [ap:ABCDEF].",
+    "You are a HELPER (session ses_self), forked from seat base sb-base for program [ap:ABCDEF].",
+    "You are no longer the Manager. You are a QUICK WORKER (session ses_self) for program [ap:ABCDEF], forked from a Manager session so that you carry its conversation.",
+    "You are no longer the Manager. You are a QUICK WORKER (session ses_self), forked from a Manager session so that you carry its conversation.",
+])
+def test_opencode_seat_helper_and_quick_fork_prompts(prompt):
+    steps = fork_steps("ses_self")
+    steps[4]["text"] = prompt
+    assert T.basic_records({"sid": "ses_self", "title": ""}, steps)[0]["start"]["idx"] == 4
+
+
+def test_unknown_provenance_keeps_legacy_numbers_and_an_empty_fork_has_no_base_work():
+    s = {"sid": "cc-self", "title": "", "created": 9_000_000}
+    steps = fork_steps("cc-other")[:4]
+    assert T.own_steps(s, steps) is steps
+    assert T.basic_records(s, steps)[0]["start"]["tokens"] == 38_010
+    s["kind"] = "fork"
+    assert T.basic_records(s, steps) == []
+    assert T.analyze_session(s, steps)["segments"] == []
+
+
+def test_forked_implementer_phases_and_growth_ignore_base_calls_and_preserve_peek_indexes():
+    s = {"sid": "cc-self", "title": "IMPLEMENTER", "backend": "claude", "agent": "opus", "socket": "[ap:SELF]"}
+    steps = fork_steps(s["sid"])[:7]
+    base = T.compact_call("Edit", {"file_path": REPO + "/base.py"})
+    steps[1]["calls"] = [base]
+    read = T.compact_call("Read", {"file_path": REPO + "/fork.py"})
+    T.finish_call(read, "Read file fork.py\n1: code", True)
+    steps[5]["calls"] = [read]
+    edit = T.compact_call("Edit", {"file_path": REPO + "/fork.py"})
+    steps[6]["calls"] = [edit]
+    (r,) = T.classify_all([(s, steps)], {s["sid"]}, now_ms=LATER)["segments"]
+    assert r["kind"] == "fresh" and r["start"]["idx"] == 4
+    assert bd(r, "first_source_read") == (5, 336_499) and bd(r, "first_edit") == (6, 621_558)
+    assert r["calls"]["src-edit"] == 1 and r["startup_tokens"] == 336_499
+    assert sum(p["ms"] for p in r["phases"].values() if p) == 660_000
+    assert sum(r["growth_by_activity"].values()) == 621_558 - 336_499
+
+
 @pytest.mark.parametrize("cmd,kind", [
     ("cd /mnt/e/__daniel347x/__Dan_Root/__repos/wnmt && awk 'NR>=4990 && NR<=5070' nexus_map_codebase.py", "src-read?"),
     ("sed -n '1,80p' /mnt/e/__daniel347x/__Dan_Root/__repos/wnmt/tests/test_x.py", "src-read?"),

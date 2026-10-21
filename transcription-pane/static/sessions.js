@@ -40,7 +40,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat.,
+  //   comment=One desktop sidebar and one conversation viewer for both backends: a Claude session or a view-only OpenCode conversation (openOpenCode) goes through the same browse/page/reconcile renderer, the backend decided first in identity, routes and every Claude-only path. The same sidebar renderer powers the phone's sidebar-only program page; shared activity/tree/folds remain read-only there with no conversation, targeting, rename or CodeNomad focus wiring; there a row tap opens or closes what is under it, one two-tap Collapse / Show running control replaces ⊟ ⊞, and Read › chips (readChip) ask the phone page around the frame to open a session read-only in its Chat. Its telemetry key explains that forks count only their own time and growth from inherited context.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -1295,7 +1295,7 @@
       ['p',[['b','A finished run'],' whose agent never edited (or never reported) keeps that stretch\'s minutes beside the dash in its own column: ',['code','62 (0) → — (11 min) → — → 186 KT'],'.']],
       ['p',[['b','⚑ and a number:'],' how many of these moments were placed by a best guess rather than read straight off a clear step. Tap the line (phone) or point at it (computer) to see which, and why.']],
       ['p',[['b','The long form'],' (in that same tap or pointer view) says the same thing with labels: ',['code','start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min'],'. Its minutes come as one group, in order: loading, reading the code, making the changes, writing the report; a dash there means that stretch never began, and the one before it ran on.']],
-      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet.']]];
+      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show only ',['code','context A → B KT · N min'],' on each run\'s line: the context at that run\'s first and last reply, and how long it ran. Their phases are not measured yet. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']]];
     function teleKey() {
       const box=$('telemetry-key');if(!box || box.children?.length)return;
       const runs=(node,parts)=>{for(const part of typeof parts==='string'?[parts]:parts)node.append(typeof part==='string'?element('span',part):element(part[0],part[1]));return node;};
