@@ -394,7 +394,7 @@ def _cached_chatgpt(cache_path: Path | None, now: float, error: str, account_key
 #   id=oc-usage@chatgpt_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads wham quota with auto-renewed Codex credentials; retries one 401 after renewal and falls back only to an explicitly stale account-bound last reading with age; never prints credentials.,
+#   comment=Reads wham quota with auto-renewed Codex credentials; retries one 401 after renewal and falls back only to an explicitly stale account-bound last reading with age; also lists banked weekly resets (soonest expiry first) from wham/rate-limit-reset-credits, quietly omitted on failure; never prints credentials.,
 # ]
 def chatgpt_usage(fetch: Fetch = http_json, auth_path: Path = CODEX_AUTH, now: float | None = None,
                   cache_path: Path | None = CHATGPT_CACHE, force_refresh: bool = False,
